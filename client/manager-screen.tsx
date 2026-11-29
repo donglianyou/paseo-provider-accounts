@@ -1,0 +1,1554 @@
+import { detectRemoteBrowserAccess } from "./web";
+import { translateDiagnostic } from "./diagnostics";
+import { messages, type Translate } from "./messages";
+import { useTranslation } from "@getpaseo/plugin/client";
+import type { PluginScreenProps, PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { useHosts, useRpc, useSettings } from "@getpaseo/plugin/client";
+import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  LanProxyProfileSchema,
+  cancelLoginRpc,
+  deleteAccountRpc,
+  deployAcpKeyRpc,
+  deleteSshRouteRpc,
+  discoverModelsRpc,
+  exportQoderAuthRpc,
+  importQoderAuthRpc,
+  isQoderPreset,
+  lanProxySettings,
+  listAccountsRpc,
+  listSshRoutesRpc,
+  logoutAccountRpc,
+  pollLoginRpc,
+  saveAccountRpc,
+  saveSshRouteRpc,
+  startLoginRpc,
+  submitLoginCodeRpc,
+  testProxyRpc,
+  testSshRouteRpc,
+  toLoopbackProxyUrl,
+  toggleAccountRpc,
+  type AntigravitySubmode,
+  type DomesticAcpPreset,
+  type EditableAccountKind,
+  type LanProxyProfile,
+  type ListAccountsOutput,
+  type LoginJobSnapshot,
+  type LoginMethod,
+  type ManagedAccount,
+  type QoderBrowserAuth,
+  type QoderExportedAuth,
+  type SaveAccountInput,
+} from "../shared/contracts";
+import { AccountCard } from "./account-card";
+import { EditAccountModal, type SaveAccountSubmitOptions } from "./edit-account-modal";
+import { LanProxyModal, type LanProxyApplyRequest } from "./lan-proxy-modal";
+import { LoginModal } from "./login-modal";
+import {
+  applyLanProxyToHost,
+  deleteAccountViaPaseoClient,
+  listAccountsViaPaseoClient,
+  saveAccountViaPaseoClient,
+  saveCodexSourceViaPaseoClient,
+  saveProxySourceViaPaseoClient,
+  toggleAccountViaPaseoClient,
+} from "./remote-host-adapter";
+import { SshRouteModal } from "./ssh-route-modal";
+import { ActionButton, EmptyCard, FilterTabs, StatusPill } from "./ui-kit";
+
+const DEFAULT_LAN_PROXY_PROFILE: LanProxyProfile = LanProxyProfileSchema.parse({});
+const SELECTED_HOST_STATE = { selected: true };
+
+type FilterTab = "all" | "builtin" | "codex" | "claude" | "antigravity" | "domestic" | "relay";
+
+const screenStyles = StyleSheet.create({
+  root: {
+    flex: 1,
+  },
+  scrollContent: {
+    flexGrow: 1,
+    alignItems: "center",
+  },
+  column: {
+    width: "100%",
+    maxWidth: 780,
+    gap: 16,
+  },
+  embeddedColumn: {
+    width: "100%",
+    gap: 16,
+  },
+  hostBarCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 12,
+    gap: 10,
+  },
+  hostBarHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  hostPills: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  hostPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  hostDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 999,
+  },
+  hostPillText: {
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  heroCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 16,
+    gap: 12,
+  },
+  heroTop: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  heroText: {
+    flex: 1,
+    minWidth: 220,
+    gap: 4,
+  },
+  heroTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  heroTitle: {
+    fontSize: 16,
+    fontWeight: "600",
+  },
+  heroSubtitle: {
+    fontSize: 12,
+    lineHeight: 18,
+  },
+  heroActions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+  },
+  statsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  statPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  statText: {
+    fontSize: 12,
+  },
+  noticeCard: {
+    borderRadius: 10,
+    borderWidth: 1,
+    padding: 12,
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 10,
+  },
+  lanCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 14,
+    gap: 10,
+  },
+  lanTop: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  lanTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    flexWrap: "wrap",
+  },
+  lanTitle: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  lanActions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+  },
+  section: {
+    gap: 10,
+  },
+  tipCard: {
+    borderRadius: 10,
+    borderWidth: 1,
+    padding: 12,
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 10,
+  },
+  tipText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 18,
+  },
+});
+
+function selectCodexSourceAccount(
+  accounts: ManagedAccount[],
+  input: SaveAccountInput,
+  sourceLabel: string,
+  t: Translate,
+): ManagedAccount {
+  const eligible = accounts.filter(
+    (account) => account.kind === "codex-official" && !account.codexSource && account.enabled,
+  );
+  const sameLabel = eligible.filter((account) => account.label === input.label);
+  const selected =
+    eligible.find((account) => account.id === input.id) ??
+    (sameLabel.length === 1 ? sameLabel[0] : undefined) ??
+    (input.id === "codex" ? eligible.find((account) => account.id === "codex") : undefined);
+  if (!selected || selected.authState !== "logged_in") {
+    throw new Error(
+      t("manager.signInToTheCodexAccountWith", { sourceLabel }),
+    );
+  }
+  return selected;
+}
+
+export function AccountsManagerView({
+  theme,
+  host,
+  layout,
+  initialServerId,
+  embeddedInSettings = false,
+}: PluginSurfaceProps & { initialServerId: string; embeddedInSettings?: boolean }) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const allHosts = useHosts();
+  const lanProxySettingsState = useSettings(lanProxySettings);
+  const listAccounts = useRpc(listAccountsRpc);
+  const saveAccount = useRpc(saveAccountRpc);
+  const deployKey = useRpc(deployAcpKeyRpc);
+  const exportQoderAuth = useRpc(exportQoderAuthRpc);
+  const importQoderAuth = useRpc(importQoderAuthRpc);
+  const toggleAccount = useRpc(toggleAccountRpc);
+  const deleteAccount = useRpc(deleteAccountRpc);
+  const logoutAccount = useRpc(logoutAccountRpc);
+  const testProxy = useRpc(testProxyRpc);
+  const discoverModels = useRpc(discoverModelsRpc);
+  const startLogin = useRpc(startLoginRpc);
+  const submitLoginCode = useRpc(submitLoginCodeRpc);
+  const pollLogin = useRpc(pollLoginRpc);
+  const cancelLogin = useRpc(cancelLoginRpc);
+  const listSshRoutes = useRpc(listSshRoutesRpc);
+  const saveSshRoute = useRpc(saveSshRouteRpc);
+  const deleteSshRoute = useRpc(deleteSshRouteRpc);
+  const testSshRoute = useRpc(testSshRouteRpc);
+
+  const [selectedServerId, setSelectedServerId] = useState(initialServerId);
+  const [loadedAccounts, setLoadedAccounts] = useState<{
+    serverId: string;
+    data: ListAccountsOutput;
+  } | null>(null);
+  const loadGeneration = useRef(0);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState<null | string>(null);
+  const [filter, setFilter] = useState<FilterTab>("all");
+  const [busyId, setBusyId] = useState<null | string>(null);
+
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editing, setEditing] = useState<ManagedAccount | null>(null);
+  const [deployMode, setDeployMode] = useState(false);
+  const [initialKind, setInitialKind] = useState<EditableAccountKind>("codex-official");
+  const [initialAntigravityMode, setInitialAntigravityMode] =
+    useState<AntigravitySubmode>("google-oauth");
+  const [initialDomesticPreset, setInitialDomesticPreset] = useState<DomesticAcpPreset>("trae");
+  const [saving, setSaving] = useState(false);
+
+  const [lanModalOpen, setLanModalOpen] = useState(false);
+  const [sshRouteModalOpen, setSshRouteModalOpen] = useState(false);
+  const [applyingLanProxy, setApplyingLanProxy] = useState(false);
+  const [localProfileOverride, setLocalProfileOverride] = useState<LanProxyProfile | null>(null);
+
+  const [loginTarget, setLoginTarget] = useState<{
+    id: string;
+    label: string;
+    isolatedDir?: string | null;
+    supportsDeviceLogin?: boolean;
+  } | null>(null);
+  const [loginMethod, setLoginMethod] = useState<LoginMethod>("device");
+  const [loginJob, setLoginJob] = useState<LoginJobSnapshot | null>(null);
+  const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const isRemoteBrowser = useMemo(() => detectRemoteBrowserAccess(), []);
+
+  const lanProxyProfile = useMemo<LanProxyProfile>(() => {
+    if (localProfileOverride) return localProfileOverride;
+    if (lanProxySettingsState.status === "ready") return lanProxySettingsState.values;
+    return DEFAULT_LAN_PROXY_PROFILE;
+  }, [localProfileOverride, lanProxySettingsState]);
+
+  const hostEntries = useMemo(() => {
+    if (allHosts.length === 0) {
+      return [{ serverId: host.id, label: host.label, status: "online" as const }];
+    }
+    const exists = allHosts.some((h) => h.serverId === host.id);
+    return exists
+      ? allHosts
+      : [{ serverId: host.id, label: host.label, status: "online" as const }, ...allHosts];
+  }, [allHosts, host.id, host.label]);
+
+  const onlineHosts = useMemo(
+    () => hostEntries.filter((h) => h.status === "online"),
+    [hostEntries],
+  );
+
+  const activeHost = useMemo(
+    () =>
+      hostEntries.find((h) => h.serverId === selectedServerId) ?? {
+        serverId: host.id,
+        label: host.label,
+        status: "online" as const,
+      },
+    [hostEntries, selectedServerId, host.id, host.label],
+  );
+
+  const isLocalPluginHost = activeHost.serverId === host.id;
+  const isTargetOnline = activeHost.status === "online";
+  const canDeployToOtherHosts = onlineHosts.some((h) => h.serverId !== activeHost.serverId);
+  const data = loadedAccounts?.serverId === activeHost.serverId ? loadedAccounts.data : null;
+
+  const load = useCallback(
+    async (silent = false) => {
+      const generation = ++loadGeneration.current;
+      if (!isTargetOnline) {
+        setLoadedAccounts(null);
+        setLoading(false);
+        setRefreshing(false);
+        setLoadError(t("manager.isOfflineWaitForItToReconnect", { label: activeHost.label }));
+        return;
+      }
+      if (silent) setRefreshing(true);
+      else setLoading(true);
+      setLoadError(null);
+      try {
+        const result = isLocalPluginHost
+          ? await listAccounts({})
+          : await listAccountsViaPaseoClient(activeHost.serverId);
+        if (generation === loadGeneration.current) {
+          setLoadedAccounts({ serverId: activeHost.serverId, data: result });
+        }
+      } catch (err) {
+        if (generation === loadGeneration.current) {
+          setLoadError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (generation === loadGeneration.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [isTargetOnline, isLocalPluginHost, activeHost.label, activeHost.serverId, listAccounts],
+  );
+
+  useEffect(() => {
+    void load(false);
+  }, [load]);
+
+  const currentLogin = useRef<LoginJobSnapshot | null>(null);
+  const acceptLoginUpdate = useCallback(
+    (next: LoginJobSnapshot) => {
+      const current = currentLogin.current;
+      if (!current || current.jobId !== next.jobId || current.status !== "running") return;
+      if (current.authCodeSubmitted && !next.authCodeSubmitted && next.status === "running") return;
+      currentLogin.current = next;
+      setLoginJob(next);
+      if (next.status === "succeeded") {
+        toast.show(t("manager.accountSignedIn"), { variant: "success" });
+        void load(true);
+      }
+    },
+    [toast, load],
+  );
+
+  useEffect(() => {
+    if (pollTimerRef.current) {
+      clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (!loginJob || loginJob.status !== "running") return;
+
+    const jobId = loginJob.jobId;
+    pollTimerRef.current = setInterval(() => {
+      void pollLogin({ jobId })
+        .then(acceptLoginUpdate)
+        .catch(() => undefined);
+    }, 1200);
+
+    return () => {
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, [loginJob?.jobId, loginJob?.status, pollLogin, acceptLoginUpdate]);
+
+  const accounts = data?.accounts ?? [];
+  const existingAccountIds = useMemo(() => new Set(accounts.map((a) => a.id)), [accounts]);
+
+  const counts = useMemo(() => {
+    let builtin = 0;
+    let codex = 0;
+    let claude = 0;
+    let antigravity = 0;
+    let domestic = 0;
+    let relay = 0;
+    let loggedIn = 0;
+    for (const acc of accounts) {
+      if (acc.isBuiltin) builtin += 1;
+      if (acc.id === "codex" || acc.kind === "codex-official") codex += 1;
+      if (acc.id === "claude" || acc.kind === "claude-official") claude += 1;
+      if (acc.kind === "antigravity") antigravity += 1;
+      if (acc.kind === "domestic-acp" || acc.kind === "other-custom") domestic += 1;
+      if (
+        acc.kind === "claude-relay" ||
+        acc.kind === "codex-relay" ||
+        (acc.kind === "antigravity" && acc.antigravityMode === "relay")
+      ) {
+        relay += 1;
+      }
+
+      if (acc.authState === "logged_in" || acc.authState === "api_key") loggedIn += 1;
+    }
+    return { all: accounts.length, builtin, codex, claude, antigravity, domestic, relay, loggedIn };
+  }, [accounts]);
+
+  const visibleAccounts = useMemo(() => {
+    if (filter === "all") return accounts;
+    if (filter === "builtin") return accounts.filter((a) => a.isBuiltin);
+    if (filter === "codex") return accounts.filter((a) => a.id === "codex" || a.kind === "codex-official");
+    if (filter === "claude") return accounts.filter((a) => a.id === "claude" || a.kind === "claude-official");
+    if (filter === "antigravity") return accounts.filter((a) => a.kind === "antigravity");
+    if (filter === "domestic") {
+      return accounts.filter((a) => a.kind === "domestic-acp" || a.kind === "other-custom");
+    }
+    return accounts.filter(
+      (a) =>
+        a.kind === "claude-relay" ||
+        a.kind === "codex-relay" ||
+        (a.kind === "antigravity" && a.antigravityMode === "relay"),
+    );
+  }, [accounts, filter]);
+
+  const openCreate = (
+    kind: EditableAccountKind = "codex-official",
+    opts?: {
+      antigravityMode?: AntigravitySubmode;
+      domesticPreset?: DomesticAcpPreset;
+    },
+  ) => {
+    if (!isTargetOnline) {
+      toast.error(t("manager.isOffline", { label: activeHost.label }));
+      return;
+    }
+    setEditing(null);
+    setDeployMode(false);
+    setInitialKind(kind);
+    setInitialAntigravityMode(
+      opts?.antigravityMode ??
+        (kind === "antigravity" && existingAccountIds.has("antigravity")
+          ? "api-key"
+          : "google-oauth"),
+    );
+    setInitialDomesticPreset(opts?.domesticPreset ?? "trae");
+    setModalOpen(true);
+  };
+
+  const openEdit = (account: ManagedAccount) => {
+    setEditing(account);
+    setDeployMode(false);
+    setModalOpen(true);
+  };
+
+  const openDeploy = (account: ManagedAccount) => {
+    setEditing(account);
+    setDeployMode(true);
+    setModalOpen(true);
+  };
+
+  const handleCloneNew = (account: ManagedAccount) => {
+    if (account.id === "codex") {
+      openCreate("codex-official");
+    } else if (account.id === "claude") {
+      openCreate("claude-official");
+    } else if (account.kind === "antigravity") {
+      openCreate("antigravity", { antigravityMode: "api-key" });
+    } else if (account.kind === "domestic-acp") {
+      openCreate("domestic-acp", { domesticPreset: account.domesticPreset ?? "trae" });
+    }
+  };
+
+  const handleTriggerLogin = useCallback(
+    async (
+      account: {
+        id: string;
+        label: string;
+        isolatedDir?: string | null;
+        supportsDeviceLogin?: boolean;
+      },
+      method: LoginMethod,
+    ) => {
+      if (!isLocalPluginHost) {
+        toast.show(
+          t("manager.signInCurrentlyTargetsSelectInThe", { label: host.label, label2: activeHost.label }),
+          { variant: "warning" },
+        );
+        return;
+      }
+      setBusyId(account.id);
+      setLoginTarget(account);
+      setLoginMethod(method);
+      try {
+        const snapshot = await startLogin({ id: account.id, method });
+        currentLogin.current = snapshot;
+        setLoginJob(snapshot);
+        if (snapshot.status === "succeeded") {
+          toast.show(t("manager.accountSignedIn"), { variant: "success" });
+          await load(true);
+        }
+      } catch (err) {
+        toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
+      } finally {
+        setBusyId(null);
+      }
+    },
+    [isLocalPluginHost, host.label, activeHost.label, startLogin, toast, load],
+  );
+
+  const handleSubmitLoginCode = async (code: string) => {
+    if (loginJob) acceptLoginUpdate(await submitLoginCode({ jobId: loginJob.jobId, code }));
+  };
+  const handleRetryLogin = () => {
+    if (loginTarget) void handleTriggerLogin(loginTarget, loginMethod);
+  };
+
+  const handleSwitchLoginToDevice = useCallback(async () => {
+    if (!loginTarget) return;
+    if (loginJob?.status === "running") {
+      try {
+        await cancelLogin({ jobId: loginJob.jobId });
+      } catch {
+        // Ignore cancel errors.
+      }
+    }
+    const nextMethod: LoginMethod =
+      loginMethod === "relogin" || loginMethod === "relogin-device" ? "relogin-device" : "device";
+    await handleTriggerLogin(loginTarget, nextMethod);
+  }, [loginTarget, loginJob, loginMethod, cancelLogin, handleTriggerLogin]);
+
+  const handleSave = async (input: SaveAccountInput, options: SaveAccountSubmitOptions) => {
+    setSaving(true);
+    try {
+      const uniqueTargets = [...new Set(options.targetServerIds)];
+      const targets = uniqueTargets.length > 0 ? uniqueTargets : [activeHost.serverId];
+      const deployOriginId = activeHost.serverId;
+      const deployOriginLabel = activeHost.label;
+      const deployTargets = targets.filter((target) => target !== deployOriginId);
+
+      const isQoderDeploy =
+        input.kind === "domestic-acp" &&
+        isQoderPreset(input.domesticPreset) &&
+        deployTargets.length > 0;
+
+      if (options.deployModelKey && !isQoderDeploy && deployOriginId !== host.id) {
+        throw new Error(t("manager.openTheManagerOnTheSourceHost"));
+      }
+
+      let exportedQoderAuth: QoderExportedAuth | null = null;
+      if (options.deployModelKey && isQoderDeploy && input.id && !input.apiKey?.trim()) {
+        exportedQoderAuth = await exportQoderAuth({
+          id: input.id,
+          sourceServerId: deployOriginId,
+        });
+      }
+      const qoderBrowserAuth: QoderBrowserAuth | undefined =
+        exportedQoderAuth?.kind === "browser-auth"
+          ? {
+              preset: exportedQoderAuth.preset,
+              user: exportedQoderAuth.user,
+              machineId: exportedQoderAuth.machineId,
+            }
+          : undefined;
+      const syncedQoderPat =
+        exportedQoderAuth?.kind === "pat" ? exportedQoderAuth.token : undefined;
+
+      const deployKeyTo = (targetId: string) =>
+        options.deployModelKey && !isQoderDeploy && targetId !== deployOriginId
+          ? async (id: string) => {
+              await deployKey({ id, targetId });
+            }
+          : undefined;
+
+      const hydrateQoderFor = (targetId: string) =>
+        qoderBrowserAuth && targetId === host.id && input.id
+          ? async (configDir?: string) => {
+              await importQoderAuth({
+                id: input.id!,
+                preset: qoderBrowserAuth.preset,
+                ...(configDir ? { configDir } : {}),
+                user: qoderBrowserAuth.user,
+                machineId: qoderBrowserAuth.machineId,
+              });
+            }
+          : undefined;
+
+      let pushCodexSource: ((target: string) => Promise<{ id: string; label: string }>) | undefined;
+      if (input.kind === "codex-official" && deployTargets.length > 0 && !input.proxySource) {
+        let sourceAccount: ManagedAccount;
+        if (deployOriginId === host.id) {
+          const { accounts: sourceAccounts } = await listAccounts({});
+          sourceAccount = selectCodexSourceAccount(sourceAccounts, input, deployOriginLabel, t);
+        } else if (
+          editing &&
+          editing.kind === "codex-official" &&
+          !editing.codexSource &&
+          editing.enabled &&
+          editing.authState === "logged_in"
+        ) {
+          sourceAccount = editing;
+        } else {
+          throw new Error(
+            t("manager.signInToTheCodexAccountWith2", { deployOriginLabel }),
+          );
+        }
+        pushCodexSource = (target) =>
+          saveCodexSourceViaPaseoClient(
+            target,
+            {
+              serverId: deployOriginId,
+              providerId: sourceAccount.id,
+              hostLabel: deployOriginLabel,
+            },
+            sourceAccount,
+            input,
+          );
+      }
+
+      let pushProxySource: ((target: string) => Promise<{ id: string; label: string }>) | undefined;
+      if (options.deployProxySource && deployTargets.length > 0) {
+        const proxySrc = options.deployProxySource;
+        const agentId: "antigravity" | "claude" | "codex" =
+          input.kind === "antigravity"
+            ? "antigravity"
+            : input.kind === "claude-official"
+              ? "claude"
+              : "codex";
+        pushProxySource = (target) =>
+          target === proxySrc.serverId
+            ? saveAccountViaPaseoClient(target, buildRemotePayload(), { allowUpsert: true })
+            : saveProxySourceViaPaseoClient(target, agentId, proxySrc, {
+                enabled: input.enabled,
+                apiKey: input.apiKey,
+                claudeOauthToken: input.claudeOauthToken,
+                noProxy: input.noProxy,
+              });
+      }
+
+      const buildRemotePayload = (): SaveAccountInput => {
+        if (
+          input.isBuiltinEdit &&
+          (input.kind === "codex-relay" || input.kind === "claude-relay") &&
+          !input.overwriteTargetBuiltin
+        ) {
+          return {
+            ...input,
+            mode: "create",
+            id: undefined,
+            isBuiltinEdit: undefined,
+            label:
+              input.kind === "codex-relay"
+                ? t("manager.codexRelay", { deployOriginLabel })
+                : t("manager.claudeRelay", { deployOriginLabel }),
+          };
+        }
+        if (
+          input.kind === "codex-official" ||
+          input.kind === "claude-official" ||
+          input.kind === "domestic-acp"
+        ) {
+          return {
+            ...input,
+            ...(syncedQoderPat && !input.apiKey?.trim() ? { apiKey: syncedQoderPat } : {}),
+            isolatedDir: undefined,
+            customCommand:
+              input.kind === "domestic-acp" ? input.customCommand : undefined,
+          };
+        }
+        return input;
+      };
+
+      if (targets.length === 1) {
+        const onlyTarget = targets[0] ?? activeHost.serverId;
+        const isDeployToAnotherHost = onlyTarget !== deployOriginId;
+        if (!isDeployToAnotherHost && onlyTarget === host.id) {
+          const result = await saveAccount(input);
+          setModalOpen(false);
+          toast.show(
+            result.created
+              ? t("manager.addedTo", { label: host.label, label2: result.account.label })
+              : t("manager.saved", { label: result.account.label }),
+            { variant: "success" },
+          );
+          await load(true);
+          if (options.postCreateLogin) {
+            await handleTriggerLogin(result.account, options.postCreateLogin);
+          }
+        } else {
+          const targetLabel =
+            hostEntries.find((h) => h.serverId === onlyTarget)?.label ?? activeHost.label;
+          const saved =
+            isDeployToAnotherHost && pushCodexSource
+              ? await pushCodexSource(onlyTarget)
+              : isDeployToAnotherHost && pushProxySource
+                ? await pushProxySource(onlyTarget)
+                : await saveAccountViaPaseoClient(
+                    onlyTarget,
+                    isDeployToAnotherHost ? buildRemotePayload() : input,
+                    {
+                      allowUpsert: isDeployToAnotherHost,
+                      crossHostDeploy: isDeployToAnotherHost,
+                      deployModelKey: deployKeyTo(onlyTarget),
+                      ...(isDeployToAnotherHost && qoderBrowserAuth
+                        ? {
+                            qoderBrowserAuth,
+                            hydrateQoderAuth: hydrateQoderFor(onlyTarget),
+                          }
+                        : {}),
+                    },
+                  );
+          setModalOpen(false);
+          let message = t("manager.saved", { label: saved.label });
+          if (isDeployToAnotherHost && pushCodexSource) {
+            message = t("manager.sentToUsingTheCodexSignIn", { targetLabel, label: saved.label, deployOriginLabel });
+          } else if (isDeployToAnotherHost && pushProxySource) {
+            const proxyOriginLabel = options.deployProxySource?.hostLabel ?? deployOriginLabel;
+            message = t("manager.sentToUsingTheSshRouteVia", { targetLabel, label: saved.label, proxyOriginLabel });
+          } else if (isDeployToAnotherHost && (qoderBrowserAuth || syncedQoderPat)) {
+            message = t("manager.sentToAndSyncedSignInFrom", { targetLabel, label: saved.label, deployOriginLabel });
+          } else if (isDeployToAnotherHost && "warning" in saved && typeof saved.warning === "string" && saved.warning) {
+            message = t("manager.sentTo", { targetLabel, label: saved.label, warning: translateDiagnostic(t, saved.warning) });
+          } else if (input.mode === "create") {
+            message = t("manager.addedTo2", { targetLabel, label: saved.label });
+          }
+          toast.show(message, { variant: "success" });
+          await load(true);
+        }
+        return;
+      }
+
+      let localSavedAccount: ManagedAccount | null = null;
+      const results = await Promise.allSettled(
+        targets.map(async (serverId): Promise<{ label: string; warning?: string }> => {
+          const targetLabel = hostEntries.find((h) => h.serverId === serverId)?.label ?? serverId;
+          const isDeployTarget = serverId !== deployOriginId;
+          if (!isDeployTarget && serverId === host.id) {
+            try {
+              const res = await saveAccount(input);
+              localSavedAccount = res.account;
+              return { label: targetLabel };
+            } catch (err) {
+              if (input.mode === "create" && input.id) {
+                const res = await saveAccount({ ...input, mode: "edit" });
+                localSavedAccount = res.account;
+                return { label: targetLabel };
+              }
+              throw err;
+            }
+          }
+          if (isDeployTarget && pushCodexSource) {
+            await pushCodexSource(serverId);
+            return { label: targetLabel };
+          }
+          if (isDeployTarget && pushProxySource) {
+            await pushProxySource(serverId);
+            return { label: targetLabel };
+          }
+          const remoteInput = isDeployTarget ? buildRemotePayload() : input;
+          const savedRemote = await saveAccountViaPaseoClient(serverId, remoteInput, {
+            allowUpsert: true,
+            crossHostDeploy: isDeployTarget,
+            deployModelKey: deployKeyTo(serverId),
+            ...(isDeployTarget && qoderBrowserAuth
+              ? {
+                  qoderBrowserAuth,
+                  hydrateQoderAuth: hydrateQoderFor(serverId),
+                }
+              : {}),
+          });
+          return { label: targetLabel, ...(savedRemote.warning ? { warning: translateDiagnostic(t, savedRemote.warning) } : {}) };
+        }),
+      );
+
+      const fulfilled = results
+        .filter((r): r is PromiseFulfilledResult<{ label: string; warning?: string }> => r.status === "fulfilled")
+        .map((r) => r.value);
+      const succeeded = fulfilled.length;
+      const warnedHosts = fulfilled.filter((item) => item.warning).map((item) => item.label);
+      const failed = results
+        .map((r, idx) =>
+          r.status === "rejected"
+            ? `${hostEntries.find((h) => h.serverId === targets[idx])?.label ?? targets[idx]}: ${
+                translateDiagnostic(t, r.reason instanceof Error ? r.reason.message : String(r.reason))
+              }`
+            : null,
+        )
+        .filter((msg): msg is string => msg !== null);
+
+      setModalOpen(false);
+      if (failed.length === 0) {
+        const proxyOriginLabel = options.deployProxySource?.hostLabel ?? deployOriginLabel;
+        toast.show(
+          pushCodexSource
+            ? t("manager.hostsUpdatedModelsUseTheCodexSign", { succeeded, deployOriginLabel })
+            : pushProxySource
+              ? t("manager.hostsUpdatedProviderTrafficUsesTheSsh", { succeeded, proxyOriginLabel })
+              : warnedHosts.length > 0
+                ? t("manager.hostsUpdatedSignInRequiredOnEnter", { succeeded, value: warnedHosts.join("、") })
+                : qoderBrowserAuth || syncedQoderPat
+                  ? t("manager.hostsUpdatedSignInSyncedFrom", { succeeded, deployOriginLabel })
+                  : t("manager.syncedToAllSelectedHosts", { succeeded }),
+          { variant: "success" },
+        );
+      } else {
+        toast.show(t("manager.hostsUpdatedFailed", { succeeded, count: failed.length, value: failed[0] }), {
+          variant: "warning",
+        });
+      }
+      await load(true);
+      if (options.postCreateLogin && localSavedAccount) {
+        await handleTriggerLogin(localSavedAccount, options.postCreateLogin);
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleApplyLanProxy = async (req: LanProxyApplyRequest) => {
+    setApplyingLanProxy(true);
+    try {
+      setLocalProfileOverride(req.profile);
+      if (lanProxySettingsState.status === "ready") {
+        await lanProxySettingsState.save(req.profile, lanProxySettingsState.revision);
+      }
+
+      const results = await Promise.allSettled(
+        req.targetServerIds.map(async (serverId) => {
+          let effectiveProxy: string | null = null;
+          if (req.slot === "primary") {
+            effectiveProxy =
+              req.profile.primaryHostId === serverId
+                ? toLoopbackProxyUrl(req.profile.primaryProxy)
+                : req.profile.primaryProxy;
+          } else if (req.slot === "backup") {
+            effectiveProxy =
+              req.profile.backupHostId === serverId
+                ? toLoopbackProxyUrl(req.profile.backupProxy)
+                : req.profile.backupProxy;
+          }
+          return applyLanProxyToHost(serverId, {
+            proxyUrl: effectiveProxy,
+            noProxy: req.profile.noProxy,
+            includeAntigravity: req.profile.includeAntigravity,
+            includeOfficialCustom: req.profile.includeOfficialCustom,
+            includeBuiltinCli: req.profile.includeBuiltinCli,
+          });
+        }),
+      );
+
+      let hostSuccess = 0;
+      let providerCount = 0;
+      const errors: string[] = [];
+      for (const item of results) {
+        if (item.status === "fulfilled") {
+          hostSuccess += 1;
+          providerCount += item.value.updatedProviders.length;
+        } else {
+          errors.push(translateDiagnostic(t, item.reason instanceof Error ? item.reason.message : String(item.reason)));
+        }
+      }
+
+      setLanModalOpen(false);
+      const slotLabel =
+        req.slot === "primary" ? t("manager.primaryProxy") : req.slot === "backup" ? t("manager.backupProxy") : t("lanProxy.restoreDirectConnection");
+      if (errors.length === 0) {
+        toast.show(
+          t("manager.appliedToHostSOfficialProvidersUpdated", { slotLabel, hostSuccess, providerCount }),
+          { variant: "success" },
+        );
+      } else {
+        toast.show(t("manager.hostsUpdatedFailed2", { hostSuccess, count: errors.length, value: errors[0] }), {
+          variant: "warning",
+        });
+      }
+      await load(true);
+    } finally {
+      setApplyingLanProxy(false);
+    }
+  };
+
+  const handleQuickSwitchLanSlot = async (slot: "primary" | "backup") => {
+    const targetUrl =
+      slot === "primary" ? lanProxyProfile.primaryProxy : lanProxyProfile.backupProxy;
+    if (!targetUrl.trim()) {
+      setLanModalOpen(true);
+      return;
+    }
+    const targets = onlineHosts.map((h) => h.serverId);
+    if (targets.length === 0) {
+      toast.error(t("manager.noHostsAreOnline"));
+      return;
+    }
+    await handleApplyLanProxy({
+      profile: { ...lanProxyProfile, activeSlot: slot },
+      slot,
+      targetServerIds: targets,
+    });
+  };
+
+  const handleToggle = async (account: ManagedAccount, enabled: boolean) => {
+    setBusyId(account.id);
+    try {
+      if (isLocalPluginHost) {
+        await toggleAccount({ id: account.id, enabled });
+      } else {
+        await toggleAccountViaPaseoClient(activeHost.serverId, account.id, enabled);
+      }
+      toast.show(enabled ? t("manager.enabled", { label: account.label }) : t("manager.disabled", { label: account.label }), {
+        variant: "info",
+      });
+      await load(true);
+    } catch (err) {
+      toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleLogout = async (account: ManagedAccount) => {
+    if (!isLocalPluginHost) {
+      toast.show(t("manager.switchToThePluginOnToSign", { label: activeHost.label }), {
+        variant: "warning",
+      });
+      return;
+    }
+    setBusyId(account.id);
+    try {
+      const res = await logoutAccount({ id: account.id });
+      toast.show(translateDiagnostic(t, res.message), { variant: "success" });
+      await load(true);
+    } catch (err) {
+      toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (account: ManagedAccount, deleteCredentialsDir: boolean) => {
+    setBusyId(account.id);
+    try {
+      if (isLocalPluginHost) {
+        await deleteAccount({ id: account.id, deleteCredentialsDir });
+      } else {
+        await deleteAccountViaPaseoClient(activeHost.serverId, account.id);
+      }
+      toast.show(t("manager.removedFrom", { label: activeHost.label, label2: account.label }), { variant: "success" });
+      await load(true);
+    } catch (err) {
+      toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCancelLogin = async () => {
+    if (!loginJob) return;
+    try {
+      await cancelLogin({ jobId: loginJob.jobId });
+    } catch {
+      // Ignore cancel errors if already stopped.
+    }
+    currentLogin.current = null;
+    setLoginJob(null);
+  };
+
+  const defaultCreateKindForFilter: EditableAccountKind =
+    filter === "claude"
+      ? "claude-official"
+      : filter === "antigravity"
+        ? "antigravity"
+        : filter === "domestic"
+          ? "domestic-acp"
+          : filter === "relay"
+            ? "claude-relay"
+            : "codex-official";
+
+  const content = (
+    <View
+      style={[
+        embeddedInSettings ? screenStyles.embeddedColumn : screenStyles.column,
+        !embeddedInSettings
+          ? {
+              paddingHorizontal: layout.compact ? 14 : 24,
+              paddingVertical: layout.compact ? 14 : 20,
+            }
+          : null,
+      ]}
+    >
+      {hostEntries.length > 1 ? (
+        <View
+          style={[
+            screenStyles.hostBarCard,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <View style={screenStyles.hostBarHeader}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Icon name="Server" size={14} color={theme.colors.foregroundMuted} />
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                {t("manager.selectAHostToManage")}
+              </Text>
+            </View>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {t("manager.online", { count: onlineHosts.length, count2: hostEntries.length })}
+            </Text>
+          </View>
+          <View style={screenStyles.hostPills}>
+            {hostEntries.map((item) => {
+              const selected = item.serverId === activeHost.serverId;
+              const online = item.status === "online";
+              return (
+                <Pressable
+                  key={item.serverId}
+                  accessibilityRole="button"
+                  accessibilityState={selected ? SELECTED_HOST_STATE : undefined}
+                  onPress={() => setSelectedServerId(item.serverId)}
+                  style={({ pressed }) => [
+                    screenStyles.hostPill,
+                    {
+                      backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
+                      borderColor: selected ? theme.colors.accent : theme.colors.border,
+                      opacity: pressed ? 0.8 : online ? 1 : 0.6,
+                    },
+                  ]}
+                >
+                  <View
+                    style={[
+                      screenStyles.hostDot,
+                      {
+                        backgroundColor: online
+                          ? theme.colors.statusSuccess
+                          : theme.colors.foregroundMuted,
+                      },
+                    ]}
+                  />
+                  <Text
+                    style={[
+                      screenStyles.hostPillText,
+                      { color: selected ? theme.colors.foreground : theme.colors.foregroundMuted },
+                    ]}
+                  >
+                    {item.label}
+                    {online ? "" : t("editor.offline")}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
+
+      <View
+        style={[
+          screenStyles.heroCard,
+          {
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        <View style={screenStyles.heroTop}>
+          <View style={screenStyles.heroText}>
+            <View style={screenStyles.heroTitleRow}>
+              <Icon name="KeyRound" size={18} color={theme.colors.accent} />
+              <Text style={[screenStyles.heroTitle, { color: theme.colors.foreground }]}>
+                {t("navigation.title")}
+              </Text>
+              <StatusPill
+                label={
+                  isLocalPluginHost
+                    ? t("manager.targetHost", { label: activeHost.label })
+                    : t("manager.managingRemotely", { label: activeHost.label })
+                }
+                tone={isLocalPluginHost ? "accent" : "warning"}
+                theme={theme}
+              />
+            </View>
+            <Text style={[screenStyles.heroSubtitle, { color: theme.colors.foregroundMuted }]}>
+              {t("manager.manageAgentAccountsRelaysAndProxyRoutes")}
+            </Text>
+          </View>
+          <View style={screenStyles.heroActions}>
+            <ActionButton
+              label={t("manager.refresh")}
+              icon="RefreshCw"
+              variant="outline"
+              size="md"
+              loading={refreshing}
+              disabled={!isTargetOnline}
+              theme={theme}
+              onPress={() => void load(true)}
+            />
+            <ActionButton
+              label={t("manager.sshRoutes")}
+              icon="Terminal"
+              variant="secondary"
+              size="md"
+              disabled={!isTargetOnline}
+              theme={theme}
+              onPress={() => setSshRouteModalOpen(true)}
+            />
+            <ActionButton
+              label={t("manager.lanProxy")}
+              icon="Network"
+              variant="secondary"
+              size="md"
+              disabled={!isTargetOnline}
+              theme={theme}
+              onPress={() => setLanModalOpen(true)}
+            />
+            <ActionButton
+              label={t("manager.addAccountOrRelay")}
+              icon="Plus"
+              variant="primary"
+              size="md"
+              disabled={!isTargetOnline}
+              theme={theme}
+              onPress={() => openCreate(defaultCreateKindForFilter)}
+            />
+          </View>
+        </View>
+
+        <View style={screenStyles.statsRow}>
+          <View
+            style={[
+              screenStyles.statPill,
+              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            ]}
+          >
+            <Icon name="Layers" size={13} color={theme.colors.accent} />
+            <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
+              {t("manager.builtInAgents", { builtin: counts.builtin })}
+            </Text>
+          </View>
+          <View
+            style={[
+              screenStyles.statPill,
+              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            ]}
+          >
+            <Icon name="Sparkles" size={13} color={theme.colors.accent} />
+            <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
+              Codex / Claude {counts.codex + counts.claude}
+            </Text>
+          </View>
+          <View
+            style={[
+              screenStyles.statPill,
+              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            ]}
+          >
+            <Icon name="Orbit" size={13} color={theme.colors.accent} />
+            <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
+              Antigravity {counts.antigravity}
+            </Text>
+          </View>
+          <View
+            style={[
+              screenStyles.statPill,
+              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            ]}
+          >
+            <Icon name="Waypoints" size={13} color={theme.colors.statusSuccess} />
+            <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
+              {t("manager.relays", { relay: counts.relay })}
+            </Text>
+          </View>
+          <View
+            style={[
+              screenStyles.statPill,
+              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            ]}
+          >
+            <Icon name="CheckCircle2" size={13} color={theme.colors.statusSuccess} />
+            <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
+              {t("manager.ready", { loggedIn: counts.loggedIn, all: counts.all })}
+            </Text>
+          </View>
+        </View>
+      </View>
+
+      <View
+        style={[
+          screenStyles.lanCard,
+          {
+            backgroundColor: theme.colors.surface1,
+            borderColor: data?.network?.proxyProbe?.lanOpen
+              ? theme.colors.statusSuccess
+              : theme.colors.border,
+          },
+        ]}
+      >
+        <View style={screenStyles.lanTop}>
+          <View style={screenStyles.lanTitleRow}>
+            <Icon name="Network" size={15} color={theme.colors.accent} />
+            <Text style={[screenStyles.lanTitle, { color: theme.colors.foreground }]}>
+              {t("manager.providerProxyHttpSocks5")}
+            </Text>
+            {data?.network?.proxyProbe ? (
+              <StatusPill
+                label={
+                  data.network.proxyProbe.lanOpen && data.network.proxyProbe.lanIp
+                    ? t("manager.lanProxyOpenAt", { lanIp: data.network.proxyProbe.lanIp, port: data.network.proxyProbe.port })
+                    : data.network.proxyProbe.loopbackOpen
+                      ? t("manager.listeningLocallyOnPort", { port: data.network.proxyProbe.port })
+                      : data.network.lanIps[0]
+                        ? t("manager.localIp", { value: data.network.lanIps[0] })
+                        : t("manager.lanProxy")
+                }
+                tone={
+                  data.network.proxyProbe.lanOpen
+                    ? "success"
+                    : data.network.proxyProbe.loopbackOpen
+                      ? "warning"
+                      : "muted"
+                }
+                theme={theme}
+              />
+            ) : null}
+          </View>
+          <View style={screenStyles.lanActions}>
+            {lanProxyProfile.primaryProxy && lanProxyProfile.backupProxy ? (
+              <>
+                <ActionButton
+                  label={t("manager.usePrimaryProxy")}
+                  variant={lanProxyProfile.activeSlot === "primary" ? "secondary" : "outline"}
+                  size="sm"
+                  loading={applyingLanProxy}
+                  theme={theme}
+                  onPress={() => void handleQuickSwitchLanSlot("primary")}
+                />
+                <ActionButton
+                  label={t("manager.useBackupProxy")}
+                  variant={lanProxyProfile.activeSlot === "backup" ? "secondary" : "outline"}
+                  size="sm"
+                  loading={applyingLanProxy}
+                  theme={theme}
+                  onPress={() => void handleQuickSwitchLanSlot("backup")}
+                />
+              </>
+            ) : null}
+            <ActionButton
+              label={t("manager.configureAndSync")}
+              icon="SlidersHorizontal"
+              variant="outline"
+              size="sm"
+              disabled={!isTargetOnline}
+              theme={theme}
+              onPress={() => setLanModalOpen(true)}
+            />
+          </View>
+        </View>
+        <Text style={[screenStyles.tipText, { color: theme.colors.foregroundMuted }]}>
+          {lanProxyProfile.primaryProxy
+            ? t("manager.primaryProxySupportsHttpAndSocks5For", { primaryProxy: lanProxyProfile.primaryProxy, value: lanProxyProfile.backupProxy ? t("manager.backupProxy2", { backupProxy: lanProxyProfile.backupProxy }) : "" })
+            : t("manager.sendAnAccountFromABuiltIn")}
+        </Text>
+      </View>
+
+      {!isLocalPluginHost && isTargetOnline ? (
+        <View
+          style={[
+            screenStyles.noticeCard,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.statusWarning,
+            },
+          ]}
+        >
+          <Icon name="Sparkles" size={15} color={theme.colors.statusWarning} />
+          <Text style={[screenStyles.tipText, { color: theme.colors.foregroundMuted }]}>
+            {t("manager.youAreViewingSendACodexAccount", { label: activeHost.label, label2: host.label, label3: host.label, label4: activeHost.label })}
+          </Text>
+        </View>
+      ) : null}
+
+      <FilterTabs
+        value={filter}
+        onChange={setFilter}
+        theme={theme}
+        options={[
+          { value: "all", label: t("manager.all"), count: counts.all },
+          { value: "builtin", label: t("manager.builtInAgents2"), count: counts.builtin },
+          { value: "codex", label: "Codex", count: counts.codex },
+          { value: "claude", label: "Claude", count: counts.claude },
+          { value: "antigravity", label: "Antigravity", count: counts.antigravity },
+          { value: "domestic", label: t("manager.regionalAcp"), count: counts.domestic },
+          { value: "relay", label: t("manager.relays2"), count: counts.relay },
+        ]}
+      />
+
+      {loading && !data ? (
+        <View style={{ paddingVertical: 40, alignItems: "center" }}>
+          <Loading />
+        </View>
+      ) : loadError ? (
+        <EmptyCard
+          icon="AlertTriangle"
+          title={t("manager.couldNotReadThisHostSSettings")}
+          hint={translateDiagnostic(t, loadError)}
+          theme={theme}
+          action={
+            <ActionButton
+              label={t("manager.retry")}
+              icon="RefreshCw"
+              variant="secondary"
+              theme={theme}
+              onPress={() => void load(false)}
+            />
+          }
+        />
+      ) : visibleAccounts.length === 0 ? (
+        <EmptyCard
+          icon="KeyRound"
+          title={t("manager.noAccountsInThisCategory")}
+          hint={t("manager.addAnAccountOrRelayForThis")}
+          theme={theme}
+          action={
+            <ActionButton
+              label={
+                filter === "claude"
+                  ? t("manager.addOfficialClaudeAccount")
+                  : filter === "antigravity"
+                    ? t("manager.addAntigravityAccount")
+                    : filter === "domestic"
+                      ? t("manager.addRegionalOrAcpAccount")
+                      : filter === "relay"
+                        ? t("manager.addRelay")
+                        : t("manager.addOfficialCodexAccount")
+              }
+              icon="Plus"
+              variant="primary"
+              size="md"
+              theme={theme}
+              onPress={() => openCreate(defaultCreateKindForFilter)}
+            />
+          }
+        />
+      ) : (
+        <View style={screenStyles.section}>
+          {visibleAccounts.map((account) => (
+            <AccountCard
+              key={`${activeHost.serverId}:${account.id}`}
+              account={account}
+              hostHome={data?.hostHome ?? ""}
+              targetHostLabel={activeHost.label}
+              preferDeviceLogin={isRemoteBrowser || hostEntries.length > 1}
+              canDeployToOtherHosts={canDeployToOtherHosts}
+              busy={busyId === account.id}
+              theme={theme}
+              onToggle={(acc, enabled) => void handleToggle(acc, enabled)}
+              onEdit={openEdit}
+              onDeploy={openDeploy}
+              onCloneNew={handleCloneNew}
+              onLogin={(acc, method) => void handleTriggerLogin(acc, method)}
+              onLogout={(acc) => void handleLogout(acc)}
+              onDelete={(acc, removeDir) => void handleDelete(acc, removeDir)}
+            />
+          ))}
+        </View>
+      )}
+
+      <View
+        style={[
+          screenStyles.tipCard,
+          {
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        <Icon name="Info" size={15} color={theme.colors.foregroundMuted} />
+        <Text style={[screenStyles.tipText, { color: theme.colors.foregroundMuted }]}>
+          {t("manager.useTheBuiltInCardsToSwitch")}
+        </Text>
+      </View>
+
+      <EditAccountModal
+        open={modalOpen}
+        editing={editing}
+        deployMode={deployMode}
+        initialKind={initialKind}
+        initialAntigravityMode={initialAntigravityMode}
+        initialDomesticPreset={initialDomesticPreset}
+        existingAccountIds={existingAccountIds}
+        hosts={hostEntries}
+        sourceHostId={host.id}
+        sourceHostLabel={host.label}
+        activeHostId={activeHost.serverId}
+        targetHostLabel={activeHost.label}
+        supportsDirectLogin={isLocalPluginHost}
+        preferDeviceLogin={isRemoteBrowser || hostEntries.length > 1}
+        detectedProxy={data?.detectedProxy ?? null}
+        savedLanProxy={lanProxyProfile.primaryProxy || null}
+        suggestedNextCodexId={data?.suggestedNextCodexId ?? "codex-official-2"}
+        suggestedNextClaudeId={data?.suggestedNextClaudeId ?? "claude-official"}
+        suggestedNextAntigravityId={data?.suggestedNextAntigravityId ?? "antigravity-key"}
+        hostHome={data?.hostHome ?? ""}
+        saving={saving}
+        theme={theme}
+        onDiscoverModels={(input) => discoverModels(input)}
+        onClose={() => {
+          setModalOpen(false);
+          setDeployMode(false);
+        }}
+        onSubmit={handleSave}
+      />
+
+      <LanProxyModal
+        open={lanModalOpen}
+        profile={lanProxyProfile}
+        hosts={hostEntries}
+        currentHostId={activeHost.serverId}
+        currentHostLabel={activeHost.label}
+        network={data?.network}
+        canTestConnectivity={isLocalPluginHost}
+        applying={applyingLanProxy}
+        theme={theme}
+        onClose={() => setLanModalOpen(false)}
+        onTestProxy={(proxyUrl) => testProxy({ proxyUrl })}
+        onApply={handleApplyLanProxy}
+      />
+
+      <SshRouteModal
+        open={sshRouteModalOpen}
+        currentHostId={activeHost.serverId}
+        currentHostLabel={activeHost.label}
+        hosts={hostEntries}
+        canManageLocally={isLocalPluginHost}
+        theme={theme}
+        onListRoutes={() => listSshRoutes({})}
+        onSaveRoute={(route) => saveSshRoute(route)}
+        onDeleteRoute={(serverId) => deleteSshRoute({ serverId })}
+        onTestRoute={(route) => testSshRoute(route)}
+        onClose={() => setSshRouteModalOpen(false)}
+      />
+
+      <LoginModal
+        key={loginJob?.jobId ?? "closed"}
+        open={loginJob !== null}
+        accountLabel={loginTarget?.label ?? ""}
+        targetHostLabel={host.label}
+        isolatedDir={loginTarget?.isolatedDir ?? null}
+        isRemoteAccess={isRemoteBrowser}
+        loginMethod={loginMethod}
+        job={loginJob}
+        theme={theme}
+        onSubmitAuthCode={handleSubmitLoginCode}
+        onRetry={handleRetryLogin}
+        onSwitchToDevice={
+          loginTarget?.supportsDeviceLogin ? () => void handleSwitchLoginToDevice() : undefined
+        }
+        onCancel={() => void handleCancelLogin()}
+        onClose={() => {
+          currentLogin.current = null;
+          setLoginJob(null);
+          void load(true);
+        }}
+      />
+    </View>
+  );
+
+  if (embeddedInSettings) {
+    return content;
+  }
+
+  return (
+    <View style={[screenStyles.root, { backgroundColor: theme.colors.surface0 }]}>
+      <ScrollView
+        contentContainerStyle={screenStyles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+      >
+        {content}
+      </ScrollView>
+    </View>
+  );
+}
+
+export function AccountsScreen({ params, ...props }: PluginScreenProps) {
+  const initialServerId =
+    params.sourceHostId === props.host.id ? (params.targetHostId ?? props.host.id) : props.host.id;
+  return (
+    <AccountsManagerView
+      key={`${props.host.id}:${initialServerId}`}
+      {...props}
+      initialServerId={initialServerId}
+    />
+  );
+}
+
+export function AccountsSettingsScreen(props: PluginSurfaceProps) {
+  return (
+    <AccountsManagerView
+      key={props.host.id}
+      {...props}
+      initialServerId={props.host.id}
+      embeddedInSettings
+    />
+  );
+}

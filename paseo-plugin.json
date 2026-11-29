@@ -1,0 +1,45 @@
+{
+  "id": "provider-accounts",
+  "name": "Provider Accounts & Relay Manager",
+  "description": "Manage built-in and isolated agent accounts, switch between official and relay endpoints, and sync SSH or LAN proxy routes across Paseo hosts.",
+  "translations": {
+    "zh-CN": {
+      "name": "账号与中转管理",
+      "description": "统一管理内置与隔离 Agent 账号、切换官方与中转站端点，并跨主机同步 SSH 链路与局域网代理配置。"
+    },
+    "ja": {
+      "name": "プロバイダーアカウントと中継管理",
+      "description": "組み込みおよび分離されたエージェントアカウントの管理、公式と中継エンドポイントの切り替え、ホスト間の SSH や LAN プロキシ経路の同期を行います。"
+    },
+    "ko": {
+      "name": "프로바이더 계정 및 릴레이 관리",
+      "description": "내장 및 격리된 에이전트 계정을 관리하고, 공식 및 릴레이 엔드포인트를 전환하며, 호스트 간 SSH 및 LAN 프록시 경로를 동기화합니다."
+    },
+    "es": {
+      "name": "Gestor de cuentas y relays de proveedores",
+      "description": "Gestiona cuentas de agentes integradas y aisladas, cambia entre endpoints oficiales y relay, y sincroniza rutas proxy SSH o LAN entre hosts de Paseo."
+    },
+    "fr": {
+      "name": "Gestionnaire de comptes et relais de fournisseurs",
+      "description": "Gérez les comptes d'agents intégrés et isolés, basculez entre les endpoints officiels et relais, et synchronisez les routes proxy SSH ou LAN entre les hôtes Paseo."
+    },
+    "pt-BR": {
+      "name": "Gerenciador de contas e relays de provedores",
+      "description": "Gerencie contas de agentes integradas e isoladas, alterne entre endpoints oficiais e relay e sincronize rotas de proxy SSH ou LAN entre hosts do Paseo."
+    },
+    "ru": {
+      "name": "Управление аккаунтами и релеями провайдеров",
+      "description": "Управляйте встроенными и изолированными аккаунтами агентов, переключайтесь между официальными и релейными эндпоинтами и синхронизируйте маршруты SSH- и LAN-прокси между хостами Paseo."
+    },
+    "ar": {
+      "name": "مدير حسابات المزودين والوسيط",
+      "description": "إدارة حسابات الوكلاء المدمجة والمعزولة، والتبديل بين نقاط النهاية الرسمية ونقاط الوسيط، ومزامنة مسارات وكيل SSH أو الشبكة المحلية عبر مضيفي Paseo."
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.15.0"
+  },
+  "media": [
+    "assets/screenshot.png"
+  ]
+}

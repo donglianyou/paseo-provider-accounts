@@ -1,0 +1,1529 @@
+import { defineRpc, defineSettings } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const PROVIDER_ID_REGEX = /^[a-z][a-z0-9-]*$/;
+
+export const MANAGED_BUILTIN_IDS = ["codex", "claude", "antigravity"] as const;
+export type ManagedBuiltinId = (typeof MANAGED_BUILTIN_IDS)[number];
+
+export function isManagedBuiltinId(id: string): id is ManagedBuiltinId {
+  return (MANAGED_BUILTIN_IDS as readonly string[]).includes(id);
+}
+
+export const DEFAULT_LAN_NO_PROXY =
+  "localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
+
+export const PROXY_SCHEME_REGEX = /^(?:https?|socks(?:4a?|5h?)):\/\//i;
+
+export const ISOLATED_DIR_ENV_KEYS = [
+  "CODEX_HOME",
+  "CLAUDE_CONFIG_DIR",
+  "TRAE_HOME",
+  "QODER_CONFIG_DIR",
+  "QODERCN_CONFIG_DIR",
+  "CODEBUDDY_CONFIG_DIR",
+  "ZCODE_HOME",
+  "KIMI_SHARE_DIR",
+  "QWEN_DIR",
+] as const;
+export type IsolatedDirEnvKey = (typeof ISOLATED_DIR_ENV_KEYS)[number];
+
+export const LanProxyProfileSchema = z.object({
+  primaryProxy: z.string().default(""),
+  primaryHostId: z.string().default(""),
+  backupProxy: z.string().default(""),
+  backupHostId: z.string().default(""),
+  activeSlot: z.enum(["primary", "backup", "direct"]).default("primary"),
+  noProxy: z.string().default(DEFAULT_LAN_NO_PROXY),
+  includeAntigravity: z.boolean().default(true),
+  includeOfficialCustom: z.boolean().default(true),
+  includeBuiltinCli: z.boolean().default(true),
+});
+export type LanProxyProfile = z.infer<typeof LanProxyProfileSchema>;
+
+export const lanProxySettings = defineSettings({
+  id: "lan-proxy",
+  scope: "device",
+  version: 1,
+  schema: LanProxyProfileSchema,
+});
+
+export const AccountKindSchema = z.enum([
+  "codex-official",
+  "claude-official",
+  "claude-relay",
+  "codex-relay",
+  "antigravity",
+  "domestic-acp",
+  "other-custom",
+]);
+export type AccountKind = z.infer<typeof AccountKindSchema>;
+
+export const EditableAccountKindSchema = z.enum([
+  "codex-official",
+  "claude-official",
+  "claude-relay",
+  "codex-relay",
+  "antigravity",
+  "domestic-acp",
+]);
+export type EditableAccountKind = z.infer<typeof EditableAccountKindSchema>;
+
+export const AntigravitySubmodeSchema = z.enum(["google-oauth", "api-key", "relay"]);
+export type AntigravitySubmode = z.infer<typeof AntigravitySubmodeSchema>;
+
+export const DomesticAcpPresetSchema = z.enum([
+  "trae",
+  "qoder",
+  "qoder-cn",
+  "workbuddy",
+  "codebuddy",
+  "zcode",
+  "kimi",
+  "qwen-code",
+  "custom-acp",
+]);
+export type DomesticAcpPreset = z.infer<typeof DomesticAcpPresetSchema>;
+
+export const CodeBuddyRegionSchema = z.enum(["internal", "ioa", "overseas", "self_hosted"]);
+export type CodeBuddyRegion = z.infer<typeof CodeBuddyRegionSchema>;
+
+export interface DomesticAcpPresetMeta {
+  readonly preset: DomesticAcpPreset;
+  readonly title: string;
+  readonly badge: string;
+  readonly defaultLabel: string;
+  readonly idPrefix: string;
+  readonly defaultCommand: readonly [string, ...string[]];
+  readonly isolatedDirEnv: IsolatedDirEnvKey | null;
+  readonly defaultDirPrefix: string;
+  readonly defaultDesktopDir: string;
+  readonly supportsReuseDesktopDir: boolean;
+  readonly supportsCliLogin: boolean;
+  readonly supportsLogout: boolean;
+  readonly supportsRegionSelect: boolean;
+  readonly tokenEnv: string | null;
+  readonly tokenLabel: string;
+  readonly tokenPlaceholder: string;
+  readonly hostEnv: string | null;
+  readonly hostLabel: string;
+  readonly hostPlaceholder: string;
+  readonly installUrl: string;
+  readonly guide: string;
+}
+
+export const DOMESTIC_ACP_PRESETS: Record<DomesticAcpPreset, DomesticAcpPresetMeta> = {
+  trae: {
+    preset: "trae",
+    title: "TRAE CLI",
+    badge: "TRAE",
+    defaultLabel: "TRAE CLI",
+    idPrefix: "trae",
+    defaultCommand: ["traecli", "acp", "serve"],
+    isolatedDirEnv: "TRAE_HOME",
+    defaultDirPrefix: ".trae",
+    defaultDesktopDir: ".trae",
+    supportsReuseDesktopDir: true,
+    supportsCliLogin: true,
+    supportsLogout: true,
+    supportsRegionSelect: false,
+    tokenEnv: "TRAECLI_PERSONAL_ACCESS_TOKEN",
+    tokenLabel: "Personal Access Token (TRAECLI_PERSONAL_ACCESS_TOKEN, optional)",
+    tokenPlaceholder: "Optional PAT for headless or cross-host setups; leave blank for browser SSO",
+    hostEnv: "TRAECLI_HOST",
+    hostLabel: "Enterprise Host URL (TRAECLI_HOST, optional)",
+    hostPlaceholder: "Leave blank for public cloud, e.g. https://api.example.com",
+    installUrl: "https://docs.trae.cn/cli_get-started-with-trae-cli",
+    guide:
+      "Multi-account isolation uses separate TRAE_HOME directories. After saving, click Browser Sign In to run traecli login, or provide a PAT to exchange for session credentials.",
+  },
+  qoder: {
+    preset: "qoder",
+    title: "Qoder International (qoder.com)",
+    badge: "Qoder",
+    defaultLabel: "Qoder CLI",
+    idPrefix: "qoder",
+    defaultCommand: ["qoder", "--acp"],
+    isolatedDirEnv: "QODER_CONFIG_DIR",
+    defaultDirPrefix: ".qoder",
+    defaultDesktopDir: ".qoder",
+    supportsReuseDesktopDir: true,
+    supportsCliLogin: true,
+    supportsLogout: true,
+    supportsRegionSelect: false,
+    tokenEnv: "QODER_PERSONAL_ACCESS_TOKEN",
+    tokenLabel: "Personal Access Token (QODER_PERSONAL_ACCESS_TOKEN, recommended for sync)",
+    tokenPlaceholder: "Optional Qoder PAT for headless cross-host sharing; leave blank for browser sign-in",
+    hostEnv: null,
+    hostLabel: "",
+    hostPlaceholder: "",
+    installUrl: "https://docs.qoder.com/cli/installation",
+    guide:
+      "Qoder International (qoder.com) uses qoder --acp with an isolated QODER_CONFIG_DIR (default ~/.qoder) or QODER_PERSONAL_ACCESS_TOKEN for cross-host sync. Fully isolated from Qoder CN.",
+  },
+  "qoder-cn": {
+    preset: "qoder-cn",
+    title: "Qoder CN (qoder.cn)",
+    badge: "Qoder CN",
+    defaultLabel: "Qoder CLI CN",
+    idPrefix: "qoder-cn",
+    defaultCommand: ["qodercn", "--acp"],
+    isolatedDirEnv: "QODERCN_CONFIG_DIR",
+    defaultDirPrefix: ".qoder-cn",
+    defaultDesktopDir: ".qoder-cn",
+    supportsReuseDesktopDir: true,
+    supportsCliLogin: true,
+    supportsLogout: true,
+    supportsRegionSelect: false,
+    tokenEnv: "QODERCN_PERSONAL_ACCESS_TOKEN",
+    tokenLabel: "Personal Access Token (QODERCN_PERSONAL_ACCESS_TOKEN, recommended for sync)",
+    tokenPlaceholder: "Optional Qoder CN PAT for headless cross-host sharing; leave blank for browser sign-in",
+    hostEnv: null,
+    hostLabel: "",
+    hostPlaceholder: "",
+    installUrl: "https://docs.qoder.cn/cli/what-is-qoder-cli-cn",
+    guide:
+      "Qoder CN (qoder.cn) uses qodercn --acp with an isolated QODERCN_CONFIG_DIR (default ~/.qoder-cn, can reuse desktop login) or QODERCN_PERSONAL_ACCESS_TOKEN. Fully isolated from Qoder International.",
+  },
+  workbuddy: {
+    preset: "workbuddy",
+    title: "WorkBuddy",
+    badge: "WorkBuddy",
+    defaultLabel: "WorkBuddy",
+    idPrefix: "workbuddy",
+    defaultCommand: ["codebuddy", "--acp"],
+    isolatedDirEnv: "CODEBUDDY_CONFIG_DIR",
+    defaultDirPrefix: ".workbuddy",
+    defaultDesktopDir: ".workbuddy",
+    supportsReuseDesktopDir: true,
+    supportsCliLogin: false,
+    supportsLogout: false,
+    supportsRegionSelect: true,
+    tokenEnv: "CODEBUDDY_API_KEY",
+    tokenLabel: "API Key (CODEBUDDY_API_KEY, optional)",
+    tokenPlaceholder: "sk-... (leave blank to reuse QR or desktop sign-in)",
+    hostEnv: "CODEBUDDY_BASE_URL",
+    hostLabel: "Self-Hosted Gateway URL (CODEBUDDY_BASE_URL)",
+    hostPlaceholder: "https://codebuddy.example.com",
+    installUrl: "https://www.workbuddy.cn",
+    guide:
+      "WorkBuddy desktop bundles an ACP CLI (detected automatically on macOS/Windows). Reuse ~/.workbuddy for your first account, or enable an isolated directory with an API key or terminal login for extra accounts.",
+  },
+  codebuddy: {
+    preset: "codebuddy",
+    title: "CodeBuddy",
+    badge: "CodeBuddy",
+    defaultLabel: "CodeBuddy Code",
+    idPrefix: "codebuddy",
+    defaultCommand: ["codebuddy", "--acp"],
+    isolatedDirEnv: "CODEBUDDY_CONFIG_DIR",
+    defaultDirPrefix: ".codebuddy",
+    defaultDesktopDir: ".codebuddy",
+    supportsReuseDesktopDir: true,
+    supportsCliLogin: false,
+    supportsLogout: false,
+    supportsRegionSelect: true,
+    tokenEnv: "CODEBUDDY_API_KEY",
+    tokenLabel: "API Key (CODEBUDDY_API_KEY, recommended)",
+    tokenPlaceholder: "sk-... (or leave blank and sign in via terminal in an isolated directory)",
+    hostEnv: "CODEBUDDY_BASE_URL",
+    hostLabel: "Self-Hosted Endpoint URL (CODEBUDDY_BASE_URL)",
+    hostPlaceholder: "https://codebuddy.example.com",
+    installUrl: "https://www.codebuddy.cn/cli/",
+    guide:
+      "Select China (internal) for mainland accounts. Multiple accounts coexist via distinct CODEBUDDY_API_KEY values or isolated CODEBUDDY_CONFIG_DIR directories.",
+  },
+  zcode: {
+    preset: "zcode",
+    title: "ZCode",
+    badge: "ZCode",
+    defaultLabel: "ZCode",
+    idPrefix: "zcode",
+    defaultCommand: ["npx", "-y", "zcode-acp-server@0.88.1", "server"],
+    isolatedDirEnv: "ZCODE_HOME",
+    defaultDirPrefix: ".zcode",
+    defaultDesktopDir: ".zcode",
+    supportsReuseDesktopDir: true,
+    supportsCliLogin: false,
+    supportsLogout: false,
+    supportsRegionSelect: false,
+    tokenEnv: null,
+    tokenLabel: "",
+    tokenPlaceholder: "",
+    hostEnv: null,
+    hostLabel: "",
+    hostPlaceholder: "",
+    installUrl: "https://github.com/william0wang/zcode-acp",
+    guide:
+      "Bridges the official local ZCode client via zcode-acp-server (requires Node.js >= 22 and ZCode installed). Reuse ~/.zcode for your first account, or enable an isolated ZCODE_HOME and run the copied setup command.",
+  },
+  kimi: {
+    preset: "kimi",
+    title: "Kimi Code",
+    badge: "Kimi",
+    defaultLabel: "Kimi Code",
+    idPrefix: "kimi",
+    defaultCommand: ["kimi", "acp"],
+    isolatedDirEnv: "KIMI_SHARE_DIR",
+    defaultDirPrefix: ".kimi",
+    defaultDesktopDir: ".kimi",
+    supportsReuseDesktopDir: true,
+    supportsCliLogin: true,
+    supportsLogout: false,
+    supportsRegionSelect: false,
+    tokenEnv: "KIMI_API_KEY",
+    tokenLabel: "Kimi API Key (KIMI_API_KEY, optional)",
+    tokenPlaceholder: "sk-... (leave blank to sign in with kimi login)",
+    hostEnv: "KIMI_BASE_URL",
+    hostLabel: "Custom API Base URL (KIMI_BASE_URL, optional)",
+    hostPlaceholder: "Leave blank for the default official endpoint",
+    installUrl: "https://github.com/MoonshotAI/kimi-code",
+    guide: "Configure separate KIMI_API_KEY values or isolate accounts with separate KIMI_SHARE_DIR directories and kimi login.",
+  },
+  "qwen-code": {
+    preset: "qwen-code",
+    title: "Qwen Code",
+    badge: "Qwen Code",
+    defaultLabel: "Qwen Code",
+    idPrefix: "qwen-code",
+    defaultCommand: ["npx", "-y", "@qwen-code/qwen-code@0.26.0", "--acp", "--experimental-skills"],
+    isolatedDirEnv: "QWEN_DIR",
+    defaultDirPrefix: ".qwen",
+    defaultDesktopDir: ".qwen",
+    supportsReuseDesktopDir: true,
+    supportsCliLogin: false,
+    supportsLogout: false,
+    supportsRegionSelect: false,
+    tokenEnv: "OPENAI_API_KEY",
+    tokenLabel: "DashScope API Key (OPENAI_API_KEY, optional)",
+    tokenPlaceholder: "sk-... (e.g. DashScope Coding Plan key)",
+    hostEnv: "OPENAI_BASE_URL",
+    hostLabel: "Compatible Endpoint URL (OPENAI_BASE_URL, optional)",
+    hostPlaceholder: "e.g. https://coding.dashscope.aliyuncs.com/v1",
+    installUrl: "https://qwenlm.github.io/qwen-code-docs/en/users/overview",
+    guide:
+      "Configure separate DashScope API keys and compatible Base URLs per account (or use a Claude Relay for Anthropic-compatible endpoints).",
+  },
+  "custom-acp": {
+    preset: "custom-acp",
+    title: "Custom ACP Agent",
+    badge: "ACP",
+    defaultLabel: "Custom ACP Agent",
+    idPrefix: "custom-acp",
+    defaultCommand: ["my-agent", "--acp"],
+    isolatedDirEnv: null,
+    defaultDirPrefix: ".acp-agent",
+    defaultDesktopDir: ".acp-agent",
+    supportsReuseDesktopDir: true,
+    supportsCliLogin: false,
+    supportsLogout: false,
+    supportsRegionSelect: false,
+    tokenEnv: "API_KEY",
+    tokenLabel: "API Key value (optional)",
+    tokenPlaceholder: "sk-...",
+    hostEnv: null,
+    hostLabel: "",
+    hostPlaceholder: "",
+    installUrl: "https://agentclientprotocol.com",
+    guide: "Connect any standard ACP (stdio) agent CLI by specifying its launch command and optional environment variables.",
+  },
+};
+
+const reservedEnvPrefix = /^(?:PASEO|NODE|NPM|GIT|SSH|LD|DYLD|XDG|JAVA|PYTHON|RUBY|PERL|SHELL|SYSTEM|USER|DOTNET|COMSPEC|ELECTRON|DOCKER|TMP|TEMP|VIRTUAL|CARGO|RUSTUP|GRADLE|GOPATH)_/;
+
+const customTokenName = z.string().trim().max(80).regex(
+  /^(?:[A-Z][A-Z0-9_]*_)?(?:API_KEY|TOKEN)$/,
+  "API key environment variable must be API_KEY or end with _API_KEY or _TOKEN",
+).refine((name) => !reservedEnvPrefix.test(name), "This environment variable name is reserved by the runtime");
+const customDirName = z.string().trim().max(80).regex(
+  /^[A-Z][A-Z0-9_]*_(?:HOME|DIR)$/,
+  "Account directory environment variable must end with _HOME or _DIR",
+).refine((name) => !reservedEnvPrefix.test(name), "This environment variable name is reserved by the runtime");
+
+export function resolveAcpEnvironment(
+  preset: DomesticAcpPreset,
+  command: readonly string[] | undefined,
+  env: Readonly<Record<string, string>>,
+  input?: { customTokenEnv?: string; customDirEnv?: string },
+): { tokenEnv: string | null; isolatedDirEnv: string | null } {
+  const meta = DOMESTIC_ACP_PRESETS[preset];
+  if (preset !== "custom-acp") return { tokenEnv: meta.tokenEnv, isolatedDirEnv: meta.isolatedDirEnv };
+  const deepseek = /(?:^|[\\/])dsh(?:\.exe|\.cmd)?$/i.test(command?.[0] ?? "");
+  const readName = (name: string | undefined, stored: string | undefined, schema: typeof customTokenName) => {
+    if (name?.trim()) return schema.parse(name);
+    if (name !== undefined) return undefined;
+    // Malformed metadata on a manually edited provider must not break the account list.
+    const result = schema.safeParse(stored);
+    return result.success ? result.data : undefined;
+  };
+  return {
+    tokenEnv: readName(input?.customTokenEnv, env.PASEO_ACP_TOKEN_ENV, customTokenName) ??
+      (deepseek ? "DEEPSEEK_API_KEY" : "API_KEY"),
+    isolatedDirEnv: readName(input?.customDirEnv, env.PASEO_ACP_DIR_ENV, customDirName) ??
+      (deepseek ? "DSH_HOME" : null),
+  };
+}
+
+export function writeAcpEnvironment(
+  env: Record<string, string>,
+  preset: DomesticAcpPreset,
+  names: ReturnType<typeof resolveAcpEnvironment>,
+  dir: string | null,
+  apiKey: string | undefined,
+): void {
+  if (preset === "custom-acp") {
+    for (const [marker, selected, schema] of [
+      ["PASEO_ACP_TOKEN_ENV", names.tokenEnv, customTokenName],
+      ["PASEO_ACP_DIR_ENV", names.isolatedDirEnv, customDirName],
+    ] as const) {
+      const old = schema.safeParse(env[marker]);
+      if (old.success && old.data !== selected) delete env[old.data];
+      if (selected) env[marker] = selected;
+      else delete env[marker];
+    }
+  }
+  if (names.isolatedDirEnv) {
+    if (dir) env[names.isolatedDirEnv] = dir;
+    else delete env[names.isolatedDirEnv];
+  }
+  if (names.tokenEnv && apiKey?.trim()) env[names.tokenEnv] = apiKey.trim();
+}
+
+export interface ProviderConfigLike {
+  extends?: string;
+  command?: unknown;
+  env?: unknown;
+  [key: string]: unknown;
+}
+
+export interface ClassifiedProviderMeta {
+  kind: AccountKind;
+  antigravityMode: AntigravitySubmode | null;
+  domesticPreset: DomesticAcpPreset | null;
+  codebuddyRegion: CodeBuddyRegion | null;
+}
+
+function readEnvMap(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+function readCommandStrings(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string");
+}
+
+export const CodexSourceBindingSchema = z.object({
+  serverId: z.string().min(1),
+  providerId: z.string().min(1),
+  hostLabel: z.string().min(1),
+});
+export type CodexSourceBinding = z.infer<typeof CodexSourceBindingSchema>;
+
+export function readCodexSourceBinding(env: Record<string, string>): CodexSourceBinding | null {
+  const result = CodexSourceBindingSchema.safeParse({
+    serverId: env.PASEO_CODEX_SOURCE_SERVER,
+    providerId: env.PASEO_CODEX_SOURCE_PROVIDER,
+    hostLabel: env.PASEO_CODEX_SOURCE_LABEL,
+  });
+  return result.success ? result.data : null;
+}
+
+export const ProxySourceBindingSchema = z.object({
+  serverId: z.string().min(1),
+  hostLabel: z.string().min(1),
+  fixedProxyUrl: z.string().optional(),
+});
+export type ProxySourceBinding = z.infer<typeof ProxySourceBindingSchema>;
+
+export function readProxySourceBinding(env: Record<string, string>): ProxySourceBinding | null {
+  const result = ProxySourceBindingSchema.safeParse({
+    serverId: env.PASEO_PROXY_SOURCE_SERVER,
+    hostLabel: env.PASEO_PROXY_SOURCE_LABEL,
+    ...(env.PASEO_PROXY_SOURCE_FIXED_URL?.trim()
+      ? { fixedProxyUrl: env.PASEO_PROXY_SOURCE_FIXED_URL.trim() }
+      : {}),
+  });
+  return result.success ? result.data : null;
+}
+
+export function deriveCodeBuddyRegion(env: Record<string, string>): CodeBuddyRegion {
+  if ((env.CODEBUDDY_BASE_URL ?? "").trim()) return "self_hosted";
+  const raw = (env.CODEBUDDY_INTERNET_ENVIRONMENT ?? "").trim().toLowerCase();
+  if (raw === "internal") return "internal";
+  if (raw === "ioa") return "ioa";
+  return "overseas";
+}
+
+export function classifyProviderMeta(id: string, cfg: ProviderConfigLike): ClassifiedProviderMeta {
+  const env = readEnvMap(cfg.env);
+  const cmdJoined = readCommandStrings(cfg.command).join(" ").toLowerCase();
+  const firstBin = (readCommandStrings(cfg.command)[0] ?? "").toLowerCase();
+
+  if (id === "antigravity") {
+    if (env.PASEO_ACCOUNT_KIND === "antigravity-relay") {
+      return {
+        kind: "antigravity",
+        antigravityMode: "relay",
+        domesticPreset: null,
+        codebuddyRegion: null,
+      };
+    }
+    if (env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim()) {
+      return {
+        kind: "antigravity",
+        antigravityMode: "api-key",
+        domesticPreset: null,
+        codebuddyRegion: null,
+      };
+    }
+    return {
+      kind: "antigravity",
+      antigravityMode: "google-oauth",
+      domesticPreset: null,
+      codebuddyRegion: null,
+    };
+  }
+
+  if (id === "codex") {
+    if (readCodexSourceBinding(env)) {
+      return {
+        kind: "codex-official",
+        antigravityMode: null,
+        domesticPreset: null,
+        codebuddyRegion: null,
+      };
+    }
+    return {
+      kind: env.OPENAI_BASE_URL ? "codex-relay" : "codex-official",
+      antigravityMode: null,
+      domesticPreset: null,
+      codebuddyRegion: null,
+    };
+  }
+
+  if (id === "claude") {
+    return {
+      kind: env.ANTHROPIC_BASE_URL ? "claude-relay" : "claude-official",
+      antigravityMode: null,
+      domesticPreset: null,
+      codebuddyRegion: null,
+    };
+  }
+
+  if (env.PASEO_ACCOUNT_KIND === "antigravity-relay") {
+    return {
+      kind: "antigravity",
+      antigravityMode: "relay",
+      domesticPreset: null,
+      codebuddyRegion: null,
+    };
+  }
+
+  if (
+    env.PASEO_ACCOUNT_KIND === "antigravity-acp" ||
+    (cfg.extends === "acp" &&
+      (/(?:^|[/\\])agy(?:\.exe)?$/i.test(firstBin) || id.startsWith("antigravity-")))
+  ) {
+    return {
+      kind: "antigravity",
+      antigravityMode: "api-key",
+      domesticPreset: null,
+      codebuddyRegion: null,
+    };
+  }
+
+  if (cfg.extends === "acp") {
+    const explicitPreset = env.PASEO_ACP_PRESET;
+    let preset: DomesticAcpPreset = "custom-acp";
+    if (
+      explicitPreset &&
+      (DomesticAcpPresetSchema.options as readonly string[]).includes(explicitPreset)
+    ) {
+      preset = explicitPreset as DomesticAcpPreset;
+    } else if (id === "traecli" || id.startsWith("trae") || cmdJoined.includes("traecli")) {
+      preset = "trae";
+    } else if (
+      id === "qoder-cn" ||
+      id === "qodercn" ||
+      id.startsWith("qoder-cn") ||
+      id.startsWith("qodercn") ||
+      cmdJoined.includes("qodercn") ||
+      cmdJoined.includes("qoderclicn") ||
+      Boolean(env.QODERCN_CONFIG_DIR || env.QODERCN_PERSONAL_ACCESS_TOKEN)
+    ) {
+      preset = "qoder-cn";
+    } else if (id === "qoder" || id.startsWith("qoder") || cmdJoined.includes("qoder")) {
+      preset = "qoder";
+    } else if (
+      id.startsWith("workbuddy") ||
+      cmdJoined.includes("workbuddy") ||
+      (env.CODEBUDDY_CONFIG_DIR ?? "").toLowerCase().includes("workbuddy")
+    ) {
+      preset = "workbuddy";
+    } else if (
+      id === "codebuddy-code" ||
+      id.startsWith("codebuddy") ||
+      cmdJoined.includes("codebuddy")
+    ) {
+      preset = "codebuddy";
+    } else if (id.startsWith("zcode") || cmdJoined.includes("zcode")) {
+      preset = "zcode";
+    } else if (id === "kimi" || id.startsWith("kimi") || cmdJoined.includes("kimi")) {
+      preset = "kimi";
+    } else if (id.startsWith("qwen") || cmdJoined.includes("qwen-code")) {
+      preset = "qwen-code";
+    }
+
+    return {
+      kind: "domestic-acp",
+      antigravityMode: null,
+      domesticPreset: preset,
+      codebuddyRegion:
+        preset === "workbuddy" || preset === "codebuddy" ? deriveCodeBuddyRegion(env) : null,
+    };
+  }
+
+  if (cfg.extends === "codex") {
+    return {
+      kind: env.OPENAI_BASE_URL ? "codex-relay" : "codex-official",
+      antigravityMode: null,
+      domesticPreset: null,
+      codebuddyRegion: null,
+    };
+  }
+
+  if (cfg.extends === "claude") {
+    return {
+      kind: env.ANTHROPIC_BASE_URL ? "claude-relay" : "claude-official",
+      antigravityMode: null,
+      domesticPreset: null,
+      codebuddyRegion: null,
+    };
+  }
+
+  return {
+    kind: "other-custom",
+    antigravityMode: null,
+    domesticPreset: null,
+    codebuddyRegion: null,
+  };
+}
+
+export const AuthStateSchema = z.enum(["logged_in", "logged_out", "api_key", "unknown"]);
+export type AuthState = z.infer<typeof AuthStateSchema>;
+
+export const ProviderHealthSchema = z.enum([
+  "ready",
+  "loading",
+  "error",
+  "unavailable",
+  "disabled",
+]);
+export type ProviderHealth = z.infer<typeof ProviderHealthSchema>;
+
+export const ModelThinkingOptionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  description: z.string().optional(),
+  isDefault: z.boolean().optional(),
+});
+export type ModelThinkingOption = z.infer<typeof ModelThinkingOptionSchema>;
+
+export const ModelEntrySchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  description: z.string().optional(),
+  isDefault: z.boolean().optional(),
+  thinkingOptions: z.array(ModelThinkingOptionSchema).optional(),
+});
+export type ModelEntry = z.infer<typeof ModelEntrySchema>;
+
+export type ThinkingInferenceContext =
+  | "antigravity"
+  | "antigravity-relay"
+  | "claude-relay"
+  | "codex-relay";
+
+export const ANTIGRAVITY_THINKING_WITH_EXTRA: readonly ModelThinkingOption[] = [
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High", isDefault: true },
+  { id: "xhigh", label: "Extra" },
+];
+
+export const ANTIGRAVITY_THINKING_HIGH_DEFAULT: readonly ModelThinkingOption[] = [
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High", isDefault: true },
+];
+
+export const ANTIGRAVITY_THINKING_MEDIUM_DEFAULT: readonly ModelThinkingOption[] = [
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium", isDefault: true },
+  { id: "high", label: "High" },
+];
+
+export const CODEX_THINKING_GPT6: readonly ModelThinkingOption[] = [
+  {
+    id: "low",
+    label: "low",
+    description: "Fast responses with lighter reasoning",
+    isDefault: true,
+  },
+  {
+    id: "medium",
+    label: "medium",
+    description: "Balances speed and reasoning depth for everyday tasks",
+  },
+  {
+    id: "high",
+    label: "high",
+    description: "Greater reasoning depth for complex problems",
+  },
+  {
+    id: "xhigh",
+    label: "xhigh",
+    description: "Extra high reasoning depth for complex problems",
+  },
+  {
+    id: "max",
+    label: "max",
+    description: "Maximum reasoning depth for the hardest problems",
+  },
+  {
+    id: "ultra",
+    label: "ultra",
+    description: "Maximum reasoning with automatic task delegation",
+  },
+];
+
+export const CODEX_THINKING_GPT56_ULTRA: readonly ModelThinkingOption[] = [
+  { id: "low", label: "low", description: "Fast responses with lighter reasoning" },
+  {
+    id: "medium",
+    label: "medium",
+    description: "Balances speed and reasoning depth for everyday tasks",
+    isDefault: true,
+  },
+  { id: "high", label: "high", description: "Greater reasoning depth for complex problems" },
+  { id: "xhigh", label: "xhigh", description: "Extra high reasoning depth for complex problems" },
+  { id: "max", label: "max", description: "Maximum reasoning depth for the hardest problems" },
+  {
+    id: "ultra",
+    label: "ultra",
+    description: "Maximum reasoning with automatic task delegation",
+  },
+];
+
+export const CODEX_THINKING_GPT5_MAX: readonly ModelThinkingOption[] = [
+  { id: "low", label: "low", description: "Fast responses with lighter reasoning" },
+  {
+    id: "medium",
+    label: "medium",
+    description: "Balances speed and reasoning depth for everyday tasks",
+    isDefault: true,
+  },
+  { id: "high", label: "high", description: "Greater reasoning depth for complex problems" },
+  { id: "xhigh", label: "xhigh", description: "Extra high reasoning depth for complex problems" },
+  { id: "max", label: "max", description: "Maximum reasoning depth for the hardest problems" },
+];
+
+export const CODEX_THINKING_STANDARD: readonly ModelThinkingOption[] = [
+  { id: "low", label: "low", description: "Fast responses with lighter reasoning" },
+  {
+    id: "medium",
+    label: "medium",
+    description: "Balances speed and reasoning depth for everyday tasks",
+    isDefault: true,
+  },
+  { id: "high", label: "high", description: "Greater reasoning depth for complex problems" },
+  { id: "xhigh", label: "xhigh", description: "Extra high reasoning depth for complex problems" },
+];
+
+// Exact per-model thinkingOptions for Antigravity CLI (agy 1.5+).
+// Omitting top-level `isDefault` on `ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES` preserves runtime default model selection.
+export const ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES: readonly ModelEntry[] = [
+  {
+    id: "gemini-4-neon",
+    label: "Gemini 4 Neon",
+    thinkingOptions: [...ANTIGRAVITY_THINKING_WITH_EXTRA],
+  },
+  {
+    id: "gemini-4-carbon",
+    label: "Gemini 4 Carbon",
+    thinkingOptions: [...ANTIGRAVITY_THINKING_HIGH_DEFAULT],
+  },
+  {
+    id: "gemini-4-argon",
+    label: "Gemini 4 Argon",
+    thinkingOptions: [...ANTIGRAVITY_THINKING_HIGH_DEFAULT],
+  },
+  {
+    id: "gemini-4-hydrogen",
+    label: "Gemini 4 Hydrogen",
+    thinkingOptions: [...ANTIGRAVITY_THINKING_WITH_EXTRA],
+  },
+  {
+    id: "gemini-pro-orchestrator-neon",
+    label: "Orchestrator (Neon)",
+    thinkingOptions: [],
+  },
+  {
+    id: "gemini-pro-orchestrator",
+    label: "Orchestrator (Carbon)",
+    thinkingOptions: [],
+  },
+  {
+    id: "gemini-pro-orchestrator-argon",
+    label: "Orchestrator (Argon)",
+    thinkingOptions: [],
+  },
+  {
+    id: "gemini-3.8-flash",
+    label: "Gemini 3.8 Flash",
+    thinkingOptions: [...ANTIGRAVITY_THINKING_MEDIUM_DEFAULT],
+  },
+  {
+    id: "claude-opus-5-5",
+    label: "Claude Opus 5.5",
+    thinkingOptions: [...ANTIGRAVITY_THINKING_MEDIUM_DEFAULT],
+  },
+  {
+    id: "claude-sonnet-5-5",
+    label: "Claude Sonnet 5.5",
+    thinkingOptions: [...ANTIGRAVITY_THINKING_MEDIUM_DEFAULT],
+  },
+  {
+    id: "gpt-oss-120b-medium",
+    label: "GPT-OSS 120B (Medium)",
+    thinkingOptions: [],
+  },
+];
+
+export const ANTIGRAVITY_DEFAULT_ACP_MODELS: readonly ModelEntry[] =
+  ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES.map((model, idx) => ({
+    ...model,
+    ...(idx === 0 ? { isDefault: true } : {}),
+    thinkingOptions: model.thinkingOptions ? [...model.thinkingOptions] : undefined,
+  }));
+
+function cloneThinkingOptions(
+  options: readonly ModelThinkingOption[],
+): ModelThinkingOption[] {
+  return options.map((opt) => ({ ...opt }));
+}
+
+function inferGeminiOrAntigravityThinkingOptions(
+  normalizedBaseId: string,
+): ModelThinkingOption[] {
+  if (
+    normalizedBaseId.includes("orchestrator") ||
+    normalizedBaseId.startsWith("gpt-oss") ||
+    /-(?:low|medium|high|xhigh|minimal)$/i.test(normalizedBaseId)
+  ) {
+    return [];
+  }
+  if (/^gemini-4-(?:neon|hydrogen)(?:$|[-@])/i.test(normalizedBaseId)) {
+    return cloneThinkingOptions(ANTIGRAVITY_THINKING_WITH_EXTRA);
+  }
+  if (normalizedBaseId.includes("flash") || normalizedBaseId.startsWith("claude-")) {
+    return cloneThinkingOptions(ANTIGRAVITY_THINKING_MEDIUM_DEFAULT);
+  }
+  return cloneThinkingOptions(ANTIGRAVITY_THINKING_HIGH_DEFAULT);
+}
+
+export function inferModelThinkingOptions(
+  modelId: string,
+  context: ThinkingInferenceContext,
+): ModelThinkingOption[] | undefined {
+  const baseId = modelId
+    .trim()
+    .toLowerCase()
+    .replace(/\[\d+[mk]\]$/i, "");
+  if (!baseId) return undefined;
+
+  if (context === "antigravity" || context === "antigravity-relay") {
+    return inferGeminiOrAntigravityThinkingOptions(baseId);
+  }
+
+  if (context === "claude-relay") {
+    if (
+      baseId.startsWith("gemini-") ||
+      baseId.includes("orchestrator") ||
+      baseId.startsWith("gpt-oss")
+    ) {
+      return inferGeminiOrAntigravityThinkingOptions(baseId);
+    }
+    if (/-(?:low|medium|high|xhigh|minimal)$/i.test(baseId)) {
+      return [];
+    }
+    // Leave native `claude-*` models undefined so Paseo's built-in Claude manifest resolves exact metadata.
+    return undefined;
+  }
+
+  // codex-relay
+  if (baseId === "codex-auto-review" || baseId.includes("auto-review")) {
+    return [];
+  }
+  if (/-(?:low|medium|high|xhigh|minimal)$/i.test(baseId)) {
+    return [];
+  }
+  if (baseId.startsWith("gpt-6")) {
+    return cloneThinkingOptions(CODEX_THINKING_GPT6);
+  }
+  if (baseId === "gpt-5.6-sol" || baseId === "gpt-5.6-terra") {
+    return cloneThinkingOptions(CODEX_THINKING_GPT56_ULTRA);
+  }
+  if (baseId === "gpt-5.6-luna") {
+    return cloneThinkingOptions(CODEX_THINKING_GPT5_MAX);
+  }
+  if (baseId.startsWith("gpt-5") || baseId.includes("codex") || /^o[1-9]/.test(baseId)) {
+    return cloneThinkingOptions(CODEX_THINKING_STANDARD);
+  }
+  if (baseId.startsWith("gemini-")) {
+    return inferGeminiOrAntigravityThinkingOptions(baseId);
+  }
+  return undefined;
+}
+
+export function enrichModelsWithThinkingOptions(
+  models: readonly ModelEntry[],
+  context: ThinkingInferenceContext,
+): ModelEntry[] {
+  return models.map((model) => {
+    if (model.thinkingOptions !== undefined) {
+      return {
+        ...model,
+        thinkingOptions: cloneThinkingOptions(model.thinkingOptions),
+      };
+    }
+    const inferred = inferModelThinkingOptions(model.id, context);
+    return inferred !== undefined ? { ...model, thinkingOptions: inferred } : { ...model };
+  });
+}
+
+export function summarizeThinkingOptions(
+  options: readonly ModelThinkingOption[] | undefined,
+  noThinkingLabel = "No thinking",
+): string | null {
+  if (options === undefined) return null;
+  if (options.length === 0) return noThinkingLabel;
+  const first = options[0];
+  const last = options[options.length - 1];
+  if (!first || !last) return null;
+  if (options.length === 1) return first.label;
+  return `${first.label}-${last.label}`;
+}
+
+export function resolveSupportedThinkingOption(
+  requestedThinkingId: string | null | undefined,
+  options: readonly ModelThinkingOption[] | undefined,
+): { changed: boolean; nextThinkingOptionId: string | undefined } {
+  const trimmed = typeof requestedThinkingId === "string" ? requestedThinkingId.trim() : "";
+  if (options === undefined) {
+    return { changed: false, nextThinkingOptionId: trimmed || undefined };
+  }
+  if (options.length === 0) {
+    return { changed: Boolean(trimmed), nextThinkingOptionId: undefined };
+  }
+  if (!trimmed) {
+    return { changed: false, nextThinkingOptionId: undefined };
+  }
+  if (options.some((opt) => opt.id === trimmed)) {
+    return { changed: false, nextThinkingOptionId: trimmed };
+  }
+  const lower = trimmed.toLowerCase();
+  const highRanks = new Set(["ultra", "max", "xhigh", "high"]);
+  if (highRanks.has(lower)) {
+    const highestFallback =
+      options.find((opt) => opt.id === "xhigh")?.id ??
+      options.find((opt) => opt.id === "high")?.id ??
+      options[options.length - 1]?.id;
+    return { changed: true, nextThinkingOptionId: highestFallback };
+  }
+  const defaultFallback =
+    options.find((opt) => opt.isDefault)?.id ?? options[0]?.id;
+  return { changed: true, nextThinkingOptionId: defaultFallback };
+}
+
+export const ManagedAccountSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  description: z.string(),
+  kind: AccountKindSchema,
+  antigravityMode: AntigravitySubmodeSchema.nullable().optional(),
+  domesticPreset: DomesticAcpPresetSchema.nullable().optional(),
+  customTokenEnv: z.string().nullable().optional(),
+  customDirEnv: z.string().nullable().optional(),
+  codebuddyRegion: CodeBuddyRegionSchema.nullable().optional(),
+  codexSource: CodexSourceBindingSchema.nullable().optional(),
+  proxySource: ProxySourceBindingSchema.nullable().optional(),
+  builtinRelaySource: z.enum(["config-file", "env"]).nullable().optional(),
+  oauthTokenConfigured: z.boolean().optional(),
+  commandPreview: z.string().nullable().optional(),
+  terminalLoginCommand: z.string().nullable().optional(),
+  extendsProvider: z.string().nullable(),
+  enabled: z.boolean(),
+  isBuiltin: z.boolean(),
+  canDelete: z.boolean(),
+  canLogin: z.boolean(),
+  supportsDeviceLogin: z.boolean(),
+  canLogout: z.boolean().optional(),
+  authState: AuthStateSchema,
+  authSummary: z.string(),
+  accountEmail: z.string().nullable(),
+  planType: z.string().nullable(),
+  isolatedDir: z.string().nullable(),
+  baseUrl: z.string().nullable(),
+  hasApiKey: z.boolean(),
+  maskedApiKey: z.string().nullable(),
+  proxyUrl: z.string().nullable(),
+  noProxy: z.string().nullable(),
+  disableWebSearch: z.boolean(),
+  models: z.array(ModelEntrySchema),
+  hasConfiguredModels: z.boolean().optional(),
+  providerStatus: ProviderHealthSchema,
+  providerError: z.string().nullable(),
+});
+export type ManagedAccount = z.infer<typeof ManagedAccountSchema>;
+
+export const LocalProxyProbeSchema = z.object({
+  port: z.number(),
+  loopbackOpen: z.boolean(),
+  lanIp: z.string().nullable(),
+  lanOpen: z.boolean(),
+});
+export type LocalProxyProbe = z.infer<typeof LocalProxyProbeSchema>;
+
+export const HostNetworkInfoSchema = z.object({
+  lanIps: z.array(z.string()),
+  proxyProbe: LocalProxyProbeSchema.nullable(),
+});
+export type HostNetworkInfo = z.infer<typeof HostNetworkInfoSchema>;
+
+export const ListAccountsOutputSchema = z.object({
+  hostHome: z.string(),
+  platform: z.string(),
+  detectedProxy: z.string().nullable(),
+  suggestedNextCodexId: z.string(),
+  suggestedNextClaudeId: z.string(),
+  suggestedNextAntigravityId: z.string().optional(),
+  network: HostNetworkInfoSchema.optional(),
+  accounts: z.array(ManagedAccountSchema),
+});
+export type ListAccountsOutput = z.infer<typeof ListAccountsOutputSchema>;
+
+export const SaveAccountInputSchema = z.object({
+  mode: z.enum(["create", "edit"]),
+  id: z.string().trim().optional(),
+  kind: EditableAccountKindSchema,
+  isBuiltinEdit: z.boolean().optional(),
+  antigravityMode: AntigravitySubmodeSchema.optional(),
+  domesticPreset: DomesticAcpPresetSchema.optional(),
+  customTokenEnv: z.union([customTokenName, z.literal("")]).optional(),
+  customDirEnv: z.union([customDirName, z.literal("")]).optional(),
+  codebuddyRegion: CodeBuddyRegionSchema.optional(),
+  reuseDesktopDir: z.boolean().optional(),
+  customCommand: z.string().trim().optional(),
+  label: z.string().trim().min(1, "Display name cannot be empty"),
+  description: z.string().trim().optional(),
+  isolatedDir: z.string().trim().optional(),
+  proxyUrl: z.string().trim().optional(),
+  noProxy: z.string().trim().optional(),
+  baseUrl: z.string().trim().optional(),
+  apiKey: z.string().trim().optional(),
+  claudeOauthToken: z.string().trim().optional(),
+  proxySource: ProxySourceBindingSchema.nullable().optional(),
+  clearSourceBinding: z.boolean().optional(),
+  overwriteTargetBuiltin: z.boolean().optional(),
+  disableWebSearch: z.boolean().optional(),
+  models: z.array(ModelEntrySchema).optional(),
+  enabled: z.boolean().optional(),
+});
+export type SaveAccountInput = z.infer<typeof SaveAccountInputSchema>;
+
+export const LoginMethodSchema = z.enum(["browser", "device", "relogin", "relogin-device"]);
+export type LoginMethod = z.infer<typeof LoginMethodSchema>;
+
+export const LoginJobStatusSchema = z.enum(["running", "succeeded", "failed", "canceled"]);
+export type LoginJobStatus = z.infer<typeof LoginJobStatusSchema>;
+
+export const LoginJobSnapshotSchema = z.object({
+  jobId: z.string(),
+  providerId: z.string(),
+  status: LoginJobStatusSchema,
+  authUrl: z.string().nullable(),
+  deviceCode: z.string().nullable(),
+  awaitingAuthCode: z.boolean().optional(),
+  authCodeSubmitted: z.boolean().optional(),
+  message: z.string(),
+  outputTail: z.string(),
+});
+export type LoginJobSnapshot = z.infer<typeof LoginJobSnapshotSchema>;
+
+export const SshSourceRouteSchema = z.object({
+  serverId: z.string().trim().min(1, "Select or enter the source host Server ID"),
+  sshHost: z.string().trim().min(1, "Enter an SSH host alias or user@host"),
+  container: z.string().trim().optional(),
+  containerUser: z.string().trim().optional(),
+  containerHome: z.string().trim().optional(),
+  volumeHome: z.string().trim().optional(),
+  owner: z.string().trim().optional(),
+  executor: z.string().trim().optional(),
+  socksProxy: z.string().trim().optional(),
+});
+export type SshSourceRoute = z.infer<typeof SshSourceRouteSchema>;
+
+export const SshRouteTestResultSchema = z.object({
+  ok: z.boolean(),
+  sshOk: z.boolean(),
+  socksProxyOk: z.boolean().nullable(),
+  codexBridgeOk: z.boolean().nullable(),
+  message: z.string(),
+  detail: z.string().optional(),
+});
+export type SshRouteTestResult = z.infer<typeof SshRouteTestResultSchema>;
+
+export const listAccountsRpc = defineRpc({
+  name: "accounts.list",
+  input: z.object({}),
+  output: ListAccountsOutputSchema,
+});
+
+export const deployAcpKeyRpc = defineRpc({
+  name: "accounts.acp.deploy-key",
+  input: z.object({ id: z.string().regex(PROVIDER_ID_REGEX), targetId: z.string().min(1) }),
+  output: z.object({}),
+});
+
+export const QoderPresetSchema = z.enum(["qoder", "qoder-cn"]);
+export type QoderPreset = z.infer<typeof QoderPresetSchema>;
+
+export const QoderBrowserAuthSchema = z.object({
+  preset: QoderPresetSchema,
+  user: z.string().min(1).max(32_768),
+  machineId: z.string().min(1).max(256),
+});
+export type QoderBrowserAuth = z.infer<typeof QoderBrowserAuthSchema>;
+
+export const QoderExportedAuthSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("pat"),
+    preset: QoderPresetSchema,
+    tokenEnv: z.string().min(1),
+    token: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal("browser-auth"),
+    preset: QoderPresetSchema,
+    user: z.string().min(1).max(32_768),
+    machineId: z.string().min(1).max(256),
+  }),
+]);
+export type QoderExportedAuth = z.infer<typeof QoderExportedAuthSchema>;
+
+export const exportQoderAuthRpc = defineRpc({
+  name: "accounts.qoder.export-auth",
+  input: z.object({
+    id: z.string().regex(PROVIDER_ID_REGEX),
+    sourceServerId: z.string().min(1).optional(),
+  }),
+  output: QoderExportedAuthSchema,
+});
+
+export const importQoderAuthRpc = defineRpc({
+  name: "accounts.qoder.import-auth",
+  input: z.object({
+    id: z.string().regex(PROVIDER_ID_REGEX),
+    preset: QoderPresetSchema,
+    configDir: z.string().trim().optional(),
+    user: z.string().min(1).max(32_768),
+    machineId: z.string().min(1).max(256),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const saveAccountRpc = defineRpc({
+  name: "accounts.save",
+  input: SaveAccountInputSchema,
+  output: z.object({
+    account: ManagedAccountSchema,
+    created: z.boolean(),
+  }),
+});
+
+export const toggleAccountRpc = defineRpc({
+  name: "accounts.toggle",
+  input: z.object({
+    id: z.string().min(1),
+    enabled: z.boolean(),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const deleteAccountRpc = defineRpc({
+  name: "accounts.delete",
+  input: z.object({
+    id: z.string().min(1),
+    deleteCredentialsDir: z.boolean().optional(),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const logoutAccountRpc = defineRpc({
+  name: "accounts.logout",
+  input: z.object({
+    id: z.string().min(1),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    message: z.string(),
+  }),
+});
+
+export const startLoginRpc = defineRpc({
+  name: "accounts.login.start",
+  input: z.object({
+    id: z.string().min(1),
+    method: LoginMethodSchema,
+  }),
+  output: LoginJobSnapshotSchema,
+});
+
+export const pollLoginRpc = defineRpc({
+  name: "accounts.login.poll",
+  input: z.object({
+    jobId: z.string().min(1),
+  }),
+  output: LoginJobSnapshotSchema,
+});
+
+export const submitLoginCodeRpc = defineRpc({
+  name: "accounts.login.submit-code",
+  input: z.object({
+    jobId: z.string().min(1),
+    code: z.string().trim().min(1, "Paste the authorization code or full callback URL first"),
+  }),
+  output: LoginJobSnapshotSchema,
+});
+
+export const cancelLoginRpc = defineRpc({
+  name: "accounts.login.cancel",
+  input: z.object({
+    jobId: z.string().min(1),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const ProxyTestResultSchema = z.object({
+  ok: z.boolean(),
+  host: z.string(),
+  port: z.number(),
+  latencyMs: z.number().nullable(),
+  message: z.string(),
+});
+export type ProxyTestResult = z.infer<typeof ProxyTestResultSchema>;
+
+export const testProxyRpc = defineRpc({
+  name: "accounts.proxy.test",
+  input: z.object({
+    proxyUrl: z.string().min(1),
+  }),
+  output: ProxyTestResultSchema,
+});
+
+export const listSshRoutesRpc = defineRpc({
+  name: "accounts.routes.list",
+  input: z.object({}),
+  output: z.object({
+    filePath: z.string(),
+    routes: z.array(SshSourceRouteSchema),
+  }),
+});
+
+export const saveSshRouteRpc = defineRpc({
+  name: "accounts.routes.save",
+  input: SshSourceRouteSchema,
+  output: z.object({
+    ok: z.literal(true),
+    route: SshSourceRouteSchema,
+  }),
+});
+
+export const deleteSshRouteRpc = defineRpc({
+  name: "accounts.routes.delete",
+  input: z.object({
+    serverId: z.string().min(1),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+
+export const testSshRouteRpc = defineRpc({
+  name: "accounts.routes.test",
+  input: SshSourceRouteSchema,
+  output: SshRouteTestResultSchema,
+});
+
+export const DiscoverModelsInputSchema = z.object({
+  kind: z.enum(["claude-relay", "codex-relay", "antigravity-relay"]),
+  baseUrl: z.string().trim().min(1, "Enter the relay Base URL first"),
+  apiKey: z.string().trim().optional(),
+  existingProviderId: z.string().trim().optional(),
+  proxyUrl: z.string().trim().optional(),
+});
+export type DiscoverModelsInput = z.infer<typeof DiscoverModelsInputSchema>;
+
+export const DiscoverModelsOutputSchema = z.object({
+  models: z.array(ModelEntrySchema),
+  sourceUrl: z.string(),
+  note: z.string(),
+});
+export type DiscoverModelsOutput = z.infer<typeof DiscoverModelsOutputSchema>;
+
+export const discoverModelsRpc = defineRpc({
+  name: "accounts.models.discover",
+  input: DiscoverModelsInputSchema,
+  output: DiscoverModelsOutputSchema,
+});
+
+export const AntigravityHostSyncResultSchema = z.object({
+  serverId: z.string(),
+  label: z.string(),
+  ok: z.boolean(),
+  skipped: z.boolean().optional(),
+  detail: z.string(),
+});
+export type AntigravityHostSyncResult = z.infer<typeof AntigravityHostSyncResultSchema>;
+
+export const AntigravityLocalSyncStatsSchema = z.object({
+  reloadedIdle: z.number(),
+  queuedRunning: z.number(),
+  terminatedOrphanPids: z.number(),
+  usageRefreshed: z.boolean(),
+});
+export type AntigravityLocalSyncStats = z.infer<typeof AntigravityLocalSyncStatsSchema>;
+
+export function isSocksProxyUrl(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  return /^socks(?:4a?|5h?):\/\//i.test(raw.trim());
+}
+
+export function normalizeProxyAddress(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return PROXY_SCHEME_REGEX.test(trimmed) ? trimmed : `http://${trimmed}`;
+}
+
+export function toLoopbackProxyUrl(proxyUrl: string): string {
+  try {
+    const normalized = normalizeProxyAddress(proxyUrl) ?? proxyUrl;
+    const parsed = new URL(normalized);
+    const defaultPort = isSocksProxyUrl(normalized)
+      ? "1080"
+      : parsed.protocol === "https:"
+        ? "443"
+        : "80";
+    const port = parsed.port || defaultPort;
+    return `${parsed.protocol}//127.0.0.1:${port}`;
+  } catch {
+    return proxyUrl;
+  }
+}
+
+export function mergeNoProxyValues(existing: string | null | undefined, additions: string): string {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const raw of [existing ?? "", additions]) {
+    for (const part of raw.split(",")) {
+      const cleaned = part.trim();
+      if (!cleaned) continue;
+      const key = cleaned.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(cleaned);
+    }
+  }
+  return merged.join(",");
+}
+
+export function maskSecret(value: string | undefined): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.length <= 8) return `${trimmed.slice(0, 2)}***`;
+  return `${trimmed.slice(0, 6)}•••${trimmed.slice(-4)}`;
+}
+
+export function slugifyProviderId(raw: string, fallbackPrefix: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (cleaned && PROVIDER_ID_REGEX.test(cleaned)) {
+    return cleaned;
+  }
+  if (cleaned && /^[0-9]/.test(cleaned)) {
+    return `${fallbackPrefix}-${cleaned}`;
+  }
+  return fallbackPrefix;
+}
+
+function portableExecutable(executable: string): string {
+  return executable.split(/[\\/]/).pop()!.replace(/\.(exe|cmd|bat)$/i, "");
+}
+
+export function isQoderPreset(
+  preset: DomesticAcpPreset | null | undefined,
+): preset is "qoder" | "qoder-cn" {
+  return preset === "qoder" || preset === "qoder-cn";
+}
+
+const LEGACY_NPX_QODER_PKG_RE = /^@(?:qoder-ai\/qodercli|qodercn-ai\/qoderclicn)(?:@.+)?$/i;
+
+export function isLegacyNpxQoderCommand(command: readonly string[] | undefined): boolean {
+  if (!command || command.length < 3) return false;
+  const bin = portableExecutable(command[0] ?? "").toLowerCase();
+  if (bin !== "npx") return false;
+  return command.some((arg) => LEGACY_NPX_QODER_PKG_RE.test(arg.trim()));
+}
+
+export function normalizePortableAcpCommand(
+  command: readonly string[],
+  preset?: DomesticAcpPreset | null,
+): string[] {
+  if (command.length === 0) return [];
+  if (isLegacyNpxQoderCommand(command)) {
+    const pkgIdx = command.findIndex((arg) => LEGACY_NPX_QODER_PKG_RE.test(arg.trim()));
+    const pkgArg = pkgIdx >= 0 ? command[pkgIdx]!.trim().toLowerCase() : "";
+    const bin =
+      preset === "qoder-cn" || pkgArg.startsWith("@qodercn-ai/qoderclicn") ? "qodercn" : "qoder";
+    const tail = pkgIdx >= 0 ? command.slice(pkgIdx + 1) : ["--acp"];
+    return [bin, ...(tail.length > 0 ? tail : ["--acp"])];
+  }
+  if (isQoderPreset(preset) && command.length === 1) {
+    return [command[0]!, "--acp"];
+  }
+  return [...command];
+}
+
+export function canonicalAcpProgram(executable: string): string {
+  const base = portableExecutable(executable).toLowerCase();
+  if (base === "qodercli") return "qoder";
+  if (base === "qoderclicn") return "qodercn";
+  return base;
+}
+
+function hostPathArgument(arg: string) {
+  return /^(?:(--?[\w-]+)=)?((?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\/).*)$/.exec(arg);
+}
+
+export function deploymentCommand(
+  source: string[],
+  previous?: string[],
+  preset?: DomesticAcpPreset | null,
+): string[] {
+  const normalizedSource = normalizePortableAcpCommand(source, preset);
+  const [executable, ...args] = normalizedSource;
+  const effectivePrevious =
+    previous && isLegacyNpxQoderCommand(previous) ? undefined : previous;
+  const targetExe = effectivePrevious?.[0];
+  const name = portableExecutable(executable ?? "");
+  if (!name || name === "." || name === "..") throw new Error("Enter a valid ACP executable name.");
+  const sameProgram =
+    Boolean(targetExe) && canonicalAcpProgram(targetExe!) === canonicalAcpProgram(name);
+  // Old copies can have exactly the absolute command of the source.
+  const command = [sameProgram && targetExe !== executable ? targetExe! : name];
+  for (const [index, arg] of args.entries()) {
+    const pathArg = hostPathArgument(arg);
+    if (!pathArg) {
+      command.push(arg);
+      continue;
+    }
+    const targetArg = sameProgram && effectivePrevious?.[index + 1];
+    const targetPath = targetArg && hostPathArgument(targetArg);
+    if (!targetPath || targetArg === arg || targetPath[1] !== pathArg[1] ||
+      targetPath[2].split(/[\\/]/).pop() !== pathArg[2].split(/[\\/]/).pop() ||
+      (index > 0 && args[index - 1].startsWith("-") && effectivePrevious?.[index] !== args[index - 1])) {
+      throw new Error("Launch arguments contain a source-host path. Configure the matching script or file path on the target host first, then retry deployment.");
+    }
+    command.push(targetArg);
+  }
+  return command;
+}
+
+export function formatCommandString(argv: readonly string[]): string {
+  return argv.map((arg) => {
+    if (arg && !/[\s'"]/.test(arg)) return arg;
+    return "'" + arg.replace(/'/g, "'\"'\"'") + "'";
+  }).join(" ");
+}
+
+export function tokenizeCommandString(raw: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let started = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i] ?? "";
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      started = true;
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (started) {
+        tokens.push(current);
+        current = "";
+        started = false;
+      }
+      continue;
+    }
+    started = true;
+    current += ch;
+  }
+  if (started) tokens.push(current);
+  return tokens;
+}
+
+export function parseModelsText(text: string): ModelEntry[] {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  const seen = new Set<string>();
+  const models: ModelEntry[] = [];
+  for (const line of lines) {
+    const [rawId, rawLabel] = line.split("|").map((part) => part.trim());
+    if (!rawId || seen.has(rawId)) continue;
+    seen.add(rawId);
+    models.push({
+      id: rawId,
+      label: rawLabel && rawLabel.length > 0 ? rawLabel : rawId,
+      ...(models.length === 0 ? { isDefault: true } : {}),
+    });
+  }
+  return models;
+}
+
+export function formatModelsText(models: readonly ModelEntry[]): string {
+  return models
+    .map((model) =>
+      model.label && model.label !== model.id ? `${model.id} | ${model.label}` : model.id,
+    )
+    .join("\n");
+}

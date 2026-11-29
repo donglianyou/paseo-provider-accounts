@@ -1,0 +1,691 @@
+import zhCN from "./locales/zh-CN.json";
+import { translateDiagnostic } from "./diagnostics";
+import { messages, type Translate } from "./messages";
+import { useTranslation } from "@getpaseo/plugin/client";
+import type { PluginTheme } from "@getpaseo/plugin";
+import { Icon, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { useState } from "react";
+import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
+import { DOMESTIC_ACP_PRESETS, type LoginMethod, type ManagedAccount } from "../shared/contracts";
+import {
+  ActionButton,
+  MetaChip,
+  StatusPill,
+  SurfaceCard,
+  shortenHomePath,
+  type PillTone,
+} from "./ui-kit";
+
+const cardStyles = StyleSheet.create({
+  body: {
+    padding: 16,
+    gap: 12,
+  },
+  topRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  identity: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 12,
+    minWidth: 0,
+  },
+  iconBox: {
+    width: 38,
+    height: 38,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  titleCol: {
+    flex: 1,
+    gap: 4,
+    minWidth: 0,
+  },
+  titleLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  title: {
+    fontSize: 15,
+    fontWeight: "600",
+  },
+  subtitle: {
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  errorText: {
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  metaRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  actionsBar: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 11,
+    borderTopWidth: 1,
+  },
+  actionGroup: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+  },
+  confirmBox: {
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderTopWidth: 1,
+    gap: 10,
+  },
+  confirmRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  checkboxRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+});
+
+function kindVisual(account: ManagedAccount, t: Translate): { icon: string; badge: string } {
+  const prefix = account.isBuiltin ? t("account.builtInPrefix") : "";
+  switch (account.kind) {
+    case "codex-official":
+      return { icon: "Sparkles", badge: t("account.officialCodex", { prefix }) };
+    case "claude-official":
+      return { icon: "Bot", badge: t("account.officialClaude", { prefix }) };
+    case "claude-relay":
+      return { icon: "Waypoints", badge: t("account.claudeRelay", { prefix }) };
+    case "codex-relay":
+      return { icon: "Waypoints", badge: t("account.gptRelay", { prefix }) };
+    case "antigravity":
+      if (account.antigravityMode === "relay") {
+        return { icon: "Orbit", badge: t("account.antigravityAccountPool") };
+      }
+      if (account.antigravityMode === "api-key") {
+        return { icon: "Orbit", badge: `${prefix}Antigravity Key` };
+      }
+      return { icon: "Orbit", badge: `${prefix}Antigravity` };
+    case "domestic-acp":
+      return {
+        icon: "Cpu",
+        badge: account.domesticPreset ? DOMESTIC_ACP_PRESETS[account.domesticPreset].badge : "ACP",
+      };
+    default:
+      return { icon: "Plug", badge: t("account.custom", { prefix }) };
+  }
+}
+
+function resolveStatusPill(account: ManagedAccount, t: Translate): { label: string; tone: PillTone } {
+  if (!account.enabled) {
+    return { label: t("account.disabled"), tone: "muted" };
+  }
+  if (
+    account.kind === "domestic-acp" &&
+    (account.domesticPreset === "qoder" || account.domesticPreset === "qoder-cn") &&
+    account.models.length === 0 &&
+    !account.hasConfiguredModels &&
+    account.providerError && [messages.resources.en, zhCN].some(
+      (resource) => account.providerError?.includes(resource.account.zeroModelsDiagnostic),
+    )
+  ) {
+    return { label: t("account.noModelsAvailable"), tone: "danger" };
+  }
+  if (account.providerStatus === "error") {
+    return { label: t("account.configurationError"), tone: "danger" };
+  }
+  if (account.codexSource) {
+    return { label: t("account.sourceHost", { hostLabel: account.codexSource.hostLabel }), tone: "accent" };
+  }
+  if (account.proxySource) {
+    return {
+      label:
+        account.authState === "logged_in" || account.authState === "api_key"
+          ? t("account.viaReady", { hostLabel: account.proxySource.hostLabel })
+          : t("account.viaSignInRequired", { hostLabel: account.proxySource.hostLabel }),
+      tone:
+        account.authState === "logged_in" || account.authState === "api_key"
+          ? "success"
+          : "accent",
+    };
+  }
+  if (account.kind === "codex-official") {
+    if (account.authState === "unknown") {
+      return { label: t("account.signInStatusUnverified"), tone: "muted" };
+    }
+    if (account.authState === "api_key") {
+      return { label: "API Key", tone: "accent" };
+    }
+    return account.authState === "logged_in"
+      ? { label: account.planType ? t("account.signedIn", { planType: account.planType }) : t("account.signedIn2"), tone: "success" }
+      : { label: t("account.signedOut"), tone: "warning" };
+  }
+  if (account.kind === "claude-official") {
+    if (account.authState === "logged_in") {
+      return { label: account.planType ? t("account.signedIn", { planType: account.planType }) : t("account.signedIn2"), tone: "success" };
+    }
+    if (account.authState === "api_key") {
+      return { label: t("account.apiKeyConfigured"), tone: "success" };
+    }
+    return account.authState === "logged_out"
+      ? { label: t("account.signedOut"), tone: "warning" }
+      : { label: account.isBuiltin ? t("account.unverified") : t("account.isolated"), tone: "accent" };
+  }
+  if (
+    account.kind === "claude-relay" ||
+    account.kind === "codex-relay" ||
+    (account.kind === "antigravity" &&
+      (account.antigravityMode === "relay" || account.antigravityMode === "api-key"))
+  ) {
+    return account.hasApiKey
+      ? { label: account.isBuiltin ? t("account.relayReady") : t("account.ready"), tone: "success" }
+      : { label: t("account.apiKeyRequired"), tone: "warning" };
+  }
+  if (account.kind === "domestic-acp") {
+    if (account.providerStatus === "ready" || account.hasApiKey) {
+      return { label: t("account.ready"), tone: "success" };
+    }
+    if (account.providerStatus === "loading") {
+      return { label: t("account.checking"), tone: "muted" };
+    }
+    return { label: t("account.signInOrInstallationRequired"), tone: "warning" };
+  }
+  if (account.authState === "logged_in" || account.providerStatus === "ready") {
+    return { label: t("account.ready"), tone: "success" };
+  }
+  if (account.providerStatus === "loading") {
+    return { label: t("account.checking"), tone: "muted" };
+  }
+  return { label: t("account.unavailable"), tone: "warning" };
+}
+
+export interface AccountCardProps {
+  account: ManagedAccount;
+  hostHome: string;
+  targetHostLabel: string;
+  preferDeviceLogin?: boolean;
+  canDeployToOtherHosts?: boolean;
+  busy: boolean;
+  theme: PluginTheme;
+  onToggle: (account: ManagedAccount, enabled: boolean) => void;
+  onEdit: (account: ManagedAccount) => void;
+  onDeploy?: (account: ManagedAccount) => void;
+  onCloneNew?: (account: ManagedAccount) => void;
+  onLogin: (account: ManagedAccount, method: LoginMethod) => void;
+  onLogout: (account: ManagedAccount) => void;
+  onDelete: (account: ManagedAccount, deleteCredentialsDir: boolean) => void;
+}
+
+export function AccountCard({
+  account,
+  hostHome,
+  targetHostLabel,
+  preferDeviceLogin = false,
+  canDeployToOtherHosts = false,
+  busy,
+  theme,
+  onToggle,
+  onEdit,
+  onDeploy,
+  onCloneNew,
+  onLogin,
+  onLogout,
+  onDelete,
+}: AccountCardProps) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleteDir, setDeleteDir] = useState(false);
+
+  const visual = kindVisual(account, t);
+  const pill = resolveStatusPill(account, t);
+  const isOfficialCodex = account.kind === "codex-official";
+  const isOfficialClaude = account.kind === "claude-official";
+  const isAntigravity = account.kind === "antigravity";
+  const isBuiltinAntigravity = isAntigravity && account.id === "antigravity";
+  const isDomesticAcp = account.kind === "domestic-acp";
+  const isEditable =
+    account.kind !== "other-custom" && (!account.codexSource || account.isBuiltin);
+  const showDeploy =
+    canDeployToOtherHosts &&
+    Boolean(onDeploy) &&
+    account.kind !== "other-custom" &&
+    !account.codexSource &&
+    !account.proxySource;
+
+  const proxyLabel = account.proxyUrl
+    ? t("account.proxy", { proxyUrl: account.proxyUrl.replace(/^(?:https?|socks(?:4a?|5h?)):\/\//i, "") })
+    : t("account.directConnection");
+  const connectionLabel = account.codexSource
+    ? t("account.modelSource", { hostLabel: account.codexSource.hostLabel })
+    : account.proxySource
+      ? t("account.sshRouteVia", { hostLabel: account.proxySource.hostLabel, value: account.proxySource.fixedProxyUrl ? ` (${account.proxySource.fixedProxyUrl.replace(/^(?:https?|socks(?:4a?|5h?)):\/\//i, "")})` : "" })
+      : proxyLabel;
+
+  const handleCopyCommand = async (cmd: string) => {
+    try {
+      await copyText(cmd);
+      toast.show(t("account.terminalSignInCommandCopiedRunIt"), { variant: "success" });
+    } catch {
+      toast.error(t("account.copyFailedOpenEditToViewThe"));
+    }
+  };
+
+  return (
+    <SurfaceCard theme={theme}>
+      <View style={cardStyles.body}>
+        <View style={cardStyles.topRow}>
+          <View style={cardStyles.identity}>
+            <View
+              style={[
+                cardStyles.iconBox,
+                {
+                  backgroundColor: theme.colors.surface2,
+                  borderColor: account.isBuiltin ? theme.colors.accent : theme.colors.border,
+                },
+              ]}
+            >
+              <Icon
+                name={visual.icon}
+                size={18}
+                color={
+                  account.enabled
+                    ? account.isBuiltin
+                      ? theme.colors.accent
+                      : theme.colors.foreground
+                    : theme.colors.foregroundMuted
+                }
+              />
+            </View>
+            <View style={cardStyles.titleCol}>
+              <View style={cardStyles.titleLine}>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    cardStyles.title,
+                    {
+                      color: account.enabled
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                    },
+                  ]}
+                >
+                  {account.isBuiltin ? translateDiagnostic(t, account.label) : account.label}
+                </Text>
+                <StatusPill label={pill.label} tone={pill.tone} theme={theme} />
+              </View>
+              <Text
+                numberOfLines={2}
+                style={[cardStyles.subtitle, { color: theme.colors.foregroundMuted }]}
+              >
+                {translateDiagnostic(t, account.authSummary)}
+              </Text>
+              {account.providerError && account.enabled ? (
+                <Text
+                  numberOfLines={2}
+                  style={[cardStyles.errorText, { color: theme.colors.statusDanger }]}
+                >
+                  {translateDiagnostic(t, account.providerError)}
+                </Text>
+              ) : null}
+            </View>
+          </View>
+          <Switch
+            value={account.enabled}
+            disabled={busy}
+            trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
+            thumbColor="#ffffff"
+            onValueChange={(next) => onToggle(account, next)}
+          />
+        </View>
+
+        <View style={cardStyles.metaRow}>
+          <MetaChip icon="Tag" text={`${visual.badge} · ${account.id}`} theme={theme} />
+          {isAntigravity && account.planType ? (
+            <MetaChip icon="Sparkles" text={account.planType} theme={theme} />
+          ) : null}
+          {account.isolatedDir ? (
+            <MetaChip
+              icon="FolderLock"
+              text={shortenHomePath(account.isolatedDir, hostHome)}
+              theme={theme}
+            />
+          ) : null}
+          {account.baseUrl ? <MetaChip icon="Globe" text={account.baseUrl} theme={theme} /> : null}
+          {account.maskedApiKey ? (
+            <MetaChip icon="KeyRound" text={account.maskedApiKey} theme={theme} />
+          ) : null}
+          <MetaChip
+            icon={account.proxyUrl || account.proxySource ? "Shield" : "Zap"}
+            text={connectionLabel}
+            theme={theme}
+          />
+          {account.models.length > 0 ? (
+            <MetaChip
+              icon="Cpu"
+              text={
+                account.kind === "domestic-acp" && account.hasConfiguredModels
+                  ? t("account.pinnedModels", { length: account.models.length })
+                  : t("account.modelCount", { length: account.models.length })
+              }
+              theme={theme}
+            />
+          ) : null}
+        </View>
+      </View>
+
+      <View
+        style={[
+          cardStyles.actionsBar,
+          {
+            backgroundColor: theme.colors.surface0,
+            borderTopColor: theme.colors.border,
+          },
+        ]}
+      >
+        <View style={cardStyles.actionGroup}>
+          {isOfficialCodex && !account.codexSource ? (
+            !account.canLogin ? (
+              <ActionButton
+                label={t("account.selectInTheHostMenuToSign", { targetHostLabel })}
+                icon="Smartphone"
+                variant="outline"
+                disabled={busy}
+                theme={theme}
+                onPress={() => onLogin(account, "device")}
+              />
+            ) : account.authState === "logged_in" ? (
+              <>
+                <ActionButton
+                  label={t("account.switchAccountsWithADeviceCode")}
+                  icon="Smartphone"
+                  variant={preferDeviceLogin ? "secondary" : "outline"}
+                  disabled={busy}
+                  theme={theme}
+                  onPress={() => onLogin(account, "relogin-device")}
+                />
+                <ActionButton
+                  label={t("account.switchAccountsInABrowser")}
+                  icon="RefreshCw"
+                  variant={preferDeviceLogin ? "outline" : "secondary"}
+                  disabled={busy}
+                  theme={theme}
+                  onPress={() => onLogin(account, "relogin")}
+                />
+                <ActionButton
+                  label={t("account.signOut")}
+                  icon="LogOut"
+                  variant="ghost"
+                  disabled={busy}
+                  theme={theme}
+                  onPress={() => onLogout(account)}
+                />
+              </>
+            ) : (
+              <>
+                <ActionButton
+                  label={t("account.signInWithADeviceCode")}
+                  icon="Smartphone"
+                  variant={preferDeviceLogin ? "primary" : "secondary"}
+                  disabled={busy}
+                  theme={theme}
+                  onPress={() => onLogin(account, "device")}
+                />
+                <ActionButton
+                  label={t("account.signInInABrowser")}
+                  icon="LogIn"
+                  variant={preferDeviceLogin ? "outline" : "primary"}
+                  disabled={busy}
+                  theme={theme}
+                  onPress={() => onLogin(account, "browser")}
+                />
+              </>
+            )
+          ) : null}
+
+          {isOfficialClaude ? (
+            !account.canLogin ? (
+              <ActionButton
+                label={t("account.switchToToSignIn", { targetHostLabel })}
+                icon="LogIn"
+                variant="outline"
+                disabled={busy}
+                theme={theme}
+                onPress={() => onLogin(account, "browser")}
+              />
+            ) : (
+              <>
+                <ActionButton
+                  label={account.authState === "logged_in" ? t("account.signInAgainOrSwitchAccounts") : t("account.signInInABrowser")}
+                  icon="LogIn"
+                  variant={account.authState === "logged_in" ? "secondary" : "primary"}
+                  disabled={busy}
+                  theme={theme}
+                  onPress={() => onLogin(account, "browser")}
+                />
+                {account.authState === "logged_in" ? (
+                  <ActionButton
+                    label={t("account.signOut")}
+                    icon="LogOut"
+                    variant="ghost"
+                    disabled={busy}
+                    theme={theme}
+                    onPress={() => onLogout(account)}
+                  />
+                ) : null}
+              </>
+            )
+          ) : null}
+
+          {isBuiltinAntigravity ? (
+            <>
+              {account.antigravityMode === "google-oauth" && account.canLogin ? (
+                <ActionButton
+                  label={account.authState === "logged_in" ? t("account.switchAccountsOrSignInAgain") : t("account.signInWithGoogle")}
+                  icon="LogIn"
+                  variant={account.authState === "logged_in" ? "secondary" : "primary"}
+                  disabled={busy}
+                  theme={theme}
+                  onPress={() => onLogin(account, "browser")}
+                />
+              ) : null}
+              {account.antigravityMode === "google-oauth" &&
+              account.canLogout &&
+              account.authState === "logged_in" ? (
+                <ActionButton
+                  label={t("account.signOut")}
+                  icon="LogOut"
+                  variant="ghost"
+                  disabled={busy}
+                  theme={theme}
+                  onPress={() => onLogout(account)}
+                />
+              ) : null}
+            </>
+          ) : null}
+
+          {isDomesticAcp ? (
+            <>
+              {account.canLogin ? (
+                <ActionButton
+                  label={
+                    account.domesticPreset === "trae" && account.hasApiKey
+                      ? t("account.signInWithAPat")
+                      : account.authState === "logged_in"
+                        ? t("account.signInAgain")
+                        : t("account.signInInABrowser")
+                  }
+                  icon="LogIn"
+                  variant={
+                    account.authState === "logged_in" || account.hasApiKey ? "secondary" : "primary"
+                  }
+                  disabled={busy}
+                  theme={theme}
+                  onPress={() =>
+                    onLogin(
+                      account,
+                      account.domesticPreset === "trae" && account.hasApiKey ? "device" : "browser",
+                    )
+                  }
+                />
+              ) : null}
+              {account.terminalLoginCommand ? (
+                <ActionButton
+                  label={t("account.copyTerminalSignInCommand")}
+                  icon="Terminal"
+                  variant="outline"
+                  disabled={busy}
+                  theme={theme}
+                  onPress={() => void handleCopyCommand(account.terminalLoginCommand ?? "")}
+                />
+              ) : null}
+              {account.canLogout &&
+              (account.authState === "logged_in" ||
+                ((account.domesticPreset === "qoder" || account.domesticPreset === "qoder-cn") &&
+                  Boolean(account.accountEmail))) ? (
+                <ActionButton
+                  label={t("account.signOut")}
+                  icon="LogOut"
+                  variant="ghost"
+                  disabled={busy}
+                  theme={theme}
+                  onPress={() => onLogout(account)}
+                />
+              ) : null}
+            </>
+          ) : null}
+
+          {showDeploy && onDeploy ? (
+            <ActionButton
+              label={t("account.sendToOtherHosts")}
+              icon="Send"
+              variant="secondary"
+              disabled={busy}
+              theme={theme}
+              onPress={() => onDeploy(account)}
+            />
+          ) : null}
+
+          {isEditable ? (
+            <ActionButton
+              label={
+                account.isBuiltin
+                  ? account.codexSource || account.proxySource
+                    ? t("account.editOrUnlink")
+                    : t("account.changeModeRelayOrProxy")
+                  : t("account.edit")
+              }
+              icon="SlidersHorizontal"
+              variant="outline"
+              disabled={busy}
+              theme={theme}
+              onPress={() => onEdit(account)}
+            />
+          ) : null}
+
+          {onCloneNew &&
+          (account.isBuiltin || isDomesticAcp) ? (
+            <ActionButton
+              label={isBuiltinAntigravity ? t("account.addIsolatedAccountOrPool") : t("account.addAnotherIsolatedAccount")}
+              icon="Plus"
+              variant="ghost"
+              disabled={busy}
+              theme={theme}
+              onPress={() => onCloneNew(account)}
+            />
+          ) : null}
+        </View>
+
+        {account.canDelete ? (
+          <ActionButton
+            label={t("account.delete")}
+            icon="Trash2"
+            variant="ghost"
+            disabled={busy}
+            theme={theme}
+            onPress={() => setConfirmDelete((prev) => !prev)}
+          />
+        ) : null}
+      </View>
+
+      {confirmDelete ? (
+        <View
+          style={[
+            cardStyles.confirmBox,
+            {
+              backgroundColor: theme.colors.surface2,
+              borderTopColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500" }}>
+            {t("account.removeFromPaseo", { label: account.label, id: account.id })}
+          </Text>
+          {account.isolatedDir ? (
+            <Pressable
+              accessibilityRole="checkbox"
+              onPress={() => setDeleteDir((prev) => !prev)}
+              style={cardStyles.checkboxRow}
+            >
+              <Icon
+                name={deleteDir ? "CheckSquare" : "Square"}
+                size={16}
+                color={deleteDir ? theme.colors.statusDanger : theme.colors.foregroundMuted}
+              />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                {t("account.alsoDeleteTheIsolatedCredentialsDirectoryThe", { path: shortenHomePath(account.isolatedDir, hostHome) })}
+              </Text>
+            </Pressable>
+          ) : null}
+          <View style={cardStyles.confirmRow}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              {t("account.yourDefaultDesktopAccountAndOtherIsolated")}
+            </Text>
+            <View style={cardStyles.actionGroup}>
+              <ActionButton
+                label={t("account.cancel")}
+                variant="outline"
+                theme={theme}
+                onPress={() => {
+                  setConfirmDelete(false);
+                  setDeleteDir(false);
+                }}
+              />
+              <ActionButton
+                label={t("account.confirmDeletion")}
+                icon="Trash2"
+                variant="danger"
+                loading={busy}
+                theme={theme}
+                onPress={() => {
+                  setConfirmDelete(false);
+                  onDelete(account, deleteDir);
+                }}
+              />
+            </View>
+          </View>
+        </View>
+      ) : null}
+    </SurfaceCard>
+  );
+}

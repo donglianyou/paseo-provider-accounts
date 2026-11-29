@@ -1,0 +1,903 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import http from "node:http";
+import net from "node:net";
+import { homedir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const DEFAULT_NO_PROXY =
+  "localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
+const SAFE_SSH_HOST = /^[a-zA-Z0-9][a-zA-Z0-9._@:-]*$/;
+const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
+
+function probePort(host, port, timeoutMs = 300) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const sock = net.createConnection({ host, port });
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      sock.removeAllListeners();
+      sock.destroy();
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once("connect", () => done(true));
+    sock.once("timeout", () => done(false));
+    sock.once("error", () => done(false));
+  });
+}
+
+function allocateLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => {
+        if (err || !port) reject(err ?? new Error("Unable to allocate a local proxy port."));
+        else resolve(port);
+      });
+    });
+  });
+}
+
+function normalizeProxy(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return /^(?:https?|socks(?:4a?|5h?)):\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+}
+
+function parseProxyHostPort(proxyUrl) {
+  try {
+    const parsed = new URL(proxyUrl);
+    const isSocks = /^socks/i.test(parsed.protocol);
+    const port = parsed.port ? Number(parsed.port) : isSocks ? 1080 : parsed.protocol === "https:" ? 443 : 80;
+    if (!parsed.hostname || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    return { host: parsed.hostname, port };
+  } catch {
+    return null;
+  }
+}
+
+function mergeNoProxy(existing, extra) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of [existing ?? "", extra]) {
+    for (const part of raw.split(",")) {
+      const cleaned = part.trim();
+      if (!cleaned) continue;
+      const lower = cleaned.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      out.push(cleaned);
+    }
+  }
+  return out.join(",");
+}
+
+function resolveDefaultTargetCommand(agentKind) {
+  const home = homedir();
+  const isWin = process.platform === "win32";
+  if (agentKind === "antigravity") {
+    const candidates = isWin
+      ? [path.join(process.env.LOCALAPPDATA ?? home, "agy", "bin", "agy.exe")]
+      : [
+          path.join(home, ".local", "bin", "agy"),
+          "/opt/homebrew/bin/agy",
+          "/usr/local/bin/agy",
+        ];
+    const bin = candidates.find((c) => existsSync(c)) ?? "agy";
+    return [bin, "acp", "--disable-telemetry"];
+  }
+  if (agentKind === "claude") {
+    const candidates = isWin
+      ? [path.join(home, ".local", "bin", "claude.exe")]
+      : [
+          path.join(home, ".local", "bin", "claude"),
+          "/opt/homebrew/bin/claude",
+          "/usr/local/bin/claude",
+        ];
+    const bin = candidates.find((c) => existsSync(c)) ?? "claude";
+    return [bin];
+  }
+  const candidates = isWin
+    ? [
+        path.join(
+          process.env.APPDATA ?? path.join(home, "AppData", "Roaming"),
+          "npm",
+          "node_modules",
+          "@openai",
+          "codex",
+          "node_modules",
+          "@openai",
+          `codex-win32-${process.arch}`,
+          "vendor",
+          process.arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc",
+          "bin",
+          "codex.exe",
+        ),
+        path.join(home, ".local", "opt", "codex", "codex.exe"),
+        path.join(home, ".local", "opt", "codex", "codex.cmd"),
+      ]
+    : [
+        path.join(home, ".local", "opt", "codex", "paseo-codex"),
+        path.join(home, ".npm-global", "bin", "codex"),
+        "/opt/homebrew/bin/codex",
+        "/usr/local/bin/codex",
+        path.join(home, ".local", "bin", "codex"),
+      ];
+  const bin = candidates.find((c) => existsSync(c)) ?? "codex";
+  return [bin];
+}
+
+export function connectViaSocks5(socksHost, socksPort, targetHost, targetPort, timeoutMs = 8_000) {
+  return new Promise((resolve, reject) => {
+    const sock = net.createConnection({ host: socksHost, port: socksPort });
+    let settled = false;
+    let phase = 0;
+    let buf = Buffer.alloc(0);
+
+    const cleanupListeners = () => {
+      sock.off("data", onData);
+      sock.off("error", onError);
+      sock.off("timeout", onTimeout);
+      sock.off("close", onClose);
+      sock.off("connect", onConnect);
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      sock.destroy();
+      reject(err);
+    };
+
+    const succeed = (leftover) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      sock.setTimeout(0);
+      sock.setKeepAlive(true, 30_000);
+      sock.setNoDelay(true);
+      resolve({ sock, leftover });
+    };
+
+    const onError = (err) => fail(err);
+    const onTimeout = () => fail(new Error(`SOCKS5 handshake timed out (${timeoutMs}ms)`));
+    const onClose = () => fail(new Error("SOCKS5 connection closed before handshake completed"));
+
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (phase === 0) {
+        if (buf.length < 2) return;
+        if (buf[0] !== 0x05 || buf[1] !== 0x00) {
+          fail(new Error("Unsupported SOCKS5 authentication method"));
+          return;
+        }
+        buf = buf.subarray(2);
+        phase = 1;
+        const ipVersion = net.isIP(targetHost);
+        let addrBuf;
+        let atyp;
+        if (ipVersion === 4) {
+          atyp = 0x01;
+          addrBuf = Buffer.from(targetHost.split(".").map((n) => Number(n) & 0xff));
+        } else {
+          atyp = 0x03;
+          const hostBuf = Buffer.from(targetHost, "utf8");
+          if (hostBuf.length > 255) {
+            fail(new Error("Target hostname is too long"));
+            return;
+          }
+          addrBuf = Buffer.concat([Buffer.from([hostBuf.length]), hostBuf]);
+        }
+        const req = Buffer.alloc(4 + addrBuf.length + 2);
+        req[0] = 0x05;
+        req[1] = 0x01;
+        req[2] = 0x00;
+        req[3] = atyp;
+        addrBuf.copy(req, 4);
+        req.writeUInt16BE(targetPort, 4 + addrBuf.length);
+        sock.write(req);
+      }
+      if (phase === 1) {
+        if (buf.length < 4) return;
+        if (buf[0] !== 0x05 || buf[1] !== 0x00) {
+          fail(new Error(`SOCKS5 connection failed (code=${buf[1]})`));
+          return;
+        }
+        const atyp = buf[3];
+        let need = 4;
+        if (atyp === 0x01) {
+          need += 4 + 2;
+        } else if (atyp === 0x03) {
+          if (buf.length < 5) return;
+          need += 1 + buf[4] + 2;
+        } else if (atyp === 0x04) {
+          need += 16 + 2;
+        } else {
+          fail(new Error(`Unknown SOCKS5 address type (${atyp})`));
+          return;
+        }
+        if (buf.length < need) return;
+        const leftover = buf.subarray(need);
+        succeed(leftover);
+      }
+    };
+
+    const onConnect = () => {
+      sock.write(Buffer.from([0x05, 0x01, 0x00]));
+    };
+
+    sock.setTimeout(timeoutMs);
+    sock.on("data", onData);
+    sock.once("error", onError);
+    sock.once("timeout", onTimeout);
+    sock.once("close", onClose);
+    sock.once("connect", onConnect);
+  });
+}
+
+function bridgeSockets(clientSock, upstream) {
+  clientSock.setKeepAlive(true, 30_000);
+  clientSock.setNoDelay(true);
+  upstream.setKeepAlive(true, 30_000);
+  upstream.setNoDelay(true);
+  upstream.pipe(clientSock);
+  clientSock.pipe(upstream);
+  const destroyClient = () => {
+    if (!clientSock.destroyed) clientSock.destroy();
+  };
+  const destroyUpstream = () => {
+    if (!upstream.destroyed) upstream.destroy();
+  };
+  upstream.once("error", destroyClient);
+  upstream.once("close", destroyClient);
+  clientSock.once("error", destroyUpstream);
+  clientSock.once("close", destroyUpstream);
+}
+
+export async function startHttpToSocksBridge(socksHost, socksPort, options = {}) {
+  const fallbackSshHost =
+    typeof options.fallbackSshHost === "string" ? options.fallbackSshHost.trim() : "";
+  const defaultConnectTimeoutMs = fallbackSshHost ? 3_500 : 8_000;
+  const connectTimeoutMs =
+    Number(options.connectTimeoutMs ?? process.env.PASEO_PROXY_CONNECT_TIMEOUT_MS) ||
+    defaultConnectTimeoutMs;
+  const retryDelayMs =
+    Number(options.retryDelayMs ?? process.env.PASEO_PROXY_RETRY_DELAY_MS) || 250;
+  const fallbackCooldownMs = Number(options.fallbackCooldownMs) || 60_000;
+  const findSharedFallbackTunnel =
+    typeof options.findSharedFallbackTunnel === "function"
+      ? options.findSharedFallbackTunnel
+      : null;
+  const startFallbackTunnel = options.startFallbackTunnel ?? startEphemeralSshSocks;
+  const onDiagnostic =
+    options.onDiagnostic ??
+    ((message) => {
+      process.stderr.write(`[ssh-proxy-launcher] ${message}\n`);
+    });
+
+  let stopped = false;
+  let fallbackTunnel = null;
+  let fallbackStartPromise = null;
+  let preferFallbackUntil = 0;
+
+  const disposeFallback = (target) => {
+    if (!target) return;
+    if (fallbackTunnel === target) {
+      fallbackTunnel = null;
+      preferFallbackUntil = 0;
+    }
+    try {
+      target.stop();
+    } catch {
+      // Ignore fallback cleanup errors.
+    }
+  };
+
+  const acquireFallback = async () => {
+    if (stopped) return null;
+    if (fallbackTunnel) return fallbackTunnel;
+    if (fallbackStartPromise) return fallbackStartPromise;
+    if (!fallbackSshHost && !findSharedFallbackTunnel) return null;
+    fallbackStartPromise = (async () => {
+      try {
+        if (findSharedFallbackTunnel) {
+          const sharedUrl = await findSharedFallbackTunnel().catch(() => null);
+          const sharedParsed = sharedUrl ? parseProxyHostPort(sharedUrl) : null;
+          if (
+            sharedParsed &&
+            !(sharedParsed.host === socksHost && sharedParsed.port === socksPort) &&
+            !stopped
+          ) {
+            fallbackTunnel = { host: sharedParsed.host, port: sharedParsed.port, stop: () => {} };
+            return fallbackTunnel;
+          }
+        }
+        if (!fallbackSshHost) return null;
+        const started = await startFallbackTunnel(fallbackSshHost);
+        const parsed = parseProxyHostPort(started.proxyUrl);
+        if (!parsed || stopped) {
+          try {
+            started.stop();
+          } catch {
+            // Ignore cleanup errors.
+          }
+          return null;
+        }
+        fallbackTunnel = { host: parsed.host, port: parsed.port, stop: started.stop };
+        return fallbackTunnel;
+      } catch (err) {
+        onDiagnostic(
+          `Dedicated fallback SSH tunnel failed to start (${fallbackSshHost}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return null;
+      } finally {
+        fallbackStartPromise = null;
+      }
+    })();
+    return fallbackStartPromise;
+  };
+
+  const dialUpstream = async (targetHost, targetPort) => {
+    if (fallbackTunnel && Date.now() < preferFallbackUntil) {
+      const currentFallback = fallbackTunnel;
+      try {
+        return await connectViaSocks5(
+          currentFallback.host,
+          currentFallback.port,
+          targetHost,
+          targetPort,
+          connectTimeoutMs,
+        );
+      } catch {
+        disposeFallback(currentFallback);
+      }
+    }
+
+    let lastError;
+    try {
+      return await connectViaSocks5(socksHost, socksPort, targetHost, targetPort, connectTimeoutMs);
+    } catch (primaryErr) {
+      lastError = primaryErr;
+    }
+
+    if (fallbackSshHost || findSharedFallbackTunnel) {
+      onDiagnostic(
+        `Primary SOCKS5 (${socksHost}:${socksPort}) failed connecting to ${targetHost}:${targetPort} (${lastError instanceof Error ? lastError.message : String(lastError)}); switching to dedicated fallback SSH tunnel${fallbackSshHost ? ` (${fallbackSshHost})` : ""}`,
+      );
+      const fallback = await acquireFallback();
+      if (fallback) {
+        try {
+          const result = await connectViaSocks5(
+            fallback.host,
+            fallback.port,
+            targetHost,
+            targetPort,
+            connectTimeoutMs,
+          );
+          preferFallbackUntil = Date.now() + fallbackCooldownMs;
+          return result;
+        } catch (fallbackErr) {
+          lastError = fallbackErr;
+          disposeFallback(fallback);
+        }
+      }
+    }
+
+    if (retryDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+    try {
+      return await connectViaSocks5(socksHost, socksPort, targetHost, targetPort, connectTimeoutMs);
+    } catch (retryErr) {
+      lastError = retryErr;
+      onDiagnostic(
+        `Proxy connection to ${targetHost}:${targetPort} still failed after retry: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+      );
+      throw lastError;
+    }
+  };
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const target = new URL(req.url ?? "");
+      const targetHost = target.hostname;
+      const targetPort = target.port ? Number(target.port) : target.protocol === "https:" ? 443 : 80;
+      const { sock: upstream, leftover } = await dialUpstream(targetHost, targetPort);
+      const reqPath = `${target.pathname}${target.search}` || "/";
+      const headerLines = [`${req.method} ${reqPath} HTTP/1.1`];
+      let hasHost = false;
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const key = req.rawHeaders[i];
+        const val = req.rawHeaders[i + 1];
+        if (/^proxy-/i.test(key)) continue;
+        if (/^host$/i.test(key)) hasHost = true;
+        headerLines.push(`${key}: ${val}`);
+      }
+      if (!hasHost) headerLines.push(`Host: ${target.host}`);
+      headerLines.push("Connection: close", "", "");
+      upstream.write(headerLines.join("\r\n"));
+      req.pipe(upstream);
+      if (leftover.length > 0) res.socket?.write(leftover);
+      if (res.socket) {
+        upstream.pipe(res.socket);
+        const destroyClient = () => {
+          if (res.socket && !res.socket.destroyed) res.socket.destroy();
+        };
+        const destroyUpstream = () => {
+          if (!upstream.destroyed) upstream.destroy();
+        };
+        upstream.once("error", destroyClient);
+        upstream.once("close", destroyClient);
+        res.socket.once("error", destroyUpstream);
+        res.socket.once("close", destroyUpstream);
+      } else {
+        upstream.destroy();
+      }
+    } catch {
+      if (!res.headersSent) {
+        res.writeHead(502);
+        res.end("Bad Gateway");
+      }
+    }
+  });
+
+  server.on("connect", async (req, clientSock, head) => {
+    const rawTarget = req.url ?? "";
+    const lastColon = rawTarget.lastIndexOf(":");
+    const host = (lastColon > 0 ? rawTarget.slice(0, lastColon) : rawTarget).replace(/^\[|\]$/g, "");
+    const port = lastColon > 0 ? Number(rawTarget.slice(lastColon + 1)) || 443 : 443;
+    try {
+      const { sock: upstream, leftover } = await dialUpstream(host, port);
+      if (clientSock.destroyed) {
+        upstream.destroy();
+        return;
+      }
+      clientSock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (leftover.length > 0) clientSock.write(leftover);
+      if (head && head.length > 0) upstream.write(head);
+      bridgeSockets(clientSock, upstream);
+    } catch {
+      try {
+        if (!clientSock.destroyed) {
+          clientSock.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+        }
+      } catch {
+        // Ignore write error on closed client socket.
+      }
+      clientSock.destroy();
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  return {
+    httpProxyUrl: `http://127.0.0.1:${port}`,
+    stop: () => {
+      stopped = true;
+      disposeFallback(fallbackTunnel);
+      try {
+        server.close();
+      } catch {
+        // Ignore close errors.
+      }
+    },
+  };
+}
+
+function extractAntigravityProfileArgs(baseArgs) {
+  const profileArgs = [];
+  for (let i = 0; i < baseArgs.length; i += 1) {
+    const arg = baseArgs[i];
+    if (
+      (arg === "--gemini-dir" ||
+        arg === "--gemini_dir" ||
+        arg === "--app-data-dir" ||
+        arg === "--app_data_dir") &&
+      typeof baseArgs[i + 1] === "string"
+    ) {
+      profileArgs.push(arg, baseArgs[i + 1]);
+      i += 1;
+    }
+  }
+  return profileArgs;
+}
+
+export function resolveTargetCommand(agentKind, forwardedArgs, env = process.env) {
+  const rawSaved = env.PASEO_PROXY_SOURCE_TARGET_CMD || env.PASEO_ORIGINAL_COMMAND;
+  let base = null;
+  if (rawSaved) {
+    try {
+      const parsed = JSON.parse(rawSaved);
+      if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === "string" && parsed[0].trim()) {
+        base = parsed.map(String);
+      }
+    } catch {
+      // Fall back to auto-detection.
+    }
+  }
+  if (!base) {
+    base = resolveDefaultTargetCommand(agentKind);
+  } else if (path.isAbsolute(base[0]) && !existsSync(base[0])) {
+    const fallback = resolveDefaultTargetCommand(agentKind);
+    base = [fallback[0], ...base.slice(1)];
+  }
+  const bin = base[0];
+  const baseArgs = base.slice(1);
+
+  // Version and local read-only auth status checks must pass straight to the binary without SSH tunnel.
+  if (
+    (forwardedArgs.length === 1 &&
+      (forwardedArgs[0] === "--version" || forwardedArgs[0] === "-v" || forwardedArgs[0] === "-V")) ||
+    (agentKind === "claude" && forwardedArgs[0] === "auth" && forwardedArgs[1] === "status") ||
+    (agentKind === "codex" && forwardedArgs[0] === "login" && forwardedArgs[1] === "status")
+  ) {
+    return { bin, args: forwardedArgs, skipTunnel: true };
+  }
+
+  if (agentKind === "antigravity") {
+    const profileArgs = extractAntigravityProfileArgs(baseArgs);
+    const hasExplicitProfile = forwardedArgs.some(
+      (arg) =>
+        arg === "--gemini-dir" ||
+        arg === "--gemini_dir" ||
+        arg === "--app-data-dir" ||
+        arg === "--app_data_dir",
+    );
+    const profileSuffix = hasExplicitProfile ? [] : profileArgs;
+    const withTelemetryDisabled = (acpArgs) =>
+      acpArgs.includes("--disable-telemetry") ||
+      acpArgs.includes("--disable_telemetry") ||
+      acpArgs.includes("--help") ||
+      acpArgs.includes("-h")
+        ? acpArgs
+        : [...acpArgs, "--disable-telemetry"];
+
+    if (forwardedArgs.length === 0) {
+      const acpArgs = baseArgs.includes("acp")
+        ? baseArgs
+        : ["acp", ...profileSuffix, "--disable-telemetry"];
+      return {
+        bin,
+        args: withTelemetryDisabled(acpArgs),
+        skipTunnel: false,
+      };
+    }
+    if (forwardedArgs[0] === "acp") {
+      // `--gemini-dir` / `--app-data-dir` are `agy acp` flags and must follow `acp`.
+      const merged = ["acp", ...profileSuffix, ...forwardedArgs.slice(1)];
+      return {
+        bin,
+        args: withTelemetryDisabled(merged),
+        skipTunnel: false,
+      };
+    }
+    // Non-ACP top-level invocations (e.g. `agy -p /usage --output-format json`, `agy models`)
+    // must NOT prepend `acp` or ACP-only flags.
+    return { bin, args: forwardedArgs, skipTunnel: false };
+  }
+
+  return { bin, args: [...baseArgs, ...forwardedArgs], skipTunnel: false };
+}
+
+export async function readSharedTunnelProxy(sourceServerId, options = {}) {
+  if (!sourceServerId || !SAFE_ID.test(sourceServerId)) return null;
+  const paseoHome = options.paseoHome || process.env.PASEO_HOME || path.join(homedir(), ".paseo");
+  const expectedSshHost = typeof options.expectedSshHost === "string" ? options.expectedSshHost.trim() : "";
+  const statePath = path.join(
+    paseoHome,
+    "plugin-data",
+    "provider-accounts",
+    "tunnels",
+    `${sourceServerId}.json`,
+  );
+  try {
+    const parsed = JSON.parse(await readFile(statePath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || parsed.state !== "ready") return null;
+    if (expectedSshHost && typeof parsed.sshHost === "string" && parsed.sshHost.trim() !== expectedSshHost) {
+      return null;
+    }
+    const proxyUrl = normalizeProxy(parsed.proxyUrl);
+    if (!proxyUrl) return null;
+    const hostPort = parseProxyHostPort(proxyUrl);
+    if (!hostPort) return null;
+    const live = await probePort(hostPort.host, hostPort.port, 250);
+    return live ? proxyUrl : null;
+  } catch {
+    return null;
+  }
+}
+
+function stripInternalEnv(baseEnv) {
+  const out = { ...baseEnv };
+  for (const key of Object.keys(out)) {
+    if (/^(paseo_proxy_source_|paseo_original_command$)/i.test(key)) {
+      delete out[key];
+    }
+  }
+  return out;
+}
+
+async function readSshRoute(sourceServerId) {
+  const paseoHome = process.env.PASEO_HOME || path.join(homedir(), ".paseo");
+  const routeFile = path.join(paseoHome, "plugin-data", "provider-accounts", "codex-source-routes.json");
+  let routes;
+  try {
+    routes = JSON.parse(await readFile(routeFile, "utf8"));
+  } catch {
+    throw new Error(
+      `Target host has no SSH route configured for source host (${sourceServerId}). Open SSH Routes in Provider Accounts to configure it.`,
+    );
+  }
+  if (!SAFE_ID.test(sourceServerId) || !Object.hasOwn(routes, sourceServerId)) {
+    throw new Error(
+      `Target host is missing an SSH route for source host (${sourceServerId}). Add it in SSH Routes.`,
+    );
+  }
+  return routes[sourceServerId];
+}
+
+async function startEphemeralSshSocks(sshHost) {
+  if (typeof sshHost !== "string" || !SAFE_SSH_HOST.test(sshHost.trim())) {
+    throw new Error("Invalid sshHost in SSH route configuration.");
+  }
+  const port = await allocateLoopbackPort();
+  const sshBin = process.platform === "win32" ? "ssh" : "/usr/bin/ssh";
+  const sshArgs = [
+    "-N",
+    "-T",
+    "-D",
+    `127.0.0.1:${port}`,
+    "-oBatchMode=yes",
+    "-oStrictHostKeyChecking=yes",
+    "-oConnectTimeout=8",
+    "-oControlMaster=no",
+    "-oControlPath=none",
+    "-oExitOnForwardFailure=yes",
+    "-oTCPKeepAlive=yes",
+    "-oServerAliveInterval=5",
+    "-oServerAliveCountMax=3",
+    "-oProxyCommand=none",
+    "-oProxyJump=none",
+    sshHost.trim(),
+  ];
+
+  // Ensure ssh itself connects directly without inheriting any broken proxy env vars.
+  const sshEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([k]) => !/^(http_proxy|https_proxy|all_proxy|paseo_proxy_source_.*|paseo_original_command)$/i.test(k),
+    ),
+  );
+
+  const sshProc = spawn(sshBin, sshArgs, {
+    env: sshEnv,
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+
+  let sshErr = "";
+  sshProc.stderr?.on("data", (chunk) => {
+    sshErr = (sshErr + chunk.toString("utf8")).slice(-800);
+  });
+
+  let exited = false;
+  let exitCode = null;
+  sshProc.once("exit", (code) => {
+    exited = true;
+    exitCode = code;
+  });
+
+  const deadline = Date.now() + 12_000;
+  while (Date.now() < deadline) {
+    if (exited) {
+      throw new Error(
+        `SSH exit tunnel failed to start (exit code ${exitCode ?? "?"})${sshErr.trim() ? `: ${sshErr.trim()}` : ""}`,
+      );
+    }
+    if (await probePort("127.0.0.1", port, 200)) {
+      return {
+        proxyUrl: `socks5://127.0.0.1:${port}`,
+        stop: () => {
+          try {
+            sshProc.kill("SIGTERM");
+          } catch {
+            // Ignore cleanup errors.
+          }
+        },
+      };
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+
+  try {
+    sshProc.kill("SIGTERM");
+  } catch {
+    // Ignore cleanup errors.
+  }
+  throw new Error(`Timed out establishing SSH exit tunnel (sshHost=${sshHost}).`);
+}
+
+async function main() {
+  let cliAgentKind = "";
+  const forwardedArgs = [];
+  for (const arg of process.argv.slice(2)) {
+    if (arg.startsWith("--paseo-agent=")) {
+      cliAgentKind = arg.slice("--paseo-agent=".length).trim().toLowerCase();
+      continue;
+    }
+    forwardedArgs.push(arg);
+  }
+  const agentKind = (process.env.PASEO_PROXY_SOURCE_AGENT || cliAgentKind || "antigravity")
+    .trim()
+    .toLowerCase();
+  const sourceServerId = (process.env.PASEO_PROXY_SOURCE_SERVER || "").trim();
+  const fixedOverride = normalizeProxy(process.env.PASEO_PROXY_SOURCE_FIXED_URL);
+  const { bin, args, skipTunnel } = resolveTargetCommand(agentKind, forwardedArgs);
+
+  // Safeguard: if a derived relay provider (`extends: "claude"` or `extends: "codex"`) inherited
+  // this wrapper from a built-in provider, bypass the SSH tunnel so relays stay direct.
+  const isDerivedRelay =
+    process.env.PASEO_PROXY_SOURCE_BYPASS === "1" ||
+    Boolean(process.env.ANTHROPIC_BASE_URL) ||
+    Boolean(process.env.OPENAI_BASE_URL);
+
+  let proxyUrl = null;
+  let fallbackSshHost = "";
+  let stopTunnel = () => {};
+  let stopHttpBridge = () => {};
+
+  if (!skipTunnel && !isDerivedRelay) {
+    // 1. Try explicit fixed proxy URL (e.g. persistent local SOCKS5 socks5://127.0.0.1:17891).
+    if (fixedOverride) {
+      const parsed = parseProxyHostPort(fixedOverride);
+      if (parsed && (await probePort(parsed.host, parsed.port, 350))) {
+        proxyUrl = fixedOverride;
+      }
+      if (sourceServerId) {
+        try {
+          const route = await readSshRoute(sourceServerId);
+          if (typeof route?.sshHost === "string") fallbackSshHost = route.sshHost.trim();
+        } catch {
+          // Best-effort fallback host lookup when using fixedOverride.
+        }
+      }
+    }
+
+    // 2. Otherwise inspect route table: reuse route.socksProxy if open, else spawn ephemeral ssh -D.
+    if (!proxyUrl && sourceServerId) {
+      const route = await readSshRoute(sourceServerId);
+      if (typeof route?.sshHost === "string") fallbackSshHost = route.sshHost.trim();
+      const routeProxy = normalizeProxy(route?.socksProxy);
+      if (routeProxy) {
+        const parsed = parseProxyHostPort(routeProxy);
+        if (parsed && (await probePort(parsed.host, parsed.port, 350))) {
+          proxyUrl = routeProxy;
+        }
+      }
+      if (!proxyUrl) {
+        const sharedProxy = await readSharedTunnelProxy(sourceServerId, {
+          expectedSshHost: fallbackSshHost,
+        });
+        if (sharedProxy) {
+          proxyUrl = sharedProxy;
+        }
+      }
+      if (!proxyUrl) {
+        const tunnel = await startEphemeralSshSocks(route?.sshHost);
+        proxyUrl = tunnel.proxyUrl;
+        stopTunnel = tunnel.stop;
+      }
+    } else if (!proxyUrl && fixedOverride) {
+      // No sourceServerId fallback; pass configured fixed proxy even if probe failed so CLI reports it.
+      proxyUrl = fixedOverride;
+    }
+  }
+
+  const childEnv = stripInternalEnv(process.env);
+  if (proxyUrl) {
+    delete childEnv.http_proxy;
+    delete childEnv.https_proxy;
+    delete childEnv.all_proxy;
+    delete childEnv.no_proxy;
+
+    let effectiveHttpProxy = proxyUrl;
+    if (/^socks/i.test(proxyUrl)) {
+      const parsedSocks = parseProxyHostPort(proxyUrl);
+      if (parsedSocks) {
+        const bridge = await startHttpToSocksBridge(parsedSocks.host, parsedSocks.port, {
+          fallbackSshHost,
+          ...(sourceServerId
+            ? {
+                findSharedFallbackTunnel: () =>
+                  readSharedTunnelProxy(sourceServerId, { expectedSshHost: fallbackSshHost }),
+              }
+            : {}),
+        });
+        effectiveHttpProxy = bridge.httpProxyUrl;
+        stopHttpBridge = bridge.stop;
+      }
+    }
+
+    childEnv.HTTP_PROXY = effectiveHttpProxy;
+    childEnv.HTTPS_PROXY = effectiveHttpProxy;
+    if (agentKind === "codex") {
+      // Rust reqwest in Codex CLI rejects socks5:// in ALL_PROXY; HTTP CONNECT works for both REST & WebSocket.
+      delete childEnv.ALL_PROXY;
+    } else {
+      // Route ALL_PROXY through the local failover bridge when active so clients reading ALL_PROXY
+      // never bypass failover to hang directly on a stalled primary SOCKS5 port.
+      childEnv.ALL_PROXY = effectiveHttpProxy;
+    }
+    childEnv.NO_PROXY = mergeNoProxy(process.env.NO_PROXY || process.env.no_proxy, DEFAULT_NO_PROXY);
+  }
+
+  const needsWindowsShell =
+    process.platform === "win32" &&
+    (/\.(?:cmd|bat)$/i.test(bin) || (!bin.includes("\\") && !bin.includes("/") && !/\.[a-z0-9]+$/i.test(bin)));
+
+  const child = spawn(bin, args, {
+    stdio: "inherit",
+    env: childEnv,
+    ...(needsWindowsShell ? { shell: true } : {}),
+  });
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    stopHttpBridge();
+    stopTunnel();
+  };
+
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.once(sig, () => {
+      try {
+        child.kill(sig);
+      } catch {
+        // Ignore signal forwarding error.
+      }
+      cleanup();
+    });
+  }
+
+  child.on("error", (err) => {
+    cleanup();
+    process.stderr.write(`Failed to start agent (${bin}): ${err.message}\n`);
+    process.exit(1);
+  });
+
+  child.on("exit", (code, signal) => {
+    cleanup();
+    if (signal) {
+      process.kill(process.pid, signal);
+    }
+    process.exit(code ?? 1);
+  });
+}
+
+const isEntrypoint =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isEntrypoint) {
+  main().catch((err) => {
+    process.stderr.write(`Failed to start SSH exit proxy: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  });
+}

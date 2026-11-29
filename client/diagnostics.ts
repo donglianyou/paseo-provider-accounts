@@ -1,0 +1,63 @@
+import { messages, type Translate } from "./messages";
+
+const sharedKeys = [
+  "account.disabled",
+  "account.ready",
+  "editor.antigravityBuiltIn",
+  "editor.enterAGeminiApiKey",
+] as const;
+
+type DiagnosticKey = `diagnostics.${keyof typeof messages.resources.en.diagnostics}`;
+type MessageKey = DiagnosticKey | (typeof sharedKeys)[number];
+
+const diagnosticKeys = Object.keys(messages.resources.en.diagnostics).map(
+  (key) => `diagnostics.${key}` as DiagnosticKey,
+);
+const exact = new Map<string, MessageKey>();
+const patterns: Array<{ key: MessageKey; names: string[]; pattern: RegExp; literalLength: number }> = [];
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+for (const resource of [messages.resources.en, messages.resources["zh-CN"]] as const) {
+  for (const key of [...diagnosticKeys, ...sharedKeys]) {
+    const [section, name] = key.split(".") as [keyof typeof resource, string];
+    const source = (resource[section] as Record<string, string>)[name];
+    if (!source) continue;
+
+    const parts = source.split(/{{(\w+)}}/g);
+    if (parts.length === 1) {
+      exact.set(source, key);
+      continue;
+    }
+    const literals = parts.filter((_, index) => index % 2 === 0);
+    const literalLength = literals.join("").length;
+    if (literalLength === 0) continue;
+
+    patterns.push({
+      key,
+      names: parts.filter((_, index) => index % 2 === 1),
+      pattern: new RegExp(`^${literals.map(escapeRegex).join("([\\s\\S]*?)")}$`),
+      literalLength,
+    });
+  }
+}
+patterns.sort((a, b) => b.literalLength - a.literalLength);
+
+/** Localizes recognized plugin messages carried in existing RPC string fields. */
+export function translateDiagnostic(t: Translate, text: string): string {
+  const key = exact.get(text);
+  if (key) return t(key);
+
+  for (const { key, names, pattern } of patterns) {
+    const match = pattern.exec(text);
+    if (!match) continue;
+    const values = Object.fromEntries(
+      names.map((name, index) => [name, match[index + 1]]),
+    );
+    return t(key, values);
+  }
+
+  return text;
+}

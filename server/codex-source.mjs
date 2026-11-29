@@ -1,0 +1,631 @@
+import { execFile, spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { promisify } from "node:util";
+import { prepareCodexSourceRequest } from "./codex-source-input.mjs";
+
+function resolveLocalCodexBinary(configuredExecutor) {
+  if (typeof configuredExecutor === "string" && configuredExecutor.trim()) {
+    return configuredExecutor.trim();
+  }
+  const origRaw = process.env.PASEO_ORIGINAL_COMMAND;
+  if (origRaw) {
+    try {
+      const parsed = JSON.parse(origRaw);
+      if (Array.isArray(parsed) && typeof parsed[0] === "string" && parsed[0].trim()) {
+        return parsed[0].trim();
+      }
+    } catch {
+      // Ignore malformed original command.
+    }
+  }
+  const homeDir = homedir();
+  const candidates =
+    process.platform === "win32"
+      ? [
+          path.join(
+            process.env.APPDATA ?? path.join(homeDir, "AppData", "Roaming"),
+            "npm",
+            "node_modules",
+            "@openai",
+            "codex",
+            "node_modules",
+            "@openai",
+            `codex-win32-${process.arch}`,
+            "vendor",
+            process.arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc",
+            "bin",
+            "codex.exe",
+          ),
+          path.join(homeDir, ".local", "opt", "codex", "codex.exe"),
+          path.join(homeDir, ".local", "opt", "codex", "codex.cmd"),
+        ]
+      : [
+          path.join(homeDir, ".local", "opt", "codex", "paseo-codex"),
+          path.join(homeDir, ".npm-global", "bin", "codex"),
+          "/opt/homebrew/bin/codex",
+          "/usr/local/bin/codex",
+          path.join(homeDir, ".local", "bin", "codex"),
+        ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "codex";
+}
+
+// Safeguard: if a derived provider (`extends: "codex"`) inherits command from a built-in codex
+// that is bound to a remote Codex source, detect relay or custom isolated CODEX_HOME and pass
+// straight through to the local codex binary without touching the remote source.
+function shouldPassthroughToLocalCodex() {
+  if (process.env.PASEO_CODEX_SOURCE_BYPASS === "1") return true;
+  if (process.env.OPENAI_BASE_URL || process.env.OPENAI_API_KEY) return true;
+  if (process.env.PASEO_CODEX_SOURCE_FOR_BUILTIN === "1" && process.env.CODEX_HOME) {
+    const defaultCodexHome = path.resolve(path.join(homedir(), ".codex"));
+    if (path.resolve(process.env.CODEX_HOME) !== defaultCodexHome) {
+      return true;
+    }
+  }
+  return false;
+}
+
+if (shouldPassthroughToLocalCodex()) {
+  const localBin = resolveLocalCodexBinary();
+  const childEnv = { ...process.env };
+  for (const key of Object.keys(childEnv)) {
+    if (/^(paseo_codex_source_|paseo_original_command$)/i.test(key)) {
+      delete childEnv[key];
+    }
+  }
+  const child = spawn(localBin, process.argv.slice(2), {
+    stdio: "inherit",
+    env: childEnv,
+  });
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.once(sig, () => child.kill(sig));
+  }
+  child.on("error", (err) => {
+    process.stderr.write(`Failed to start local Codex process (${localBin}): ${err.message}\n`);
+    process.exit(1);
+  });
+  child.on("exit", (code, signal) => {
+    if (signal) process.kill(process.pid, signal);
+    process.exit(code ?? 1);
+  });
+} else {
+  const sourceServer = process.env.PASEO_CODEX_SOURCE_SERVER;
+  const provider = process.env.PASEO_CODEX_SOURCE_PROVIDER;
+  const home = process.env.PASEO_HOME || path.join(homedir(), ".paseo");
+  const sshOptions = [
+    "-T",
+    "-oBatchMode=yes",
+    "-oStrictHostKeyChecking=yes",
+    "-oConnectTimeout=8",
+    "-oControlMaster=no",
+    "-oControlPath=none",
+    "-oClearAllForwardings=no",
+    "-oExitOnForwardFailure=yes",
+    "-oServerAliveInterval=15",
+    "-oServerAliveCountMax=2",
+    "-oProxyCommand=none",
+    "-oProxyJump=none",
+  ];
+  const exec = promisify(execFile);
+  const quote = (arg) => "'" + arg.replaceAll("'", "'\\''") + "'";
+  const shell = (args) => args.map(quote).join(" ");
+  const safeId = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
+  const isolatedEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([name]) =>
+        !/^(http_proxy|https_proxy|all_proxy|openai_api_key|openai_base_url|codex_api_key|codex_access_token|codex_exec_server_.*|paseo_codex_source_.*|paseo_original_command)$/i.test(
+          name,
+        ),
+    ),
+  );
+  let sshHost;
+  let remoteDirectory;
+  let executor;
+  let executorHome;
+  let app;
+  let stopping = false;
+
+  function waitForLine(lines, childProc, prefix) {
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => complete(new Error("Timed out connecting to Codex source host.")), 15_000);
+      const onLine = (line) => {
+        if (line.startsWith(prefix)) complete(null, line.slice(prefix.length));
+      };
+      const onExit = () => complete(new Error("Codex source host process exited unexpectedly."));
+      function complete(error, value) {
+        clearTimeout(timeout);
+        lines.off("line", onLine);
+        childProc.off("error", complete);
+        childProc.off("exit", onExit);
+        if (error) reject(error);
+        else resolve(value);
+      }
+      lines.on("line", onLine);
+      childProc.once("exit", onExit);
+      childProc.once("error", complete);
+    });
+  }
+
+  async function route() {
+    let routes;
+    try {
+      routes = JSON.parse(
+        await readFile(
+          path.join(home, "plugin-data", "provider-accounts", "codex-source-routes.json"),
+          "utf8",
+        ),
+      );
+    } catch {
+      throw new Error(
+        "The target host has no SSH route configured for the selected source host. Open SSH Routes in Provider Accounts to add one.",
+      );
+    }
+    if (
+      !safeId.test(sourceServer ?? "") ||
+      !safeId.test(provider ?? "") ||
+      !Object.hasOwn(routes, sourceServer)
+    ) {
+      throw new Error(
+        "The target host has no SSH route configured for the selected Codex source host. Add it in SSH Routes.",
+      );
+    }
+    const entry = routes[sourceServer];
+    for (const key of ["sshHost", "container", "containerUser"]) {
+      if (typeof entry[key] !== "string" || !safeId.test(entry[key])) {
+        throw new Error(`Invalid Codex source SSH route configuration (${key}).`);
+      }
+    }
+    for (const key of ["volumeHome", "containerHome"]) {
+      if (
+        typeof entry[key] !== "string" ||
+        !/^\/[a-zA-Z0-9_./-]+$/.test(entry[key]) ||
+        path.posix.normalize(entry[key]) !== entry[key]
+      ) {
+        throw new Error(`Invalid Codex source SSH route configuration (${key}).`);
+      }
+    }
+    if (!/^\d+:\d+$/.test(entry.owner)) throw new Error("Invalid Codex source container UID:GID configuration.");
+    return entry;
+  }
+
+  const sshBin = process.platform === "win32" ? "ssh" : "/usr/bin/ssh";
+
+  function runSsh(command) {
+    return exec(sshBin, [...sshOptions, sshHost, command], {
+      env: isolatedEnv,
+      timeout: 15_000,
+    });
+  }
+
+  async function write(stream, line) {
+    if (!stream.write(`${line}\n`)) await once(stream, "drain");
+  }
+
+  async function stop() {
+    if (stopping) return;
+    stopping = true;
+    executor?.kill();
+    app?.stdin.end();
+    app?.kill();
+    if (executorHome) await rm(executorHome, { recursive: true, force: true });
+    if (remoteDirectory && sshHost) {
+      await runSsh(
+        `${shell(["rm", "-f", "--", `${remoteDirectory}/s`])} && ${shell(["rmdir", "--", remoteDirectory])}`,
+      ).catch(() => {});
+    }
+  }
+
+  async function main() {
+    const args = process.argv.slice(2);
+    const settings = await route();
+    sshHost = settings.sshHost;
+    const sourceHome = `${settings.containerHome}/.paseo`;
+    const containerExec = [
+      "docker",
+      "exec",
+      "-i",
+      "-u",
+      settings.containerUser,
+      "-w",
+      settings.containerHome,
+      "-e",
+      `HOME=${settings.containerHome}`,
+      settings.container,
+    ];
+    if (args.length === 1 && args[0] === "--version") {
+      const result = await runSsh(shell([...containerExec, "codex", "--version"]));
+      process.stdout.write(result.stdout);
+      return;
+    }
+    if (args[0] !== "app-server")
+      throw new Error("This provider launches Codex app-server from the selected source host.");
+
+    const environmentId = (await readFile(path.join(home, "server-id"), "utf8")).trim();
+    if (!safeId.test(environmentId) || environmentId === sourceServer) {
+      throw new Error("Invalid Codex source host and execution host configuration.");
+    }
+
+    const suffix = `codex-link-${randomBytes(8).toString("hex")}`;
+    const sourceDirectory = `${sourceHome}/${suffix}`;
+    const absoluteRemoteDirectory = `${settings.volumeHome}/.paseo/${suffix}`;
+    const remoteSocket = `${absoluteRemoteDirectory}/s`;
+    if (Buffer.byteLength(remoteSocket) >= 108) throw new Error("Codex SSH socket path is too long.");
+    const authToken = randomBytes(32).toString("base64url");
+    const digest = createHash("sha256").update(authToken).digest("hex");
+    executorHome = await mkdtemp(path.join(tmpdir(), "paseo-codex-exec-"));
+    const localExecutor = resolveLocalCodexBinary(settings.executor);
+    executor = spawn(
+      localExecutor,
+      [
+        "exec-server",
+        "--listen",
+        "ws://127.0.0.1:0",
+        "--ws-auth",
+        "capability-token",
+        "--ws-token-sha256",
+        digest,
+      ],
+      { env: { ...isolatedEnv, CODEX_HOME: executorHome }, stdio: ["pipe", "pipe", "inherit"] },
+    );
+    const executorLines = createInterface({ input: executor.stdout });
+    const port = await waitForLine(executorLines, executor, "ws://127.0.0.1:");
+    if (!/^\d+$/.test(port)) throw new Error("Codex executor did not return a valid port.");
+    const makeDirectory = shell([...containerExec, "mkdir", "-m", "700", sourceDirectory]);
+    await runSsh(makeDirectory);
+    remoteDirectory = absoluteRemoteDirectory;
+
+    const bridge = await readFile(new URL("./codex-source-bridge.cjs", import.meta.url), "utf8");
+    const startBridge = shell([
+      ...containerExec,
+      "node",
+      "-e",
+      bridge,
+      "--",
+      `${sourceDirectory}/s`,
+      sourceHome,
+      sourceServer,
+      provider,
+      ...args,
+    ]);
+    const command = [
+      shell(["chmod", "600", remoteSocket]),
+      shell(["chown", settings.owner, remoteSocket]),
+      startBridge,
+    ].join(" && ");
+    app = spawn(
+      sshBin,
+      [...sshOptions, "-R", `${remoteSocket}:127.0.0.1:${port}`, sshHost, command],
+      { env: isolatedEnv, stdio: ["pipe", "pipe", "inherit"] },
+    );
+    const upstream = createInterface({ input: app.stdout, crlfDelay: Infinity });
+    const bridgePort = await waitForLine(upstream, app, "paseo-exec-port:");
+    if (!/^\d+$/.test(bridgePort)) throw new Error("The selected source host did not return a valid port.");
+
+    const requests = new Map();
+    const listingRequests = new Set();
+    const modelListRequests = new Set();
+    const modelServiceTiers = new Map();
+    let defaultModelId = null;
+    const threadModels = new Map();
+    const pendingThreadModels = new Map();
+    const creatingThreads = new Map();
+    const threads = new Map();
+
+    function modelSupportsServiceTier(modelId, tierId) {
+      const tiers =
+        (modelId ? modelServiceTiers.get(modelId) : null) ??
+        (defaultModelId ? modelServiceTiers.get(defaultModelId) : null);
+      return Boolean(tiers && tiers.has(tierId));
+    }
+
+    function sanitizeUnsupportedFlexParams(params, targetModel) {
+      let next = params;
+      if (
+        typeof next.serviceTier === "string" &&
+        next.serviceTier.trim().toLowerCase() === "flex" &&
+        !modelSupportsServiceTier(targetModel, "flex")
+      ) {
+        next = { ...next, serviceTier: "default" };
+      }
+      if (
+        next.config &&
+        typeof next.config === "object" &&
+        !Array.isArray(next.config) &&
+        typeof next.config.service_tier === "string" &&
+        next.config.service_tier.trim().toLowerCase() === "flex" &&
+        !modelSupportsServiceTier(targetModel, "flex")
+      ) {
+        next = { ...next, config: { ...next.config, service_tier: "default" } };
+      }
+      return next;
+    }
+    const bindingsDirectory = path.join(
+      home,
+      "plugin-data",
+      "provider-accounts",
+      "codex-source-threads",
+      sourceServer,
+      provider,
+    );
+
+    function bindingPath(threadId) {
+      if (typeof threadId !== "string" || !safeId.test(threadId)) {
+        throw new Error("Invalid Codex thread ID.");
+      }
+      return path.join(bindingsDirectory, `${threadId}.json`);
+    }
+
+    async function readThreadBinding(threadId) {
+      if (threads.has(threadId)) return threads.get(threadId);
+      const file = bindingPath(threadId);
+      try {
+        const binding = JSON.parse(await readFile(file, "utf8"));
+        if (binding.environmentId !== environmentId || !path.isAbsolute(binding.cwd)) {
+          throw new Error("Local workspace binding does not match this Codex thread.");
+        }
+        threads.set(threadId, binding);
+        return binding;
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        return null;
+      }
+    }
+
+    async function rememberThread(threadId, binding) {
+      const destination = bindingPath(threadId);
+      await mkdir(bindingsDirectory, { recursive: true, mode: 0o700 });
+      const temporary = `${destination}.${randomBytes(8).toString("hex")}.pending`;
+      try {
+        await writeFile(temporary, JSON.stringify(binding), { mode: 0o600, flag: "wx" });
+        await rename(temporary, destination);
+      } finally {
+        await rm(temporary, { force: true });
+      }
+      threads.set(threadId, binding);
+    }
+    let requestNumber = 0;
+    async function rpc(method, params) {
+      const id = `paseo-codex-source:${++requestNumber}`;
+      let timer;
+      try {
+        const reply = new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`${method} timed out on the selected source host.`)), 15_000);
+          requests.set(id, resolve);
+        });
+        await write(app.stdin, JSON.stringify({ id, method, params }));
+        const result = await reply;
+        if (result.error) throw new Error(result.error.message ?? `${method} failed on the source host.`);
+        return result.result;
+      } finally {
+        clearTimeout(timer);
+        requests.delete(id);
+      }
+    }
+
+    const belongsToExecutionHost = (thread) =>
+      thread?.environments?.some((item) => item.environmentId === environmentId);
+
+    const startupAndReplies = async () => {
+      for await (const line of upstream) {
+        const parsed = JSON.parse(line);
+        const resolve = requests.get(parsed.id);
+        if (resolve) {
+          resolve(parsed);
+          continue;
+        }
+        if (modelListRequests.delete(parsed.id) && Array.isArray(parsed.result?.data)) {
+          for (const entry of parsed.result.data) {
+            if (!entry || typeof entry !== "object") continue;
+            const tierIds = new Set(
+              Array.isArray(entry.serviceTiers)
+                ? entry.serviceTiers
+                    .map((tier) =>
+                      typeof tier?.id === "string" ? tier.id.trim().toLowerCase() : "",
+                    )
+                    .filter(Boolean)
+                : [],
+            );
+            if (typeof entry.id === "string" && entry.id) {
+              modelServiceTiers.set(entry.id, tierIds);
+              if (entry.isDefault) defaultModelId = entry.id;
+            }
+            if (typeof entry.model === "string" && entry.model) {
+              modelServiceTiers.set(entry.model, tierIds);
+              if (entry.isDefault && !defaultModelId) defaultModelId = entry.model;
+            }
+          }
+        }
+        if (pendingThreadModels.has(parsed.id)) {
+          const pendingModel = pendingThreadModels.get(parsed.id);
+          pendingThreadModels.delete(parsed.id);
+          const resolvedThreadId = parsed.result?.thread?.id;
+          const resolvedModel =
+            (typeof parsed.result?.model === "string" && parsed.result.model.trim()) ||
+            (typeof parsed.result?.thread?.model === "string" &&
+              parsed.result.thread.model.trim()) ||
+            pendingModel;
+          if (typeof resolvedThreadId === "string" && resolvedModel) {
+            threadModels.set(resolvedThreadId, resolvedModel);
+          }
+        }
+        const binding = creatingThreads.get(parsed.id);
+        if (binding) {
+          creatingThreads.delete(parsed.id);
+          if (parsed.result?.thread) {
+            const thread = parsed.result.thread;
+            if (!belongsToExecutionHost(thread)) {
+              throw new Error("Source Codex did not confirm the selected execution host.");
+            }
+            await rememberThread(thread.id, binding);
+          }
+        }
+        if (listingRequests.delete(parsed.id) && Array.isArray(parsed.result?.data)) {
+          const visible = await Promise.all(
+            parsed.result.data.map(
+              async (thread) =>
+                belongsToExecutionHost(thread) || Boolean(await readThreadBinding(thread.id)),
+            ),
+          );
+          parsed.result.data = parsed.result.data.filter((_, index) => visible[index]);
+          await write(process.stdout, JSON.stringify(parsed));
+        } else {
+          await write(process.stdout, line);
+        }
+      }
+      throw new Error("Disconnected from the selected Codex source host.");
+    };
+
+    async function worktree(threadId, params) {
+      let root = params.cwd;
+      if (threadId) {
+        let binding = await readThreadBinding(threadId);
+        if (!binding) {
+          const { thread } = await rpc("thread/read", { threadId, includeTurns: false });
+          if (!belongsToExecutionHost(thread)) {
+            throw new Error("The target host has no workspace record for this Codex conversation.");
+          }
+          binding = { environmentId, cwd: thread.cwd };
+          await rememberThread(threadId, binding);
+        }
+        root ||= binding.cwd;
+      }
+      if (typeof root !== "string" || !path.isAbsolute(root) || !(await stat(root)).isDirectory()) {
+        throw new Error("Codex working directory is unavailable on the target host.");
+      }
+      return {
+        environmentId,
+        cwd: root,
+        runtimeWorkspaceRoots: params.runtimeWorkspaceRoots ?? [root],
+      };
+    }
+
+    async function replyWithRequestError(id, error) {
+      await write(
+        process.stdout,
+        JSON.stringify({ id, error: { code: -32000, message: error.message } }),
+      );
+    }
+
+    async function forwardRequest(message, originalLine) {
+      let request;
+      try {
+        // The source app-server serializes images on the SSH host, outside the
+        // filesystem of this executor. Send bytes while the local file is available.
+        request = await prepareCodexSourceRequest(message);
+      } catch (error) {
+        await replyWithRequestError(message.id, error);
+        return;
+      }
+      await write(
+        app.stdin,
+        request === message && originalLine ? originalLine : JSON.stringify(request),
+      );
+    }
+
+    const sendRequests = async () => {
+      const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+      for await (const line of input) {
+        const message = JSON.parse(line);
+        if (message.method === "initialize") {
+          const params = message.params ?? {};
+          message.params = {
+            ...params,
+            capabilities: { ...params.capabilities, experimentalApi: true },
+          };
+          await write(app.stdin, JSON.stringify(message));
+          continue;
+        }
+        if (message.method === "initialized") {
+          await write(app.stdin, line);
+          const { account } = await rpc("account/read", { refreshToken: false });
+          if (account?.type !== "chatgpt")
+            throw new Error("Select the source host in the top-right switcher and complete ChatGPT sign-in for this Codex account.");
+          await rpc("environment/add", {
+            environmentId,
+            execServerUrl: `ws://127.0.0.1:${bridgePort}`,
+            authBearerToken: authToken,
+          });
+          continue;
+        }
+        if (
+          ["thread/start", "thread/resume", "thread/fork", "turn/start"].includes(message.method)
+        ) {
+          try {
+            const params = message.params ?? {};
+            const selected = await worktree(params.threadId, params);
+            const explicitModel =
+              typeof params.model === "string" && params.model.trim() ? params.model.trim() : null;
+            const targetModel =
+              explicitModel ||
+              (params.threadId ? threadModels.get(params.threadId) : null) ||
+              defaultModelId;
+            if (params.threadId && explicitModel) {
+              threadModels.set(params.threadId, explicitModel);
+            }
+            if (
+              (message.method === "thread/start" ||
+                message.method === "thread/fork" ||
+                message.method === "thread/resume") &&
+              message.id !== undefined &&
+              targetModel
+            ) {
+              pendingThreadModels.set(message.id, targetModel);
+            }
+            message.params = { ...params, cwd: selected.cwd, environments: [selected] };
+            if (message.method === "thread/start" || message.method === "thread/fork") {
+              creatingThreads.set(message.id, { environmentId, cwd: selected.cwd });
+            }
+            if (params.config?.mcp_servers) {
+              const { mcp_servers: _localMcpServers, ...rest } = params.config;
+              message.params.config = rest;
+            }
+            message.params = sanitizeUnsupportedFlexParams(message.params, targetModel);
+            await forwardRequest(message);
+          } catch (error) {
+            await replyWithRequestError(message.id, error);
+          }
+          continue;
+        }
+        if (message.method === "model/list" && message.id !== undefined) {
+          modelListRequests.add(message.id);
+        }
+        if (message.method === "thread/list") listingRequests.add(message.id);
+        await forwardRequest(message, line);
+      }
+    };
+
+    app.stdin.on("error", () => {});
+    executor.stdin.on("error", () => {});
+    await Promise.race([
+      startupAndReplies(),
+      sendRequests(),
+      once(executor, "exit").then(() => {
+        throw new Error("The local Codex executor process exited on the target host.");
+      }),
+    ]);
+  }
+
+  for (const sig of ["SIGTERM", "SIGINT"]) {
+    process.once(sig, () => void stop().finally(() => process.exit(0)));
+  }
+  let result = 0;
+  try {
+    await main();
+  } catch (error) {
+    process.stderr.write(
+      `Codex source connection failed: ${error.cmd ? "Unable to establish an SSH link to the selected host." : error.message}\n`,
+    );
+    result = 1;
+  } finally {
+    await stop();
+  }
+  process.exit(result);
+}

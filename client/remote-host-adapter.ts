@@ -1,0 +1,1655 @@
+import { getPaseoClient } from "@getpaseo/plugin/client";
+import {
+  ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES,
+  ANTIGRAVITY_DEFAULT_ACP_MODELS,
+  DEFAULT_LAN_NO_PROXY,
+  deploymentCommand,
+  DOMESTIC_ACP_PRESETS,
+  ISOLATED_DIR_ENV_KEYS,
+  MANAGED_BUILTIN_IDS,
+  PROVIDER_ID_REGEX,
+  classifyProviderMeta,
+  deriveCodeBuddyRegion,
+  enrichModelsWithThinkingOptions,
+  formatCommandString,
+  isLegacyNpxQoderCommand,
+  isQoderPreset,
+  resolveAcpEnvironment,
+  writeAcpEnvironment,
+  isManagedBuiltinId,
+  isSocksProxyUrl,
+  maskSecret,
+  mergeNoProxyValues,
+  normalizeProxyAddress,
+  readCodexSourceBinding,
+  readProxySourceBinding,
+  slugifyProviderId,
+  tokenizeCommandString,
+  type AccountKind,
+  type AuthState,
+  type CodeBuddyRegion,
+  type CodexSourceBinding,
+  type DomesticAcpPreset,
+  type ListAccountsOutput,
+  type ManagedAccount,
+  type ModelEntry,
+  type ModelThinkingOption,
+  type ProviderHealth,
+  type ProxySourceBinding,
+  type QoderBrowserAuth,
+  type SaveAccountInput,
+} from "../shared/contracts";
+
+type HostPaseoClient = ReturnType<
+  typeof getPaseoClient
+>;
+
+const RESERVED_BUILTIN_IDS = new Set([
+  "claude",
+  "codex",
+  "copilot",
+  "opencode",
+  "pi",
+  "omp",
+  "antigravity",
+  "muse",
+]);
+
+interface RawProviderConfig {
+  extends?: string;
+  label?: string;
+  description?: string;
+  installLink?: string;
+  command?: string[];
+  env?: Record<string, string>;
+  models?: ModelEntry[];
+  additionalModels?: ModelEntry[];
+  disallowedTools?: string[];
+  enabled?: boolean;
+  [key: string]: unknown;
+}
+
+function asStringRecord(value: unknown): Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof val === "string") out[key] = val;
+  }
+  return out;
+}
+
+function asThinkingOptions(value: unknown): ModelThinkingOption[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: ModelThinkingOption[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.id !== "string" || !rec.id.trim()) continue;
+    const id = rec.id.trim();
+    out.push({
+      id,
+      label: typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : id,
+      ...(typeof rec.description === "string" && rec.description.trim()
+        ? { description: rec.description.trim() }
+        : {}),
+      ...(rec.isDefault === true ? { isDefault: true } : {}),
+    });
+  }
+  return out;
+}
+
+function asModels(value: unknown): ModelEntry[] {
+  if (!Array.isArray(value)) return [];
+  const models: ModelEntry[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.id !== "string" || !rec.id.trim()) continue;
+    const thinkingOptions = asThinkingOptions(rec.thinkingOptions);
+    models.push({
+      id: rec.id.trim(),
+      label: typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : rec.id.trim(),
+      ...(typeof rec.description === "string" && rec.description.trim()
+        ? { description: rec.description.trim() }
+        : {}),
+      ...(rec.isDefault === true ? { isDefault: true } : {}),
+      ...(thinkingOptions !== undefined ? { thinkingOptions } : {}),
+    });
+  }
+  return models;
+}
+
+function extractHostLabel(urlString: string | null): string {
+  if (!urlString) return "";
+  try {
+    return new URL(urlString).host;
+  } catch {
+    return urlString;
+  }
+}
+
+function buildDefaultNoProxy(baseUrl?: string): string {
+  let extra = "";
+  if (baseUrl) {
+    try {
+      const hostname = new URL(baseUrl).hostname;
+      if (hostname) extra = hostname;
+    } catch {
+      // Ignore malformed URL.
+    }
+  }
+  return mergeNoProxyValues(extra, DEFAULT_LAN_NO_PROXY);
+}
+
+function applyProxyEnvRemote(
+  nextEnv: Record<string, string>,
+  proxyUrl: string | null,
+  noProxyInput?: string,
+  baseUrl?: string,
+): void {
+  delete nextEnv.HTTP_PROXY;
+  delete nextEnv.HTTPS_PROXY;
+  delete nextEnv.ALL_PROXY;
+  delete nextEnv.http_proxy;
+  delete nextEnv.https_proxy;
+  delete nextEnv.all_proxy;
+  delete nextEnv.no_proxy;
+
+  if (proxyUrl) {
+    nextEnv.HTTP_PROXY = proxyUrl;
+    nextEnv.HTTPS_PROXY = proxyUrl;
+    if (isSocksProxyUrl(proxyUrl)) {
+      nextEnv.ALL_PROXY = proxyUrl;
+    }
+    nextEnv.NO_PROXY = noProxyInput?.trim() || nextEnv.NO_PROXY || buildDefaultNoProxy(baseUrl);
+  } else if (noProxyInput?.trim()) {
+    nextEnv.NO_PROXY = noProxyInput.trim();
+  } else if (baseUrl) {
+    nextEnv.NO_PROXY = buildDefaultNoProxy(baseUrl);
+  }
+}
+
+function isWrapperCommand(command: unknown): boolean {
+  if (!Array.isArray(command) || command.length < 4) return false;
+  return (
+    (command[0] === "node" || command[0] === "node.exe") &&
+    command.includes("--input-type=module") &&
+    command.some(
+      (part) =>
+        typeof part === "string" &&
+        (part.includes("codex-source.mjs") || part.includes("ssh-proxy-launcher.mjs")),
+    )
+  );
+}
+
+function parseSavedOriginalCommand(env: Record<string, string>): string[] | undefined {
+  const raw = env.PASEO_ORIGINAL_COMMAND;
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((x) => typeof x === "string")) {
+      return parsed;
+    }
+  } catch {
+    // Ignore invalid JSON.
+  }
+  return undefined;
+}
+
+function resolveRestoredCommand(previous: RawProviderConfig): string[] | undefined {
+  const prevEnv = asStringRecord(previous.env);
+  if (isWrapperCommand(previous.command)) {
+    return parseSavedOriginalCommand(prevEnv);
+  }
+  return Array.isArray(previous.command) && previous.command.length > 0
+    ? previous.command
+    : undefined;
+}
+
+function normalizeAntigravityDirectCommand(
+  command: string[] | undefined,
+): string[] | undefined {
+  if (!command || command.length === 0) return undefined;
+  if (command.includes("acp")) return command;
+  return [command[0], "acp", ...command.slice(1)];
+}
+
+function stripSourceBindingEnv(env: Record<string, string>): void {
+  delete env.PASEO_CODEX_SOURCE_SERVER;
+  delete env.PASEO_CODEX_SOURCE_PROVIDER;
+  delete env.PASEO_CODEX_SOURCE_LABEL;
+  delete env.PASEO_CODEX_SOURCE_FOR_BUILTIN;
+  delete env.PASEO_PROXY_SOURCE_SERVER;
+  delete env.PASEO_PROXY_SOURCE_LABEL;
+  delete env.PASEO_PROXY_SOURCE_AGENT;
+  delete env.PASEO_PROXY_SOURCE_FIXED_URL;
+  delete env.PASEO_PROXY_SOURCE_TARGET_CMD;
+  delete env.PASEO_ORIGINAL_COMMAND;
+}
+
+function suggestNextId(existingIds: ReadonlySet<string
+>, prefix: string): string {
+  if (!existingIds.has(prefix) && !RESERVED_BUILTIN_IDS.has(prefix)) {
+    return prefix;
+  }
+  for (let i = 2; i < 100; i += 1) {
+    const candidate = `${prefix}-${i}`;
+    if (!existingIds.has(candidate) && !RESERVED_BUILTIN_IDS.has(candidate)) return candidate;
+  }
+  return `${prefix}-${Date.now().toString(36)}`;
+}
+
+function inferRemoteHome(
+  providers: Record<string, RawProviderConfig>,
+  extraPaths: readonly string[] = [],
+): string {
+  const candidates: string[] = [...extraPaths];
+  for (const cfg of Object.values(providers)) {
+    const env = asStringRecord(cfg.env);
+    for (const key of ISOLATED_DIR_ENV_KEYS) {
+      if (env[key]) candidates.push(env[key] ?? "");
+    }
+    if (Array.isArray(cfg.command) && typeof cfg.command[0] === "string") {
+      candidates.push(cfg.command[0]);
+    }
+  }
+  for (const raw of candidates) {
+    const macMatch = raw.match(/^(\/Users\/[^/]+)/);
+    if (macMatch?.[1]) return macMatch[1];
+    const linuxMatch = raw.match(/^(\/home\/[^/]+)/);
+    if (linuxMatch?.[1]) return linuxMatch[1];
+    const winMatch = raw.match(/^([A-Za-z]:\\Users\\[^\\]+)/);
+    if (winMatch?.[1]) return winMatch[1];
+  }
+  return "";
+}
+
+async function collectRemoteHintPaths(client: HostPaseoClient): Promise<string[]> {
+  const paths: string[] = [];
+  const [projectsRes, workspacesRes] = await Promise.all([
+    client.projects.list().catch(() => null),
+    client.workspaces.list().catch(() => null),
+  ]);
+
+  const extractList = (res: unknown): Array<Record<string, unknown>> => {
+    if (!res || typeof res !== "object") return [];
+    const rec = res as Record<string, unknown>;
+    for (const key of ["entries", "projects", "workspaces"]) {
+      if (Array.isArray(rec[key])) return rec[key] as Array<Record<string, unknown>>;
+    }
+    return [];
+  };
+
+  for (const item of [...extractList(projectsRes), ...extractList(workspacesRes)]) {
+    for (const key of ["workspaceDirectory", "projectRootPath", "rootPath", "path", "cwd"]) {
+      const val = item[key];
+      if (typeof val === "string" && val.trim()) paths.push(val.trim());
+    }
+  }
+  return paths;
+}
+
+function joinRemoteHome(remoteHome: string, folderName: string): string {
+  const sep = remoteHome.includes("\\") ? "\\" : "/";
+  const trimmed = remoteHome.replace(/[/\\]+$/, "");
+  return `${trimmed}${sep}${folderName}`;
+}
+
+function applyCodeBuddyRegionEnv(
+  nextEnv: Record<string, string>,
+  region: CodeBuddyRegion,
+  baseUrl?: string,
+): void {
+  if (region === "self_hosted") {
+    delete nextEnv.CODEBUDDY_INTERNET_ENVIRONMENT;
+    const cleaned = (baseUrl ?? "").trim().replace(/\/+$/, "");
+    if (cleaned) nextEnv.CODEBUDDY_BASE_URL = cleaned;
+    else delete nextEnv.CODEBUDDY_BASE_URL;
+    return;
+  }
+  delete nextEnv.CODEBUDDY_BASE_URL;
+  if (region === "overseas") {
+    delete nextEnv.CODEBUDDY_INTERNET_ENVIRONMENT;
+  } else {
+    nextEnv.CODEBUDDY_INTERNET_ENVIRONMENT = region;
+  }
+}
+
+function buildAntigravityBuiltinAdditionalModels(existing: unknown): ModelEntry[] {
+  const builtinIds = new Set(ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES.map((m) => m.id));
+  const preservedCustom = asModels(existing).filter((m) => !builtinIds.has(m.id));
+  return [
+    ...ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES.map((m) => ({
+      ...m,
+      thinkingOptions: m.thinkingOptions ? m.thinkingOptions.map((o) => ({ ...o })) : undefined,
+    })),
+    ...preservedCustom,
+  ];
+}
+
+export async function listAccountsViaPaseoClient(serverId: string): Promise<ListAccountsOutput> {
+  const client: HostPaseoClient = getPaseoClient(serverId);
+  let [{ config }, snapshot] = await Promise.all([
+    client.config.get(),
+    client.providers.snapshot().catch(() => ({ entries: [] })),
+  ]);
+
+  let rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  let snapshotMap = new Map(
+    (snapshot.entries ?? []).map((entry) => [entry.provider, entry] as const),
+  );
+
+  // Reconcile remote host model thinkingOptions (e.g. Antigravity Carbon Low/Medium/High, Codex/Antigravity relays)
+  const patchProviders: Record<string, RawProviderConfig> = {};
+  const toRefresh: string[] = [];
+  for (const [id, cfg] of Object.entries(rawProviders)) {
+    const meta = classifyProviderMeta(id, cfg);
+    if (meta.kind === "antigravity" && meta.antigravityMode === "api-key" && cfg.extends === "acp") {
+      const prevModels = asModels(cfg.models);
+      const desiredModels = enrichModelsWithThinkingOptions(
+        prevModels.length > 0 ? prevModels : ANTIGRAVITY_DEFAULT_ACP_MODELS,
+        "antigravity",
+      );
+      if (JSON.stringify(prevModels) !== JSON.stringify(desiredModels)) {
+        patchProviders[id] = { ...cfg, models: desiredModels };
+        if (cfg.enabled ?? true) toRefresh.push(id);
+      }
+    } else if (
+      meta.kind === "codex-relay" ||
+      meta.kind === "claude-relay" ||
+      (meta.kind === "antigravity" && meta.antigravityMode === "relay")
+    ) {
+      const prevModels = asModels(cfg.models);
+      if (prevModels.length > 0) {
+        const ctx =
+          meta.kind === "antigravity"
+            ? "antigravity-relay"
+            : meta.kind === "codex-relay"
+              ? "codex-relay"
+              : "claude-relay";
+        const enriched = enrichModelsWithThinkingOptions(prevModels, ctx);
+        if (JSON.stringify(prevModels) !== JSON.stringify(enriched)) {
+          patchProviders[id] = { ...cfg, models: enriched };
+          if (cfg.enabled ?? true) toRefresh.push(id);
+        }
+      }
+    }
+  }
+  if (snapshotMap.has("antigravity") || "antigravity" in rawProviders) {
+    const currentAgy = patchProviders.antigravity ?? rawProviders.antigravity ?? {};
+    const agyMeta = classifyProviderMeta("antigravity", currentAgy);
+    if (agyMeta.antigravityMode !== "relay") {
+      const prevAdditional = asModels(currentAgy.additionalModels);
+      const desiredAdditional = buildAntigravityBuiltinAdditionalModels(currentAgy.additionalModels);
+      let nextAgy: RawProviderConfig | null = null;
+      if (JSON.stringify(prevAdditional) !== JSON.stringify(desiredAdditional)) {
+        nextAgy = { ...(nextAgy ?? currentAgy), additionalModels: desiredAdditional };
+      }
+      if (
+        Array.isArray(currentAgy.command) &&
+        currentAgy.command.length > 0 &&
+        !currentAgy.command.includes("acp")
+      ) {
+        if (isWrapperCommand(currentAgy.command)) {
+          const hasAgentArg = currentAgy.command.some((part) => part.startsWith("--paseo-agent="));
+          nextAgy = {
+            ...(nextAgy ?? currentAgy),
+            command: [
+              ...currentAgy.command,
+              ...(hasAgentArg ? [] : ["--paseo-agent=antigravity"]),
+              "acp",
+              "--disable-telemetry",
+            ],
+          };
+        } else {
+          nextAgy = {
+            ...(nextAgy ?? currentAgy),
+            command: normalizeAntigravityDirectCommand(currentAgy.command),
+          };
+        }
+      }
+      if (nextAgy) {
+        patchProviders.antigravity = nextAgy;
+        if (currentAgy.enabled ?? true) toRefresh.push("antigravity");
+      }
+    }
+  }
+  if (Object.keys(patchProviders).length > 0) {
+    const patched = await client.config.patch({ providers: patchProviders }).catch(() => null);
+    if (patched?.config) {
+      config = patched.config;
+      rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+    }
+    if (toRefresh.length > 0) {
+      await client.providers.refresh({ providers: toRefresh }).catch(() => undefined);
+      snapshot = await client.providers.snapshot().catch(() => snapshot);
+      snapshotMap = new Map(
+        (snapshot.entries ?? []).map((entry) => [entry.provider, entry] as const),
+      );
+    }
+  }
+  let inferredHome = inferRemoteHome(rawProviders);
+  if (!inferredHome) {
+    const hintPaths = await collectRemoteHintPaths(client);
+    inferredHome = inferRemoteHome(rawProviders, hintPaths);
+  }
+
+  const ids = new Set<string
+>(Object.keys(rawProviders));
+  for (const builtinId of MANAGED_BUILTIN_IDS) {
+    if (snapshotMap.has(builtinId) || builtinId in rawProviders) {
+      ids.add(builtinId);
+    }
+  }
+
+  const managedIds = [...ids].filter((id) => {
+    if (isManagedBuiltinId(id)) return true;
+    return Boolean(rawProviders[id]?.extends);
+  });
+
+  const defaultBuiltinLabels: Record<string, string> = {
+    codex: "Codex (built-in)",
+    claude: "Claude (built-in)",
+    antigravity: "Antigravity (built-in)",
+  };
+
+  const accounts: ManagedAccount[] = managedIds.map((id) => {
+    const cfg = rawProviders[id] ?? {};
+    const entry = snapshotMap.get(id);
+    const env = asStringRecord(cfg.env);
+    const meta = classifyProviderMeta(id, cfg);
+    const { kind, antigravityMode, domesticPreset, codebuddyRegion } = meta;
+    const acpEnv = domesticPreset ? resolveAcpEnvironment(domesticPreset, cfg.command, env) : null;
+    const enabled = cfg.enabled ?? entry?.enabled ?? true;
+    const isBuiltin = RESERVED_BUILTIN_IDS.has(id);
+    const canDelete = !isBuiltin && Boolean(cfg.extends);
+    const proxyUrl =
+      env.ALL_PROXY ||
+      env.all_proxy ||
+      env.HTTPS_PROXY ||
+      env.https_proxy ||
+      env.HTTP_PROXY ||
+      env.http_proxy ||
+      null;
+    const noProxy = env.NO_PROXY || env.no_proxy || null;
+    const disableWebSearch =
+      Array.isArray(cfg.disallowedTools) && cfg.disallowedTools.includes("WebSearch");
+    const restoredCmd = resolveRestoredCommand(cfg);
+    const commandPreview = restoredCmd && restoredCmd.length > 0 ? formatCommandString(restoredCmd) : null;
+
+    let providerStatus: ProviderHealth = "unavailable";
+    if (!enabled) providerStatus = "disabled";
+    else if (
+      entry?.status === "ready" ||
+      entry?.status === "loading" ||
+      entry?.status === "error" ||
+      entry?.status === "unavailable"
+    ) {
+      providerStatus = entry.status;
+    }
+
+    let authState: AuthState = "unknown";
+    let authSummary = "";
+    let isolatedDir: string | null = null;
+    let baseUrl: string | null = null;
+    let rawKey: string | undefined;
+    let oauthTokenConfigured = false;
+
+    const codexSource =
+      id === "codex" || kind === "codex-official" ? readCodexSourceBinding(env) : null;
+    const proxySource = readProxySourceBinding(env);
+
+    if (kind === "codex-official") {
+      if (codexSource) {
+        authState = "logged_in";
+        authSummary = `Model requests use ${codexSource.hostLabel} (${codexSource.providerId}). Files and commands run on this host.`;
+      } else {
+        isolatedDir = env.CODEX_HOME ?? (inferredHome ? joinRemoteHome(inferredHome, ".codex") : null);
+        authState = providerStatus === "ready" ? "logged_in" : "unknown";
+        authSummary =
+          providerStatus === "ready"
+            ? "Ready. Switch to this host for sign-in details."
+            : "Select this host to view sign-in status and account email.";
+      }
+    } else if (kind === "claude-official") {
+      isolatedDir =
+        env.CLAUDE_CONFIG_DIR ?? (inferredHome ? joinRemoteHome(inferredHome, ".claude") : null);
+      if (env.CLAUDE_CODE_OAUTH_TOKEN) {
+        oauthTokenConfigured = true;
+        rawKey = env.CLAUDE_CODE_OAUTH_TOKEN;
+        authState = "logged_in";
+        authSummary = "Official subscription token configured (CLAUDE_CODE_OAUTH_TOKEN)";
+      } else {
+        rawKey = env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN;
+        authState = rawKey ? "api_key" : providerStatus === "ready" ? "logged_in" : "unknown";
+        authSummary = rawKey
+          ? "Official API key configured"
+          : proxySource
+            ? `SSH route via ${proxySource.hostLabel} is configured`
+            : isBuiltin
+              ? "Built-in Claude. Switch to this host to sign in or configure a relay."
+              : "Isolated directory configured";
+      }
+    } else if (kind === "claude-relay") {
+      baseUrl = env.ANTHROPIC_BASE_URL ?? null;
+      rawKey = env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY;
+      authState = rawKey ? "api_key" : "logged_out";
+      authSummary = baseUrl
+        ? `${extractHostLabel(baseUrl)}${rawKey ? " · API key configured" : " · API key required"}`
+        : "Base URL required";
+    } else if (kind === "codex-relay") {
+      baseUrl = env.OPENAI_BASE_URL ?? null;
+      rawKey = env.OPENAI_API_KEY;
+      authState = rawKey ? "api_key" : "logged_out";
+      authSummary = baseUrl
+        ? `${extractHostLabel(baseUrl)}${rawKey ? " · API key configured" : " · API key required"}`
+        : "Base URL required";
+    } else if (kind === "antigravity") {
+      if (antigravityMode === "relay") {
+        baseUrl = env.ANTHROPIC_BASE_URL || env.OPENAI_BASE_URL || null;
+        rawKey = env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY || env.OPENAI_API_KEY;
+        authState = rawKey ? "api_key" : "logged_out";
+        authSummary = baseUrl
+          ? `Antigravity account pool (${extractHostLabel(baseUrl)})${rawKey ? " · API key configured" : " · API key required"}`
+          : "Reverse proxy URL required";
+      } else if (antigravityMode === "api-key") {
+        rawKey = env.GEMINI_API_KEY || env.GOOGLE_API_KEY;
+        authState = rawKey ? "api_key" : "logged_out";
+        authSummary = rawKey
+          ? isBuiltin
+            ? "Built-in Antigravity · Gemini API key"
+            : "Antigravity ACP · Isolated Gemini API key account"
+          : "GEMINI_API_KEY required";
+      } else {
+        authState = providerStatus === "ready" ? "logged_in" : "unknown";
+        authSummary = proxySource
+          ? `SSH route via ${proxySource.hostLabel}${providerStatus === "ready" ? " · Ready" : " (no VPN required)"}`
+          : providerStatus === "ready"
+            ? "Official Google CLI ready"
+            : entry?.error || "Official Google CLI (single account in system credential store)";
+      }
+    } else if (kind === "domestic-acp" && domesticPreset) {
+      const presetMeta = DOMESTIC_ACP_PRESETS[domesticPreset];
+      isolatedDir = acpEnv?.isolatedDirEnv ? env[acpEnv.isolatedDirEnv] ?? null : null;
+      if (acpEnv?.tokenEnv) rawKey = env[acpEnv.tokenEnv];
+      if (presetMeta.hostEnv) baseUrl = env[presetMeta.hostEnv] ?? null;
+      authState = rawKey ? "api_key" : domesticPreset !== "custom-acp" && providerStatus === "ready" ? "logged_in" : "unknown";
+      authSummary = rawKey
+        ? `${presetMeta.title} · Account credential configured`
+        : domesticPreset === "custom-acp" && providerStatus === "ready"
+          ? "ACP connected. CLI sign-in is unverified."
+        : providerStatus === "ready"
+          ? `${presetMeta.title} · ACP ready`
+          : entry?.error || `${presetMeta.title} · Switch to this host to sign in locally`;
+    } else {
+      authState = providerStatus === "ready" ? "logged_in" : "unknown";
+      authSummary =
+        providerStatus === "ready"
+          ? "Ready"
+          : entry?.error || (enabled ? "Configuration or sign-in required" : "Disabled");
+    }
+
+    const configuredModels = asModels(cfg.models);
+    const models =
+      configuredModels.length > 0
+        ? configuredModels
+        : (entry?.models ?? []).map((m) => {
+            const thinkingOptions = asThinkingOptions(m.thinkingOptions);
+            return {
+              id: m.id,
+              label: m.label,
+              ...(m.isDefault ? { isDefault: true } : {}),
+              ...(thinkingOptions !== undefined ? { thinkingOptions } : {}),
+            };
+          });
+
+    let providerErrorOverride: string | null = null;
+    if (
+      kind === "domestic-acp" &&
+      isQoderPreset(domesticPreset) &&
+      enabled &&
+      providerStatus === "ready" &&
+      models.length === 0 &&
+      configuredModels.length === 0
+    ) {
+      const presetMeta = DOMESTIC_ACP_PRESETS[domesticPreset];
+      const tokenEnvKey = presetMeta.tokenEnv ?? "QODER_PERSONAL_ACCESS_TOKEN";
+      providerStatus = "error";
+      providerErrorOverride = `The ${presetMeta.badge} account returned 0 available models. Switch to that host and sign in with a working account, or configure ${tokenEnvKey} in Edit.`;
+      authState = rawKey ? "api_key" : "logged_in";
+      authSummary = `${presetMeta.title} · No available models (0)`;
+    }
+
+    return {
+      id,
+      label: cfg.label || defaultBuiltinLabels[id] || entry?.label || id,
+      description: cfg.description || entry?.description || "",
+      kind,
+      codexSource,
+      proxySource,
+      builtinRelaySource: isBuiltin && (kind === "codex-relay" || kind === "claude-relay") ? "env" : null,
+      oauthTokenConfigured,
+      antigravityMode,
+      domesticPreset,
+      ...(domesticPreset === "custom-acp" && { customTokenEnv: acpEnv?.tokenEnv, customDirEnv: acpEnv?.isolatedDirEnv }),
+      codebuddyRegion,
+      commandPreview,
+      terminalLoginCommand: null,
+      extendsProvider: typeof cfg.extends === "string" ? cfg.extends : null,
+      enabled,
+      isBuiltin,
+      canDelete,
+      canLogin: false,
+      supportsDeviceLogin: false,
+      canLogout: false,
+      authState,
+      authSummary,
+      accountEmail: null,
+      planType: null,
+      isolatedDir,
+      baseUrl,
+      hasApiKey: Boolean(rawKey && rawKey.trim()),
+      maskedApiKey: maskSecret(rawKey),
+      proxyUrl,
+      noProxy,
+      disableWebSearch,
+      models,
+      hasConfiguredModels: configuredModels.length > 0,
+      providerStatus,
+      providerError: providerErrorOverride ?? entry?.error ?? null,
+    };
+  });
+
+  const builtinOrder: Record<string, number> = { codex: 0, claude: 1, antigravity: 2 };
+  const kindRank: Record<AccountKind, number> = {
+    "codex-official": 0,
+    "claude-official": 1,
+    antigravity: 2,
+    "domestic-acp": 3,
+    "claude-relay": 4,
+    "codex-relay": 5,
+    "other-custom": 6,
+  };
+  accounts.sort((a, b) => {
+    if (a.isBuiltin !== b.isBuiltin) return a.isBuiltin ? -1 : 1;
+    if (a.isBuiltin && b.isBuiltin) {
+      return (builtinOrder[a.id] ?? 99) - (builtinOrder[b.id] ?? 99);
+    }
+    return kindRank[a.kind] - kindRank[b.kind] || a.label.localeCompare(b.label);
+  });
+
+  let detectedProxy: string | null = null;
+  for (const preferred of [
+    ...accounts.filter((a) => a.kind === "codex-official" || a.kind === "antigravity"),
+    ...accounts,
+  ]) {
+    if (preferred.proxyUrl) {
+      detectedProxy = preferred.proxyUrl;
+      break;
+    }
+  }
+
+  const allExisting = new Set<string
+>([...Object.keys(rawProviders), ...RESERVED_BUILTIN_IDS]);
+  return {
+    hostHome: inferredHome,
+    platform: inferredHome.includes("\\") ? "win32" : "remote",
+    detectedProxy,
+    suggestedNextCodexId: suggestNextId(allExisting, "codex-official"),
+    suggestedNextClaudeId: suggestNextId(allExisting, "claude-official"),
+    suggestedNextAntigravityId: suggestNextId(allExisting, "antigravity-account"),
+    accounts,
+  };
+}
+
+// Resolve the current install at launch, including after a replica revision changes.
+// Single-line, double-quote-free ESM loaders so Windows cmd.exe never truncates or misquotes `-e`.
+const LOAD_CODEX_SOURCE =
+  "import { readFile } from 'node:fs/promises'; import { homedir } from 'node:os'; import { join } from 'node:path'; import { pathToFileURL } from 'node:url'; const home = process.env.PASEO_HOME || join(homedir(), '.paseo'); const { plugins, pluginsEnabled } = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')); const inst = plugins?.['provider-accounts']; if (pluginsEnabled === false || !inst?.path || inst.enabled === false) throw new Error('Enable the Provider Accounts plugin on the target host first.'); const launcher = join(inst.path, 'server', 'codex-source.mjs'); process.argv.splice(1, 0, launcher); await import(pathToFileURL(launcher).href);";
+
+const LOAD_SSH_PROXY_LAUNCHER =
+  "import { readFile } from 'node:fs/promises'; import { homedir } from 'node:os'; import { join } from 'node:path'; import { pathToFileURL } from 'node:url'; const home = process.env.PASEO_HOME || join(homedir(), '.paseo'); const { plugins, pluginsEnabled } = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')); const inst = plugins?.['provider-accounts']; if (pluginsEnabled === false || !inst?.path || inst.enabled === false) throw new Error('Enable the Provider Accounts plugin on the target host first.'); const launcher = join(inst.path, 'server', 'ssh-proxy-launcher.mjs'); process.argv.splice(1, 0, launcher); await import(pathToFileURL(launcher).href);";
+
+// Single-line, double-quote-free ESM one-shot hydrator that writes Qoder / Qoder CN
+// `.auth/machine_id` and `.auth/user` atomically on any remote host (POSIX or Windows),
+// even when `provider-accounts` is not installed on that target.
+export const QODER_AUTH_HYDRATE_SCRIPT =
+  "import { randomBytes } from 'node:crypto'; import { mkdir, rename, rm, writeFile } from 'node:fs/promises'; import { homedir } from 'node:os'; import { join } from 'node:path'; const u = (process.env.PASEO_QODER_SYNC_USER || '').trim(); const m = (process.env.PASEO_QODER_SYNC_MACHINE_ID || '').trim(); if (!u || !m) process.exit(1); const dirEnv = process.env.PASEO_QODER_SYNC_DIR_ENV || ''; const rawDir = ((dirEnv && process.env[dirEnv]) || '').trim(); const home = homedir(); const baseDir = !rawDir ? join(home, process.env.PASEO_QODER_SYNC_DIR_NAME || '.qoder') : rawDir === '~' ? home : (rawDir.startsWith('~/') || rawDir.startsWith('~\\\\')) ? join(home, rawDir.slice(2)) : rawDir; const authDir = join(baseDir, '.auth'); await mkdir(authDir, { recursive: true, mode: 0o700 }); const writeAtomic = async (name, val) => { const dest = join(authDir, name); const tmp = dest + '.' + randomBytes(6).toString('hex') + '.tmp'; try { await writeFile(tmp, val, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); await rename(tmp, dest); } finally { await rm(tmp, { force: true }).catch(() => undefined); } }; await writeAtomic('machine_id', m); await writeAtomic('user', u);";
+
+async function hydrateRemoteQoderBrowserAuth(
+  client: HostPaseoClient,
+  opts: {
+    preset: "qoder" | "qoder-cn";
+    configDir?: string;
+    isWindowsTarget: boolean;
+    user: string;
+    machineId: string;
+  },
+): Promise<void
+> {
+  const isCn = opts.preset === "qoder-cn";
+  const dirEnv = isCn ? "QODERCN_CONFIG_DIR" : "QODER_CONFIG_DIR";
+  const defaultDirName = isCn ? ".qoder-cn" : ".qoder";
+  const nodeBin = opts.isWindowsTarget ? "node.exe" : "node";
+  const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const syncId = `qoder-auth-sync-${isCn ? "cn" : "intl"}-${suffix}`;
+
+  await client.config.patch({
+    providers: {
+      [syncId]: {
+        extends: "acp",
+        label: "Qoder Auth Sync",
+        enabled: true,
+        command: [nodeBin, "--input-type=module", "-e", QODER_AUTH_HYDRATE_SCRIPT],
+        env: {
+          ...(opts.configDir ? { [dirEnv]: opts.configDir } : {}),
+          PASEO_QODER_SYNC_DIR_ENV: dirEnv,
+          PASEO_QODER_SYNC_DIR_NAME: defaultDirName,
+          PASEO_QODER_SYNC_USER: opts.user,
+          PASEO_QODER_SYNC_MACHINE_ID: opts.machineId,
+        },
+      },
+    },
+  });
+  try {
+    try {
+      await client.providers.refresh({ providers: [syncId] });
+    } catch {
+      // One-shot hydrator exits immediately after writing `.auth/{machine_id,user}`.
+    }
+  } finally {
+    try {
+      await client.config.patch({ removeProviders: [syncId] });
+    } catch {
+      // Best-effort cleanup of temporary sync provider.
+    }
+  }
+}
+
+export async function saveCodexSourceViaPaseoClient(
+  serverId: string,
+  source: CodexSourceBinding,
+  account: ManagedAccount,
+  input: SaveAccountInput,
+): Promise<{ id: string; label: string }> {
+  const client = getPaseoClient(serverId);
+  const { config } = await client.config.get();
+  const plugin = config.plugins?.["provider-accounts"];
+  if (!config.pluginsEnabled || !plugin || plugin.enabled === false || !plugin.path) {
+    throw new Error("Enable the Provider Accounts plugin on the target host first.");
+  }
+  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+
+  const isWindowsTarget = typeof plugin.path === "string" && plugin.path.includes("\\");
+  const nodeBin = isWindowsTarget ? "node.exe" : "node";
+
+  if (input.overwriteTargetBuiltin) {
+    const previous = rawProviders.codex ?? {};
+    const originalCmd = resolveRestoredCommand(previous);
+    const nextEnv: Record<string, string> = {
+      PASEO_CODEX_SOURCE_SERVER: source.serverId,
+      PASEO_CODEX_SOURCE_PROVIDER: source.providerId,
+      PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
+      PASEO_CODEX_SOURCE_FOR_BUILTIN: "1",
+    };
+    if (originalCmd && originalCmd.length > 0) {
+      nextEnv.PASEO_ORIGINAL_COMMAND = JSON.stringify(originalCmd);
+    }
+    const label = `Codex (built-in · source ${source.hostLabel})`;
+    if ("codex" in rawProviders) {
+      await client.config.patch({ removeProviders: ["codex"] });
+    }
+    await client.config.patch({
+      providers: {
+        codex: {
+          enabled: input.enabled ?? previous.enabled ?? true,
+          command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
+          env: nextEnv,
+          ...(input.models && input.models.length > 0
+            ? { models: input.models }
+            : account.models.length > 0
+              ? { models: account.models }
+              : {}),
+        },
+      },
+    });
+    await client.providers.refresh({ providers: ["codex"] }).catch(() => undefined);
+    return { id: "codex", label };
+  }
+
+  const id = slugifyProviderId(`${source.providerId}-from-${source.serverId}`, "codex-from-host");
+  const previous = rawProviders[id];
+  if (previous) {
+    const existing = readCodexSourceBinding(asStringRecord(previous.env));
+    if (existing?.serverId !== source.serverId || existing.providerId !== source.providerId) {
+      throw new Error(`Provider ID ${id} is already in use on the target host.`);
+    }
+  }
+  const label = `${account.label} · ${source.hostLabel}`;
+  await client.config.patch({
+    providers: {
+      [id]: {
+        extends: "codex",
+        label,
+        description: `Model source ${source.hostLabel} · ${source.providerId}`,
+        enabled: input.enabled ?? previous?.enabled ?? true,
+        command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
+        env: {
+          PASEO_CODEX_SOURCE_SERVER: source.serverId,
+          PASEO_CODEX_SOURCE_PROVIDER: source.providerId,
+          PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
+        },
+        models: input.models ?? account.models,
+      },
+    },
+  });
+  await client.providers.refresh({ providers: [id] });
+  return { id, label };
+}
+
+export async function saveProxySourceViaPaseoClient(
+  serverId: string,
+  agentId: "antigravity" | "claude" | "codex",
+  source: ProxySourceBinding,
+  options: {
+    enabled?: boolean;
+    apiKey?: string;
+    claudeOauthToken?: string;
+    noProxy?: string;
+  } = {},
+): Promise<{ id: string; label: string }> {
+  const client = getPaseoClient(serverId);
+  const { config } = await client.config.get();
+  const plugin = config.plugins?.["provider-accounts"];
+  if (!config.pluginsEnabled || !plugin || plugin.enabled === false || !plugin.path) {
+    throw new Error("Enable the Provider Accounts plugin on the target host first.");
+  }
+  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  const previous = rawProviders[agentId] ?? {};
+  const previousEnv = asStringRecord(previous.env);
+  const originalCmd = resolveRestoredCommand(previous);
+
+  const nextEnv: Record<string, string> = { ...previousEnv };
+  stripSourceBindingEnv(nextEnv);
+  delete nextEnv.HTTP_PROXY;
+  delete nextEnv.HTTPS_PROXY;
+  delete nextEnv.ALL_PROXY;
+  delete nextEnv.http_proxy;
+  delete nextEnv.https_proxy;
+  delete nextEnv.all_proxy;
+
+  nextEnv.PASEO_PROXY_SOURCE_SERVER = source.serverId;
+  nextEnv.PASEO_PROXY_SOURCE_LABEL = source.hostLabel;
+  nextEnv.PASEO_PROXY_SOURCE_AGENT = agentId;
+  if (source.fixedProxyUrl?.trim()) {
+    const normalized = normalizeProxyAddress(source.fixedProxyUrl);
+    if (normalized) nextEnv.PASEO_PROXY_SOURCE_FIXED_URL = normalized;
+  }
+  if (originalCmd && originalCmd.length > 0) {
+    nextEnv.PASEO_ORIGINAL_COMMAND = JSON.stringify(originalCmd);
+    nextEnv.PASEO_PROXY_SOURCE_TARGET_CMD = JSON.stringify(originalCmd);
+  }
+  if (options.noProxy?.trim()) {
+    nextEnv.NO_PROXY = options.noProxy.trim();
+  } else {
+    nextEnv.NO_PROXY = mergeNoProxyValues(previousEnv.NO_PROXY, DEFAULT_LAN_NO_PROXY);
+  }
+
+  if (agentId === "antigravity" && options.apiKey?.trim()) {
+    nextEnv.GEMINI_API_KEY = options.apiKey.trim();
+  }
+  if (agentId === "claude") {
+    if (options.claudeOauthToken?.trim()) {
+      nextEnv.CLAUDE_CODE_OAUTH_TOKEN = options.claudeOauthToken.trim();
+    } else if (options.apiKey?.trim()) {
+      nextEnv.ANTHROPIC_API_KEY = options.apiKey.trim();
+    }
+  }
+
+  const isWindowsTarget = typeof plugin.path === "string" && plugin.path.includes("\\");
+  const nodeBin = isWindowsTarget ? "node.exe" : "node";
+
+  if (agentId in rawProviders) {
+    await client.config.patch({ removeProviders: [agentId] });
+  }
+  await client.config.patch({
+    providers: {
+      [agentId]: {
+        enabled: options.enabled ?? previous.enabled ?? true,
+        command: [
+          nodeBin,
+          "--input-type=module",
+          "-e",
+          LOAD_SSH_PROXY_LAUNCHER,
+          "--",
+          `--paseo-agent=${agentId}`,
+          ...(agentId === "antigravity" ? ["acp", "--disable-telemetry"] : []),
+        ],
+        env: nextEnv,
+        ...(agentId === "antigravity"
+          ? { additionalModels: buildAntigravityBuiltinAdditionalModels(previous.additionalModels) }
+          : {}),
+      },
+    },
+  });
+  await client.providers.refresh({ providers: [agentId] }).catch(() => undefined);
+
+  const nameMap = { antigravity: "Antigravity (built-in)", claude: "Claude (built-in)", codex: "Codex (built-in)" };
+  return { id: agentId, label: `${nameMap[agentId]} · Via ${source.hostLabel}` };
+}
+
+export async function saveAccountViaPaseoClient(
+  serverId: string,
+  input: SaveAccountInput,
+  options: {
+    allowUpsert?: boolean;
+    crossHostDeploy?: boolean;
+    deployModelKey?: (id: string) => Promise<void
+>;
+    qoderBrowserAuth?: QoderBrowserAuth;
+    hydrateQoderAuth?: (configDir?: string) => Promise<void
+>;
+  } = {},
+): Promise<{ id: string; label: string; warning?: string }> {
+  const client: HostPaseoClient = getPaseoClient(serverId);
+  const { config } = await client.config.get();
+  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  const existingIds = new Set(Object.keys(rawProviders));
+
+  const effectiveAntigravityMode =
+    input.kind === "antigravity" ? (input.antigravityMode ?? "google-oauth") : null;
+  const effectiveDomesticPreset: DomesticAcpPreset = input.domesticPreset ?? "trae";
+
+  let inferredHome = inferRemoteHome(rawProviders);
+  if (
+    !inferredHome &&
+    (input.kind === "codex-official" ||
+      input.kind === "claude-official" ||
+      (input.kind === "domestic-acp" && effectiveDomesticPreset !== "custom-acp" && !input.reuseDesktopDir))
+  ) {
+    const hintPaths = await collectRemoteHintPaths(client);
+    inferredHome = inferRemoteHome(rawProviders, hintPaths);
+  }
+
+  let id = input.id?.trim().toLowerCase() ?? "";
+  let effectiveMode: "create" | "edit" = input.mode;
+  const editingBuiltin = isManagedBuiltinId(id) && (input.isBuiltinEdit || effectiveMode === "edit");
+
+  if (input.kind === "antigravity" && effectiveAntigravityMode === "google-oauth") {
+    id = "antigravity";
+    effectiveMode = id in rawProviders ? "edit" : "create";
+  } else if (editingBuiltin) {
+    effectiveMode = id in rawProviders ? "edit" : "create";
+  } else if (effectiveMode === "create") {
+    if (!id) {
+      const prefix =
+        input.kind === "codex-official"
+          ? "codex-official"
+          : input.kind === "claude-official"
+            ? "claude-official"
+            : input.kind === "claude-relay"
+              ? "claude-relay"
+              : input.kind === "codex-relay"
+                ? "codex-relay"
+                : input.kind === "antigravity"
+                  ? effectiveAntigravityMode === "relay"
+                    ? "antigravity-pool"
+                    : "antigravity-key"
+                  : DOMESTIC_ACP_PRESETS[effectiveDomesticPreset].idPrefix;
+      const baseSlug = slugifyProviderId(input.label, prefix);
+      id =
+        options.allowUpsert || (!existingIds.has(baseSlug) && !RESERVED_BUILTIN_IDS.has(baseSlug))
+          ? baseSlug
+          : suggestNextId(new Set([...existingIds, ...RESERVED_BUILTIN_IDS]), prefix);
+    }
+    if (!PROVIDER_ID_REGEX.test(id)) {
+      throw new Error("Provider IDs must start with a lowercase letter and contain only lowercase letters, digits, and hyphens.");
+    }
+    if (RESERVED_BUILTIN_IDS.has(id)) {
+      throw new Error(`"${id}" is reserved for a built-in Paseo provider.`);
+    }
+    if (existingIds.has(id)) {
+      if (options.allowUpsert) {
+        effectiveMode = "edit";
+      } else {
+        throw new Error(`Provider ID "${id}" already exists on the target host.`);
+      }
+    }
+  } else if (!id) {
+    throw new Error("Specify the provider ID when editing.");
+  }
+
+  const previous = rawProviders[id] ?? {};
+  const previousEnv = asStringRecord(previous.env);
+  const proxyUrl = normalizeProxyAddress(input.proxyUrl);
+  const enabled = input.enabled ?? previous.enabled ?? true;
+  let nextEntry: RawProviderConfig;
+  let hasDeployedAcpKey = Boolean(
+    input.apiKey?.trim() || options.deployModelKey || options.qoderBrowserAuth,
+  );
+  let qoderSyncTargetDir = "";
+  let qoderSyncIsWindowsTarget = false;
+
+  if (id === "codex" || id === "claude") {
+    const restoredCmd = resolveRestoredCommand(previous);
+    const nextEnv: Record<string, string> = { ...previousEnv };
+    stripSourceBindingEnv(nextEnv);
+
+    if (id === "codex" && input.kind === "codex-relay") {
+      // Guard against polluting derived official codex providers on remote hosts.
+      const hasDerivedOfficialCodex = Object.entries(rawProviders).some(
+        ([pid, pcfg]) =>
+          pid !== "codex" &&
+          pcfg.extends === "codex" &&
+          !asStringRecord(pcfg.env).OPENAI_BASE_URL &&
+          !readCodexSourceBinding(asStringRecord(pcfg.env)),
+      );
+      if (hasDerivedOfficialCodex) {
+        throw new Error(
+          "Isolated Codex accounts on the target inherit the built-in provider environment. Edit the built-in relay on the target host to update its config.toml, or send the relay as a separate provider.",
+        );
+      }
+      const baseUrl = input.baseUrl?.trim() || previousEnv.OPENAI_BASE_URL || "";
+      const apiKey = input.apiKey?.trim() || previousEnv.OPENAI_API_KEY || "";
+      const models = enrichModelsWithThinkingOptions(
+        input.models ?? asModels(previous.models),
+        "codex-relay",
+      );
+      if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) throw new Error("Enter a valid relay base URL.");
+      if (!apiKey) throw new Error("Enter the relay API key.");
+      if (models.length === 0) throw new Error("Enter at least one model ID.");
+      nextEnv.OPENAI_BASE_URL = baseUrl;
+      nextEnv.OPENAI_API_KEY = apiKey;
+      applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy, baseUrl);
+      nextEntry = {
+        ...(restoredCmd ? { command: restoredCmd } : {}),
+        enabled,
+        env: nextEnv,
+        models,
+      };
+    } else if (id === "claude" && input.kind === "claude-relay") {
+      const hasDerivedOfficialClaude = Object.entries(rawProviders).some(
+        ([pid, pcfg]) =>
+          pid !== "claude" &&
+          pcfg.extends === "claude" &&
+          !asStringRecord(pcfg.env).ANTHROPIC_BASE_URL,
+      );
+      if (hasDerivedOfficialClaude) {
+        throw new Error(
+          "The target has isolated official Claude accounts. Edit the relay on the target host to update its settings.json, or send the relay as a separate provider.",
+        );
+      }
+      const baseUrl = input.baseUrl?.trim() || previousEnv.ANTHROPIC_BASE_URL || "";
+      const token =
+        input.apiKey?.trim() ||
+        previousEnv.ANTHROPIC_AUTH_TOKEN ||
+        previousEnv.ANTHROPIC_API_KEY ||
+        "";
+      if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) throw new Error("Enter a valid relay base URL.");
+      if (!token) throw new Error("Enter the relay API key or token.");
+      const models = enrichModelsWithThinkingOptions(
+        input.models ?? asModels(previous.models),
+        "claude-relay",
+      );
+      const defaultModel = models.find((m) => m.isDefault)?.id ?? models[0]?.id;
+      nextEnv.ANTHROPIC_BASE_URL = baseUrl;
+      nextEnv.ANTHROPIC_AUTH_TOKEN = token;
+      nextEnv.CLAUDE_CODE_AUTO_MODE_SERVER = "0";
+      nextEnv.CLAUDE_CODE_ATTRIBUTION_HEADER = "0";
+      nextEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
+      if (defaultModel) nextEnv.ANTHROPIC_MODEL = defaultModel;
+      applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy, baseUrl);
+      const disableWebSearch = input.disableWebSearch ?? true;
+      nextEntry = {
+        ...(restoredCmd ? { command: restoredCmd } : {}),
+        enabled,
+        env: nextEnv,
+        ...(disableWebSearch ? { disallowedTools: ["WebSearch"] } : {}),
+        ...(models.length > 0 ? { models } : {}),
+      };
+    } else {
+      // Built-in codex / claude official mode (with optional proxy or proxySource)
+      delete nextEnv.OPENAI_BASE_URL;
+      delete nextEnv.OPENAI_API_KEY;
+      delete nextEnv.ANTHROPIC_BASE_URL;
+      delete nextEnv.ANTHROPIC_AUTH_TOKEN;
+      delete nextEnv.ANTHROPIC_MODEL;
+      delete nextEnv.CLAUDE_CODE_AUTO_MODE_SERVER;
+      delete nextEnv.CLAUDE_CODE_ATTRIBUTION_HEADER;
+      delete nextEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC;
+      if (id === "claude") {
+        if (input.claudeOauthToken?.trim()) {
+          nextEnv.CLAUDE_CODE_OAUTH_TOKEN = input.claudeOauthToken.trim();
+        } else if (input.apiKey?.trim()) {
+          nextEnv.ANTHROPIC_API_KEY = input.apiKey.trim();
+        }
+      }
+
+      if (input.proxySource && !input.clearSourceBinding) {
+        return saveProxySourceViaPaseoClient(serverId, id, input.proxySource, {
+          enabled,
+          apiKey: input.apiKey,
+          claudeOauthToken: input.claudeOauthToken,
+          noProxy: input.noProxy,
+        });
+      }
+
+      applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy);
+      nextEntry = {
+        ...(restoredCmd ? { command: restoredCmd } : {}),
+        enabled,
+        ...(Object.keys(nextEnv).length > 0 ? { env: nextEnv } : {}),
+      };
+    }
+  } else if (input.kind === "antigravity") {
+    if (id === "antigravity" && effectiveAntigravityMode !== "relay") {
+      if (input.proxySource && !input.clearSourceBinding) {
+        return saveProxySourceViaPaseoClient(serverId, "antigravity", input.proxySource, {
+          enabled,
+          apiKey: effectiveAntigravityMode === "api-key" ? input.apiKey : undefined,
+          noProxy: input.noProxy,
+        });
+      }
+      const restoredCmd = resolveRestoredCommand(previous);
+      const nextEnv: Record<string, string> = { ...previousEnv };
+      stripSourceBindingEnv(nextEnv);
+      delete nextEnv.PASEO_ACCOUNT_KIND;
+      if (effectiveAntigravityMode === "api-key") {
+        const apiKey =
+          input.apiKey?.trim() || previousEnv.GEMINI_API_KEY || previousEnv.GOOGLE_API_KEY || "";
+        if (!apiKey) throw new Error("Enter a Gemini API key.");
+        nextEnv.GEMINI_API_KEY = apiKey;
+        delete nextEnv.GOOGLE_API_KEY;
+      } else {
+        delete nextEnv.GEMINI_API_KEY;
+        delete nextEnv.GOOGLE_API_KEY;
+      }
+      const directCmd = normalizeAntigravityDirectCommand(restoredCmd);
+      applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy);
+      nextEntry = {
+        ...(directCmd ? { command: directCmd } : {}),
+        enabled,
+        ...(Object.keys(nextEnv).length > 0 ? { env: nextEnv } : {}),
+        additionalModels: [...ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES],
+      };
+    } else if (effectiveAntigravityMode === "api-key") {
+      const apiKey =
+        input.apiKey?.trim() || previousEnv.GEMINI_API_KEY || previousEnv.GOOGLE_API_KEY || "";
+      if (!apiKey) throw new Error("Enter a Gemini API key.");
+      const relGemDir = `.gemini-${id}`;
+      const nextEnv: Record<string, string> = {
+        PASEO_ACCOUNT_KIND: "antigravity-acp",
+        GEMINI_API_KEY: apiKey,
+        NO_PROXY: input.noProxy?.trim() || buildDefaultNoProxy(),
+      };
+      applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy);
+      const models = enrichModelsWithThinkingOptions(
+        input.models && input.models.length > 0 ? input.models : ANTIGRAVITY_DEFAULT_ACP_MODELS,
+        "antigravity",
+      );
+      nextEntry = {
+        extends: "acp",
+        label: input.label,
+        description: input.description || `Isolated Antigravity API key account (~/${relGemDir})`,
+        command: ["agy", "acp", "--disable-telemetry", "--gemini-dir", relGemDir, "--app-data-dir", id],
+        enabled,
+        env: nextEnv,
+        models,
+      };
+    } else {
+      if (id === "antigravity") {
+        id = suggestNextId(new Set([...existingIds, ...RESERVED_BUILTIN_IDS]), "antigravity-pool");
+        effectiveMode = "create";
+      }
+      const baseUrl = input.baseUrl?.trim() || previousEnv.ANTHROPIC_BASE_URL || "";
+      if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) {
+        throw new Error("Enter a valid Antigravity reverse proxy or account pool URL.");
+      }
+      const token =
+        input.apiKey?.trim() ||
+        previousEnv.ANTHROPIC_AUTH_TOKEN ||
+        previousEnv.ANTHROPIC_API_KEY ||
+        "";
+      if (!token) throw new Error("Enter the reverse proxy or account pool API key.");
+      const models = enrichModelsWithThinkingOptions(
+        input.models ?? asModels(previous.models),
+        "antigravity-relay",
+      );
+      const defaultModel = models.find((m) => m.isDefault)?.id ?? models[0]?.id;
+      const nextEnv: Record<string, string> = {
+        PASEO_ACCOUNT_KIND: "antigravity-relay",
+        ANTHROPIC_BASE_URL: baseUrl,
+        ANTHROPIC_AUTH_TOKEN: token,
+        CLAUDE_CODE_AUTO_MODE_SERVER: "0",
+        CLAUDE_CODE_ATTRIBUTION_HEADER: "0",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        NO_PROXY: input.noProxy?.trim() || buildDefaultNoProxy(baseUrl),
+      };
+      if (defaultModel) nextEnv.ANTHROPIC_MODEL = defaultModel;
+      applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy, baseUrl);
+      const disableWebSearch = input.disableWebSearch ?? true;
+      nextEntry = {
+        extends: "claude",
+        label: input.label,
+        description: input.description || `Antigravity account pool proxy (${extractHostLabel(baseUrl)})`,
+        enabled,
+        env: nextEnv,
+        ...(disableWebSearch ? { disallowedTools: ["WebSearch"] } : {}),
+        ...(models.length > 0 ? { models } : {}),
+      };
+    }
+  } else if (input.kind === "domestic-acp") {
+    const presetMeta = DOMESTIC_ACP_PRESETS[effectiveDomesticPreset];
+    const customCmdTokens = input.customCommand ? tokenizeCommandString(input.customCommand) : [];
+    const command =
+      customCmdTokens.length > 0
+        ? options.crossHostDeploy
+          ? deploymentCommand(customCmdTokens, previous.command, effectiveDomesticPreset)
+          : isQoderPreset(effectiveDomesticPreset) && isLegacyNpxQoderCommand(customCmdTokens)
+            ? [...presetMeta.defaultCommand]
+            : customCmdTokens
+        : Array.isArray(previous.command) &&
+            previous.command.length > 0 &&
+            effectiveMode === "edit" &&
+            !(isQoderPreset(effectiveDomesticPreset) && isLegacyNpxQoderCommand(previous.command))
+          ? previous.command
+          : [...presetMeta.defaultCommand];
+
+    const names = resolveAcpEnvironment(effectiveDomesticPreset, command, previousEnv, input);
+    const dirEnv = names.isolatedDirEnv;
+    const existingDir = dirEnv ? previousEnv[dirEnv] : undefined;
+    const reuseDesktop = input.reuseDesktopDir ??
+      (effectiveDomesticPreset === "custom-acp" && !input.isolatedDir && !existingDir);
+    if (effectiveDomesticPreset === "custom-acp" && dirEnv && !reuseDesktop && !existingDir && !input.isolatedDir) {
+      // Provider commands may still point into the source host's home after an older deployment.
+      inferredHome = inferRemoteHome({}, await collectRemoteHintPaths(client));
+    }
+    const dir = options.crossHostDeploy && existingDir ? existingDir : reuseDesktop || !dirEnv
+      ? effectiveDomesticPreset === "workbuddy" && inferredHome
+        ? joinRemoteHome(inferredHome, ".workbuddy")
+        : ""
+      : input.isolatedDir?.trim() ||
+        existingDir ||
+        (inferredHome ? joinRemoteHome(inferredHome, `.${id}`) : "");
+
+    if (dirEnv && !reuseDesktop && !dir) {
+      throw new Error(
+        `The target's home directory could not be determined. Enter an absolute ${dirEnv} path in Advanced, or create the account from the plugin on the target host.`,
+      );
+    }
+
+    const nextEnv: Record<string, string> = {
+      ...previousEnv,
+      PASEO_ACP_PRESET: effectiveDomesticPreset,
+      NO_PROXY: input.noProxy?.trim() || previousEnv.NO_PROXY || buildDefaultNoProxy(input.baseUrl),
+    };
+    applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy ?? previousEnv.NO_PROXY, input.baseUrl);
+    if (options.qoderBrowserAuth && !input.apiKey?.trim() && names.tokenEnv) {
+      // Clear any stale PAT on the target so the freshly synced browser login takes effect cleanly.
+      delete nextEnv[names.tokenEnv];
+    }
+    writeAcpEnvironment(nextEnv, effectiveDomesticPreset, names, dir, input.apiKey);
+    if (names.tokenEnv && nextEnv[names.tokenEnv]?.trim()) {
+      hasDeployedAcpKey = true;
+    }
+    if (isQoderPreset(effectiveDomesticPreset)) {
+      qoderSyncTargetDir = dir;
+      const pluginPath = config.plugins?.["provider-accounts"]?.path;
+      qoderSyncIsWindowsTarget =
+        (typeof pluginPath === "string" && pluginPath.includes("\\")) ||
+        inferredHome.includes("\\") ||
+        dir.includes("\\") ||
+        (Array.isArray(command) &&
+          typeof command[0] === "string" &&
+          (command[0].includes("\\") || /\.(?:exe|cmd|bat)$/i.test(command[0])));
+    }
+
+    if (effectiveDomesticPreset === "workbuddy" || effectiveDomesticPreset === "codebuddy") {
+      const region: CodeBuddyRegion =
+        input.codebuddyRegion ?? deriveCodeBuddyRegion(previousEnv) ?? "internal";
+      applyCodeBuddyRegionEnv(nextEnv, region, input.baseUrl ?? previousEnv.CODEBUDDY_BASE_URL);
+    } else if (presetMeta.hostEnv) {
+      const nextHost = input.baseUrl?.trim() ?? previousEnv[presetMeta.hostEnv] ?? "";
+      if (nextHost) nextEnv[presetMeta.hostEnv] = nextHost;
+      else delete nextEnv[presetMeta.hostEnv];
+    }
+
+    const models = input.models !== undefined ? input.models : asModels(previous.models);
+    nextEntry = {
+      extends: "acp",
+      label: input.label,
+      description:
+        input.description || `${presetMeta.title}${dir ? ` (${dir})` : " (shared default directory)"}`,
+      command,
+      ...(presetMeta.installUrl.startsWith("https://")
+        ? { installLink: presetMeta.installUrl }
+        : {}),
+      enabled,
+      env: nextEnv,
+      ...(models.length > 0 ? { models } : {}),
+    };
+  } else if (input.kind === "codex-official") {
+    const dir =
+      input.isolatedDir?.trim() ||
+      previousEnv.CODEX_HOME ||
+      (inferredHome ? joinRemoteHome(inferredHome, `.${id}`) : "");
+    if (!dir) {
+      throw new Error(
+        "The target's home directory could not be determined. Enter an absolute CODEX_HOME path in Advanced, or create the account from the plugin on the target host.",
+      );
+    }
+    const nextEnv: Record<string, string> = {
+      CODEX_HOME: dir,
+      NO_PROXY: input.noProxy?.trim() || buildDefaultNoProxy(),
+    };
+    applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy);
+    nextEntry = {
+      extends: "codex",
+      label: input.label,
+      description: input.description || `Isolated official Codex account (${dir})`,
+      enabled,
+      env: nextEnv,
+      ...(input.models && input.models.length > 0 ? { models: input.models } : {}),
+    };
+  } else if (input.kind === "claude-official") {
+    const dir =
+      input.isolatedDir?.trim() ||
+      previousEnv.CLAUDE_CONFIG_DIR ||
+      (inferredHome ? joinRemoteHome(inferredHome, `.${id}`) : "");
+    if (!dir) {
+      throw new Error(
+        "The target's home directory could not be determined. Enter an absolute CLAUDE_CONFIG_DIR path in Advanced.",
+      );
+    }
+    const apiKey = input.apiKey?.trim() || previousEnv.ANTHROPIC_API_KEY || "";
+    const oauthToken = input.claudeOauthToken?.trim() || previousEnv.CLAUDE_CODE_OAUTH_TOKEN || "";
+    const nextEnv: Record<string, string> = {
+      CLAUDE_CONFIG_DIR: dir,
+      NO_PROXY: input.noProxy?.trim() || buildDefaultNoProxy(),
+    };
+    if (oauthToken) nextEnv.CLAUDE_CODE_OAUTH_TOKEN = oauthToken;
+    else if (apiKey) nextEnv.ANTHROPIC_API_KEY = apiKey;
+    applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy);
+    nextEntry = {
+      extends: "claude",
+      label: input.label,
+      description: input.description || `Isolated official Claude account (${dir})`,
+      enabled,
+      env: nextEnv,
+      ...(input.models && input.models.length > 0 ? { models: input.models } : {}),
+    };
+  } else if (input.kind === "claude-relay") {
+    const baseUrl = input.baseUrl?.trim() || previousEnv.ANTHROPIC_BASE_URL || "";
+    if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) {
+      throw new Error("Enter a valid Claude relay base URL.");
+    }
+    const token =
+      input.apiKey?.trim() ||
+      previousEnv.ANTHROPIC_AUTH_TOKEN ||
+      previousEnv.ANTHROPIC_API_KEY ||
+      "";
+    if (!token) throw new Error("Enter the relay API key or token.");
+    const models = enrichModelsWithThinkingOptions(
+      input.models ?? asModels(previous.models),
+      "claude-relay",
+    );
+    const defaultModel = models.find((m) => m.isDefault)?.id ?? models[0]?.id;
+    const nextEnv: Record<string, string> = {
+      ANTHROPIC_BASE_URL: baseUrl,
+      ANTHROPIC_AUTH_TOKEN: token,
+      CLAUDE_CODE_AUTO_MODE_SERVER: "0",
+      CLAUDE_CODE_ATTRIBUTION_HEADER: "0",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      NO_PROXY: input.noProxy?.trim() || buildDefaultNoProxy(baseUrl),
+    };
+    if (defaultModel) nextEnv.ANTHROPIC_MODEL = defaultModel;
+    applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy, baseUrl);
+    const disableWebSearch = input.disableWebSearch ?? true;
+    nextEntry = {
+      extends: "claude",
+      label: input.label,
+      description: input.description || `Claude relay (${extractHostLabel(baseUrl)})`,
+      enabled,
+      env: nextEnv,
+      ...(disableWebSearch ? { disallowedTools: ["WebSearch"] } : {}),
+      ...(models.length > 0 ? { models } : {}),
+    };
+  } else {
+    const baseUrl = input.baseUrl?.trim() || previousEnv.OPENAI_BASE_URL || "";
+    if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) {
+      throw new Error("Enter a valid GPT / Codex relay base URL.");
+    }
+    const apiKey = input.apiKey?.trim() || previousEnv.OPENAI_API_KEY || "";
+    if (!apiKey) throw new Error("Enter the relay API key.");
+    const models = enrichModelsWithThinkingOptions(
+      input.models ?? asModels(previous.models),
+      "codex-relay",
+    );
+    if (models.length === 0) throw new Error("Enter at least one model ID.");
+    const nextEnv: Record<string, string> = {
+      OPENAI_BASE_URL: baseUrl,
+      OPENAI_API_KEY: apiKey,
+      NO_PROXY: input.noProxy?.trim() || buildDefaultNoProxy(baseUrl),
+    };
+    applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy, baseUrl);
+    nextEntry = {
+      extends: "codex",
+      label: input.label,
+      description: input.description || `GPT / Codex relay (${extractHostLabel(baseUrl)})`,
+      enabled,
+      env: nextEnv,
+      models,
+    };
+  }
+
+  if (
+    options.qoderBrowserAuth &&
+    input.kind === "domestic-acp" &&
+    isQoderPreset(effectiveDomesticPreset)
+  ) {
+    if (options.hydrateQoderAuth) {
+      await options.hydrateQoderAuth(qoderSyncTargetDir || undefined);
+    } else {
+      await hydrateRemoteQoderBrowserAuth(client, {
+        preset: options.qoderBrowserAuth.preset,
+        configDir: qoderSyncTargetDir || undefined,
+        isWindowsTarget: qoderSyncIsWindowsTarget,
+        user: options.qoderBrowserAuth.user,
+        machineId: options.qoderBrowserAuth.machineId,
+      });
+    }
+  }
+
+  const needsCleanReplace =
+    id in rawProviders &&
+    (Object.keys(previousEnv).some((key) => !(key in (nextEntry.env ?? {}))) ||
+      (Array.isArray(previous.disallowedTools) && !nextEntry.disallowedTools) ||
+      (Array.isArray(previous.models) && !nextEntry.models) ||
+      (Array.isArray(previous.command) && !nextEntry.command));
+
+  if (needsCleanReplace) {
+    await client.config.patch({ removeProviders: [id] });
+  }
+  if (Object.keys(nextEntry).length > 0) {
+    await client.config.patch({ providers: { [id]: nextEntry } });
+  }
+  if (options.deployModelKey) await options.deployModelKey(id);
+  let deployWarning: string | undefined;
+  if (options.crossHostDeploy && input.kind === "domestic-acp" && enabled) {
+    await client.providers.refresh({ providers: [id] });
+    const snapshot = await client.providers.snapshot();
+    const entry = snapshot.entries.find((candidate) => candidate.provider === id);
+    const isAuthPending =
+      entry?.status === "error" &&
+      /authentication required|not logged in|not authenticated|unauthenticated|sign in|login required/i.test(
+        entry.error ?? "",
+      );
+    if (entry?.status !== "ready") {
+      if (!hasDeployedAcpKey && isAuthPending) {
+        deployWarning = "Sign in on the target host, or enter a PAT and send the account again.";
+      } else {
+        throw new Error(
+          `Saved settings for ${input.label}, but the target host is not ready: ${entry?.error || entry?.status || "Provider not found"}. Check the target launch command and sign-in status.`,
+        );
+      }
+    } else {
+      const configuredStaticModels = Array.isArray(nextEntry.models) ? nextEntry.models : [];
+      if (
+        isQoderPreset(effectiveDomesticPreset) &&
+        configuredStaticModels.length === 0 &&
+        (entry.models ?? []).length === 0
+      ) {
+        const tokenEnvKey =
+          DOMESTIC_ACP_PRESETS[effectiveDomesticPreset].tokenEnv ?? "QODER_PERSONAL_ACCESS_TOKEN";
+        throw new Error(
+          `${DOMESTIC_ACP_PRESETS[effectiveDomesticPreset].defaultLabel} for ${input.label} connected, but the account on the target host returned 0 available models. Sign in with a working account on the target, or set ${tokenEnvKey} in Edit and send it again.`,
+        );
+      }
+    }
+  } else {
+    await client.providers.refresh({ providers: [id] }).catch(() => undefined);
+  }
+  return { id, label: input.label, ...(deployWarning ? { warning: deployWarning } : {}) };
+}
+
+export async function toggleAccountViaPaseoClient(
+  serverId: string,
+  id: string,
+  enabled: boolean,
+): Promise<void
+> {
+  const client = getPaseoClient(serverId);
+  await client.config.patch({ providers: { [id]: { enabled } } });
+  await client.providers.refresh({ providers: [id] }).catch(() => undefined);
+}
+
+export async function deleteAccountViaPaseoClient(serverId: string, id: string): Promise<void
+> {
+  if (RESERVED_BUILTIN_IDS.has(id)) {
+    throw new Error(`Built-in provider "${id}" cannot be deleted.`);
+  }
+  const client = getPaseoClient(serverId);
+  await client.config.patch({ removeProviders: [id] });
+}
+
+export interface ApplyLanProxyOptions {
+  proxyUrl: string | null;
+  noProxy: string;
+  includeAntigravity: boolean;
+  includeOfficialCustom: boolean;
+  includeBuiltinCli: boolean;
+}
+
+export interface ApplyHostProxyResult {
+  serverId: string;
+  updatedProviders: string[];
+  effectiveProxy: string | null;
+}
+
+export async function applyLanProxyToHost(
+  serverId: string,
+  options: ApplyLanProxyOptions,
+): Promise<ApplyHostProxyResult> {
+  const client = getPaseoClient(serverId);
+  const [{ config }, snapshot] = await Promise.all([
+    client.config.get(),
+    client.providers.snapshot().catch(() => ({ entries: [] })),
+  ]);
+
+  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  const snapshotIds = new Set((snapshot.entries ?? []).map((entry) => entry.provider));
+  const normalizedProxy = normalizeProxyAddress(options.proxyUrl ?? undefined);
+  const effectiveNoProxy = options.noProxy.trim() || DEFAULT_LAN_NO_PROXY;
+
+  const targetIds = new Set<string
+>();
+
+  if (options.includeAntigravity) {
+    if (snapshotIds.has("antigravity") || "antigravity" in rawProviders) {
+      const agyEnv = asStringRecord(rawProviders.antigravity?.env);
+      if (!readProxySourceBinding(agyEnv)) {
+        targetIds.add("antigravity");
+      }
+    }
+    for (const [id, cfg] of Object.entries(rawProviders)) {
+      if (readProxySourceBinding(asStringRecord(cfg.env))) continue;
+      const meta = classifyProviderMeta(id, cfg);
+      if (meta.kind === "antigravity" && meta.antigravityMode === "api-key") {
+        targetIds.add(id);
+      }
+    }
+  }
+
+  if (options.includeOfficialCustom) {
+    for (const [id, cfg] of Object.entries(rawProviders)) {
+      const env = asStringRecord(cfg.env);
+      if (readCodexSourceBinding(env) || readProxySourceBinding(env)) continue;
+      if (isManagedBuiltinId(id)) continue;
+      const meta = classifyProviderMeta(id, cfg);
+      if (meta.kind === "codex-official" || meta.kind === "claude-official") {
+        targetIds.add(id);
+      }
+    }
+  }
+
+  if (options.includeBuiltinCli) {
+    for (const builtinId of ["codex", "claude"] as const) {
+      if (!snapshotIds.has(builtinId) && !(builtinId in rawProviders)) continue;
+      const cfg = rawProviders[builtinId] ?? {};
+      const env = asStringRecord(cfg.env);
+      if (
+        env.OPENAI_BASE_URL ||
+        env.ANTHROPIC_BASE_URL ||
+        readCodexSourceBinding(env) ||
+        readProxySourceBinding(env)
+      ) {
+        continue;
+      }
+      targetIds.add(builtinId);
+    }
+  }
+
+  const updatedProviders: string[] = [];
+  for (const id of targetIds) {
+    const previous = rawProviders[id] ?? {};
+    const previousEnv = asStringRecord(previous.env);
+    const nextEnv: Record<string, string> = { ...previousEnv };
+    applyProxyEnvRemote(
+      nextEnv,
+      normalizedProxy,
+      normalizedProxy
+        ? mergeNoProxyValues(previousEnv.NO_PROXY || previousEnv.no_proxy, effectiveNoProxy)
+        : previousEnv.NO_PROXY || previousEnv.no_proxy || undefined,
+    );
+
+    const nextEntry: RawProviderConfig = { ...previous };
+    if (id === "antigravity" && !nextEntry.additionalModels) {
+      nextEntry.additionalModels = [...ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES];
+    }
+    if (Object.keys(nextEnv).length > 0) {
+      nextEntry.env = nextEnv;
+    } else {
+      delete nextEntry.env;
+    }
+
+    const droppedEnvKey = Object.keys(previousEnv).some((key) => !(key in (nextEntry.env ?? {})));
+    if (id in rawProviders && droppedEnvKey) {
+      await client.config.patch({ removeProviders: [id] });
+    }
+
+    if (Object.keys(nextEntry).length > 0) {
+      await client.config.patch({ providers: { [id]: nextEntry } });
+    }
+    updatedProviders.push(id);
+  }
+
+  if (updatedProviders.length > 0) {
+    await client.providers.refresh({ providers: updatedProviders }).catch(() => undefined);
+  }
+
+  return {
+    serverId,
+    updatedProviders,
+    effectiveProxy: normalizedProxy,
+  };
+}

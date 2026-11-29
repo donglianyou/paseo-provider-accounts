@@ -1,0 +1,345 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  readSharedTunnelProxy,
+  resolveTargetCommand,
+  startHttpToSocksBridge,
+} from "./ssh-proxy-launcher.mjs";
+
+type Cleanup = () => Promise<void> | void;
+const cleanups: Cleanup[] = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+});
+
+function listenServer(server: net.Server): Promise<number> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      const addr = server.address();
+      if (!addr || typeof addr !== "object") {
+        reject(new Error("Missing server address"));
+        return;
+      }
+      resolve(addr.port);
+    });
+  });
+}
+
+function closeServer(server: net.Server): Promise<void> {
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+  });
+}
+
+async function startFakeSocks5Server(
+  handler: (sock: net.Socket, attempt: number) => void,
+): Promise<{ port: number; attempts: () => number }> {
+  let attempts = 0;
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((sock) => {
+    attempts += 1;
+    sockets.add(sock);
+    sock.once("close", () => sockets.delete(sock));
+    handler(sock, attempts);
+  });
+  const port = await listenServer(server);
+  cleanups.push(async () => {
+    for (const sock of sockets) sock.destroy();
+    await closeServer(server);
+  });
+  return { port, attempts: () => attempts };
+}
+
+function acceptSocks5AndEcho(sock: net.Socket, banner: string): void {
+  let step = 0;
+  let buf = Buffer.alloc(0);
+  sock.on("data", (chunk) => {
+    if (step < 2) {
+      buf = Buffer.concat([buf, chunk]);
+      if (step === 0 && buf.length >= 3) {
+        buf = buf.subarray(3);
+        step = 1;
+        sock.write(Buffer.from([0x05, 0x00]));
+      }
+      if (step === 1 && buf.length >= 5) {
+        const atyp = buf[3];
+        const reqLen = atyp === 0x03 ? 4 + 1 + buf[4] + 2 : atyp === 0x01 ? 10 : 22;
+        if (buf.length < reqLen) return;
+        const rest = buf.subarray(reqLen);
+        step = 2;
+        // Reply: VER=5, REP=0 (succeeded), RSV=0, ATYP=1, BND.ADDR=127.0.0.1, BND.PORT=0
+        sock.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+        if (rest.length > 0) sock.write(`${banner}:${rest.toString("utf8")}`);
+      }
+      return;
+    }
+    sock.write(`${banner}:${chunk.toString("utf8")}`);
+  });
+}
+
+function sendConnect(proxyUrl: string, target: string, payload?: string): Promise<string> {
+  const parsed = new URL(proxyUrl);
+  return new Promise((resolve, reject) => {
+    const sock = net.createConnection({ host: parsed.hostname, port: Number(parsed.port) });
+    let data = "";
+    let sentPayload = false;
+    sock.once("error", reject);
+    sock.on("data", (chunk) => {
+      data += chunk.toString("utf8");
+      if (!sentPayload && data.includes("\r\n\r\n")) {
+        if (!data.startsWith("HTTP/1.1 200")) {
+          sock.destroy();
+          resolve(data);
+          return;
+        }
+        if (payload) {
+          sentPayload = true;
+          sock.write(payload);
+        } else {
+          sock.destroy();
+          resolve(data);
+        }
+      } else if (sentPayload && payload && data.includes(payload)) {
+        sock.destroy();
+        resolve(data);
+      }
+    });
+    sock.once("close", () => resolve(data));
+    sock.once("connect", () => {
+      sock.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`);
+    });
+  });
+}
+
+describe("startHttpToSocksBridge", () => {
+  it("falls back to a dedicated SSH tunnel when the shared SOCKS5 port stalls", async () => {
+    const stalledPrimary = await startFakeSocks5Server(() => {
+      // Simulate TCP head-of-line stall: accept connection but never reply.
+    });
+    const healthyFallback = await startFakeSocks5Server((sock) => {
+      acceptSocks5AndEcho(sock, "fallback-ok");
+    });
+
+    let fallbackStarts = 0;
+    let fallbackStops = 0;
+    const diagnostics: string[] = [];
+
+    const bridge = await startHttpToSocksBridge("127.0.0.1", stalledPrimary.port, {
+      connectTimeoutMs: 120,
+      retryDelayMs: 20,
+      fallbackCooldownMs: 5_000,
+      fallbackSshHost: "coolify-us",
+      startFallbackTunnel: async () => {
+        fallbackStarts += 1;
+        return {
+          proxyUrl: `socks5://127.0.0.1:${healthyFallback.port}`,
+          stop: () => {
+            fallbackStops += 1;
+          },
+        };
+      },
+      onDiagnostic: (msg: string) => diagnostics.push(msg),
+    });
+    cleanups.push(() => bridge.stop());
+
+    const first = await sendConnect(
+      bridge.httpProxyUrl,
+      "daily-cloudcode-pa.googleapis.com:443",
+      "PING1",
+    );
+    expect(first).toContain("HTTP/1.1 200 Connection Established");
+    expect(first).toContain("fallback-ok:PING1");
+    expect(stalledPrimary.attempts()).toBe(1);
+    expect(fallbackStarts).toBe(1);
+    expect(diagnostics.some((line) => line.includes("switching to dedicated fallback SSH tunnel"))).toBe(true);
+
+    // Second request during cooldown reuses the healthy fallback immediately without stalling on primary.
+    const second = await sendConnect(
+      bridge.httpProxyUrl,
+      "daily-cloudcode-pa.googleapis.com:443",
+      "PING2",
+    );
+    expect(second).toContain("fallback-ok:PING2");
+    expect(stalledPrimary.attempts()).toBe(1);
+    expect(fallbackStarts).toBe(1);
+
+    bridge.stop();
+    expect(fallbackStops).toBe(1);
+  });
+
+  it("retries immediately when primary SOCKS5 closes before completing handshake", async () => {
+    const flakyPrimary = await startFakeSocks5Server((sock, attempt) => {
+      if (attempt === 1) {
+        sock.destroy();
+        return;
+      }
+      acceptSocks5AndEcho(sock, "retry-ok");
+    });
+
+    const bridge = await startHttpToSocksBridge("127.0.0.1", flakyPrimary.port, {
+      connectTimeoutMs: 500,
+      retryDelayMs: 20,
+      onDiagnostic: () => undefined,
+    });
+    cleanups.push(() => bridge.stop());
+
+    const response = await sendConnect(
+      bridge.httpProxyUrl,
+      "daily-cloudcode-pa.googleapis.com:443",
+      "HELLO",
+    );
+    expect(response).toContain("HTTP/1.1 200 Connection Established");
+    expect(response).toContain("retry-ok:HELLO");
+    expect(flakyPrimary.attempts()).toBe(2);
+  });
+
+  it("returns 502 Bad Gateway with a diagnostic when all attempts fail", async () => {
+    const brokenPrimary = await startFakeSocks5Server((sock) => {
+      sock.destroy();
+    });
+    const diagnostics: string[] = [];
+
+    const bridge = await startHttpToSocksBridge("127.0.0.1", brokenPrimary.port, {
+      connectTimeoutMs: 200,
+      retryDelayMs: 10,
+      onDiagnostic: (msg: string) => diagnostics.push(msg),
+    });
+    cleanups.push(() => bridge.stop());
+
+    const response = await sendConnect(
+      bridge.httpProxyUrl,
+      "daily-cloudcode-pa.googleapis.com:443",
+    );
+    expect(response).toContain("HTTP/1.1 502 Bad Gateway");
+    expect(diagnostics.some((line) => line.includes("daily-cloudcode-pa.googleapis.com:443"))).toBe(
+      true,
+    );
+  });
+
+  it("prefers a live shared fallback tunnel before spawning an ephemeral SSH process", async () => {
+    const stalledPrimary = await startFakeSocks5Server(() => {
+      // Stalled primary SOCKS5.
+    });
+    const healthyShared = await startFakeSocks5Server((sock) => {
+      acceptSocks5AndEcho(sock, "shared-ok");
+    });
+
+    let ephemeralStarts = 0;
+    const bridge = await startHttpToSocksBridge("127.0.0.1", stalledPrimary.port, {
+      connectTimeoutMs: 120,
+      retryDelayMs: 20,
+      fallbackSshHost: "coolify-us",
+      findSharedFallbackTunnel: async () => `socks5://127.0.0.1:${healthyShared.port}`,
+      startFallbackTunnel: async () => {
+        ephemeralStarts += 1;
+        throw new Error("should not spawn ephemeral ssh when shared tunnel is live");
+      },
+      onDiagnostic: () => undefined,
+    });
+    cleanups.push(() => bridge.stop());
+
+    const res = await sendConnect(
+      bridge.httpProxyUrl,
+      "daily-cloudcode-pa.googleapis.com:443",
+      "PING",
+    );
+    expect(res).toContain("HTTP/1.1 200 Connection Established");
+    expect(res).toContain("shared-ok:PING");
+    expect(ephemeralStarts).toBe(0);
+  });
+});
+
+describe("resolveTargetCommand and readSharedTunnelProxy", () => {
+  it("handles Antigravity ACP, login, profile flags, non-ACP usage, and stale binary paths", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paseo-launcher-cmd-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const fakeAgy = path.join(root, "agy");
+    await writeFile(fakeAgy, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+
+    const baseEnv = {
+      PASEO_PROXY_SOURCE_TARGET_CMD: JSON.stringify([
+        fakeAgy,
+        "acp",
+        "--gemini-dir",
+        ".gemini-work",
+        "--app-data-dir",
+        "antigravity-work",
+      ]),
+    };
+
+    // Non-ACP usage command strips `acp` and ACP-only profile flags
+    expect(
+      resolveTargetCommand("antigravity", ["-p", "/usage", "--output-format", "json"], baseEnv),
+    ).toEqual({
+      bin: fakeAgy,
+      args: ["-p", "/usage", "--output-format", "json"],
+      skipTunnel: false,
+    });
+
+    // Explicit `acp --login` places profile args AFTER `acp` and keeps `--disable-telemetry`
+    expect(resolveTargetCommand("antigravity", ["acp", "--login"], baseEnv)).toEqual({
+      bin: fakeAgy,
+      args: [
+        "acp",
+        "--gemini-dir",
+        ".gemini-work",
+        "--app-data-dir",
+        "antigravity-work",
+        "--login",
+        "--disable-telemetry",
+      ],
+      skipTunnel: false,
+    });
+
+    // `--version` bypasses tunnel
+    expect(resolveTargetCommand("antigravity", ["--version"], baseEnv)).toEqual({
+      bin: fakeAgy,
+      args: ["--version"],
+      skipTunnel: true,
+    });
+
+    // Non-existent absolute binary falls back to host default instead of throwing ENOENT
+    const stale = resolveTargetCommand("antigravity", ["acp"], {
+      PASEO_PROXY_SOURCE_TARGET_CMD: JSON.stringify(["/nonexistent/path/to/agy", "acp"]),
+    });
+    expect(stale.bin).not.toBe("/nonexistent/path/to/agy");
+    expect(stale.args).toEqual(["acp", "--disable-telemetry"]);
+  });
+
+  it("reads a live shared tunnel state file from PASEO_HOME", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paseo-shared-tunnel-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const live = await startFakeSocks5Server((sock) => {
+      acceptSocks5AndEcho(sock, "ok");
+    });
+
+    const tunnelsDir = path.join(root, "plugin-data", "provider-accounts", "tunnels");
+    await mkdir(tunnelsDir, { recursive: true });
+    await writeFile(
+      path.join(tunnelsDir, "srv_test.json"),
+      JSON.stringify({
+        serverId: "srv_test",
+        sshHost: "coolify-us",
+        proxyUrl: `socks5://127.0.0.1:${live.port}`,
+        port: live.port,
+        state: "ready",
+      }),
+    );
+
+    expect(
+      await readSharedTunnelProxy("srv_test", { paseoHome: root, expectedSshHost: "coolify-us" }),
+    ).toBe(`socks5://127.0.0.1:${live.port}`);
+    expect(
+      await readSharedTunnelProxy("srv_test", { paseoHome: root, expectedSshHost: "other-host" }),
+    ).toBeNull();
+  });
+});

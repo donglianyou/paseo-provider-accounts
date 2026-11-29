@@ -1,0 +1,251 @@
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  cancelLoginRpc,
+  deleteAccountRpc,
+  deployAcpKeyRpc,
+  deleteSshRouteRpc,
+  discoverModelsRpc,
+  exportQoderAuthRpc,
+  importQoderAuthRpc,
+  listAccountsRpc,
+  listSshRoutesRpc,
+  logoutAccountRpc,
+  pollLoginRpc,
+  readProxySourceBinding,
+  saveAccountRpc,
+  saveSshRouteRpc,
+  startLoginRpc,
+  submitLoginCodeRpc,
+  testProxyRpc,
+  testSshRouteRpc,
+  toggleAccountRpc,
+} from "./shared/contracts";
+import {
+  asStringRecord,
+  bootstrapHealIsolatedDirsFromDisk,
+  deleteAccount,
+  discoverRelayModels,
+  ensureAntigravityCommandHealed,
+  ensureProviderIsolatedDirsOnDisk,
+  healMissingAccountDirs,
+  listAccounts,
+  logoutAccount,
+  sanitizeAgentCreateConfigForThinking,
+  sanitizeCodexCreateConfigForFlex,
+  saveAccount,
+  testProxyConnectivity,
+  toggleAccount,
+  type RawProviderConfig,
+} from "./server/accounts";
+import { deployAcpKey } from "./server/deploy-acp-key";
+import { exportQoderAuth, importQoderAuth } from "./server/qoder-auth-sync";
+import { LoginManager } from "./server/login-manager";
+import { deleteSshRoute, listSshRoutes, saveSshRoute, testSshRoute } from "./server/ssh-routes";
+import { SshTunnelManager } from "./server/ssh-tunnel-manager";
+
+export default function contribute(server: PluginServerContext) {
+  const loginManager = new LoginManager();
+  const tunnelManager = new SshTunnelManager();
+  let reconciledOnce = false;
+
+  const ensureReconciledOnce = (paseo: PluginHandlerContext["paseo"]) => {
+    if (reconciledOnce) return;
+    reconciledOnce = true;
+    void healMissingAccountDirs(paseo).catch(() => {
+      reconciledOnce = false;
+    });
+  };
+
+  // Immediately ensure any configured isolated directories (CODEX_HOME, CLAUDE_CONFIG_DIR, TRAE_HOME, etc.)
+  // exist on disk when the plugin starts on this host, pre-warm shared SSH proxy tunnels, and reconcile
+  // per-model thinking capabilities (such as Gemini 4 Carbon Low/Medium/High vs Neon Low..Extra).
+  void bootstrapHealIsolatedDirsFromDisk();
+  void tunnelManager.warmFromConfig();
+  const startupPaseo = (server as PluginServerContext & { paseo?: PluginHandlerContext["paseo"] })
+    .paseo;
+  if (startupPaseo) {
+    ensureReconciledOnce(startupPaseo);
+  }
+
+  // Guard sessions against unsupported client-remembered `service_tier: "flex"` on ChatGPT OAuth Codex
+  // and unsupported `thinkingOptionId` (e.g. `xhigh` remembered from Gemini 4 Neon when opening Carbon).
+  const removeCreateHook = server.addHook("agent.create.before", async ({ request }, { paseo }) => {
+    ensureReconciledOnce(paseo);
+    try {
+      const { config } = await paseo.config.get();
+      const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+      void ensureAntigravityCommandHealed(paseo, rawProviders).catch(() => undefined);
+      const rawTier =
+        typeof request.config.providerOptions?.service_tier === "string"
+          ? request.config.providerOptions.service_tier
+          : typeof request.config.featureValues?.service_tier === "string"
+            ? request.config.featureValues.service_tier
+            : null;
+      const needsFlexCheck = Boolean(rawTier && rawTier.trim().toLowerCase() === "flex");
+      const needsThinkingCheck = Boolean(
+        typeof request.config.thinkingOptionId === "string" &&
+          request.config.thinkingOptionId.trim(),
+      );
+      if (!needsFlexCheck && !needsThinkingCheck) return;
+
+      let currentConfig = request.config;
+      let changed = false;
+
+      if (needsFlexCheck) {
+        const flexSanitized = await sanitizeCodexCreateConfigForFlex(currentConfig, rawProviders);
+        if (flexSanitized) {
+          currentConfig = flexSanitized;
+          changed = true;
+        }
+      }
+
+      if (needsThinkingCheck) {
+        const thinkingSanitized = sanitizeAgentCreateConfigForThinking(currentConfig, rawProviders);
+        if (thinkingSanitized) {
+          currentConfig = thinkingSanitized;
+          changed = true;
+        }
+      }
+
+      if (!changed) return;
+      return {
+        ...request,
+        config: currentConfig,
+      };
+    } catch {
+      // Never block agent creation if config inspection fails transiently.
+    }
+  });
+
+  // Also ensure the target provider's isolated directory and shared SSH proxy tunnel are ready
+  // right before any agent session opens.
+  const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    ensureReconciledOnce(paseo);
+    try {
+      const { config } = await paseo.config.get();
+      const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+      if (request.provider === "antigravity") {
+        await ensureAntigravityCommandHealed(paseo, rawProviders).catch(() => undefined);
+      } else {
+        void ensureAntigravityCommandHealed(paseo, rawProviders).catch(() => undefined);
+      }
+      const cfg = rawProviders[request.provider];
+      if (cfg) {
+        await ensureProviderIsolatedDirsOnDisk(request.provider, cfg);
+        const env = asStringRecord(cfg.env);
+        const isDerivedRelay =
+          env.PASEO_PROXY_SOURCE_BYPASS === "1" ||
+          Boolean(env.ANTHROPIC_BASE_URL) ||
+          Boolean(env.OPENAI_BASE_URL);
+        if (!isDerivedRelay) {
+          const proxySource = readProxySourceBinding(env);
+          if (proxySource?.serverId && !proxySource.fixedProxyUrl) {
+            await tunnelManager.ensureTunnel(proxySource.serverId, { waitMs: 5000 }).catch(() => undefined);
+          }
+        }
+      }
+    } catch {
+      // Never block agent session open if config read or tunnel warm-up fails transiently.
+    }
+  });
+
+  server.handle(listAccountsRpc, async (_input, { paseo }) => {
+    reconciledOnce = true;
+    return listAccounts(paseo);
+  });
+
+  server.handle(deployAcpKeyRpc, async ({ id, targetId }, { paseo }) => {
+    await deployAcpKey(paseo, id, targetId);
+    return {};
+  });
+
+  server.handle(exportQoderAuthRpc, async (input, { paseo }) => {
+    return exportQoderAuth(paseo, input);
+  });
+
+  server.handle(importQoderAuthRpc, async (input, { paseo }) => {
+    return importQoderAuth(paseo, input);
+  });
+
+  server.handle(saveAccountRpc, async (input, { paseo }) => {
+    const result = await saveAccount(paseo, input);
+    if (result.account.enabled && result.account.proxySource?.serverId && !result.account.proxySource.fixedProxyUrl) {
+      void tunnelManager.ensureTunnel(result.account.proxySource.serverId, { waitMs: 0 }).catch(() => undefined);
+    }
+    return result;
+  });
+
+  server.handle(toggleAccountRpc, async ({ id, enabled }, { paseo }) => {
+    return toggleAccount(paseo, id, enabled);
+  });
+
+  server.handle(deleteAccountRpc, async ({ id, deleteCredentialsDir }, { paseo }) => {
+    return deleteAccount(paseo, id, deleteCredentialsDir ?? false);
+  });
+
+  server.handle(logoutAccountRpc, async ({ id }, { paseo }) => {
+    return logoutAccount(paseo, id);
+  });
+
+  server.handle(testProxyRpc, async ({ proxyUrl }) => {
+    return testProxyConnectivity(proxyUrl);
+  });
+
+  server.handle(discoverModelsRpc, async (input, { paseo }) => {
+    return discoverRelayModels(paseo, input);
+  });
+
+  server.handle(startLoginRpc, async ({ id, method }, { paseo }) => {
+    try {
+      const { config } = await paseo.config.get();
+      const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+      const env = asStringRecord(rawProviders[id]?.env);
+      const proxySource = readProxySourceBinding(env);
+      if (proxySource?.serverId && !proxySource.fixedProxyUrl) {
+        await tunnelManager.ensureTunnel(proxySource.serverId, { waitMs: 5000 }).catch(() => undefined);
+      }
+    } catch {
+      // Non-fatal: launcher falls back to ephemeral tunnel.
+    }
+    return loginManager.startLogin(paseo, id, method);
+  });
+
+  server.handle(pollLoginRpc, async ({ jobId }) => {
+    return loginManager.pollJob(jobId);
+  });
+
+  server.handle(submitLoginCodeRpc, async ({ jobId, code }) => {
+    return loginManager.submitInput(jobId, code);
+  });
+
+  server.handle(cancelLoginRpc, async ({ jobId }) => {
+    await loginManager.cancelJob(jobId);
+    return { ok: true as const };
+  });
+
+  server.handle(listSshRoutesRpc, async () => {
+    return listSshRoutes();
+  });
+
+  server.handle(saveSshRouteRpc, async (input) => {
+    const result = await saveSshRoute(input);
+    void tunnelManager.reconcileRoute(result.route).catch(() => undefined);
+    return result;
+  });
+
+  server.handle(deleteSshRouteRpc, async ({ serverId }) => {
+    const result = await deleteSshRoute(serverId);
+    await tunnelManager.stopTunnel(serverId).catch(() => undefined);
+    return result;
+  });
+
+  server.handle(testSshRouteRpc, async (input) => {
+    return testSshRoute(input);
+  });
+
+  return async () => {
+    removeCreateHook();
+    removeOpenHook();
+    await Promise.all([loginManager.disposeAll(), tunnelManager.disposeAll()]);
+  };
+}
