@@ -1,12 +1,18 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import { formatCommandString, tokenizeCommandString } from "../shared/contracts";
-import { listAccountsViaPaseoClient, saveAccountViaPaseoClient } from "./remote-host-adapter";
+import { utf8ToBase64 } from "../shared/encoding";
+import {
+  exportQoderAuthViaPaseoClient,
+  listAccountsViaPaseoClient,
+  saveAccountViaPaseoClient,
+} from "./remote-host-adapter";
 
 const host = vi.hoisted(() => ({
   config: { get: vi.fn(), patch: vi.fn() },
   providers: { refresh: vi.fn(), snapshot: vi.fn() },
   projects: { list: vi.fn() },
   workspaces: { list: vi.fn() },
+  terminals: { create: vi.fn() },
 }));
 vi.mock("@getpaseo/plugin/client", () => ({ getPaseoClient: () => host }));
 
@@ -439,4 +445,223 @@ test("hydrates remote Qoder CN browser auth before patching clean config and cle
       },
     ),
   ).rejects.toThrow("Authentication required");
+});
+
+test("exportQoderAuthViaPaseoClient returns PAT from remote config without creating a terminal", async () => {
+  host.config.get.mockResolvedValue({
+    config: {
+      providers: {
+        "qoder-cn": {
+          extends: "acp",
+          command: ["qodercn", "--acp"],
+          env: {
+            PASEO_ACP_PRESET: "qoder-cn",
+            QODERCN_PERSONAL_ACCESS_TOKEN: "qcn-pat-secret",
+          },
+        },
+      },
+    },
+  });
+
+  const exported = await exportQoderAuthViaPaseoClient("remote-src", "qoder-cn", "qoder-cn");
+  expect(exported).toEqual({
+    kind: "pat",
+    preset: "qoder-cn",
+    tokenEnv: "QODERCN_PERSONAL_ACCESS_TOKEN",
+    token: "qcn-pat-secret",
+  });
+  expect(host.terminals.create).not.toHaveBeenCalled();
+});
+
+test("exportQoderAuthViaPaseoClient reads browser auth via remote terminal and cleans up", async () => {
+  host.config.get.mockResolvedValue({
+    config: {
+      providers: {
+        qoder: {
+          extends: "acp",
+          command: ["qoder", "--acp"],
+          env: { PASEO_ACP_PRESET: "qoder", QODER_CONFIG_DIR: "/home/paseo/.qoder" },
+        },
+      },
+    },
+  });
+  host.workspaces.list.mockResolvedValue({ entries: [{ id: "ws-1", directory: "/home/paseo/repo" }] });
+
+  let nonce = "";
+  const written: string[] = [];
+  const kill = vi.fn().mockResolvedValue(undefined);
+  host.terminals.create.mockResolvedValue({
+    id: "term-1",
+    write: (data: string) => {
+      written.push(data);
+      const match = data.match(/n='([a-z0-9]+)'/);
+      if (match?.[1]) nonce = match[1];
+      return data.length;
+    },
+    capture: vi.fn().mockImplementation(async () => {
+      const b64 = utf8ToBase64(
+        JSON.stringify({ machineId: "mid-1234", user: "encrypted-user-blob" }),
+      );
+      return {
+        lines: [
+          `$ ${written[0] ?? ""}`,
+          `__QEXP_OK_${nonce}__`,
+          b64.slice(0, 12),
+          b64.slice(12),
+          `__QEXP_OKE_${nonce}__`,
+        ],
+      };
+    }),
+    kill,
+  });
+
+  const exported = await exportQoderAuthViaPaseoClient("idc", "qoder", "qoder");
+  expect(exported).toEqual({
+    kind: "browser-auth",
+    preset: "qoder",
+    machineId: "mid-1234",
+    user: "encrypted-user-blob",
+  });
+  expect(written[0]).not.toContain("!");
+  expect(kill).toHaveBeenCalledTimes(1);
+});
+
+test("hydrateRemoteQoderBrowserAuth falls back to terminal when temp ACP hydrator is unavailable, and fails if no terminal is available", async () => {
+  host.config.get.mockResolvedValue({
+    config: {
+      providers: {
+        qoder: {
+          extends: "acp",
+          command: ["qoder", "--acp"],
+          env: { PASEO_ACP_PRESET: "qoder" },
+        },
+      },
+    },
+  });
+  host.workspaces.list.mockResolvedValue({ entries: [] });
+  host.providers.snapshot.mockImplementation(async () => {
+    const syncPatch = host.config.patch.mock.calls
+      .map(([arg]) => arg)
+      .find((p) => Object.keys(p.providers ?? {}).some((k) => k.startsWith("qoder-auth-sync-intl-")));
+    const syncId = syncPatch ? Object.keys(syncPatch.providers)[0]! : "none";
+    return {
+      entries: [
+        { provider: syncId, status: "unavailable", error: "command 'node' not found" },
+        { provider: "qoder", status: "ready", models: [{ id: "auto", label: "Auto" }] },
+      ],
+    };
+  });
+
+  await expect(
+    saveAccountViaPaseoClient(
+      "macbook",
+      {
+        mode: "edit",
+        kind: "domestic-acp",
+        domesticPreset: "qoder",
+        id: "qoder",
+        label: "Qoder CLI",
+        reuseDesktopDir: true,
+        customCommand: "qoder --acp",
+        models: [],
+      },
+      {
+        ...deploy,
+        qoderBrowserAuth: {
+          preset: "qoder",
+          user: "synced-user",
+          machineId: "synced-mid",
+        },
+      },
+    ),
+  ).rejects.toThrow("command 'node' not found");
+
+  // Now provide a workspace + terminal fallback and verify hydration succeeds.
+  host.config.patch.mockClear();
+  host.workspaces.list.mockResolvedValue({ entries: [{ id: "ws-mbp", directory: "/Users/developer/proj" }] });
+  let nonce = "";
+  let sentPayload = false;
+  const kill = vi.fn().mockResolvedValue(undefined);
+  host.terminals.create.mockResolvedValue({
+    id: "term-hyd",
+    write: (data: string) => {
+      const match = data.match(/n='([a-z0-9]+)'/);
+      if (match?.[1]) nonce = match[1];
+      if (nonce && data.includes(`END_${nonce}`)) sentPayload = true;
+      return data.length;
+    },
+    capture: vi.fn().mockImplementation(async () => ({
+      lines: sentPayload ? [`QH_R_${nonce}`, `QH_O_${nonce}`] : [`QH_R_${nonce}`],
+    })),
+    kill,
+  });
+
+  const ok = await saveAccountViaPaseoClient(
+    "macbook",
+    {
+      mode: "edit",
+      kind: "domestic-acp",
+      domesticPreset: "qoder",
+      id: "qoder",
+      label: "Qoder CLI",
+      reuseDesktopDir: true,
+      customCommand: "qoder --acp",
+      models: [],
+    },
+    {
+      ...deploy,
+      qoderBrowserAuth: {
+        preset: "qoder",
+        user: "synced-user",
+        machineId: "synced-mid",
+      },
+    },
+  );
+  expect(ok.id).toBe("qoder");
+  expect(sentPayload).toBe(true);
+  expect(kill).toHaveBeenCalledTimes(1);
+});
+
+test("saveAccountViaPaseoClient ignores stale cross-OS QODER_CONFIG_DIR during cross-host deploy", async () => {
+  host.config.get.mockResolvedValue({
+    config: {
+      plugins: {
+        "provider-accounts": {
+          path: "C:\\Users\\developer\\.paseo\\plugin-distribution\\replicas\\provider-accounts\\rev1",
+          enabled: true,
+        },
+      },
+      providers: {
+        qoder: {
+          extends: "acp",
+          command: ["C:\\Users\\developer\\AppData\\Local\\ExampleVendor\\Paseo\\providers\\qoder\\qoder.cmd", "--acp"],
+          env: {
+            PASEO_ACP_PRESET: "qoder",
+            QODER_CONFIG_DIR: "/Users/developer/.qoder",
+          },
+        },
+      },
+    },
+  });
+  host.providers.snapshot.mockResolvedValue({
+    entries: [{ provider: "qoder", status: "ready", models: [{ id: "auto", label: "Auto" }] }],
+  });
+
+  await saveAccountViaPaseoClient(
+    "windows",
+    {
+      mode: "edit",
+      kind: "domestic-acp",
+      domesticPreset: "qoder",
+      id: "qoder",
+      label: "Qoder CLI",
+      reuseDesktopDir: true,
+      customCommand: "qoder --acp",
+      models: [],
+    },
+    deploy,
+  );
+
+  const finalPatch = host.config.patch.mock.lastCall?.[0];
+  expect(finalPatch.providers.qoder.env.QODER_CONFIG_DIR).toBeUndefined();
 });

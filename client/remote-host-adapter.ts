@@ -37,8 +37,17 @@ import {
   type ProviderHealth,
   type ProxySourceBinding,
   type QoderBrowserAuth,
+  type QoderExportedAuth,
+  type QoderPreset,
   type SaveAccountInput,
 } from "../shared/contracts";
+import {
+  base64ToUtf8,
+  chunkBase64Lines,
+  extractLastFramedBase64,
+  extractLastFramedJson,
+  utf8ToBase64,
+} from "../shared/encoding";
 
 type HostPaseoClient = ReturnType<
   typeof getPaseoClient
@@ -267,8 +276,12 @@ function inferRemoteHome(
 async function collectRemoteHintPaths(client: HostPaseoClient): Promise<string[]> {
   const paths: string[] = [];
   const [projectsRes, workspacesRes] = await Promise.all([
-    client.projects.list().catch(() => null),
-    client.workspaces.list().catch(() => null),
+    Promise.resolve()
+      .then(() => client.projects?.list?.())
+      .catch(() => null),
+    Promise.resolve()
+      .then(() => client.workspaces?.list?.())
+      .catch(() => null),
   ]);
 
   const extractList = (res: unknown): Array<Record<string, unknown>> => {
@@ -287,6 +300,33 @@ async function collectRemoteHintPaths(client: HostPaseoClient): Promise<string[]
     }
   }
   return paths;
+}
+
+function isWindowsPath(value: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\");
+}
+
+function isPosixPath(value: string): boolean {
+  return value.startsWith("/");
+}
+
+function isCompatibleTargetDir(
+  dir: string | undefined,
+  isWindowsTarget: boolean,
+  inferredHome: string,
+): dir is string {
+  const trimmed = dir?.trim() ?? "";
+  if (!trimmed) return false;
+  if (isWindowsTarget) {
+    if (isPosixPath(trimmed)) return false;
+  } else if (isWindowsPath(trimmed)) {
+    return false;
+  }
+  if (inferredHome) {
+    if (inferredHome.startsWith("/home/") && trimmed.startsWith("/Users/")) return false;
+    if (inferredHome.startsWith("/Users/") && trimmed.startsWith("/home/")) return false;
+  }
+  return true;
 }
 
 function joinRemoteHome(remoteHome: string, folderName: string): string {
@@ -714,7 +754,214 @@ const LOAD_SSH_PROXY_LAUNCHER =
 // `.auth/machine_id` and `.auth/user` atomically on any remote host (POSIX or Windows),
 // even when `provider-accounts` is not installed on that target.
 export const QODER_AUTH_HYDRATE_SCRIPT =
-  "import { randomBytes } from 'node:crypto'; import { mkdir, rename, rm, writeFile } from 'node:fs/promises'; import { homedir } from 'node:os'; import { join } from 'node:path'; const u = (process.env.PASEO_QODER_SYNC_USER || '').trim(); const m = (process.env.PASEO_QODER_SYNC_MACHINE_ID || '').trim(); if (!u || !m) process.exit(1); const dirEnv = process.env.PASEO_QODER_SYNC_DIR_ENV || ''; const rawDir = ((dirEnv && process.env[dirEnv]) || '').trim(); const home = homedir(); const baseDir = !rawDir ? join(home, process.env.PASEO_QODER_SYNC_DIR_NAME || '.qoder') : rawDir === '~' ? home : (rawDir.startsWith('~/') || rawDir.startsWith('~\\\\')) ? join(home, rawDir.slice(2)) : rawDir; const authDir = join(baseDir, '.auth'); await mkdir(authDir, { recursive: true, mode: 0o700 }); const writeAtomic = async (name, val) => { const dest = join(authDir, name); const tmp = dest + '.' + randomBytes(6).toString('hex') + '.tmp'; try { await writeFile(tmp, val, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); await rename(tmp, dest); } finally { await rm(tmp, { force: true }).catch(() => undefined); } }; await writeAtomic('machine_id', m); await writeAtomic('user', u);";
+  "import { randomBytes } from 'node:crypto'; import { mkdir, rename, rm, writeFile } from 'node:fs/promises'; import { homedir } from 'node:os'; import { join } from 'node:path'; const u = (process.env.PASEO_QODER_SYNC_USER || '').trim(); const m = (process.env.PASEO_QODER_SYNC_MACHINE_ID || '').trim(); if (!u || !m) process.exit(1); const dirEnv = process.env.PASEO_QODER_SYNC_DIR_ENV || ''; const rawDir = ((dirEnv && process.env[dirEnv]) || '').trim(); const home = homedir(); const baseDir = !rawDir ? join(home, process.env.PASEO_QODER_SYNC_DIR_NAME || '.qoder') : rawDir === '~' ? home : (rawDir.startsWith('~/') || rawDir.startsWith('~\\\\')) ? join(home, rawDir.slice(2)) : rawDir; const authDir = join(baseDir, '.auth'); await mkdir(authDir, { recursive: true, mode: 0o700 }); const writeAtomic = async (name, val) => { const dest = join(authDir, name); const tmp = dest + '.' + randomBytes(6).toString('hex') + '.tmp'; try { await writeFile(tmp, val, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); await rename(tmp, dest); } finally { await rm(tmp, { force: true }).catch(() => undefined); } }; await writeAtomic('machine_id', m); await writeAtomic('user', u); const nonce = process.env.PASEO_QODER_SYNC_NONCE || ''; if (nonce) console.error('PASEO_QODER_SYNC_OK:' + nonce);";
+
+const MAX_QODER_USER_BYTES = 32_768;
+const MAX_QODER_MACHINE_ID_BYTES = 256;
+
+function randomNonce(): string {
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`.replace(/[^a-z0-9]/gi, "");
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function pickRemoteWorkspaceId(client: HostPaseoClient): Promise<string | null> {
+  const res = await Promise.resolve()
+    .then(() => client.workspaces?.list?.())
+    .catch(() => null);
+  const entries = (res as { entries?: Array<{ id?: unknown }> } | null)?.entries;
+  if (!Array.isArray(entries)) return null;
+  for (const item of entries) {
+    if (typeof item?.id === "string" && item.id.trim()) {
+      return item.id.trim();
+    }
+  }
+  return null;
+}
+
+async function tryHydrateRemoteQoderViaTerminal(
+  client: HostPaseoClient,
+  opts: {
+    preset: QoderPreset;
+    configDir?: string;
+    user: string;
+    machineId: string;
+  },
+): Promise<boolean> {
+  if (!client.terminals?.create) return false;
+  const workspaceId = await pickRemoteWorkspaceId(client);
+  if (!workspaceId) return false;
+
+  const isCn = opts.preset === "qoder-cn";
+  const defaultDirName = isCn ? ".qoder-cn" : ".qoder";
+  const nonce = randomNonce();
+  const readyMarker = `QH_R_${nonce}`;
+  const okMarker = `QH_O_${nonce}`;
+  const errBegin = `QH_E_${nonce}`;
+  const errEnd = `QH_EE_${nonce}`;
+
+  const cmd =
+    `node -e "const fs=require('fs'),os=require('os'),p=require('path'),c=require('crypto'),n='${nonce}',s='ST_'+n,e='END_'+n;` +
+    `let b='';console.log('QH_'+'R_'+n);` +
+    `process.stdin.on('data',d=>{b+=d;const i=b.indexOf(e);if(i<0)return;const j=b.indexOf(s);if(j<0)return;` +
+    `try{const x=JSON.parse(Buffer.from(b.slice(j+s.length,i).replace(/[^A-Za-z0-9+/=]/g,''),'base64').toString('utf8')),` +
+    `h=os.homedir(),r=(x.d||'').trim(),bd=r?(r==='~'?h:r.startsWith('~/')||r.startsWith('~'+p.sep)?p.join(h,r.slice(2)):r):p.join(h,x.f),ad=p.join(bd,'.auth');` +
+    `fs.mkdirSync(ad,{recursive:true,mode:0o700});` +
+    `for(const[k,v]of[['machine_id',x.m],['user',x.u]]){const dst=p.join(ad,k),t=dst+'.'+c.randomBytes(6).toString('hex')+'.tmp';try{fs.writeFileSync(t,v,{encoding:'utf8',mode:0o600,flag:'wx'});fs.renameSync(t,dst)}finally{fs.rmSync(t,{force:true})}}` +
+    `console.log('QH_'+'O_'+n)}` +
+    `catch(z){console.log('QH_'+'E_'+n);console.log(Buffer.from(String(z&&z.message||z),'utf8').toString('base64'));console.log('QH_'+'EE_'+n)}process.exit(0)})"`;
+
+  const term = await client.terminals.create({
+    workspaceId,
+    name: `qoder-auth-sync-${isCn ? "cn" : "intl"}`,
+  });
+  try {
+    term.write(`${cmd}\r`);
+    const deadline = Date.now() + 12_000;
+    let ready = false;
+    while (Date.now() < deadline) {
+      const cap = await term.capture({ start: 0, stripAnsi: true });
+      const joined = (cap.lines ?? []).join("\n");
+      if (joined.includes(readyMarker)) {
+        ready = true;
+        break;
+      }
+      await delay(150);
+    }
+    if (!ready) {
+      throw new Error("Timed out waiting for Node hydrator in target terminal.");
+    }
+
+    const payloadB64 = utf8ToBase64(
+      JSON.stringify({
+        d: opts.configDir ?? "",
+        f: defaultDirName,
+        u: opts.user,
+        m: opts.machineId,
+      }),
+    );
+    term.write(`ST_${nonce}\r`);
+    for (const chunk of chunkBase64Lines(payloadB64, 180)) {
+      term.write(`${chunk}\r`);
+    }
+    term.write(`END_${nonce}\r`);
+
+    while (Date.now() < deadline) {
+      const cap = await term.capture({ start: 0, stripAnsi: true });
+      const lines = cap.lines ?? [];
+      const joined = lines.join("\n");
+      if (joined.includes(okMarker)) {
+        return true;
+      }
+      const errB64 = extractLastFramedBase64(lines, errBegin, errEnd);
+      if (errB64 !== null) {
+        throw new Error(base64ToUtf8(errB64) || "Failed to write Qoder credentials in target terminal.");
+      }
+      await delay(150);
+    }
+    throw new Error("Timed out writing Qoder credentials in target terminal.");
+  } finally {
+    await term.kill().catch(() => undefined);
+  }
+}
+
+export async function exportQoderAuthViaPaseoClient(
+  serverId: string,
+  id: string,
+  fallbackPreset: QoderPreset,
+): Promise<QoderExportedAuth> {
+  const client: HostPaseoClient = getPaseoClient(serverId);
+  const { config } = await client.config.get();
+  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  const cfg = rawProviders[id];
+  const env = asStringRecord(cfg?.env);
+  const detectedPreset = cfg ? classifyProviderMeta(id, cfg).domesticPreset : undefined;
+  const preset: QoderPreset = isQoderPreset(detectedPreset) ? detectedPreset : fallbackPreset;
+  const isCn = preset === "qoder-cn";
+  const dirEnv = isCn ? "QODERCN_CONFIG_DIR" : "QODER_CONFIG_DIR";
+  const tokenEnv = isCn ? "QODERCN_PERSONAL_ACCESS_TOKEN" : "QODER_PERSONAL_ACCESS_TOKEN";
+  const defaultDirName = isCn ? ".qoder-cn" : ".qoder";
+
+  const pat = env[tokenEnv]?.trim();
+  if (pat) {
+    return { kind: "pat", preset, tokenEnv, token: pat };
+  }
+
+  if (!client.terminals?.create) {
+    throw new Error(
+      "Cannot read Qoder browser sign-in from the remote source host (terminal API unavailable).",
+    );
+  }
+  const workspaceId = await pickRemoteWorkspaceId(client);
+  if (!workspaceId) {
+    throw new Error(
+      "The selected source host has no workspace available to read Qoder browser sign-in. Open a workspace on that host or configure an SSH route.",
+    );
+  }
+
+  const nonce = randomNonce();
+  const okBegin = `__QEXP_OK_${nonce}__`;
+  const okEnd = `__QEXP_OKE_${nonce}__`;
+  const errBegin = `__QEXP_ERR_${nonce}__`;
+  const errEnd = `__QEXP_ERRE_${nonce}__`;
+  const payloadB64 = utf8ToBase64(
+    JSON.stringify({ dir: env[dirEnv]?.trim() || "", def: defaultDirName }),
+  );
+  const cmd =
+    `node -e "const fs=require('fs'),os=require('os'),p=require('path'),n='${nonce}';` +
+    `const emit=(t,s)=>{console.log('__QEXP_'+t+'_'+n+'__');for(let i=0;i<s.length;i+=120)console.log(s.slice(i,i+120));console.log('__QEXP_'+t+'E_'+n+'__')};` +
+    `try{const x=JSON.parse(Buffer.from('${payloadB64}','base64').toString('utf8'));` +
+    `const h=os.homedir(),r=(x.dir||'').trim(),bd=r?(r==='~'?h:r.startsWith('~/')||r.startsWith('~'+p.sep)?p.join(h,r.slice(2)):r):p.join(h,x.def),ad=p.join(bd,'.auth');` +
+    `const machineId=fs.readFileSync(p.join(ad,'machine_id'),'utf8').trim(),user=fs.readFileSync(p.join(ad,'user'),'utf8').trim();` +
+    `emit('OK',Buffer.from(JSON.stringify({machineId,user}),'utf8').toString('base64'))}` +
+    `catch(e){emit('ERR',Buffer.from(String(e&&e.message||e),'utf8').toString('base64'))}"`;
+
+  const term = await client.terminals.create({
+    workspaceId,
+    name: `qoder-auth-export-${isCn ? "cn" : "intl"}`,
+  });
+  try {
+    term.write(`${cmd}\r`);
+    const deadline = Date.now() + 12_000;
+    while (Date.now() < deadline) {
+      const cap = await term.capture({ start: 0, stripAnsi: true });
+      const lines = cap.lines ?? [];
+      const parsed = extractLastFramedJson<{ user?: unknown; machineId?: unknown }>(
+        lines,
+        okBegin,
+        okEnd,
+      );
+      if (parsed) {
+        const user = typeof parsed.user === "string" ? parsed.user.trim() : "";
+        const machineId = typeof parsed.machineId === "string" ? parsed.machineId.trim() : "";
+        if (!user || !machineId || user.includes("\0") || machineId.includes("\0")) {
+          throw new Error(
+            "Qoder credentials on the source host are incomplete. Sign in again before deploying.",
+          );
+        }
+        if (user.length > MAX_QODER_USER_BYTES || machineId.length > MAX_QODER_MACHINE_ID_BYTES) {
+          throw new Error("Qoder credentials on the source host exceed the maximum size limit.");
+        }
+        return { kind: "browser-auth", preset, user, machineId };
+      }
+      const errB64 = extractLastFramedBase64(lines, errBegin, errEnd);
+      if (errB64 !== null) {
+        const errMsg = base64ToUtf8(errB64).trim();
+        throw new Error(
+          `Source host is not signed in to ${DOMESTIC_ACP_PRESETS[preset].defaultLabel}${errMsg ? `: ${errMsg}` : "."}`,
+        );
+      }
+      await delay(150);
+    }
+    throw new Error(
+      `Timed out reading ${DOMESTIC_ACP_PRESETS[preset].defaultLabel} sign-in credentials from the source host.`,
+    );
+  } finally {
+    await term.kill().catch(() => undefined);
+  }
+}
 
 async function hydrateRemoteQoderBrowserAuth(
   client: HostPaseoClient,
@@ -725,12 +972,12 @@ async function hydrateRemoteQoderBrowserAuth(
     user: string;
     machineId: string;
   },
-): Promise<void
-> {
+): Promise<void> {
   const isCn = opts.preset === "qoder-cn";
   const dirEnv = isCn ? "QODERCN_CONFIG_DIR" : "QODER_CONFIG_DIR";
   const defaultDirName = isCn ? ".qoder-cn" : ".qoder";
   const nodeBin = opts.isWindowsTarget ? "node.exe" : "node";
+  const nonce = randomNonce();
   const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const syncId = `qoder-auth-sync-${isCn ? "cn" : "intl"}-${suffix}`;
 
@@ -747,21 +994,55 @@ async function hydrateRemoteQoderBrowserAuth(
           PASEO_QODER_SYNC_DIR_NAME: defaultDirName,
           PASEO_QODER_SYNC_USER: opts.user,
           PASEO_QODER_SYNC_MACHINE_ID: opts.machineId,
+          PASEO_QODER_SYNC_NONCE: nonce,
         },
       },
     },
   });
+  let acpHydrationFailure: string | null = null;
   try {
     try {
       await client.providers.refresh({ providers: [syncId] });
-    } catch {
-      // One-shot hydrator exits immediately after writing `.auth/{machine_id,user}`.
+    } catch (err) {
+      acpHydrationFailure = err instanceof Error ? err.message : String(err);
+    }
+    const snap = await Promise.resolve()
+      .then(() => client.providers.snapshot())
+      .catch(() => null);
+    const syncEntry = snap?.entries?.find((entry) => entry.provider === syncId);
+    if (syncEntry) {
+      const errText = syncEntry.error ?? "";
+      const confirmedOk =
+        errText.includes(`PASEO_QODER_SYNC_OK:${nonce}`) ||
+        (syncEntry.status === "error" && /\bexit code 0\b/i.test(errText));
+      if (confirmedOk) {
+        acpHydrationFailure = null;
+      } else {
+        acpHydrationFailure =
+          errText || `Temporary Qoder auth sync provider reported status "${syncEntry.status}".`;
+      }
+    } else if (acpHydrationFailure && /\bexit code 0\b/i.test(acpHydrationFailure)) {
+      acpHydrationFailure = null;
     }
   } finally {
     try {
       await client.config.patch({ removeProviders: [syncId] });
     } catch {
       // Best-effort cleanup of temporary sync provider.
+    }
+  }
+
+  if (acpHydrationFailure) {
+    const terminalHydrated = await tryHydrateRemoteQoderViaTerminal(client, opts).catch(
+      (termErr) => {
+        const termMsg = termErr instanceof Error ? termErr.message : String(termErr);
+        throw new Error(
+          `Failed to sync Qoder sign-in to target host (${acpHydrationFailure}; terminal fallback: ${termMsg}).`,
+        );
+      },
+    );
+    if (!terminalHydrated) {
+      throw new Error(`Failed to sync Qoder sign-in to target host: ${acpHydrationFailure}`);
     }
   }
 }
@@ -960,15 +1241,24 @@ export async function saveAccountViaPaseoClient(
     input.kind === "antigravity" ? (input.antigravityMode ?? "google-oauth") : null;
   const effectiveDomesticPreset: DomesticAcpPreset = input.domesticPreset ?? "trae";
 
-  let inferredHome = inferRemoteHome(rawProviders);
-  if (
-    !inferredHome &&
-    (input.kind === "codex-official" ||
-      input.kind === "claude-official" ||
-      (input.kind === "domestic-acp" && effectiveDomesticPreset !== "custom-acp" && !input.reuseDesktopDir))
-  ) {
+  const pluginPath = config.plugins?.["provider-accounts"]?.path;
+  const pluginHintPaths =
+    typeof pluginPath === "string" && pluginPath.trim() ? [pluginPath.trim()] : [];
+  let inferredHome = inferRemoteHome(rawProviders, pluginHintPaths);
+  const shouldCollectHints =
+    (!inferredHome &&
+      (input.kind === "codex-official" ||
+        input.kind === "claude-official" ||
+        (input.kind === "domestic-acp" &&
+          effectiveDomesticPreset !== "custom-acp" &&
+          (!input.reuseDesktopDir || isQoderPreset(effectiveDomesticPreset))))) ||
+    (input.kind === "domestic-acp" &&
+      isQoderPreset(effectiveDomesticPreset) &&
+      options.crossHostDeploy &&
+      pluginHintPaths.length === 0);
+  if (shouldCollectHints) {
     const hintPaths = await collectRemoteHintPaths(client);
-    inferredHome = inferRemoteHome(rawProviders, hintPaths);
+    inferredHome = inferRemoteHome(rawProviders, [...pluginHintPaths, ...hintPaths]);
   }
 
   let id = input.id?.trim().toLowerCase() ?? "";
@@ -1258,18 +1548,33 @@ export async function saveAccountViaPaseoClient(
     const names = resolveAcpEnvironment(effectiveDomesticPreset, command, previousEnv, input);
     const dirEnv = names.isolatedDirEnv;
     const existingDir = dirEnv ? previousEnv[dirEnv] : undefined;
+    const isWindowsTargetForAcp =
+      typeof pluginPath === "string" && pluginPath.trim()
+        ? isWindowsPath(pluginPath) || pluginPath.includes("\\")
+        : inferredHome
+          ? isWindowsPath(inferredHome) || inferredHome.includes("\\")
+          : Array.isArray(command) &&
+            typeof command[0] === "string" &&
+            (command[0].includes("\\") || /\.(?:exe|cmd|bat)$/i.test(command[0]));
+    const validExistingDir = isCompatibleTargetDir(
+      existingDir,
+      isWindowsTargetForAcp,
+      inferredHome,
+    )
+      ? existingDir
+      : undefined;
     const reuseDesktop = input.reuseDesktopDir ??
-      (effectiveDomesticPreset === "custom-acp" && !input.isolatedDir && !existingDir);
-    if (effectiveDomesticPreset === "custom-acp" && dirEnv && !reuseDesktop && !existingDir && !input.isolatedDir) {
+      (effectiveDomesticPreset === "custom-acp" && !input.isolatedDir && !validExistingDir);
+    if (effectiveDomesticPreset === "custom-acp" && dirEnv && !reuseDesktop && !validExistingDir && !input.isolatedDir) {
       // Provider commands may still point into the source host's home after an older deployment.
       inferredHome = inferRemoteHome({}, await collectRemoteHintPaths(client));
     }
-    const dir = options.crossHostDeploy && existingDir ? existingDir : reuseDesktop || !dirEnv
+    const dir = options.crossHostDeploy && validExistingDir ? validExistingDir : reuseDesktop || !dirEnv
       ? effectiveDomesticPreset === "workbuddy" && inferredHome
         ? joinRemoteHome(inferredHome, ".workbuddy")
         : ""
       : input.isolatedDir?.trim() ||
-        existingDir ||
+        validExistingDir ||
         (inferredHome ? joinRemoteHome(inferredHome, `.${id}`) : "");
 
     if (dirEnv && !reuseDesktop && !dir) {
@@ -1294,14 +1599,7 @@ export async function saveAccountViaPaseoClient(
     }
     if (isQoderPreset(effectiveDomesticPreset)) {
       qoderSyncTargetDir = dir;
-      const pluginPath = config.plugins?.["provider-accounts"]?.path;
-      qoderSyncIsWindowsTarget =
-        (typeof pluginPath === "string" && pluginPath.includes("\\")) ||
-        inferredHome.includes("\\") ||
-        dir.includes("\\") ||
-        (Array.isArray(command) &&
-          typeof command[0] === "string" &&
-          (command[0].includes("\\") || /\.(?:exe|cmd|bat)$/i.test(command[0])));
+      qoderSyncIsWindowsTarget = isWindowsTargetForAcp || dir.includes("\\");
     }
 
     if (effectiveDomesticPreset === "workbuddy" || effectiveDomesticPreset === "codebuddy") {

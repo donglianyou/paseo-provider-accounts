@@ -668,7 +668,7 @@ export async function inspectQoderAuth(
   try {
     const { stdout, stderr } = await execCommand(binary, ["status"], {
       env: childEnv,
-      timeout: 6000,
+      timeout: 15_000,
       maxBuffer: 16_384,
     });
     return parseQoderStatusOutput(`${stdout}\n${stderr}`);

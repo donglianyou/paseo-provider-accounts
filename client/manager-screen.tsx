@@ -49,6 +49,7 @@ import { LoginModal } from "./login-modal";
 import {
   applyLanProxyToHost,
   deleteAccountViaPaseoClient,
+  exportQoderAuthViaPaseoClient,
   listAccountsViaPaseoClient,
   saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
@@ -598,11 +599,36 @@ export function AccountsManagerView({
       }
 
       let exportedQoderAuth: QoderExportedAuth | null = null;
-      if (options.deployModelKey && isQoderDeploy && input.id && !input.apiKey?.trim()) {
-        exportedQoderAuth = await exportQoderAuth({
-          id: input.id,
-          sourceServerId: deployOriginId,
-        });
+      if (
+        options.deployModelKey &&
+        isQoderDeploy &&
+        input.id &&
+        isQoderPreset(input.domesticPreset) &&
+        !input.apiKey?.trim()
+      ) {
+        if (deployOriginId === host.id) {
+          exportedQoderAuth = await exportQoderAuth({
+            id: input.id,
+            sourceServerId: deployOriginId,
+          });
+        } else {
+          try {
+            exportedQoderAuth = await exportQoderAuthViaPaseoClient(
+              deployOriginId,
+              input.id,
+              input.domesticPreset,
+            );
+          } catch (directErr) {
+            try {
+              exportedQoderAuth = await exportQoderAuth({
+                id: input.id,
+                sourceServerId: deployOriginId,
+              });
+            } catch {
+              throw directErr;
+            }
+          }
+        }
       }
       const qoderBrowserAuth: QoderBrowserAuth | undefined =
         exportedQoderAuth?.kind === "browser-auth"

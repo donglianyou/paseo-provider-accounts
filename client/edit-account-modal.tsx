@@ -539,8 +539,7 @@ export function EditAccountModal({
       (editing.hasApiKey || editing.authState === "logged_in" || editing.providerStatus === "ready");
     setShareModelKey(
       Boolean(
-        deployMode &&
-          editing?.kind === "domestic-acp" &&
+        editing?.kind === "domestic-acp" &&
           (editing.hasApiKey || sourceHasQoderSession || sourceUsesDsh),
       ),
     );
