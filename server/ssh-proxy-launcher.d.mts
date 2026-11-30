@@ -8,6 +8,7 @@ export interface HttpToSocksBridgeOptions {
   findSharedFallbackTunnel?: () => Promise<string | null>;
   startFallbackTunnel?: (
     sshHost: string,
+    signal: AbortSignal,
   ) => Promise<{ proxyUrl: string; stop: () => void }>;
   onDiagnostic?: (message: string) => void;
 }
@@ -21,8 +22,7 @@ export function connectViaSocks5(
 ): Promise<{ sock: net.Socket; leftover: Buffer }>;
 
 export function startHttpToSocksBridge(
-  socksHost: string,
-  socksPort: number,
+  primary: { host: string; port: number } | null,
   options?: HttpToSocksBridgeOptions,
 ): Promise<{ httpProxyUrl: string; stop: () => void }>;
 
@@ -34,5 +34,5 @@ export function resolveTargetCommand(
 
 export function readSharedTunnelProxy(
   sourceServerId: string,
-  options?: { paseoHome?: string; expectedSshHost?: string },
+  options?: { paseoHome?: string; expectedSshHost?: string; waitMs?: number },
 ): Promise<string | null>;

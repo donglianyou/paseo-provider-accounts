@@ -1,4 +1,16 @@
-import { readFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  lstat,
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 
 const MIME_BY_EXTENSION = new Map([
@@ -41,4 +53,120 @@ export async function prepareCodexSourceRequest(request) {
     });
   }
   return { ...request, params: { ...params, input } };
+}
+
+function quote(arg) {
+  return "'" + arg.replaceAll("'", "'\\''") + "'";
+}
+
+export function shell(args) {
+  return args.map(quote).join(" ");
+}
+
+export function removeSourceDirectory(directory) {
+  return `${shell(["rm", "-f", "--", `${directory}/s`])} && ${shell(["rmdir", "--", directory])}`;
+}
+
+export function withSourceDirectoryCleanup(directory, command) {
+  // Paseo can terminate the local launcher before another SSH handshake finishes.
+  // The remote shell owns the directory for the lifetime of its SSH channel.
+  const cleanup = quote(removeSourceDirectory(directory));
+  return `trap ${cleanup} 0; trap 'exit 1' HUP INT TERM; ${command}`;
+}
+
+function digest(value) {
+  return createHash("sha256").update(value).digest("hex").slice(0, 24);
+}
+
+async function readRecentVersion(file) {
+  try {
+    const { mtimeMs } = await stat(file);
+    if (Date.now() - mtimeMs < 60_000) return await readFile(file, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return null;
+}
+
+async function reclaimAbandonedLock(lock) {
+  // A killed launcher can leave its directory behind. Only unlink a dead process's
+  // unique marker; rmdir cannot remove a directory that a new owner has populated.
+  try {
+    if (Date.now() - (await stat(lock)).mtimeMs < 2_000) return;
+    for (const marker of await readdir(lock)) {
+      const pid = Number(marker.split("-")[0]);
+      try {
+        process.kill(pid, 0);
+        return;
+      } catch (error) {
+        if (error.code !== "ESRCH") return;
+        await rm(path.join(lock, marker));
+      }
+    }
+    await rmdir(lock);
+  } catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+  }
+}
+
+export async function runSourceSshCommand({ home, sshHost, versionKey }, run) {
+  const state = path.join(home, "plugin-data", "provider-accounts", "codex-ssh-runtime");
+  await mkdir(state, { mode: 0o700, recursive: true });
+  const route = digest(sshHost);
+  const lock = path.join(state, route + ".lock");
+  const version = versionKey && path.join(state, route + "-" + digest(versionKey) + ".version");
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    if (version) {
+      const cached = await readRecentVersion(version);
+      if (cached !== null) return cached;
+    }
+    try {
+      await mkdir(lock, { mode: 0o700 });
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+    await reclaimAbandonedLock(lock);
+    if (Date.now() >= deadline)
+      throw new Error(`Timed out waiting for other Codex SSH requests to ${sshHost}.`);
+    await delay(50 + Math.random() * 70);
+  }
+
+  const marker = path.join(lock, `${process.pid}-${randomBytes(8).toString("hex")}`);
+  try {
+    await writeFile(marker, "", { mode: 0o600 });
+    if (version) {
+      const cached = await readRecentVersion(version);
+      if (cached !== null) return cached;
+    }
+    let control = ["-oControlMaster=no", "-oControlPath=none"];
+    if (process.getuid && process.platform !== "win32") {
+      const uid = process.getuid();
+      const directory = path.join("/tmp", "paseo-codex-ssh-" + uid);
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      const info = await lstat(directory);
+      if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o077) !== 0) {
+        throw new Error("Codex SSH needs a private, user-owned control socket directory.");
+      }
+      const socket = path.join(directory, digest(home + "\0" + sshHost));
+      control = ["-oControlMaster=auto", "-oControlPersist=45s", "-oControlPath=" + socket];
+    }
+    const result = await run(control);
+    if (version && result.trim()) {
+      const pending = version + "." + process.pid + ".pending";
+      try {
+        await writeFile(pending, result, { mode: 0o600 });
+        await rename(pending, version);
+      } finally {
+        await rm(pending, { force: true });
+      }
+    }
+    return result;
+  } finally {
+    await rm(marker, { force: true });
+    await rmdir(lock).catch((error) => {
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+    });
+  }
 }

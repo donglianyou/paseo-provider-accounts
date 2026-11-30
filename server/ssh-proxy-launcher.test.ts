@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
@@ -133,22 +135,25 @@ describe("startHttpToSocksBridge", () => {
     let fallbackStops = 0;
     const diagnostics: string[] = [];
 
-    const bridge = await startHttpToSocksBridge("127.0.0.1", stalledPrimary.port, {
-      connectTimeoutMs: 120,
-      retryDelayMs: 20,
-      fallbackCooldownMs: 5_000,
-      fallbackSshHost: "coolify-us",
-      startFallbackTunnel: async () => {
-        fallbackStarts += 1;
-        return {
-          proxyUrl: `socks5://127.0.0.1:${healthyFallback.port}`,
-          stop: () => {
-            fallbackStops += 1;
-          },
-        };
+    const bridge = await startHttpToSocksBridge(
+      { host: "127.0.0.1", port: stalledPrimary.port },
+      {
+        connectTimeoutMs: 120,
+        retryDelayMs: 20,
+        fallbackCooldownMs: 5_000,
+        fallbackSshHost: "coolify-us",
+        startFallbackTunnel: async () => {
+          fallbackStarts += 1;
+          return {
+            proxyUrl: `socks5://127.0.0.1:${healthyFallback.port}`,
+            stop: () => {
+              fallbackStops += 1;
+            },
+          };
+        },
+        onDiagnostic: (msg: string) => diagnostics.push(msg),
       },
-      onDiagnostic: (msg: string) => diagnostics.push(msg),
-    });
+    );
     cleanups.push(() => bridge.stop());
 
     const first = await sendConnect(
@@ -160,7 +165,9 @@ describe("startHttpToSocksBridge", () => {
     expect(first).toContain("fallback-ok:PING1");
     expect(stalledPrimary.attempts()).toBe(1);
     expect(fallbackStarts).toBe(1);
-    expect(diagnostics.some((line) => line.includes("switching to dedicated fallback SSH tunnel"))).toBe(true);
+    expect(diagnostics.some((line) => line.includes("switching to fallback SSH tunnel"))).toBe(
+      true,
+    );
 
     // Second request during cooldown reuses the healthy fallback immediately without stalling on primary.
     const second = await sendConnect(
@@ -185,11 +192,14 @@ describe("startHttpToSocksBridge", () => {
       acceptSocks5AndEcho(sock, "retry-ok");
     });
 
-    const bridge = await startHttpToSocksBridge("127.0.0.1", flakyPrimary.port, {
-      connectTimeoutMs: 500,
-      retryDelayMs: 20,
-      onDiagnostic: () => undefined,
-    });
+    const bridge = await startHttpToSocksBridge(
+      { host: "127.0.0.1", port: flakyPrimary.port },
+      {
+        connectTimeoutMs: 500,
+        retryDelayMs: 20,
+        onDiagnostic: () => undefined,
+      },
+    );
     cleanups.push(() => bridge.stop());
 
     const response = await sendConnect(
@@ -208,11 +218,14 @@ describe("startHttpToSocksBridge", () => {
     });
     const diagnostics: string[] = [];
 
-    const bridge = await startHttpToSocksBridge("127.0.0.1", brokenPrimary.port, {
-      connectTimeoutMs: 200,
-      retryDelayMs: 10,
-      onDiagnostic: (msg: string) => diagnostics.push(msg),
-    });
+    const bridge = await startHttpToSocksBridge(
+      { host: "127.0.0.1", port: brokenPrimary.port },
+      {
+        connectTimeoutMs: 200,
+        retryDelayMs: 10,
+        onDiagnostic: (msg: string) => diagnostics.push(msg),
+      },
+    );
     cleanups.push(() => bridge.stop());
 
     const response = await sendConnect(
@@ -225,6 +238,109 @@ describe("startHttpToSocksBridge", () => {
     );
   });
 
+  it("runs a local Antigravity probe while the selected SSH route is offline", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paseo-offline-route-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const dir = path.join(root, "plugin-data", "provider-accounts");
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      path.join(dir, "codex-source-routes.json"),
+      JSON.stringify({
+        srv_test: { sshHost: "offline.invalid" },
+      }),
+    );
+
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [
+        path.resolve("server", "ssh-proxy-launcher.mjs"),
+        "--paseo-agent=antigravity",
+        "-e",
+        "process.stdout.write(process.env.HTTPS_PROXY ?? '')",
+      ],
+      {
+        env: {
+          ...process.env,
+          PASEO_HOME: root,
+          PASEO_PROXY_SOURCE_AGENT: "antigravity",
+          PASEO_PROXY_SOURCE_SERVER: "srv_test",
+          PASEO_PROXY_SOURCE_FIXED_URL: "",
+          PASEO_PROXY_SOURCE_BYPASS: "",
+          ANTHROPIC_BASE_URL: "",
+          OPENAI_BASE_URL: "",
+          PASEO_PROXY_SOURCE_TARGET_CMD: JSON.stringify([process.execPath]),
+        },
+        timeout: 5000,
+      },
+    );
+    expect(stdout).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+  });
+
+  it("waits for the managed tunnel to reconnect without starting another SSH login", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paseo-reconnecting-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const live = await startFakeSocks5Server((sock) => acceptSocks5AndEcho(sock, "shared"));
+    const dir = path.join(root, "plugin-data", "provider-accounts", "tunnels");
+    const file = path.join(dir, "srv_test.json");
+    const state = {
+      ownerPid: process.pid,
+      sshHost: "source",
+      proxyUrl: `socks5://127.0.0.1:${live.port}`,
+    };
+    await mkdir(dir, { recursive: true });
+    await writeFile(file, JSON.stringify({ ...state, state: "reconnecting" }));
+    let starts = 0;
+    const bridge = await startHttpToSocksBridge(null, {
+      fallbackSshHost: "source",
+      findSharedFallbackTunnel: () =>
+        readSharedTunnelProxy("srv_test", {
+          paseoHome: root,
+          expectedSshHost: "source",
+          waitMs: 10,
+        }),
+      startFallbackTunnel: async () => {
+        starts += 1;
+        throw new Error("unexpected independent SSH login");
+      },
+      onDiagnostic: () => {},
+    });
+    cleanups.push(() => bridge.stop());
+
+    const pending = await Promise.all([
+      sendConnect(bridge.httpProxyUrl, "model.test:443"),
+      sendConnect(bridge.httpProxyUrl, "model.test:443"),
+    ]);
+    expect(pending.every((response) => response.startsWith("HTTP/1.1 502"))).toBe(true);
+    expect(starts).toBe(0);
+    await writeFile(file, JSON.stringify({ ...state, state: "ready" }));
+    expect(await sendConnect(bridge.httpProxyUrl, "model.test:443", "hello")).toContain(
+      "shared:hello",
+    );
+    expect(starts).toBe(0);
+  });
+
+  it("falls back when a lazily discovered shared SOCKS proxy accepts TCP but stalls", async () => {
+    const shared = await startFakeSocks5Server(() => {});
+    const dedicated = await startFakeSocks5Server((sock) => acceptSocks5AndEcho(sock, "dedicated"));
+    let starts = 0;
+    const bridge = await startHttpToSocksBridge(null, {
+      connectTimeoutMs: 40,
+      fallbackSshHost: "source",
+      findSharedFallbackTunnel: async () => `socks5://127.0.0.1:${shared.port}`,
+      startFallbackTunnel: async () => {
+        starts += 1;
+        return { proxyUrl: `socks5://127.0.0.1:${dedicated.port}`, stop: () => {} };
+      },
+      onDiagnostic: () => {},
+    });
+    cleanups.push(() => bridge.stop());
+    expect(starts).toBe(0);
+    expect(await sendConnect(bridge.httpProxyUrl, "model.test:443", "ping")).toContain(
+      "dedicated:ping",
+    );
+    expect(starts).toBe(1);
+  });
+
   it("prefers a live shared fallback tunnel before spawning an ephemeral SSH process", async () => {
     const stalledPrimary = await startFakeSocks5Server(() => {
       // Stalled primary SOCKS5.
@@ -234,17 +350,20 @@ describe("startHttpToSocksBridge", () => {
     });
 
     let ephemeralStarts = 0;
-    const bridge = await startHttpToSocksBridge("127.0.0.1", stalledPrimary.port, {
-      connectTimeoutMs: 120,
-      retryDelayMs: 20,
-      fallbackSshHost: "coolify-us",
-      findSharedFallbackTunnel: async () => `socks5://127.0.0.1:${healthyShared.port}`,
-      startFallbackTunnel: async () => {
-        ephemeralStarts += 1;
-        throw new Error("should not spawn ephemeral ssh when shared tunnel is live");
+    const bridge = await startHttpToSocksBridge(
+      { host: "127.0.0.1", port: stalledPrimary.port },
+      {
+        connectTimeoutMs: 120,
+        retryDelayMs: 20,
+        fallbackSshHost: "coolify-us",
+        findSharedFallbackTunnel: async () => `socks5://127.0.0.1:${healthyShared.port}`,
+        startFallbackTunnel: async () => {
+          ephemeralStarts += 1;
+          throw new Error("should not spawn ephemeral ssh when shared tunnel is live");
+        },
+        onDiagnostic: () => undefined,
       },
-      onDiagnostic: () => undefined,
-    });
+    );
     cleanups.push(() => bridge.stop());
 
     const res = await sendConnect(

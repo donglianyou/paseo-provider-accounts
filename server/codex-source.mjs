@@ -7,7 +7,13 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { prepareCodexSourceRequest } from "./codex-source-input.mjs";
+import {
+  prepareCodexSourceRequest,
+  removeSourceDirectory,
+  runSourceSshCommand,
+  shell,
+  withSourceDirectoryCleanup,
+} from "./codex-source-input.mjs";
 
 function resolveLocalCodexBinary(configuredExecutor) {
   if (typeof configuredExecutor === "string" && configuredExecutor.trim()) {
@@ -105,9 +111,6 @@ if (shouldPassthroughToLocalCodex()) {
     "-oBatchMode=yes",
     "-oStrictHostKeyChecking=yes",
     "-oConnectTimeout=8",
-    "-oControlMaster=no",
-    "-oControlPath=none",
-    "-oClearAllForwardings=no",
     "-oExitOnForwardFailure=yes",
     "-oServerAliveInterval=15",
     "-oServerAliveCountMax=2",
@@ -115,8 +118,6 @@ if (shouldPassthroughToLocalCodex()) {
     "-oProxyJump=none",
   ];
   const exec = promisify(execFile);
-  const quote = (arg) => "'" + arg.replaceAll("'", "'\\''") + "'";
-  const shell = (args) => args.map(quote).join(" ");
   const safeId = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
   const isolatedEnv = Object.fromEntries(
     Object.entries(process.env).filter(
@@ -127,11 +128,13 @@ if (shouldPassthroughToLocalCodex()) {
     ),
   );
   let sshHost;
-  let remoteDirectory;
+  let pendingSourceDirectory;
   let executor;
   let executorHome;
   let app;
-  let stopping = false;
+  let creatingExecutorHome;
+  let creatingSourceDirectory;
+  let stopping;
 
   function waitForLine(lines, childProc, prefix) {
     return new Promise((resolve, reject) => {
@@ -178,7 +181,13 @@ if (shouldPassthroughToLocalCodex()) {
       );
     }
     const entry = routes[sourceServer];
-    for (const key of ["sshHost", "container", "containerUser"]) {
+    if (
+      typeof entry.sshHost !== "string" ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9._@:-]*$/.test(entry.sshHost)
+    ) {
+      throw new Error("Invalid Codex source SSH route configuration (sshHost).");
+    }
+    for (const key of ["container", "containerUser"]) {
       if (typeof entry[key] !== "string" || !safeId.test(entry[key])) {
         throw new Error(`Invalid Codex source SSH route configuration (${key}).`);
       }
@@ -198,27 +207,52 @@ if (shouldPassthroughToLocalCodex()) {
 
   const sshBin = process.platform === "win32" ? "ssh" : "/usr/bin/ssh";
 
-  function runSsh(command) {
-    return exec(sshBin, [...sshOptions, sshHost, command], {
-      env: isolatedEnv,
-      timeout: 15_000,
-    });
+  async function runSsh(command, operation, cacheVersion = false) {
+    try {
+      return await runSourceSshCommand(
+        { home, sshHost, versionKey: cacheVersion ? command : null },
+        async (control) => {
+          const { stdout } = await exec(
+            sshBin,
+            [...sshOptions, ...control, "-oClearAllForwardings=yes", sshHost, command],
+            {
+              env: isolatedEnv,
+              timeout: 15_000,
+            },
+          );
+          return stdout;
+        },
+      );
+    } catch (error) {
+      if (!error.cmd) throw error;
+      const detail =
+        error.stderr?.trim().slice(-1200) ||
+        (error.killed
+          ? "SSH command timed out."
+          : `SSH exited with ${error.code ?? error.signal}.`);
+      throw new Error(`${operation} on ${sshHost}: ${detail}`, { cause: error });
+    }
   }
 
   async function write(stream, line) {
     if (!stream.write(`${line}\n`)) await once(stream, "drain");
   }
 
-  async function stop() {
-    if (stopping) return;
-    stopping = true;
+  function stop() {
+    stopping ??= cleanup();
+    return stopping;
+  }
+
+  async function cleanup() {
     executor?.kill();
     app?.stdin.end();
     app?.kill();
+    await Promise.allSettled([creatingExecutorHome, creatingSourceDirectory]);
     if (executorHome) await rm(executorHome, { recursive: true, force: true });
-    if (remoteDirectory && sshHost) {
+    if (pendingSourceDirectory) {
       await runSsh(
-        `${shell(["rm", "-f", "--", `${remoteDirectory}/s`])} && ${shell(["rmdir", "--", remoteDirectory])}`,
+        removeSourceDirectory(pendingSourceDirectory),
+        "Removing the Codex socket directory",
       ).catch(() => {});
     }
   }
@@ -241,8 +275,12 @@ if (shouldPassthroughToLocalCodex()) {
       settings.container,
     ];
     if (args.length === 1 && args[0] === "--version") {
-      const result = await runSsh(shell([...containerExec, "codex", "--version"]));
-      process.stdout.write(result.stdout);
+      const result = await runSsh(
+        shell([...containerExec, "codex", "--version"]),
+        "Checking the source Codex version",
+        true,
+      );
+      process.stdout.write(result);
       return;
     }
     if (args[0] !== "app-server")
@@ -260,7 +298,10 @@ if (shouldPassthroughToLocalCodex()) {
     if (Buffer.byteLength(remoteSocket) >= 108) throw new Error("Codex SSH socket path is too long.");
     const authToken = randomBytes(32).toString("base64url");
     const digest = createHash("sha256").update(authToken).digest("hex");
-    executorHome = await mkdtemp(path.join(tmpdir(), "paseo-codex-exec-"));
+    if (stopping) return;
+    creatingExecutorHome = mkdtemp(path.join(tmpdir(), "paseo-codex-exec-"));
+    executorHome = await creatingExecutorHome;
+    if (stopping) return;
     const localExecutor = resolveLocalCodexBinary(settings.executor);
     executor = spawn(
       localExecutor,
@@ -279,10 +320,14 @@ if (shouldPassthroughToLocalCodex()) {
     const port = await waitForLine(executorLines, executor, "ws://127.0.0.1:");
     if (!/^\d+$/.test(port)) throw new Error("Codex executor did not return a valid port.");
     const makeDirectory = shell([...containerExec, "mkdir", "-m", "700", sourceDirectory]);
-    await runSsh(makeDirectory);
-    remoteDirectory = absoluteRemoteDirectory;
+    if (stopping) return;
+    creatingSourceDirectory = runSsh(makeDirectory, "Creating the private Codex socket directory");
+    await creatingSourceDirectory;
+    pendingSourceDirectory = absoluteRemoteDirectory;
+    if (stopping) return;
 
     const bridge = await readFile(new URL("./codex-source-bridge.cjs", import.meta.url), "utf8");
+    if (stopping) return;
     const startBridge = shell([
       ...containerExec,
       "node",
@@ -302,12 +347,22 @@ if (shouldPassthroughToLocalCodex()) {
     ].join(" && ");
     app = spawn(
       sshBin,
-      [...sshOptions, "-R", `${remoteSocket}:127.0.0.1:${port}`, sshHost, command],
+      [
+        ...sshOptions,
+        "-oControlMaster=no",
+        "-oControlPath=none",
+        "-oClearAllForwardings=no",
+        "-R",
+        `${remoteSocket}:127.0.0.1:${port}`,
+        sshHost,
+        withSourceDirectoryCleanup(absoluteRemoteDirectory, command),
+      ],
       { env: isolatedEnv, stdio: ["pipe", "pipe", "inherit"] },
     );
     const upstream = createInterface({ input: app.stdout, crlfDelay: Infinity });
     const bridgePort = await waitForLine(upstream, app, "paseo-exec-port:");
     if (!/^\d+$/.test(bridgePort)) throw new Error("The selected source host did not return a valid port.");
+    pendingSourceDirectory = undefined;
 
     const requests = new Map();
     const listingRequests = new Set();
@@ -620,10 +675,10 @@ if (shouldPassthroughToLocalCodex()) {
   try {
     await main();
   } catch (error) {
-    process.stderr.write(
-      `Codex source connection failed: ${error.cmd ? "Unable to establish an SSH link to the selected host." : error.message}\n`,
-    );
-    result = 1;
+    if (!stopping) {
+      process.stderr.write(`Codex source connection failed: ${error.message}\n`);
+      result = 1;
+    }
   } finally {
     await stop();
   }

@@ -264,7 +264,7 @@ function bridgeSockets(clientSock, upstream) {
   clientSock.once("close", destroyUpstream);
 }
 
-export async function startHttpToSocksBridge(socksHost, socksPort, options = {}) {
+export async function startHttpToSocksBridge(primary, options = {}) {
   const fallbackSshHost =
     typeof options.fallbackSshHost === "string" ? options.fallbackSshHost.trim() : "";
   const defaultConnectTimeoutMs = fallbackSshHost ? 3_500 : 8_000;
@@ -285,7 +285,9 @@ export async function startHttpToSocksBridge(socksHost, socksPort, options = {})
       process.stderr.write(`[ssh-proxy-launcher] ${message}\n`);
     });
 
+  const lifetime = new AbortController();
   let stopped = false;
+  let sharedLookup = null;
   let fallbackTunnel = null;
   let fallbackStartPromise = null;
   let preferFallbackUntil = 0;
@@ -310,20 +312,20 @@ export async function startHttpToSocksBridge(socksHost, socksPort, options = {})
     if (!fallbackSshHost && !findSharedFallbackTunnel) return null;
     fallbackStartPromise = (async () => {
       try {
-        if (findSharedFallbackTunnel) {
-          const sharedUrl = await findSharedFallbackTunnel().catch(() => null);
+        if (primary && findSharedFallbackTunnel) {
+          const sharedUrl = await findSharedFallbackTunnel();
           const sharedParsed = sharedUrl ? parseProxyHostPort(sharedUrl) : null;
           if (
             sharedParsed &&
-            !(sharedParsed.host === socksHost && sharedParsed.port === socksPort) &&
+            !(sharedParsed.host === primary?.host && sharedParsed.port === primary?.port) &&
             !stopped
           ) {
             fallbackTunnel = { host: sharedParsed.host, port: sharedParsed.port, stop: () => {} };
             return fallbackTunnel;
           }
         }
-        if (!fallbackSshHost) return null;
-        const started = await startFallbackTunnel(fallbackSshHost);
+        if (!fallbackSshHost || stopped) return null;
+        const started = await startFallbackTunnel(fallbackSshHost, lifetime.signal);
         const parsed = parseProxyHostPort(started.proxyUrl);
         if (!parsed || stopped) {
           try {
@@ -337,7 +339,7 @@ export async function startHttpToSocksBridge(socksHost, socksPort, options = {})
         return fallbackTunnel;
       } catch (err) {
         onDiagnostic(
-          `Dedicated fallback SSH tunnel failed to start (${fallbackSshHost}): ${err instanceof Error ? err.message : String(err)}`,
+          `SSH proxy route unavailable (${fallbackSshHost}): ${err instanceof Error ? err.message : String(err)}`,
         );
         return null;
       } finally {
@@ -347,7 +349,18 @@ export async function startHttpToSocksBridge(socksHost, socksPort, options = {})
     return fallbackStartPromise;
   };
 
+  async function resolveSharedPrimary() {
+    if (primary || fallbackTunnel || !findSharedFallbackTunnel) return;
+    sharedLookup ??= findSharedFallbackTunnel()
+      .then((url) => (url ? parseProxyHostPort(url) : null))
+      .finally(() => {
+        sharedLookup = null;
+      });
+    primary = await sharedLookup;
+  }
+
   const dialUpstream = async (targetHost, targetPort) => {
+    await resolveSharedPrimary();
     if (fallbackTunnel && Date.now() < preferFallbackUntil) {
       const currentFallback = fallbackTunnel;
       try {
@@ -364,16 +377,26 @@ export async function startHttpToSocksBridge(socksHost, socksPort, options = {})
     }
 
     let lastError;
-    try {
-      return await connectViaSocks5(socksHost, socksPort, targetHost, targetPort, connectTimeoutMs);
-    } catch (primaryErr) {
-      lastError = primaryErr;
+    if (primary) {
+      try {
+        return await connectViaSocks5(
+          primary.host,
+          primary.port,
+          targetHost,
+          targetPort,
+          connectTimeoutMs,
+        );
+      } catch (error) {
+        lastError = error;
+      }
+      if (fallbackSshHost || findSharedFallbackTunnel) {
+        onDiagnostic(
+          `Primary SOCKS5 (${primary.host}:${primary.port}) failed connecting to ${targetHost}:${targetPort} (${lastError instanceof Error ? lastError.message : String(lastError)}); switching to fallback SSH tunnel`,
+        );
+      }
     }
 
     if (fallbackSshHost || findSharedFallbackTunnel) {
-      onDiagnostic(
-        `Primary SOCKS5 (${socksHost}:${socksPort}) failed connecting to ${targetHost}:${targetPort} (${lastError instanceof Error ? lastError.message : String(lastError)}); switching to dedicated fallback SSH tunnel${fallbackSshHost ? ` (${fallbackSshHost})` : ""}`,
-      );
       const fallback = await acquireFallback();
       if (fallback) {
         try {
@@ -393,11 +416,18 @@ export async function startHttpToSocksBridge(socksHost, socksPort, options = {})
       }
     }
 
+    if (!primary) throw lastError ?? new Error("SSH proxy route is unavailable");
     if (retryDelayMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
     }
     try {
-      return await connectViaSocks5(socksHost, socksPort, targetHost, targetPort, connectTimeoutMs);
+      return await connectViaSocks5(
+        primary.host,
+        primary.port,
+        targetHost,
+        targetPort,
+        connectTimeoutMs,
+      );
     } catch (retryErr) {
       lastError = retryErr;
       onDiagnostic(
@@ -492,6 +522,7 @@ export async function startHttpToSocksBridge(socksHost, socksPort, options = {})
     httpProxyUrl: `http://127.0.0.1:${port}`,
     stop: () => {
       stopped = true;
+      lifetime.abort();
       disposeFallback(fallbackTunnel);
       try {
         server.close();
@@ -597,6 +628,30 @@ export function resolveTargetCommand(agentKind, forwardedArgs, env = process.env
   return { bin, args: [...baseArgs, ...forwardedArgs], skipTunnel: false };
 }
 
+function managerIsRunning(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+}
+
+async function readManagedTunnel(statePath, expectedSshHost) {
+  let state;
+  try {
+    state = JSON.parse(await readFile(statePath, "utf8"));
+  } catch {
+    return null;
+  }
+  if (expectedSshHost && state?.sshHost !== expectedSshHost) return null;
+  if (!["ready", "starting", "reconnecting"].includes(state?.state)) return null;
+  const proxyUrl = normalizeProxy(state.proxyUrl);
+  const target = proxyUrl && parseProxyHostPort(proxyUrl);
+  return target ? { state: state.state, ownerPid: state.ownerPid, proxyUrl, target } : null;
+}
+
 export async function readSharedTunnelProxy(sourceServerId, options = {}) {
   if (!sourceServerId || !SAFE_ID.test(sourceServerId)) return null;
   const paseoHome = options.paseoHome || process.env.PASEO_HOME || path.join(homedir(), ".paseo");
@@ -608,20 +663,22 @@ export async function readSharedTunnelProxy(sourceServerId, options = {}) {
     "tunnels",
     `${sourceServerId}.json`,
   );
-  try {
-    const parsed = JSON.parse(await readFile(statePath, "utf8"));
-    if (!parsed || typeof parsed !== "object" || parsed.state !== "ready") return null;
-    if (expectedSshHost && typeof parsed.sshHost === "string" && parsed.sshHost.trim() !== expectedSshHost) {
-      return null;
+  const deadline = Date.now() + (options.waitMs ?? 8_000);
+  for (;;) {
+    const tunnel = await readManagedTunnel(statePath, expectedSshHost);
+    if (!tunnel) return null;
+    if (
+      tunnel.state === "ready" &&
+      (await probePort(tunnel.target.host, tunnel.target.port, 250))
+    ) {
+      return tunnel.proxyUrl;
     }
-    const proxyUrl = normalizeProxy(parsed.proxyUrl);
-    if (!proxyUrl) return null;
-    const hostPort = parseProxyHostPort(proxyUrl);
-    if (!hostPort) return null;
-    const live = await probePort(hostPort.host, hostPort.port, 250);
-    return live ? proxyUrl : null;
-  } catch {
-    return null;
+    // An active manager already retries this route with backoff. A second SSH login
+    // from every session or catalog probe can exhaust the source host's MaxStartups.
+    if (!managerIsRunning(tunnel.ownerPid)) return null;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error(`Shared SSH tunnel for ${sourceServerId} is reconnecting`);
+    await new Promise((resolve) => setTimeout(resolve, Math.min(150, remaining)));
   }
 }
 
@@ -654,11 +711,12 @@ async function readSshRoute(sourceServerId) {
   return routes[sourceServerId];
 }
 
-async function startEphemeralSshSocks(sshHost) {
+async function startEphemeralSshSocks(sshHost, signal) {
   if (typeof sshHost !== "string" || !SAFE_SSH_HOST.test(sshHost.trim())) {
     throw new Error("Invalid sshHost in SSH route configuration.");
   }
   const port = await allocateLoopbackPort();
+  signal?.throwIfAborted();
   const sshBin = process.platform === "win32" ? "ssh" : "/usr/bin/ssh";
   const sshArgs = [
     "-N",
@@ -691,13 +749,20 @@ async function startEphemeralSshSocks(sshHost) {
     stdio: ["ignore", "ignore", "pipe"],
   });
 
+  const stop = () => sshProc.kill("SIGTERM");
+  signal?.addEventListener("abort", stop, { once: true });
+  sshProc.once("close", () => signal?.removeEventListener("abort", stop));
   let sshErr = "";
+  let exited = false;
+  let exitCode = null;
+  sshProc.once("error", (error) => {
+    exited = true;
+    sshErr = error.message;
+  });
   sshProc.stderr?.on("data", (chunk) => {
     sshErr = (sshErr + chunk.toString("utf8")).slice(-800);
   });
 
-  let exited = false;
-  let exitCode = null;
   sshProc.once("exit", (code) => {
     exited = true;
     exitCode = code;
@@ -713,13 +778,7 @@ async function startEphemeralSshSocks(sshHost) {
     if (await probePort("127.0.0.1", port, 200)) {
       return {
         proxyUrl: `socks5://127.0.0.1:${port}`,
-        stop: () => {
-          try {
-            sshProc.kill("SIGTERM");
-          } catch {
-            // Ignore cleanup errors.
-          }
-        },
+        stop,
       };
     }
     await new Promise((r) => setTimeout(r, 120));
@@ -759,7 +818,6 @@ async function main() {
 
   let proxyUrl = null;
   let fallbackSshHost = "";
-  let stopTunnel = () => {};
   let stopHttpBridge = () => {};
 
   if (!skipTunnel && !isDerivedRelay) {
@@ -779,7 +837,7 @@ async function main() {
       }
     }
 
-    // 2. Otherwise inspect route table: reuse route.socksProxy if open, else spawn ephemeral ssh -D.
+    // Prefer the configured route proxy when it is already listening.
     if (!proxyUrl && sourceServerId) {
       const route = await readSshRoute(sourceServerId);
       if (typeof route?.sshHost === "string") fallbackSshHost = route.sshHost.trim();
@@ -790,23 +848,26 @@ async function main() {
           proxyUrl = routeProxy;
         }
       }
-      if (!proxyUrl) {
-        const sharedProxy = await readSharedTunnelProxy(sourceServerId, {
-          expectedSshHost: fallbackSshHost,
-        });
-        if (sharedProxy) {
-          proxyUrl = sharedProxy;
-        }
-      }
-      if (!proxyUrl) {
-        const tunnel = await startEphemeralSshSocks(route?.sshHost);
-        proxyUrl = tunnel.proxyUrl;
-        stopTunnel = tunnel.stop;
+      if (!proxyUrl && !SAFE_SSH_HOST.test(fallbackSshHost)) {
+        throw new Error("Invalid sshHost in SSH route configuration.");
       }
     } else if (!proxyUrl && fixedOverride) {
       // No sourceServerId fallback; pass configured fixed proxy even if probe failed so CLI reports it.
       proxyUrl = fixedOverride;
     }
+  }
+
+  // Local ACP initialization does not use the network. Attach the proxy now and
+  // authenticate SSH on the first outbound request, including after a reconnect.
+  if ((!proxyUrl && fallbackSshHost) || /^socks/i.test(proxyUrl ?? "")) {
+    const bridge = await startHttpToSocksBridge(proxyUrl ? parseProxyHostPort(proxyUrl) : null, {
+      fallbackSshHost,
+      findSharedFallbackTunnel: sourceServerId
+        ? () => readSharedTunnelProxy(sourceServerId, { expectedSshHost: fallbackSshHost })
+        : undefined,
+    });
+    proxyUrl = bridge.httpProxyUrl;
+    stopHttpBridge = bridge.stop;
   }
 
   const childEnv = stripInternalEnv(process.env);
@@ -816,33 +877,15 @@ async function main() {
     delete childEnv.all_proxy;
     delete childEnv.no_proxy;
 
-    let effectiveHttpProxy = proxyUrl;
-    if (/^socks/i.test(proxyUrl)) {
-      const parsedSocks = parseProxyHostPort(proxyUrl);
-      if (parsedSocks) {
-        const bridge = await startHttpToSocksBridge(parsedSocks.host, parsedSocks.port, {
-          fallbackSshHost,
-          ...(sourceServerId
-            ? {
-                findSharedFallbackTunnel: () =>
-                  readSharedTunnelProxy(sourceServerId, { expectedSshHost: fallbackSshHost }),
-              }
-            : {}),
-        });
-        effectiveHttpProxy = bridge.httpProxyUrl;
-        stopHttpBridge = bridge.stop;
-      }
-    }
-
-    childEnv.HTTP_PROXY = effectiveHttpProxy;
-    childEnv.HTTPS_PROXY = effectiveHttpProxy;
+    childEnv.HTTP_PROXY = proxyUrl;
+    childEnv.HTTPS_PROXY = proxyUrl;
     if (agentKind === "codex") {
       // Rust reqwest in Codex CLI rejects socks5:// in ALL_PROXY; HTTP CONNECT works for both REST & WebSocket.
       delete childEnv.ALL_PROXY;
     } else {
       // Route ALL_PROXY through the local failover bridge when active so clients reading ALL_PROXY
       // never bypass failover to hang directly on a stalled primary SOCKS5 port.
-      childEnv.ALL_PROXY = effectiveHttpProxy;
+      childEnv.ALL_PROXY = proxyUrl;
     }
     childEnv.NO_PROXY = mergeNoProxy(process.env.NO_PROXY || process.env.no_proxy, DEFAULT_NO_PROXY);
   }
@@ -862,7 +905,6 @@ async function main() {
     if (cleaned) return;
     cleaned = true;
     stopHttpBridge();
-    stopTunnel();
   };
 
   for (const sig of ["SIGINT", "SIGTERM"]) {
