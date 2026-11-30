@@ -8,6 +8,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import {
+  CREATE_SOURCE_DIRECTORY,
   prepareCodexSourceRequest,
   removeSourceDirectory,
   runSourceSshCommand,
@@ -319,7 +320,7 @@ if (shouldPassthroughToLocalCodex()) {
     const executorLines = createInterface({ input: executor.stdout });
     const port = await waitForLine(executorLines, executor, "ws://127.0.0.1:");
     if (!/^\d+$/.test(port)) throw new Error("Codex executor did not return a valid port.");
-    const makeDirectory = shell([...containerExec, "mkdir", "-m", "700", sourceDirectory]);
+    const makeDirectory = shell([...containerExec, "node", "-e", CREATE_SOURCE_DIRECTORY, sourceDirectory]);
     if (stopping) return;
     creatingSourceDirectory = runSsh(makeDirectory, "Creating the private Codex socket directory");
     await creatingSourceDirectory;

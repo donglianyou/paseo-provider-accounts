@@ -38,12 +38,16 @@ export async function prepareCodexSourceRequest(request) {
     const mime =
       typeof item.path === "string" && MIME_BY_EXTENSION.get(path.extname(item.path).toLowerCase());
     if (!mime)
-      throw new Error("Unsupported image format for Codex SSH source. Re-attach the image as PNG, JPEG, or WebP.");
+      throw new Error(
+        "Unsupported image format for Codex SSH source. Re-attach the image as PNG, JPEG, or WebP.",
+      );
     let bytes;
     try {
       bytes = await readFile(item.path);
     } catch {
-      throw new Error("Failed to read Codex image attachment. Please re-attach the image and try again.");
+      throw new Error(
+        "Failed to read Codex image attachment. Please re-attach the image and try again.",
+      );
     }
     const { path: _localPath, ...options } = item;
     input.push({
@@ -62,6 +66,22 @@ function quote(arg) {
 export function shell(args) {
   return args.map(quote).join(" ");
 }
+
+// The SSH master can drop its reply after the source has already created the directory.
+export const CREATE_SOURCE_DIRECTORY = `
+const { mkdirSync, lstatSync, readdirSync } = require("node:fs");
+const dir = process.argv[1];
+try {
+  mkdirSync(dir, { mode: 0o700 });
+} catch (error) {
+  if (error.code !== "EEXIST") throw error;
+  const info = lstatSync(dir);
+  if (!info.isDirectory() || info.uid !== process.getuid() ||
+      (info.mode & 0o7777) !== 0o700 || readdirSync(dir).length !== 0) {
+    throw new Error("Cannot reuse the existing Codex socket directory.");
+  }
+}
+`;
 
 export function removeSourceDirectory(directory) {
   return `${shell(["rm", "-f", "--", `${directory}/s`])} && ${shell(["rmdir", "--", directory])}`;
@@ -140,7 +160,8 @@ export async function runSourceSshCommand({ home, sshHost, versionKey }, run) {
       const cached = await readRecentVersion(version);
       if (cached !== null) return cached;
     }
-    let control = ["-oControlMaster=no", "-oControlPath=none"];
+    const direct = ["-oControlMaster=no", "-oControlPath=none"];
+    let control = direct;
     if (process.getuid && process.platform !== "win32") {
       const uid = process.getuid();
       const directory = path.join("/tmp", "paseo-codex-ssh-" + uid);
@@ -152,7 +173,15 @@ export async function runSourceSshCommand({ home, sshHost, versionKey }, run) {
       const socket = path.join(directory, digest(home + "\0" + sshHost));
       control = ["-oControlMaster=auto", "-oControlPersist=45s", "-oControlPath=" + socket];
     }
-    const result = await run(control);
+    const result = await run(control).catch((error) => {
+      const droppedMaster =
+        error.code === 255 &&
+        /^mux_client_request_session: read from master failed: (Broken pipe|Connection reset by peer)\s*$/m.test(
+          error.stderr,
+        );
+      if (control === direct || !droppedMaster) throw error;
+      return run(direct);
+    });
     if (version && result.trim()) {
       const pending = version + "." + process.pid + ".pending";
       try {

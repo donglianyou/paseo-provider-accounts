@@ -1,12 +1,13 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { expect, test } from "vitest";
 import {
   prepareCodexSourceRequest,
+  CREATE_SOURCE_DIRECTORY,
   withSourceDirectoryCleanup,
   runSourceSshCommand,
 } from "./codex-source-input.mjs";
@@ -125,5 +126,69 @@ test("a new probe recovers when the process holding the SSH lock was killed", as
   } finally {
     holder.kill("SIGKILL");
     await rm(root, { force: true, recursive: true });
+  }
+});
+
+test.skipIf(process.platform === "win32")(
+  "a dropped multiplex handshake retries a completed mkdir once, over a fresh SSH link",
+  async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "codex-mux-"));
+    const directory = path.join(home, "codex-link-test");
+    const attempts = [];
+    try {
+      await runSourceSshCommand({ home, sshHost: "source" }, async (control) => {
+        attempts.push(control);
+        await promisify(execFile)(process.execPath, ["-e", CREATE_SOURCE_DIRECTORY, directory]);
+        if (attempts.length === 1) {
+          throw Object.assign(new Error("SSH failed"), {
+            code: 255,
+            stderr: "mux_client_request_session: read from master failed: Broken pipe\r\n",
+          });
+        }
+        return "";
+      });
+      expect(attempts).toHaveLength(2);
+      expect(attempts[0]).toContain("-oControlMaster=auto");
+      expect(attempts[1]).toEqual(["-oControlMaster=no", "-oControlPath=none"]);
+      expect((await stat(directory)).mode & 0o777).toBe(0o700);
+      const link = path.join(home, "link");
+      await symlink(directory, link);
+      await expect(
+        promisify(execFile)(process.execPath, ["-e", CREATE_SOURCE_DIRECTORY, link]),
+      ).rejects.toThrow();
+      await writeFile(path.join(directory, "in-use"), "");
+      await expect(
+        promisify(execFile)(process.execPath, ["-e", CREATE_SOURCE_DIRECTORY, directory]),
+      ).rejects.toThrow();
+      await rm(path.join(directory, "in-use"));
+      await chmod(directory, 0o755);
+      await expect(
+        promisify(execFile)(process.execPath, ["-e", CREATE_SOURCE_DIRECTORY, directory]),
+      ).rejects.toThrow();
+      expect((await stat(directory)).mode & 0o777).toBe(0o755);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(process.platform === "win32").each([
+  ["mux_client_request_session: read from master failed: Broken pipe", 2],
+  ["Permission denied (publickey).", 1],
+  ["Host key verification failed.", 1],
+])("bounds attempts when SSH reports %s", async (stderr, expectedAttempts) => {
+  const home = await mkdtemp(path.join(tmpdir(), "codex-mux-fail-"));
+  let attempts = 0;
+  const failure = Object.assign(new Error("SSH"), { code: 255, stderr });
+  try {
+    await expect(
+      runSourceSshCommand({ home, sshHost: "source" }, async () => {
+        attempts++;
+        throw failure;
+      }),
+    ).rejects.toBe(failure);
+    expect(attempts).toBe(expectedAttempts);
+  } finally {
+    await rm(home, { recursive: true, force: true });
   }
 });
