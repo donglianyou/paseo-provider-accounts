@@ -1,3 +1,4 @@
+import { Linking } from "react-native";
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import type { PluginHostSummary, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 
@@ -45,15 +46,18 @@ export function detectRemoteBrowserAccess(): boolean {
   return !LOOPBACK_NAMES.has(hostname) && hostname !== "::1";
 }
 
-export async function openBrowserHostAccounts(serverId: string): Promise<boolean> {
+export async function openBrowserHostAccounts(serverId: string, quotaProvider?: string): Promise<boolean> {
   const { location } = globalThis as { location?: { assign(path: string): void } };
-  if (!location) return false;
+  if (!location?.assign && !quotaProvider) return false;
   try {
     const { config } = await getPaseoClient(serverId).config.get();
     const plugin = config.plugins?.["provider-accounts"];
     if (!config.pluginsEnabled || !plugin || plugin.enabled === false) return false;
-    // openScreen targets the installation that contributed this sidebar row.
-    location.assign(`/h/${encodeURIComponent(serverId)}/plugin/provider-accounts/surface/accounts`);
+    // A plugin RPC belongs to its installation. Open the target account's own screen to run it there.
+    const params = quotaProvider ? `?param.quotaProvider=${encodeURIComponent(quotaProvider)}` : "";
+    const path = `/h/${encodeURIComponent(serverId)}/plugin/provider-accounts/surface/accounts${params}`;
+    if (location?.assign) location.assign(path);
+    else await Linking.openURL(`paseo://${path}`);
     return true;
   } catch {
     return false;

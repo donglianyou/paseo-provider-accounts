@@ -1089,6 +1089,54 @@ export const SshRouteTestResultSchema = z.object({
 });
 export type SshRouteTestResult = z.infer<typeof SshRouteTestResultSchema>;
 
+export const CodexQuotaSchema = z.object({
+  status: z.enum(["available", "exhausted", "unknown", "unavailable"]),
+  remainingPct: z.number().min(0).max(100).nullable(),
+  resetsAt: z.string().datetime().nullable(),
+});
+export type CodexQuota = z.infer<typeof CodexQuotaSchema>;
+
+export const AccountQuotaResultSchema = CodexQuotaSchema.extend({
+  status: z.enum(["available", "exhausted", "unknown", "unavailable", "unsupported"]),
+  balances: z.array(z.object({
+    currency: z.string().regex(/^[A-Z]{3}$/),
+    amount: z.number().finite(),
+  })).optional(),
+  windows: z.array(z.object({
+    label: z.string(),
+    remainingPct: z.number().min(0).max(100).optional(),
+    remaining: z.number().finite().optional(),
+    limit: z.number().finite().optional(),
+    unit: z.string().optional(),
+    resetsAt: z.string().datetime().optional(),
+  })).optional(),
+  usageUrl: z.string().url().optional(),
+});
+export type AccountQuotaResult = z.infer<typeof AccountQuotaResultSchema>;
+
+export function isAccountQuotaEligible(account: Pick<ManagedAccount, "authState" | "providerStatus">): boolean {
+  return account.authState === "logged_in" || account.authState === "api_key" ||
+    (account.authState === "unknown" && account.providerStatus === "ready");
+}
+
+export const accountQuotaRpc = defineRpc({
+  name: "accounts.quota",
+  input: z.object({ provider: z.string().regex(PROVIDER_ID_REGEX) }),
+  output: AccountQuotaResultSchema,
+});
+
+export const codexQuotaRpc = defineRpc({
+  name: "accounts.codex-quota",
+  input: z.object({ provider: z.string().regex(PROVIDER_ID_REGEX) }),
+  output: CodexQuotaSchema,
+});
+
+export const codexPoolMembersRpc = defineRpc({
+  name: "accounts.codex-pool-members",
+  input: z.object({}),
+  output: z.object({ providers: z.array(z.string()) }),
+});
+
 export const listAccountsRpc = defineRpc({
   name: "accounts.list",
   input: z.object({}),

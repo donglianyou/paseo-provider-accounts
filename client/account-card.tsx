@@ -1,12 +1,13 @@
 import zhCN from "./locales/zh-CN.json";
 import { translateDiagnostic } from "./diagnostics";
 import { messages, type Translate } from "./messages";
-import { useTranslation } from "@getpaseo/plugin/client";
+import { openExternalUrl, useTranslation } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
-import { DOMESTIC_ACP_PRESETS, type LoginMethod, type ManagedAccount } from "../shared/contracts";
+import { DOMESTIC_ACP_PRESETS, isAccountQuotaEligible, type AccountQuotaResult, type LoginMethod, type ManagedAccount } from "../shared/contracts";
+import { quotaLines, safeUsageUrl } from "./quota-display";
 import {
   ActionButton,
   MetaChip,
@@ -223,6 +224,10 @@ export interface AccountCardProps {
   account: ManagedAccount;
   hostHome: string;
   targetHostLabel: string;
+  readQuota: (input: { provider: string }) => Promise<AccountQuotaResult>;
+  openQuotaOnHost?: (provider: string) => Promise<void>;
+  initialQuota?: boolean;
+  onInitialQuotaStarted?: () => void;
   preferDeviceLogin?: boolean;
   canDeployToOtherHosts?: boolean;
   busy: boolean;
@@ -240,6 +245,10 @@ export function AccountCard({
   account,
   hostHome,
   targetHostLabel,
+  readQuota,
+  openQuotaOnHost,
+  initialQuota,
+  onInitialQuotaStarted,
   preferDeviceLogin = false,
   canDeployToOtherHosts = false,
   busy,
@@ -252,11 +261,50 @@ export function AccountCard({
   onLogout,
   onDelete,
 }: AccountCardProps) {
-  const { t } = useTranslation(messages);
+  const { t, locale } = useTranslation(messages);
   const toast = useToast();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleteDir, setDeleteDir] = useState(false);
 
+  const [quota, setQuota] = useState<AccountQuotaResult | null>(null);
+  const [checkingQuota, setCheckingQuota] = useState(false);
+  const requestPending = useRef(false);
+  const eligible = isAccountQuotaEligible(account);
+  const checkQuota = useCallback(async () => {
+    if (!eligible || requestPending.current) return;
+    requestPending.current = true;
+    setCheckingQuota(true);
+    try {
+      if (openQuotaOnHost) await openQuotaOnHost(account.id);
+      else setQuota(await readQuota({ provider: account.id }));
+    } catch {
+      if (openQuotaOnHost) {
+        toast.error(t("account.quotaRemoteUnavailable", { host: targetHostLabel }));
+      } else {
+        setQuota({ status: "unknown", remainingPct: null, resetsAt: null });
+      }
+    } finally {
+      requestPending.current = false;
+      setCheckingQuota(false);
+    }
+  }, [eligible, openQuotaOnHost, account.id, readQuota, toast, t, targetHostLabel]);
+
+  useEffect(() => {
+    if (initialQuota && eligible && !openQuotaOnHost) {
+      onInitialQuotaStarted?.();
+      void checkQuota();
+    }
+  }, [initialQuota, eligible, openQuotaOnHost, onInitialQuotaStarted, checkQuota]);
+
+  const usageUrl = safeUsageUrl(quota?.usageUrl);
+  const openUsagePage = useCallback(async () => {
+    if (!usageUrl) return;
+    try {
+      await openExternalUrl(usageUrl);
+    } catch {
+      toast.error(t("account.quotaPageFailed"));
+    }
+  }, [usageUrl, toast, t]);
   const visual = kindVisual(account, t);
   const pill = resolveStatusPill(account, t);
   const isOfficialCodex = account.kind === "codex-official";
@@ -392,6 +440,11 @@ export function AccountCard({
             />
           ) : null}
         </View>
+        {eligible && quota ? (
+          <Text accessibilityLiveRegion="polite" style={[cardStyles.subtitle, { color: theme.colors.foreground }]}>
+            {quotaLines(quota, locale, t).join("\n")}
+          </Text>
+        ) : null}
       </View>
 
       <View
@@ -404,6 +457,18 @@ export function AccountCard({
         ]}
       >
         <View style={cardStyles.actionGroup}>
+          {eligible ? (
+            <ActionButton label={t("account.checkQuota")} icon="Activity" loading={checkingQuota}
+              theme={theme} onPress={checkQuota} />
+          ) : null}
+          {eligible && usageUrl ? (
+            <ActionButton
+              label={t("account.quotaUsagePage")}
+              icon="ExternalLink"
+              theme={theme}
+              onPress={openUsagePage}
+            />
+          ) : null}
           {isOfficialCodex && !account.codexSource ? (
             !account.canLogin ? (
               <ActionButton

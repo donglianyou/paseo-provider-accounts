@@ -1,0 +1,106 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import type { ManagedAccount } from "../shared/contracts";
+import { readSharedTunnelProxy } from "./ssh-proxy-launcher.mjs";
+
+export type AccountQuotaRoute = Partial<Pick<ManagedAccount, "proxyUrl" | "proxySource">>;
+interface QuotaResponse {
+  status: number;
+  body: unknown;
+}
+
+async function accountProxy(route: AccountQuotaRoute): Promise<string | null> {
+  if (!route.proxySource) return route.proxyUrl || null;
+  const proxy =
+    route.proxySource.fixedProxyUrl || (await readSharedTunnelProxy(route.proxySource.serverId));
+  if (!proxy) throw new Error("Account proxy is unavailable");
+  return proxy;
+}
+
+// Callers select a fixed provider endpoint before passing its credential here.
+export async function getQuotaJson(
+  endpoint: string,
+  token: string,
+  route: AccountQuotaRoute,
+  extraHeaders: Record<string, string> = {},
+  method: "GET" | "POST" = "GET",
+): Promise<QuotaResponse> {
+  const url = new URL(endpoint);
+  if (url.protocol !== "https:" || url.username || url.password)
+    throw new Error("Invalid quota endpoint");
+  const headers: Record<string, string> = {
+    ...extraHeaders,
+    Authorization: "Bearer " + token,
+    Accept: "application/json",
+  };
+  if (method === "POST") headers["Content-Type"] = "application/json";
+  for (const [name, value] of Object.entries(headers)) {
+    if (!/^[a-z0-9-]+$/i.test(name) || /[\r\n]/.test(value))
+      throw new Error("Invalid quota header");
+  }
+  const proxy = await accountProxy(route);
+  if (proxy) return getThroughProxy(endpoint, headers, proxy, method);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8500);
+  try {
+    const response = await fetch(endpoint, {
+      redirect: "error",
+      signal: controller.signal,
+      method,
+      ...(method === "POST" ? { body: "{}" } : {}),
+      headers,
+    });
+    return { status: response.status, body: response.ok ? await response.json() : null };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function getThroughProxy(
+  endpoint: string,
+  headers: Record<string, string>,
+  proxy: string,
+  method: "GET" | "POST",
+): Promise<QuotaResponse> {
+  if (
+    !["https:", "http:", "socks:", "socks5:", "socks5h:", "socks4:", "socks4a:"].includes(
+      new URL(proxy).protocol,
+    )
+  )
+    throw new Error("Invalid account proxy");
+  // curl handles the SOCKS and HTTP routes supported by the plugin. Credentials travel on stdin.
+  const launch = promisify(execFile)(
+    process.platform === "win32" ? "curl.exe" : "curl",
+    [
+      "--disable",
+      "--proto",
+      "=https",
+      "--silent",
+      "--max-time",
+      "9",
+      "--noproxy",
+      "",
+      "--header",
+      "@-",
+      ...(method === "POST" ? ["--data-binary", "{}"] : []),
+      "--write-out",
+      "\n%{http_code}",
+      endpoint,
+    ],
+    {
+      env: { ...process.env, https_proxy: proxy, HTTPS_PROXY: proxy },
+      timeout: 11000,
+      maxBuffer: 256 * 1024,
+    },
+  );
+  launch.child.stdin?.on("error", () => {});
+  launch.child.stdin?.end(
+    Object.entries(headers)
+      .map(([name, value]) => name + ": " + value + "\n")
+      .join(""),
+  );
+  const { stdout } = await launch;
+  const end = stdout.lastIndexOf("\n");
+  const status = Number(stdout.slice(end + 1));
+  return { status, body: status >= 200 && status < 300 ? JSON.parse(stdout.slice(0, end)) : null };
+}

@@ -1,3 +1,4 @@
+import { inspectDeepSeekHarness } from "./deepseek-account";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -302,14 +303,17 @@ export function extractCodexAuthSummary(rawJson: unknown): DecodedCodexAuth {
   };
 }
 
+function codexModelProvider(topLevel: string): string | null {
+  return topLevel.match(/^\s*model_provider\s*=\s*["']([^"']+)["']/m)?.[1]?.trim() || null;
+}
+
 export function extractCodexTomlBaseUrl(tomlContent: string): string | null {
   const topLevel = tomlContent.split(/^\s*\[/m)[0] ?? tomlContent;
   const direct = topLevel.match(/^\s*openai_base_url\s*=\s*["']([^"']+)["']/m);
   if (direct?.[1]?.trim()) return direct[1].trim();
 
   // Also detect custom relay provider blocks (e.g. cc-switch / Sub2API: model_provider = "custom" + [model_providers.custom]).
-  const providerMatch = topLevel.match(/^\s*model_provider\s*=\s*["']([^"']+)["']/m);
-  const activeProvider = providerMatch?.[1]?.trim();
+  const activeProvider = codexModelProvider(topLevel);
   if (activeProvider && activeProvider.toLowerCase() !== "openai") {
     const escaped = activeProvider.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const sectionRegex = new RegExp(
@@ -357,13 +361,15 @@ export function updateCodexTomlBaseUrl(tomlContent: string, baseUrl: string | nu
   return normalized ? `${normalized}\n` : "";
 }
 
-async function inspectCodexAuth(codexHome: string): Promise<DecodedCodexAuth> {
+export async function inspectCodexAuth(codexHome: string): Promise<DecodedCodexAuth & { modelProvider: string | null }> {
   const authPath = path.join(codexHome, "auth.json");
   const tomlPath = path.join(codexHome, "config.toml");
 
+  let modelProvider: string | null = null;
   let configBaseUrl: string | null = null;
   try {
     const toml = await readFile(tomlPath, "utf8");
+    modelProvider = codexModelProvider(toml.split(/^\s*\[/m)[0] ?? toml);
     configBaseUrl = extractCodexTomlBaseUrl(toml);
   } catch {
     // No config.toml yet.
@@ -372,7 +378,7 @@ async function inspectCodexAuth(codexHome: string): Promise<DecodedCodexAuth> {
   try {
     const content = await readFile(authPath, "utf8");
     const parsed = extractCodexAuthSummary(JSON.parse(content));
-    return { ...parsed, configBaseUrl };
+    return { ...parsed, configBaseUrl, modelProvider };
   } catch {
     return {
       loggedIn: false,
@@ -381,6 +387,7 @@ async function inspectCodexAuth(codexHome: string): Promise<DecodedCodexAuth> {
       planType: null,
       apiKey: null,
       configBaseUrl,
+      modelProvider,
     };
   }
 }
@@ -2034,6 +2041,7 @@ async function buildManagedAccount(
       thinkingOptions?: unknown;
     }>;
   },
+  onApiKey?: (apiKey: string) => void,
 ): Promise<ManagedAccount> {
   const env = asStringRecord(cfg.env);
   const meta = classifyProviderMeta(id, cfg);
@@ -2266,6 +2274,13 @@ async function buildManagedAccount(
     if (presetMeta.hostEnv) {
       baseUrl = env[presetMeta.hostEnv] ?? null;
     }
+    if (domesticPreset === "custom-acp" && acpEnv?.tokenEnv === "DEEPSEEK_API_KEY") {
+      const harness = await inspectDeepSeekHarness(cfg.command, env, isolatedDir);
+      if (harness) {
+        rawKey = harness.apiKey;
+        baseUrl = harness.baseUrl;
+      }
+    }
     canLogin = presetMeta.supportsCliLogin;
     canLogout = presetMeta.supportsLogout;
     terminalLoginCommand = buildTerminalLoginCommand(
@@ -2358,6 +2373,9 @@ async function buildManagedAccount(
     antigravity: "Antigravity (built-in)",
   };
 
+  // The quota handler uses the same credential and endpoint as this card. RPC output only carries the masked key.
+  if (authState === "api_key" && rawKey) onApiKey?.(rawKey);
+
   return {
     id,
     label: cfg.label || defaultBuiltinLabels[id] || snapshotEntry?.label || id,
@@ -2396,6 +2414,20 @@ async function buildManagedAccount(
     providerStatus,
     providerError: providerErrorOverride ?? snapshotEntry?.error ?? null,
   };
+}
+
+export async function inspectQuotaAccount(paseo: PaseoApi, id: string) {
+  const [{ config }, snapshot] = await Promise.all([
+    paseo.config.get(),
+    paseo.providers.snapshot().catch(() => ({ entries: [] })),
+  ]);
+  const providers = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  const cfg = Object.hasOwn(providers, id) ? providers[id] : undefined;
+  const entry = snapshot.entries.find(item => item.provider === id);
+  if (isManagedBuiltinId(id) ? !cfg && !entry : !cfg?.extends) return null;
+  let apiKey: string | undefined;
+  const account = await buildManagedAccount(id, cfg ?? {}, entry, value => { apiKey = value; });
+  return { account, apiKey, providers };
 }
 
 export async function listAccounts(paseo: PaseoApi): Promise<ListAccountsOutput> {

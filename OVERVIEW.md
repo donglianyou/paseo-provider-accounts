@@ -4,6 +4,8 @@ Manage built-in and isolated coding agent accounts from Paseo. Switch between of
 
 The plugin reads the selected host's provider configuration and login status. It updates the provider entries and CLI settings used to start agents. Isolated accounts can use separate configuration directories. Depending on the CLI, you can sign in with a browser or device code, configure an API key or personal access token, or use a CLI login command in a terminal.
 
+On a signed-in or API-key account card, choose **Check quota**. Subscriptions can report a remaining percentage, credits, or a reset time. Supported billing APIs show the available balance in each currency. For example, DeepSeek can return both CNY and USD. When a provider requires its billing console, open the usage page from the result. The selected host runs the query using that account’s credentials.
+
 ## Setup
 
 - Use Paseo 0.15.0 or later. Install the relevant CLI on each host that runs it. The manager supports Codex, Claude Code, Antigravity, TRAE, Qoder International, Qoder CN, WorkBuddy, CodeBuddy, ZCode, Kimi Code, Qwen Code, and custom ACP agents. CLI availability and login methods vary by operating system.

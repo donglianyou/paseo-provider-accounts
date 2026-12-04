@@ -1,4 +1,4 @@
-import { detectRemoteBrowserAccess } from "./web";
+import { detectRemoteBrowserAccess, openBrowserHostAccounts } from "./web";
 import { translateDiagnostic } from "./diagnostics";
 import { messages, type Translate } from "./messages";
 import { useTranslation } from "@getpaseo/plugin/client";
@@ -10,6 +10,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
   LanProxyProfileSchema,
   cancelLoginRpc,
+  accountQuotaRpc,
   deleteAccountRpc,
   deployAcpKeyRpc,
   deleteSshRouteRpc,
@@ -252,13 +253,15 @@ export function AccountsManagerView({
   host,
   layout,
   initialServerId,
+  initialQuotaProvider,
   embeddedInSettings = false,
-}: PluginSurfaceProps & { initialServerId: string; embeddedInSettings?: boolean }) {
+}: PluginSurfaceProps & { initialServerId: string; initialQuotaProvider?: string; embeddedInSettings?: boolean }) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const allHosts = useHosts();
   const lanProxySettingsState = useSettings(lanProxySettings);
   const listAccounts = useRpc(listAccountsRpc);
+  const readQuota = useRpc(accountQuotaRpc);
   const saveAccount = useRpc(saveAccountRpc);
   const deployKey = useRpc(deployAcpKeyRpc);
   const exportQoderAuth = useRpc(exportQoderAuthRpc);
@@ -278,8 +281,11 @@ export function AccountsManagerView({
   const testSshRoute = useRpc(testSshRouteRpc);
 
   const [selectedServerId, setSelectedServerId] = useState(initialServerId);
+  const [pendingQuotaProvider, setPendingQuotaProvider] = useState(initialQuotaProvider);
+  const clearPendingQuota = useCallback(() => setPendingQuotaProvider(undefined), []);
   const [loadedAccounts, setLoadedAccounts] = useState<{
     serverId: string;
+    generation: number;
     data: ListAccountsOutput;
   } | null>(null);
   const loadGeneration = useRef(0);
@@ -351,6 +357,12 @@ export function AccountsManagerView({
   const canDeployToOtherHosts = onlineHosts.some((h) => h.serverId !== activeHost.serverId);
   const data = loadedAccounts?.serverId === activeHost.serverId ? loadedAccounts.data : null;
 
+  const openQuotaOnHost = useCallback(async (provider: string) => {
+    if (!(await openBrowserHostAccounts(activeHost.serverId, provider))) {
+      throw new Error("Target account manager is unavailable");
+    }
+  }, [activeHost.serverId]);
+
   const load = useCallback(
     async (silent = false) => {
       const generation = ++loadGeneration.current;
@@ -369,7 +381,7 @@ export function AccountsManagerView({
           ? await listAccounts({})
           : await listAccountsViaPaseoClient(activeHost.serverId);
         if (generation === loadGeneration.current) {
-          setLoadedAccounts({ serverId: activeHost.serverId, data: result });
+          setLoadedAccounts({ serverId: activeHost.serverId, generation, data: result });
         }
       } catch (err) {
         if (generation === loadGeneration.current) {
@@ -458,7 +470,12 @@ export function AccountsManagerView({
   }, [accounts]);
 
   const visibleAccounts = useMemo(() => {
-    if (filter === "all") return accounts;
+    if (filter === "all") {
+      if (initialQuotaProvider && isLocalPluginHost) {
+        return [...accounts].sort((a, b) => Number(b.id === initialQuotaProvider) - Number(a.id === initialQuotaProvider));
+      }
+      return accounts;
+    }
     if (filter === "builtin") return accounts.filter((a) => a.isBuiltin);
     if (filter === "codex") return accounts.filter((a) => a.id === "codex" || a.kind === "codex-official");
     if (filter === "claude") return accounts.filter((a) => a.id === "claude" || a.kind === "claude-official");
@@ -472,7 +489,7 @@ export function AccountsManagerView({
         a.kind === "codex-relay" ||
         (a.kind === "antigravity" && a.antigravityMode === "relay"),
     );
-  }, [accounts, filter]);
+  }, [accounts, filter, initialQuotaProvider, isLocalPluginHost]);
 
   const openCreate = (
     kind: EditableAccountKind = "codex-official",
@@ -1420,9 +1437,13 @@ export function AccountsManagerView({
         <View style={screenStyles.section}>
           {visibleAccounts.map((account) => (
             <AccountCard
-              key={`${activeHost.serverId}:${account.id}`}
+              key={`${activeHost.serverId}:${account.id}:${loadedAccounts?.generation}`}
               account={account}
               hostHome={data?.hostHome ?? ""}
+              readQuota={readQuota}
+              openQuotaOnHost={isLocalPluginHost ? undefined : openQuotaOnHost}
+              initialQuota={isLocalPluginHost && account.id === pendingQuotaProvider}
+              onInitialQuotaStarted={clearPendingQuota}
               targetHostLabel={activeHost.label}
               preferDeviceLogin={isRemoteBrowser || hostEntries.length > 1}
               canDeployToOtherHosts={canDeployToOtherHosts}
@@ -1561,9 +1582,10 @@ export function AccountsScreen({ params, ...props }: PluginScreenProps) {
     params.sourceHostId === props.host.id ? (params.targetHostId ?? props.host.id) : props.host.id;
   return (
     <AccountsManagerView
-      key={`${props.host.id}:${initialServerId}`}
+      key={`${props.host.id}:${initialServerId}:${params.quotaProvider ?? ""}`}
       {...props}
       initialServerId={initialServerId}
+      initialQuotaProvider={params.quotaProvider}
     />
   );
 }

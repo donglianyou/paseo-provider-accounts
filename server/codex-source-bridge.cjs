@@ -38,6 +38,11 @@ if (!rawCodexHome || !path.isAbsolute(rawCodexHome)) {
 const configTomlPath = path.join(rawCodexHome, "config.toml");
 if (existsSync(configTomlPath)) {
   const toml = readFileSync(configTomlPath, "utf8");
+  const root = toml.split(/^\s*\[/m)[0];
+  const selectedProvider = root.match(/^\s*model_provider\s*=\s*["']([^"']+)["']/m)?.[1];
+  if (socket === "quota" && selectedProvider && selectedProvider !== "openai") {
+    throw new Error("The source Codex profile selects a different model provider.");
+  }
   if (/^\s*openai_base_url\s*=\s*["'][^"']+["']/m.test(toml)) {
     throw new Error("The source Codex directory is configured with a relay openai_base_url. Switch it back to official sign-in on the source host first.");
   }
@@ -86,12 +91,12 @@ const server = createServer((incoming) => {
   incoming.pipe(executor).pipe(incoming);
 });
 
-server.listen(0, "127.0.0.1", () => {
+function startCodex() {
   const child = spawn(command[0], [...command.slice(1), ...args], {
     stdio: ["pipe", "inherit", "inherit"],
     env,
   });
-  process.stdout.write(`paseo-exec-port:${server.address().port}\n`);
+  if (server.listening) process.stdout.write(`paseo-exec-port:${server.address().port}\n`);
   process.stdin.pipe(child.stdin);
   process.stdin.on("end", () => child.kill());
   child.stdin.on("error", () => child.kill());
@@ -99,4 +104,7 @@ server.listen(0, "127.0.0.1", () => {
   process.on("SIGTERM", () => child.kill());
   child.on("error", () => process.exit(1));
   child.on("exit", (code) => process.exit(code ?? 1));
-});
+}
+
+if (socket === "quota") startCodex();
+else server.listen(0, "127.0.0.1", startCodex);

@@ -1,3 +1,4 @@
+import { codexPoolMembers, readCodexQuota, summarizeCodexQuota } from "./codex-quota";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -199,6 +200,65 @@ describe("shared helpers", () => {
       { id: "gpt-6.1-sol", label: "gpt-6.1-sol" },
     ]);
     expect(formatModelsText(models)).toBe("gpt-6-astra | GPT 6 Astra\ngpt-6.1-sol");
+  });
+});
+
+describe("official Codex account quotas", () => {
+  test("uses the Codex bucket and the latest reset of every blocking window", () => {
+    const primary = { usedPercent: 100, resetsAt: 200 };
+    const secondary = { usedPercent: 100, resetsAt: 500 };
+    const rateLimitsByLimitId = { codex: { primary, secondary }, images: { secondary: { usedPercent: 5 } } };
+    expect(summarizeCodexQuota({ rateLimits: { primary: { usedPercent: 10 } }, rateLimitsByLimitId })).toEqual({
+      status: "exhausted", remainingPct: 0, resetsAt: new Date(500000).toISOString(),
+    });
+    expect(summarizeCodexQuota({ rateLimits: { primary, secondary: { usedPercent: 100 } } }).resetsAt).toBeNull();
+    expect(summarizeCodexQuota({ rateLimits: { primary: { usedPercent: 23 } } })).toEqual({
+      status: "available", remainingPct: 77, resetsAt: null,
+    });
+    expect(summarizeCodexQuota({ rateLimits: { primary, credits: { hasCredits: true, unlimited: false } } }).status).toBe("available");
+    expect(summarizeCodexQuota({ rateLimits: { primary, rateLimitReachedType: "workspaceOwnerCreditsDepleted" } }).status).toBe("exhausted");
+    expect(summarizeCodexQuota({ rateLimits: { limitId: "images", primary } }).status).toBe("unknown");
+    expect(summarizeCodexQuota({}).status).toBe("unknown");
+  });
+
+  test("only offers enabled official routes and probes a bound source with its configured command", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "codex-quota-"));
+    try {
+      const relay = path.join(root, "relay");
+      await mkdir(relay);
+      await writeFile(path.join(relay, "config.toml"), 'openai_base_url = "https://relay.invalid"');
+      const script = String.raw`
+        const line = require("node:readline").createInterface({ input: process.stdin });
+        line.on("line", (raw) => {
+          const { id, method } = JSON.parse(raw);
+          if (method === "initialized") return;
+          const source = process.env.PASEO_CODEX_SOURCE_PROVIDER === "source-account";
+          const result = method === "initialize" ? {}
+            : method === "account/read" ? { account: { type: "chatgpt" } }
+            : method === "account/rateLimits/read" && source && !process.env.CODEX_HOME
+              ? { rateLimits: { primary: { usedPercent: 3 } } } : {};
+          process.stdout.write(JSON.stringify({ id, result }) + "\n");
+        });
+      `;
+      const remote = {
+        extends: "codex", command: [process.execPath, "-e", script, "--"],
+        env: { PASEO_CODEX_SOURCE_SERVER: "source", PASEO_CODEX_SOURCE_LABEL: "Source", PASEO_CODEX_SOURCE_PROVIDER: "source-account" },
+      };
+      vi.stubEnv("CODEX_HOME", relay);
+      const providers = {
+        codex: { env: { CODEX_HOME: root } }, remote, disabled: { ...remote, enabled: false },
+        relay: { extends: "codex", env: { CODEX_HOME: relay } },
+        key: { extends: "codex", env: { OPENAI_API_KEY: "test" } },
+        unrelated: { extends: "claude" },
+      };
+      expect(await codexPoolMembers(providers)).toEqual(["codex", "remote"]);
+      expect(await readCodexQuota("remote", providers)).toEqual({ status: "available", remainingPct: 97, resetsAt: null });
+      expect((await readCodexQuota("relay", providers)).status).toBe("unavailable");
+      expect((await readCodexQuota("missing", providers)).status).toBe("unavailable");
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -843,7 +903,7 @@ describe("SSH routes persistence and SSH proxy launcher", () => {
             ["-e", bridgeCode, "--", "/tmp/unused.sock", paseoHome, "srv_test", "codex"],
             { env: { ...process.env, HOME: root } },
           ),
-        ).rejects.toThrow(/relay openai_base_url/);
+        ).rejects.toMatchObject({ stderr: expect.stringContaining("relay openai_base_url") });
 
         // 2. Clean official config.toml on built-in codex launches configured paseo-codex with ~/.codex
         await writeFile(path.join(codexHome, "config.toml"), "[tui]\nscreen_reader_detection_done = true\n");
@@ -855,6 +915,17 @@ describe("SSH routes persistence and SSH proxy launcher", () => {
         expect(ok.stdout).toContain("paseo-exec-port:");
         expect(ok.stdout).toContain(`CODEX_HOME=${codexHome}`);
         expect(ok.stdout).toContain("ARGS=app-server");
+        const quota = await execFileAsync(
+          "node", ["-e", bridgeCode, "--", "quota", paseoHome, "srv_test", "codex", "app-server"],
+          { env: { ...process.env, HOME: root } },
+        );
+        expect(quota.stdout).not.toContain("paseo-exec-port:");
+        expect(quota.stdout).toContain(`CODEX_HOME=${codexHome}`);
+        await writeFile(path.join(codexHome, "config.toml"), 'model_provider = "relay"');
+        await expect(execFileAsync(
+          "node", ["-e", bridgeCode, "--", "quota", paseoHome, "srv_test", "codex", "app-server"],
+          { env: { ...process.env, HOME: root } },
+        )).rejects.toMatchObject({ stderr: expect.stringContaining("different model provider") });
       } finally {
         await rm(root, { recursive: true, force: true });
       }

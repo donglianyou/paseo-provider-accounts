@@ -1,6 +1,9 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  accountQuotaRpc,
   cancelLoginRpc,
+  codexPoolMembersRpc,
+  codexQuotaRpc,
   deleteAccountRpc,
   deployAcpKeyRpc,
   deleteSshRouteRpc,
@@ -37,6 +40,8 @@ import {
   toggleAccount,
   type RawProviderConfig,
 } from "./server/accounts";
+import { readAccountQuota } from "./server/account-quota";
+import { codexPoolMembers, readCodexQuota } from "./server/codex-quota";
 import { deployAcpKey } from "./server/deploy-acp-key";
 import { exportQoderAuth, importQoderAuth } from "./server/qoder-auth-sync";
 import { LoginManager } from "./server/login-manager";
@@ -147,6 +152,18 @@ export default function contribute(server: PluginServerContext) {
     } catch {
       // Never block agent session open if config read or tunnel warm-up fails transiently.
     }
+  });
+
+  server.handle(codexPoolMembersRpc, async (_input, { paseo }) => {
+    const { config } = await paseo.config.get();
+    return { providers: await codexPoolMembers(config.providers ?? {}) };
+  });
+
+  server.handle(accountQuotaRpc, ({ provider }, { paseo }) => readAccountQuota(paseo, provider));
+
+  server.handle(codexQuotaRpc, async ({ provider }, { paseo }) => {
+    const { config } = await paseo.config.get();
+    return readCodexQuota(provider, config.providers ?? {});
   });
 
   server.handle(listAccountsRpc, async (_input, { paseo }) => {

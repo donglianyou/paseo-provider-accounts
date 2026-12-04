@@ -1,0 +1,563 @@
+import { existsSync } from "node:fs";
+import { readFile, mkdtemp, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
+import { type AccountQuotaResult, type ManagedAccount } from "../shared/contracts";
+import {
+  asStringRecord,
+  expandUserPath,
+  resolveDomesticDefaultCommand,
+  resolveExecutableForProvider,
+  type RawProviderConfig,
+} from "./accounts";
+import { readMiniMaxQuota } from "./minimax-quota";
+import { getQuotaJson } from "./quota-http";
+
+type Window = NonNullable<AccountQuotaResult["windows"]>[number];
+type Row = Record<string, unknown>;
+const row = (v: unknown): Row =>
+  v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Row) : {};
+const number = (v: unknown) =>
+  (typeof v === "number" || (typeof v === "string" && v.trim() !== "")) &&
+  Number.isFinite(Number(v))
+    ? Number(v)
+    : undefined;
+const pct = (v: unknown) => {
+  const n = number(v);
+  return n !== undefined && n >= 0 && n <= 100 ? n : undefined;
+};
+const empty = (status: AccountQuotaResult["status"], usageUrl?: string): AccountQuotaResult => ({
+  status,
+  remainingPct: null,
+  resetsAt: null,
+  ...(usageUrl && { usageUrl }),
+});
+
+function date(value: unknown): string | undefined {
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  const time = new Date(value);
+  return Number.isFinite(time.valueOf()) ? time.toISOString() : undefined;
+}
+
+function summarize(windows: Window[], usageUrl: string): AccountQuotaResult {
+  const percentages = windows.flatMap((w) =>
+    w.remainingPct === undefined ? [] : [w.remainingPct],
+  );
+  if (!percentages.length) return empty("unknown", usageUrl);
+  const remainingPct = Math.min(...percentages);
+  const matching = windows.filter((w) => w.remainingPct === remainingPct);
+  const reset = matching.every((w) => w.resetsAt)
+    ? matching
+        .map((w) => w.resetsAt!)
+        .sort()
+        .at(-1)
+    : undefined;
+  return {
+    status: remainingPct === 0 ? "exhausted" : "available",
+    remainingPct,
+    resetsAt: reset ?? null,
+    windows,
+    usageUrl,
+  };
+}
+
+async function fileJson(file: string): Promise<Row> {
+  try {
+    return row(JSON.parse(await readFile(file, "utf8")));
+  } catch {
+    return {};
+  }
+}
+
+async function controlQuery(
+  command: string[],
+  env: NodeJS.ProcessEnv,
+  first: Row,
+  handle: (message: Row, send: (input: Row) => void) => AccountQuotaResult | undefined,
+  usageUrl: string,
+  cwd: string,
+) {
+  const child = spawnProcess(command[0]!, command.slice(1), { cwd, env, stdio: "pipe" });
+  const lines = createInterface({ input: child.stdout });
+  const close = () => lines.close();
+  child.stderr.resume();
+  child.once("error", close);
+  child.stdin.on("error", close);
+  const deadline = setTimeout(close, 23_000);
+  const send = (message: Row) => {
+    child.stdin.write(JSON.stringify(message) + "\n");
+  };
+  try {
+    send(first);
+    for await (const line of lines) {
+      let message: Row;
+      try {
+        message = row(JSON.parse(line));
+      } catch {
+        continue;
+      }
+      const result = handle(message, send);
+      if (result) return result;
+    }
+    return empty("unknown", usageUrl);
+  } finally {
+    clearTimeout(deadline);
+    lines.close();
+    child.stdin.end();
+    if (child.exitCode === null && child.signalCode === null)
+      void terminateProcess(child, "SIGTERM").catch(() => {});
+  }
+}
+
+export function parseQoderUsage(value: unknown, usageUrl: string): AccountQuotaResult {
+  const usage = row(value);
+  const windows: Window[] = [];
+  for (const [name, label] of [
+    ["userQuota", "Plan"],
+    ["addOnQuota", "Add-on"],
+    ["orgResourcePackage", "Organization"],
+  ] as const) {
+    const bucket = row(usage[name]);
+    const remaining = number(bucket.remaining),
+      limit = number(bucket.total ?? bucket.cap);
+    if (remaining !== undefined && remaining >= 0 && limit !== undefined && limit > 0) {
+      windows.push({
+        label,
+        remaining,
+        limit,
+        remainingPct: pct((remaining * 100) / limit),
+        unit: "credits",
+      });
+    }
+  }
+  const usedPct = pct(usage.totalUsagePercentage);
+  const available =
+    usage.isQuotaExceeded === false ||
+    (usedPct !== undefined && usedPct < 100) ||
+    windows.some((w) => (w.remaining ?? 0) > 0);
+  const exhausted =
+    usage.isQuotaExceeded === true || (usage.isQuotaExceeded === undefined && usedPct === 100);
+  if (!available && !exhausted) return empty("unknown", usageUrl);
+  return {
+    status: exhausted ? "exhausted" : "available",
+    remainingPct: usedPct === undefined ? null : 100 - usedPct,
+    resetsAt: null,
+    usageUrl,
+    windows,
+  };
+}
+
+export function parseZcodeUsage(value: unknown, usageUrl: string): AccountQuotaResult {
+  const usage = row(value),
+    plan = row(usage.zcode),
+    glm = row(usage.glm);
+  const windows: Window[] = [];
+  if (plan.kind === "success" && Array.isArray(plan.windows)) {
+    for (const entry of plan.windows) {
+      const w = row(entry),
+        remaining = number(w.remainingUnits),
+        limit = number(w.totalUnits);
+      if (remaining !== undefined && limit !== undefined && remaining >= 0 && limit > 0)
+        windows.push({
+          label: typeof w.label === "string" ? w.label : String(plan.planName || "ZCode"),
+          remaining,
+          limit,
+          remainingPct: pct((remaining * 100) / limit),
+          unit: "tokens",
+        });
+    }
+  }
+  if (glm.kind === "success" && Array.isArray(glm.items)) {
+    for (const entry of glm.items) {
+      const w = row(entry),
+        remainingPct = pct(w.leftPercent);
+      if (remainingPct !== undefined)
+        windows.push({
+          label: typeof w.label === "string" ? w.label : "GLM",
+          remainingPct,
+          resetsAt: date(w.nextResetTime),
+        });
+    }
+  }
+  if (!windows.length) return empty("unknown", usageUrl);
+  // Model-specific grants and the GLM plan can be used independently.
+  if (plan.kind === "success" && windows.length > 1)
+    return {
+      ...empty(
+        windows.some((w) => (w.remainingPct ?? 0) > 0) ? "available" : "exhausted",
+        usageUrl,
+      ),
+      windows,
+    };
+  return summarize(windows, usageUrl);
+}
+
+function cliEnvironment(account: ManagedAccount, config: RawProviderConfig): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const key of Object.keys(env))
+    if (/^(QODER(?:CN)?_|ZCODE_|TRAE(?:CLI)?_)/i.test(key)) delete env[key];
+  const configured = asStringRecord(config.env);
+  return {
+    ...env,
+    ...configured,
+    ...(account.proxyUrl && {
+      HTTPS_PROXY: account.proxyUrl,
+      HTTP_PROXY: account.proxyUrl,
+      ALL_PROXY: account.proxyUrl,
+    }),
+  };
+}
+
+async function cliQuota(
+  account: ManagedAccount,
+  config: RawProviderConfig,
+  usageUrl: string,
+): Promise<AccountQuotaResult> {
+  const preset = account.domesticPreset!;
+  // The original account's command performs any source or proxy routing. Avoid falling back to a local identity when a route is unaccounted for.
+  if (account.proxySource && !account.proxyUrl) return empty("unknown", usageUrl);
+  const env = cliEnvironment(account, config);
+  const cwd = await mkdtemp(path.join(tmpdir(), "paseo-quota-"));
+  try {
+    if (preset === "qoder" || preset === "qoder-cn") {
+      const bin = resolveExecutableForProvider(account.id, config);
+      const dir = preset === "qoder" ? "QODER_CONFIG_DIR" : "QODERCN_CONFIG_DIR";
+      if (account.isolatedDir) env[dir] = expandUserPath(account.isolatedDir);
+      const isCn = preset === "qoder-cn";
+      const alias = isCn ? "qoderclicn" : "qodercli";
+      const suffixes = process.platform === "win32" ? [".cmd", ".exe", ".bat"] : [""];
+      const configuredBin = path.basename(bin, path.extname(bin)).toLowerCase();
+      const aliasDirs = path.isAbsolute(bin)
+        ? [path.dirname(bin)]
+        : (env.PATH || "").split(path.delimiter);
+      const sibling =
+        configuredBin === (isCn ? "qodercn" : "qoder")
+          ? aliasDirs
+              .flatMap((dir) => suffixes.map((s) => path.join(dir, alias + s)))
+              .find(existsSync)
+          : undefined;
+      env.QODER_AGENT_SDK_DAEMON = "1";
+      const token = env[isCn ? "QODERCN_PERSONAL_ACCESS_TOKEN" : "QODER_PERSONAL_ACCESS_TOKEN"];
+      const request = {
+        type: "control_request",
+        request_id: "init",
+        request: {
+          type: "daemon.initialize",
+          daemon_protocol_version: 2,
+          sdk_version: "1.0.61",
+          capabilities: ["multi_session_v2", "daemon_queries_v1"],
+          auth: token ? { type: "accessToken", accessToken: token } : { type: "qodercli" },
+        },
+      };
+      // Daemon-level account requests do not create a conversation or load project hooks.
+      return await controlQuery(
+        [sibling || bin, "--sdk"],
+        env,
+        request,
+        (msg, send) => {
+          const reply = row(msg.response);
+          if (msg.type !== "control_response") return;
+          if (reply.subtype !== "success") return empty("unknown", usageUrl);
+          if (reply.request_id === "init") {
+            send({
+              type: "control_request",
+              request_id: "quota",
+              request: { type: "daemon.get_usage_info" },
+            });
+          } else if (reply.request_id === "quota")
+            return parseQoderUsage(row(reply.response).usage, usageUrl);
+        },
+        usageUrl,
+        cwd,
+      );
+    }
+    if (preset === "zcode") {
+      if (account.isolatedDir) env.ZCODE_HOME = expandUserPath(account.isolatedDir);
+      // Disable cross-account hub discovery. Keep the agent's selected ZCODE_HOME.
+      env.XDG_CONFIG_HOME = cwd;
+      env.ZCODE_ACP_REMOTE = "0";
+      env.npm_config_offline = "true";
+      const command = config.command?.length
+        ? config.command
+        : resolveDomesticDefaultCommand(preset);
+      return await controlQuery(
+        command,
+        env,
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: 1, clientCapabilities: {} },
+        },
+        (msg, send) => {
+          if (msg.error) return empty("unknown", usageUrl);
+          if (msg.id === 1)
+            send({ jsonrpc: "2.0", id: 2, method: "account/usage_stats", params: {} });
+          if (msg.id === 2) return parseZcodeUsage(msg.result, usageUrl);
+        },
+        usageUrl,
+        cwd,
+      );
+    }
+    if (account.isolatedDir) env.TRAE_HOME = expandUserPath(account.isolatedDir);
+    return await controlQuery(
+      [resolveExecutableForProvider(account.id, config), "app-server"],
+      env,
+      {
+        id: 1,
+        method: "initialize",
+        params: { clientInfo: { name: "paseo_quota", version: "1" } },
+      },
+      (msg, send) => {
+        if (msg.error)
+          return empty(
+            /authentication required|not logged in/i.test(String(row(msg.error).message))
+              ? "unavailable"
+              : "unknown",
+            usageUrl,
+          );
+        if (msg.id === 1) {
+          send({ method: "initialized" });
+          send({ id: 2, method: "account/rateLimits/read", params: {} });
+        }
+        if (msg.id !== 2) return;
+        const limits = row(row(msg.result).rateLimits);
+        const windows = ["primary", "secondary"].flatMap((label) => {
+          const w = row(limits[label]),
+            used = pct(w.usedPercent),
+            end = number(w.resetsAt);
+          return used === undefined
+            ? []
+            : [
+                {
+                  label: number(w.windowDurationMins)
+                    ? String(w.windowDurationMins) + " min"
+                    : label,
+                  remainingPct: 100 - used,
+                  resetsAt: end === undefined ? undefined : date(end * 1000),
+                },
+              ];
+        });
+        return summarize(windows, usageUrl);
+      },
+      usageUrl,
+      cwd,
+    );
+  } finally {
+    await rm(cwd, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+export function parseBuddyUsage(
+  value: unknown,
+  enterprise: boolean,
+  usageUrl: string,
+): AccountQuotaResult {
+  const body = row(value),
+    data = row(body.data);
+  if (body.code !== 0) return empty("unknown", usageUrl);
+  let remaining = 0,
+    limit = 0;
+  if (enterprise) {
+    const total = number(data.limit_num),
+      used = number(data.used_num);
+    if (total === -1) return empty("available", usageUrl);
+    if (total === undefined || used === undefined || total < 0 || used < 0)
+      return empty("unknown", usageUrl);
+    limit = total;
+    remaining = Math.max(0, total - used);
+  } else {
+    if (!Array.isArray(data.Packages)) return empty("unknown", usageUrl);
+    for (const entry of data.Packages) {
+      const pack = row(entry),
+        total = number(pack.CycleTotalCapacity),
+        left = number(pack.CycleRemainCapacity);
+      if (total === undefined || left === undefined || total < 0 || left < 0)
+        return empty("unknown", usageUrl);
+      remaining += left;
+      limit += total;
+    }
+  }
+  const remainingPct = limit ? (pct((remaining * 100) / limit) ?? null) : null;
+  return {
+    status: remaining > 0 ? "available" : "exhausted",
+    remainingPct,
+    resetsAt: null,
+    usageUrl,
+    windows: [
+      {
+        label: "Credits",
+        remaining,
+        limit,
+        unit: "credits",
+        ...(remainingPct !== null && { remainingPct }),
+      },
+    ],
+  };
+}
+
+async function buddyQuota(account: ManagedAccount, config: RawProviderConfig, usageUrl: string) {
+  const env = asStringRecord(config.env),
+    home = homedir();
+  if (
+    env.CODEBUDDY_BASE_URL ||
+    env.CODEBUDDY_API_KEY ||
+    env.CODEBUDDY_AUTH_TOKEN ||
+    ["ioa", "self_hosted", "overseas"].includes(String(account.codebuddyRegion))
+  )
+    return empty("unsupported", usageUrl);
+  const defaultDir = path.join(
+    home,
+    account.domesticPreset === "workbuddy" ? ".workbuddy" : ".codebuddy",
+  );
+  const dir = path.resolve(
+    expandUserPath(env.CODEBUDDY_CONFIG_DIR || account.isolatedDir || defaultDir),
+  );
+  let session: Row = {};
+  const snapshot = await fileJson(
+    expandUserPath(env.CODEBUDDY_AUTH_SNAPSHOT_PATH || path.join(dir, "paseo-auth-snapshot.json")),
+  );
+  if (snapshot.session) session = row(snapshot.session);
+  else if (!env.CODEBUDDY_AUTH_SNAPSHOT_PATH && !snapshot.authToken && dir === defaultDir) {
+    const publicDir =
+      process.platform === "darwin"
+        ? path.join(home, "Library", "Application Support")
+        : process.platform === "win32"
+          ? process.env.LOCALAPPDATA || path.join(home, "AppData", "Local")
+          : path.join(home, ".local", "share");
+    for (const name of ["Tencent-Cloud.coding-copilot.info", "workbuddy-desktop.info"]) {
+      session = await fileJson(
+        path.join(publicDir, "CodeBuddyExtension", "Data", "Public", "auth", name),
+      );
+      if (session.auth) break;
+    }
+  }
+  const auth = row(session.auth),
+    selected = row(session.account);
+  const acceptedDomain = [
+    "www.codebuddy.cn",
+    "https://www.codebuddy.cn",
+    "https://www.codebuddy.cn/",
+  ].includes(String(auth.domain));
+  if (!acceptedDomain || typeof auth.accessToken !== "string" || !auth.accessToken.trim())
+    return empty("unsupported", usageUrl);
+  const enterpriseId = selected.enterpriseId ?? selected.enterprise_id;
+  if (selected.type !== "personal" && typeof enterpriseId !== "string")
+    return empty("unsupported", usageUrl);
+  const enterprise = typeof enterpriseId === "string" && enterpriseId !== "";
+  const route = enterprise
+    ? "/billing/meter/get-enterprise-user-usage"
+    : "/billing/meter/get-user-resource-summary";
+  const result = await getQuotaJson(
+    "https://www.codebuddy.cn" + route,
+    auth.accessToken,
+    account,
+    enterprise ? { "X-Enterprise-Id": enterpriseId } : {},
+    "POST",
+  );
+  if (result.status === 401 || result.status === 403) return empty("unavailable", usageUrl);
+  return parseBuddyUsage(result.body, enterprise, usageUrl);
+}
+
+async function kimiQuota(account: ManagedAccount, config: RawProviderConfig, usageUrl: string) {
+  const env = asStringRecord(config.env);
+  const base = (env.KIMI_BASE_URL || account.baseUrl || "https://api.kimi.com/coding/v1").replace(
+    /\/+$/,
+    "",
+  );
+  if (!["https://api.kimi.com/coding/v1", "https://api.kimi.ai/coding/v1"].includes(base))
+    return empty("unsupported");
+  const candidates =
+    env.KIMI_CODE_HOME || env.KIMI_SHARE_DIR || account.isolatedDir
+      ? [expandUserPath(env.KIMI_CODE_HOME || env.KIMI_SHARE_DIR || account.isolatedDir!)]
+      : [path.join(homedir(), ".kimi-code"), path.join(homedir(), ".kimi")];
+  let token: unknown = env.KIMI_API_KEY || env.KIMI_TOKEN;
+  for (const dir of candidates) {
+    if (token) break;
+    token = (await fileJson(path.join(dir, "credentials", "kimi-code.json"))).access_token;
+  }
+  if (typeof token !== "string" || !token) return empty("unsupported", usageUrl);
+  const resp = await getQuotaJson(base + "/usages", token, account);
+  if ([401, 403].includes(resp.status)) return empty("unavailable", usageUrl);
+  const data = row(resp.body),
+    limits = Array.isArray(data.limits) ? data.limits : [];
+  const windows = [{ detail: data.usage }, ...limits].flatMap((v, i) => {
+    const w = row(row(v).detail),
+      limit = number(w.limit),
+      used = number(w.used);
+    const remaining =
+      number(w.remaining) ?? (limit !== undefined && used !== undefined ? limit - used : undefined);
+    if (
+      limit === undefined ||
+      limit <= 0 ||
+      remaining === undefined ||
+      remaining < 0 ||
+      remaining > limit
+    )
+      return [];
+    const window = row(row(v).window);
+    const label =
+      typeof window.timeUnit === "string" && number(window.duration)
+        ? String(window.duration) + " " + window.timeUnit.replace(/^TIME_UNIT_/, "").toLowerCase()
+        : i === 0
+          ? "Kimi Code"
+          : "Limit " + i;
+    return [
+      {
+        label,
+        remainingPct: (remaining * 100) / limit,
+        remaining,
+        limit,
+        resetsAt: date(w.resetTime || w.reset_time),
+      },
+    ];
+  });
+  return summarize(windows, usageUrl);
+}
+
+export async function readDomesticQuota(
+  account: ManagedAccount,
+  config: RawProviderConfig,
+): Promise<AccountQuotaResult> {
+  const preset = account.domesticPreset;
+  if (
+    String(preset) === "minimax-code" ||
+    (preset === "custom-acp" && account.id === "minimax-code")
+  )
+    return readMiniMaxQuota(account, config);
+  if (!preset || preset === "custom-acp") return empty("unsupported");
+  const portals: Partial<Record<string, string>> = {
+    qoder: "https://docs.qoder.com/cli/usage",
+    "qoder-cn": "https://docs.qoder.cn/cli/usage",
+    trae: "https://www.trae.cn",
+    zcode: "https://bigmodel.cn/usercenter/glm-coding/usage",
+    workbuddy: "https://www.workbuddy.cn/docs/workbuddy/Usage",
+    codebuddy:
+      account.codebuddyRegion === "overseas"
+        ? "https://www.codebuddy.ai/profile/plan"
+        : "https://www.codebuddy.cn/profile/plan",
+    kimi: "https://www.kimi.com/code/console",
+    "qwen-code": "https://bailian.console.aliyun.com/cn-beijing/subscription/coding-plan",
+  };
+  const url = portals[preset];
+  if (!url) return empty("unsupported");
+  try {
+    if (preset === "qwen-code") {
+      return empty(
+        "unsupported",
+        account.baseUrl &&
+          !/^https:\/\/coding\.dashscope\.aliyuncs\.com(?:\/|$)/.test(account.baseUrl)
+          ? undefined
+          : url,
+      );
+    }
+    if (preset === "kimi") return await kimiQuota(account, config, url);
+    if (preset === "workbuddy" || preset === "codebuddy")
+      return await buddyQuota(account, config, url);
+    return await cliQuota(account, config, url);
+  } catch {
+    return empty("unknown", url);
+  }
+}

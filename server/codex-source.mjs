@@ -69,6 +69,7 @@ function resolveLocalCodexBinary(configuredExecutor) {
 // that is bound to a remote Codex source, detect relay or custom isolated CODEX_HOME and pass
 // straight through to the local codex binary without touching the remote source.
 function shouldPassthroughToLocalCodex() {
+  if (process.env.PASEO_CODEX_SOURCE_QUOTA_PROBE === "1") return false;
   if (process.env.PASEO_CODEX_SOURCE_BYPASS === "1") return true;
   if (process.env.OPENAI_BASE_URL || process.env.OPENAI_API_KEY) return true;
   if (process.env.PASEO_CODEX_SOURCE_FOR_BUILTIN === "1" && process.env.CODEX_HOME) {
@@ -286,6 +287,21 @@ if (shouldPassthroughToLocalCodex()) {
     }
     if (args[0] !== "app-server")
       throw new Error("This provider launches Codex app-server from the selected source host.");
+
+    if (process.env.PASEO_CODEX_SOURCE_QUOTA_PROBE === "1") {
+      // The quota reader only exchanges account RPCs. It needs the source login but no executor.
+      const bridge = await readFile(new URL("./codex-source-bridge.cjs", import.meta.url), "utf8");
+      if (stopping) return;
+      const start = shell([...containerExec, "node", "-e", bridge, "--", "quota", sourceHome, sourceServer, provider, "app-server"]);
+      app = spawn(sshBin, [...sshOptions, "-oClearAllForwardings=yes", sshHost, start], {
+        env: isolatedEnv, stdio: ["pipe", "inherit", "inherit"],
+      });
+      app.stdin.on("error", () => {});
+      process.stdin.pipe(app.stdin);
+      const [code] = await once(app, "close");
+      if (code !== 0 && !stopping) throw new Error("The source account quota probe failed.");
+      return;
+    }
 
     const environmentId = (await readFile(path.join(home, "server-id"), "utf8")).trim();
     if (!safeId.test(environmentId) || environmentId === sourceServer) {
