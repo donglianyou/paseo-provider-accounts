@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import * as pluginServer from "@getpaseo/plugin/server";
+import { readAccountQuota } from "./account-quota";
 import type { ManagedAccount } from "../shared/contracts";
 import {
   parseBuddyUsage,
@@ -13,7 +14,11 @@ import {
 
 vi.mock("@getpaseo/plugin/server", async (importOriginal) => {
   const actual = await importOriginal<typeof pluginServer>();
-  return { ...actual, spawnProcess: vi.fn(actual.spawnProcess) };
+  return {
+    ...actual,
+    spawnProcess: vi.fn(actual.spawnProcess),
+    execCommand: vi.fn(actual.execCommand),
+  };
 });
 
 const portal = "https://www.workbuddy.cn/docs/workbuddy/Usage";
@@ -208,5 +213,50 @@ it("routes CLI probes through the selected SSH proxy and never falls back to dir
     expect(cli).not.toHaveBeenCalled();
   } finally {
     cli.mockRestore();
+  }
+});
+
+it("authenticates concurrent Qoder quota clicks once and skips the separate CLI status even for stale discovery", async () => {
+  const actual = await vi.importActual<typeof pluginServer>("@getpaseo/plugin/server");
+  const script = [
+    'const reader = require("node:readline").createInterface({input:process.stdin});',
+    'reader.on("line", raw => {',
+    ' const msg=JSON.parse(raw), isInit=msg.request.type==="daemon.initialize";',
+    ' const subtype=isInit && msg.request.auth.type!=="qodercli" ? "error" : "success";',
+    " const result=isInit?{}:{usage:{totalUsagePercentage:31}};",
+    ' if (isInit || msg.request.type==="daemon.get_usage_info") console.log(JSON.stringify({type:"control_response",response:{request_id:msg.request_id,subtype,response:result}}));',
+    "});",
+  ].join("\n");
+  const cli = vi
+    .mocked(pluginServer.spawnProcess)
+    .mockImplementation((_bin, _args, options) =>
+      actual.spawnProcess(process.execPath, ["-e", script], { ...options, stdio: "pipe" }),
+    );
+  const status = vi.mocked(pluginServer.execCommand);
+  status.mockClear();
+  const cfg = {
+    extends: "acp",
+    command: ["qoder-test-only"],
+    env: { PASEO_ACP_PRESET: "qoder" },
+    enabled: true,
+  };
+  const paseo = {
+    config: { get: async () => ({ config: { providers: { fixture: cfg } } }) },
+    providers: { snapshot: async () => ({ entries: [{ provider: "fixture", status: "error" }] }) },
+  } as unknown as Parameters<typeof readAccountQuota>[0];
+  vi.stubEnv("VITEST", undefined);
+  try {
+    const results = await Promise.all([
+      readAccountQuota(paseo, "fixture"),
+      readAccountQuota(paseo, "fixture"),
+    ]);
+    expect(results.map((r) => r.remainingPct)).toEqual([69, 69]);
+    expect(cli).toHaveBeenCalledTimes(1);
+    expect(status).not.toHaveBeenCalled();
+    await readAccountQuota(paseo, "fixture");
+    expect(cli).toHaveBeenCalledTimes(2);
+  } finally {
+    cli.mockRestore();
+    vi.unstubAllEnvs();
   }
 });

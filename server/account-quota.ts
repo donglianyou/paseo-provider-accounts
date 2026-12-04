@@ -1,5 +1,9 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { isAccountQuotaEligible, type AccountQuotaResult } from "../shared/contracts";
+import {
+  isAccountQuotaEligible,
+  isQoderPreset,
+  type AccountQuotaResult,
+} from "../shared/contracts";
 import { inspectQuotaAccount } from "./accounts";
 import { readApiBalance } from "./api-balance";
 import { readCodexQuota } from "./codex-quota";
@@ -12,7 +16,9 @@ export async function readAccountQuota(
 ): Promise<AccountQuotaResult> {
   const selected = await inspectQuotaAccount(paseo, id);
   const empty = { remainingPct: null, resetsAt: null };
-  if (!selected || !isAccountQuotaEligible(selected.account))
+  const verifiesQoderLogin =
+    selected?.account.kind === "domestic-acp" && isQoderPreset(selected.account.domesticPreset);
+  if (!selected || (!verifiesQoderLogin && !isAccountQuotaEligible(selected.account)))
     return { ...empty, status: "unavailable" };
   const { account, providers, apiKey } = selected;
   const config = providers[id] ?? {};

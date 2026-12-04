@@ -2046,7 +2046,7 @@ async function buildManagedAccount(
       thinkingOptions?: unknown;
     }>;
   },
-  onApiKey?: (apiKey: string) => void,
+  inspection: { onApiKey?: (apiKey: string) => void; readQoderStatus?: boolean } = {},
 ): Promise<ManagedAccount> {
   const env = asStringRecord(cfg.env);
   const meta = classifyProviderMeta(id, cfg);
@@ -2300,7 +2300,7 @@ async function buildManagedAccount(
       const tokenEnvKey = isCn ? "QODERCN_PERSONAL_ACCESS_TOKEN" : "QODER_PERSONAL_ACCESS_TOKEN";
       const qoderBinary = resolveExecutableForProvider(id, cfg);
       const qoderAuth =
-        !rawKey && providerStatus !== "unavailable" && !process.env.VITEST
+        inspection.readQoderStatus !== false && !rawKey && providerStatus !== "unavailable" && !process.env.VITEST
           ? await inspectQoderAuth(qoderBinary, {
               ...process.env,
               ...env,
@@ -2379,7 +2379,7 @@ async function buildManagedAccount(
   };
 
   // The quota handler uses the same credential and endpoint as this card. RPC output only carries the masked key.
-  if (authState === "api_key" && rawKey) onApiKey?.(rawKey);
+  if (authState === "api_key" && rawKey) inspection.onApiKey?.(rawKey);
 
   return {
     id,
@@ -2431,7 +2431,12 @@ export async function inspectQuotaAccount(paseo: PaseoApi, id: string) {
   const entry = snapshot.entries.find(item => item.provider === id);
   if (isManagedBuiltinId(id) ? !cfg && !entry : !cfg?.extends) return null;
   let apiKey: string | undefined;
-  const account = await buildManagedAccount(id, cfg ?? {}, entry, value => { apiKey = value; });
+  // daemon.get_usage_info authenticates the selected Qoder account. Running a separate
+  // CLI status check here can spend half of the plugin's 30-second RPC deadline.
+  const account = await buildManagedAccount(id, cfg ?? {}, entry, {
+    onApiKey: value => { apiKey = value; },
+    readQoderStatus: false,
+  });
   return { account, apiKey, providers };
 }
 

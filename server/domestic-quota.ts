@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -85,7 +86,7 @@ async function controlQuery(
   child.stderr.resume();
   child.once("error", close);
   child.stdin.on("error", close);
-  const deadline = setTimeout(close, 23_000);
+  const deadline = setTimeout(close, 22_000);
   const send = (message: Row) => {
     child.stdin.write(JSON.stringify(message) + "\n");
   };
@@ -262,7 +263,23 @@ async function cliQuota(
         (msg, send) => {
           const reply = row(msg.response);
           if (msg.type !== "control_response") return;
-          if (reply.subtype !== "success") return empty("unknown", usageUrl);
+          if (reply.subtype !== "success") {
+            const err = row(reply.error);
+            const reason = [
+              reply.code,
+              err.code,
+              err.message,
+              typeof reply.error === "string" ? reply.error : "",
+            ].join(" ");
+            return empty(
+              /auth_required|unauthenticated|not (?:logged|signed) in|no credentials|invalid (?:access )?token/i.test(
+                reason,
+              )
+                ? "unavailable"
+                : "unknown",
+              usageUrl,
+            );
+          }
           if (reply.request_id === "init") {
             send({
               type: "control_request",
@@ -520,6 +537,28 @@ async function kimiQuota(account: ManagedAccount, config: RawProviderConfig, usa
   return summarize(windows, usageUrl);
 }
 
+const pendingQoder = new Map<string, Promise<AccountQuotaResult>>();
+
+function queryQoderOnce(account: ManagedAccount, config: RawProviderConfig, usageUrl: string) {
+  const key = createHash("sha256")
+    .update(
+      JSON.stringify([
+        account.id,
+        account.isolatedDir,
+        account.proxyUrl,
+        account.proxySource,
+        config.command,
+        config.env,
+      ]),
+    )
+    .digest("hex");
+  const pending = pendingQoder.get(key);
+  if (pending) return pending;
+  const query = cliQuota(account, config, usageUrl).finally(() => pendingQoder.delete(key));
+  pendingQoder.set(key, query);
+  return query;
+}
+
 export async function readDomesticQuota(
   account: ManagedAccount,
   config: RawProviderConfig,
@@ -557,6 +596,8 @@ export async function readDomesticQuota(
       );
     }
     if (preset === "kimi") return await kimiQuota(account, config, url);
+    if (preset === "qoder" || preset === "qoder-cn")
+      return await queryQoderOnce(account, config, url);
     if (preset === "workbuddy" || preset === "codebuddy")
       return await buddyQuota(account, config, url);
     return await cliQuota(account, config, url);
