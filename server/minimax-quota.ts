@@ -155,12 +155,14 @@ export async function readMiniMaxQuota(
   const stored = await profile(env.MINIMAX_DATA_DIR || account.isolatedDir);
   const rawUrl = env.MINIMAX_BASE_URL || account.baseUrl || stored?.baseURL;
   const origin = rawUrl ? originOf(rawUrl) : null;
-  if (rawUrl && !origin) return empty("unsupported");
   const region = origin ? officialOrigins.get(origin) : undefined;
   if (!region) return empty("unsupported");
   const { api, usage } = regions[region];
   // MCode OAuth uses a distinct audience and billing service. Only subscription keys go to the public quota API.
-  const key = env.MINIMAX_API_KEY || stored?.apiKey;
+  const storedOrigin = stored?.baseURL ? originOf(stored.baseURL) : null;
+  const storedKey =
+    storedOrigin && officialOrigins.get(storedOrigin) === region ? stored?.apiKey : undefined;
+  const key = env.MINIMAX_API_KEY || storedKey;
   if (!key || !key.startsWith("sk-cp-")) return empty("unsupported", usage);
   try {
     const res = await getQuotaJson(api + "/v1/token_plan/remains", key, account);

@@ -9,7 +9,7 @@ interface QuotaResponse {
   body: unknown;
 }
 
-async function accountProxy(route: AccountQuotaRoute): Promise<string | null> {
+export async function accountProxy(route: AccountQuotaRoute): Promise<string | null> {
   if (!route.proxySource) return route.proxyUrl || null;
   const proxy =
     route.proxySource.fixedProxyUrl || (await readSharedTunnelProxy(route.proxySource.serverId));

@@ -62,6 +62,21 @@ it("does not send a foreign or regionless key, and cannot confuse a web login wi
       status: "unsupported",
       usageUrl: "https://platform.minimaxi.com/user-center/payment/token-plan",
     });
+    for (const baseURL of ["https://api.minimaxi.com", "https://relay.invalid"]) {
+      await writeFile(
+        path.join(directory, "config.yaml"),
+        "provider:\n  minimax:\n    options:\n      baseURL: " +
+          baseURL +
+          "\n      apiKey: sk-cp-stored\n",
+      );
+      expect(
+        (
+          await readMiniMaxQuota(card(null, directory), {
+            env: { MINIMAX_BASE_URL: "https://api.minimax.io" },
+          })
+        ).status,
+      ).toBe("unsupported");
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

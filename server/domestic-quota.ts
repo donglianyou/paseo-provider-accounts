@@ -13,7 +13,7 @@ import {
   type RawProviderConfig,
 } from "./accounts";
 import { readMiniMaxQuota } from "./minimax-quota";
-import { getQuotaJson } from "./quota-http";
+import { accountProxy, getQuotaJson } from "./quota-http";
 
 type Window = NonNullable<AccountQuotaResult["windows"]>[number];
 type Row = Record<string, unknown>;
@@ -194,7 +194,7 @@ export function parseZcodeUsage(value: unknown, usageUrl: string): AccountQuotaR
   return summarize(windows, usageUrl);
 }
 
-function cliEnvironment(account: ManagedAccount, config: RawProviderConfig): NodeJS.ProcessEnv {
+function cliEnvironment(config: RawProviderConfig, proxy: string | null): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const key of Object.keys(env))
     if (/^(QODER(?:CN)?_|ZCODE_|TRAE(?:CLI)?_)/i.test(key)) delete env[key];
@@ -202,10 +202,13 @@ function cliEnvironment(account: ManagedAccount, config: RawProviderConfig): Nod
   return {
     ...env,
     ...configured,
-    ...(account.proxyUrl && {
-      HTTPS_PROXY: account.proxyUrl,
-      HTTP_PROXY: account.proxyUrl,
-      ALL_PROXY: account.proxyUrl,
+    ...(proxy && {
+      HTTPS_PROXY: proxy,
+      HTTP_PROXY: proxy,
+      ALL_PROXY: proxy,
+      https_proxy: proxy,
+      http_proxy: proxy,
+      all_proxy: proxy,
     }),
   };
 }
@@ -216,9 +219,8 @@ async function cliQuota(
   usageUrl: string,
 ): Promise<AccountQuotaResult> {
   const preset = account.domesticPreset!;
-  // The original account's command performs any source or proxy routing. Avoid falling back to a local identity when a route is unaccounted for.
-  if (account.proxySource && !account.proxyUrl) return empty("unknown", usageUrl);
-  const env = cliEnvironment(account, config);
+  const proxy = await accountProxy(account);
+  const env = cliEnvironment(config, proxy);
   const cwd = await mkdtemp(path.join(tmpdir(), "paseo-quota-"));
   try {
     if (preset === "qoder" || preset === "qoder-cn") {
@@ -245,6 +247,7 @@ async function cliQuota(
         request_id: "init",
         request: {
           type: "daemon.initialize",
+          ...(proxy && { proxy }),
           daemon_protocol_version: 2,
           sdk_version: "1.0.61",
           capabilities: ["multi_session_v2", "daemon_queries_v1"],

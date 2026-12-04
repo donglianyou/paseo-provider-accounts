@@ -2,6 +2,7 @@ import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
+import * as pluginServer from "@getpaseo/plugin/server";
 import type { ManagedAccount } from "../shared/contracts";
 import {
   parseBuddyUsage,
@@ -9,6 +10,11 @@ import {
   parseZcodeUsage,
   readDomesticQuota,
 } from "./domestic-quota";
+
+vi.mock("@getpaseo/plugin/server", async (importOriginal) => {
+  const actual = await importOriginal<typeof pluginServer>();
+  return { ...actual, spawnProcess: vi.fn(actual.spawnProcess) };
+});
 
 const portal = "https://www.workbuddy.cn/docs/workbuddy/Usage";
 const folder = await mkdtemp(path.join(tmpdir(), "paseo-test-quota-"));
@@ -170,4 +176,37 @@ it("never exposes unrelated ACP account sections or treats a one-time grant expi
       portal,
     ),
   ).toMatchObject({ status: "available", remainingPct: 75, resetsAt: null });
+});
+
+it("routes CLI probes through the selected SSH proxy and never falls back to direct", async () => {
+  const cli = vi.mocked(pluginServer.spawnProcess).mockImplementation(() => {
+    throw new Error("fixture");
+  });
+  const account = card("trae");
+  const proxy = "socks5://127.0.0.1:18321";
+  try {
+    await readDomesticQuota(
+      { ...account, proxySource: { serverId: "test", hostLabel: "fixture", fixedProxyUrl: proxy } },
+      {},
+    );
+    expect(cli).toHaveBeenCalledTimes(1);
+    expect(cli.mock.calls[0]?.[2]?.env).toMatchObject({
+      HTTP_PROXY: proxy,
+      https_proxy: proxy,
+      ALL_PROXY: proxy,
+    });
+    cli.mockClear();
+    const unavailable = await readDomesticQuota(
+      {
+        ...account,
+        proxyUrl: proxy,
+        proxySource: { serverId: "invalid/id", hostLabel: "fixture" },
+      },
+      {},
+    );
+    expect(unavailable.status).toBe("unknown");
+    expect(cli).not.toHaveBeenCalled();
+  } finally {
+    cli.mockRestore();
+  }
 });
