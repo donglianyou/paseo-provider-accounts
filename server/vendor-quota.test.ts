@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ManagedAccount } from "../shared/contracts";
 import { readVendorQuota } from "./vendor-quota";
+import { inspectQuotaAccount } from "./accounts";
 
 const account = (fields: Partial<ManagedAccount>): ManagedAccount =>
   ({
@@ -133,3 +134,28 @@ it("calls the configured Antigravity launch and reports each independent model f
     ],
   });
 });
+
+it.skipIf(process.platform === "win32")(
+  "uses the signed-out status JSON even when the Claude CLI exits with code 1",
+  async () => {
+    await writeFile(path.join(dir, "settings.json"), "{}");
+    const cli = path.join(dir, "test-claude");
+    await writeFile(
+      cli,
+      '#!/usr/bin/env node\nconsole.log(JSON.stringify({loggedIn:false,authMethod:"none"}));process.exitCode=1;\n',
+      { mode: 0o700 },
+    );
+    const agent = { extends: "claude", command: [cli], env: { CLAUDE_CONFIG_DIR: dir } };
+    const api = {
+      config: { get: async () => ({ config: { providers: { "claude-a": agent } } }) },
+      providers: {
+        snapshot: async () => ({ entries: [{ provider: "claude-a", status: "ready" }] }),
+      },
+    };
+    const selected = await inspectQuotaAccount(
+      api as unknown as Parameters<typeof inspectQuotaAccount>[0],
+      "claude-a",
+    );
+    expect(selected?.account.authState).toBe("logged_out");
+  },
+);

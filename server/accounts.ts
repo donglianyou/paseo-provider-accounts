@@ -532,6 +532,11 @@ async function inspectClaudeAuth(
       env: { ...childEnv, CLAUDE_CONFIG_DIR: configDir },
       timeout: 3000,
       maxBuffer: 16_384,
+    }).catch((error: unknown) => {
+      // Claude returns exit 1 with a valid JSON status when the account is signed out.
+      if (error && typeof error === "object" && "code" in error && error.code === 1 &&
+          "stdout" in error && typeof error.stdout === "string") return { stdout: error.stdout };
+      throw error;
     });
     const jsonMatch = stdout.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
