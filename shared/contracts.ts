@@ -19,6 +19,7 @@ export const ISOLATED_DIR_ENV_KEYS = [
   "CODEX_HOME",
   "CLAUDE_CONFIG_DIR",
   "TRAE_HOME",
+  "MINIMAX_DATA_DIR",
   "QODER_CONFIG_DIR",
   "QODERCN_CONFIG_DIR",
   "CODEBUDDY_CONFIG_DIR",
@@ -81,6 +82,7 @@ export const DomesticAcpPresetSchema = z.enum([
   "zcode",
   "kimi",
   "qwen-code",
+  "minimax-code",
   "custom-acp",
 ]);
 export type DomesticAcpPreset = z.infer<typeof DomesticAcpPresetSchema>;
@@ -303,6 +305,30 @@ export const DOMESTIC_ACP_PRESETS: Record<DomesticAcpPreset, DomesticAcpPresetMe
     installUrl: "https://qwenlm.github.io/qwen-code-docs/en/users/overview",
     guide:
       "Configure separate DashScope API keys and compatible Base URLs per account (or use a Claude Relay for Anthropic-compatible endpoints).",
+  },
+  "minimax-code": {
+    preset: "minimax-code",
+    title: "MiniMax Code",
+    badge: "MiniMax",
+    defaultLabel: "MiniMax Code",
+    idPrefix: "minimax-code",
+    defaultCommand: ["mcode", "acp"],
+    isolatedDirEnv: "MINIMAX_DATA_DIR",
+    defaultDirPrefix: ".minimax-code-account",
+    defaultDesktopDir: ".minimax",
+    supportsReuseDesktopDir: true,
+    supportsCliLogin: false,
+    supportsLogout: false,
+    supportsRegionSelect: false,
+    tokenEnv: null,
+    tokenLabel: "",
+    tokenPlaceholder: "",
+    hostEnv: null,
+    hostLabel: "",
+    hostPlaceholder: "",
+    installUrl: "https://agent.minimax.cn",
+    guide:
+      "Use the MiniMax CLI login on this host. For a separate account directory, sign in with the command shown on the account card.",
   },
   "custom-acp": {
     preset: "custom-acp",
@@ -545,6 +571,12 @@ export function classifyProviderMeta(id: string, cfg: ProviderConfigLike): Class
       (DomesticAcpPresetSchema.options as readonly string[]).includes(explicitPreset)
     ) {
       preset = explicitPreset as DomesticAcpPreset;
+    } else if (
+      id === "minimax-code" ||
+      canonicalAcpProgram(firstBin) === "mcode" ||
+      cmdJoined.includes("@minimax-ai/code@")
+    ) {
+      preset = "minimax-code";
     } else if (id === "traecli" || id.startsWith("trae") || cmdJoined.includes("traecli")) {
       preset = "trae";
     } else if (
@@ -1424,6 +1456,39 @@ export function slugifyProviderId(raw: string, fallbackPrefix: string): string {
 
 function portableExecutable(executable: string): string {
   return executable.split(/[\\/]/).pop()!.replace(/\.(exe|cmd|bat)$/i, "");
+}
+
+export function usesCopiedMiniMaxLogin(command: readonly string[] | undefined): boolean {
+  if (
+    command?.length !== 5 ||
+    canonicalAcpProgram(command[0]) !== "node" ||
+    command[2] !== "-e" ||
+    command[4] !== "minimax-code"
+  ) return false;
+
+  return command[1] === "--input-type=module"
+    ? command[3].includes("PASEO_ACCOUNT_LOGIN")
+    : command[1].startsWith("--import=data:text/javascript;base64,") && command[3] === "0";
+}
+
+export function domesticAccountDirectory(id: string): string {
+  // Avoid writing account data into the MiniMax CLI installation directory.
+  return id === "minimax-code" ? DOMESTIC_ACP_PRESETS["minimax-code"].defaultDirPrefix : `.${id}`;
+}
+
+export function miniMaxLoginCommand(
+  command: readonly string[],
+  isolatedDir: string | null,
+  windows: boolean,
+): string {
+  const quote = (value: string) =>
+    windows
+      ? "'" + value.replaceAll("'", "''") + "'"
+      : "'" + value.replaceAll("'", "'\"'\"'") + "'";
+  const argv = [...command, "login"].map(quote).join(" ");
+  if (windows)
+    return `${isolatedDir ? `$env:MINIMAX_DATA_DIR = ${quote(isolatedDir)}; ` : ""}& ${argv}`;
+  return `${isolatedDir ? `MINIMAX_DATA_DIR=${quote(isolatedDir)} ` : ""}${argv}`;
 }
 
 export function isQoderPreset(

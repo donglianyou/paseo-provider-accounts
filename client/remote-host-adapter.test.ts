@@ -665,3 +665,40 @@ test("saveAccountViaPaseoClient ignores stale cross-OS QODER_CONFIG_DIR during c
   const finalPatch = host.config.patch.mock.lastCall?.[0];
   expect(finalPatch.providers.qoder.env.QODER_CONFIG_DIR).toBeUndefined();
 });
+
+test.each([
+  { command: ["node", "--input-type=module", "-e", "process.env.PASEO_ACCOUNT_LOGIN", "minimax-code"] },
+  { command: ["node", "--import=data:text/javascript;base64,bGVnYWN5", "-e", "0", "minimax-code"] },
+])("replaces a copied MiniMax login on save ($command)", async ({ command }) => {
+  const miniMaxId = "minimax-code";
+  host.config.get.mockResolvedValue({
+    config: {
+      providers: {
+        [miniMaxId]: {
+          extends: "acp",
+          command,
+          env: {
+            PASEO_ACP_PRESET: miniMaxId,
+            PASEO_ACCOUNT_LOGIN: "expired-test-login",
+            KEEP_SETTING: "true",
+          },
+        },
+      },
+    },
+  });
+  host.providers.snapshot.mockResolvedValue({
+    entries: [{ provider: miniMaxId, status: "ready" }],
+  });
+
+  await saveAccountViaPaseoClient("target", {
+    ...input,
+    id: miniMaxId,
+    domesticPreset: "minimax-code",
+    customCommand: formatCommandString(command),
+  });
+
+  const provider = host.config.patch.mock.lastCall?.[0].providers[miniMaxId];
+  expect(provider.command).toEqual(["mcode", "acp"]);
+  expect(provider.env).toMatchObject({ PASEO_ACP_PRESET: miniMaxId, KEEP_SETTING: "true" });
+  expect(provider.env).not.toHaveProperty("PASEO_ACCOUNT_LOGIN");
+});

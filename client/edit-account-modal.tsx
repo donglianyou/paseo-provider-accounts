@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import {
   DOMESTIC_ACP_PRESETS,
+  domesticAccountDirectory,
   enrichModelsWithThinkingOptions,
   inferModelThinkingOptions,
   isQoderPreset,
@@ -224,6 +225,7 @@ const DOMESTIC_PRESET_ORDER: readonly DomesticAcpPreset[] = [
   "workbuddy",
   "codebuddy",
   "zcode",
+  "minimax-code",
   "kimi",
   "qwen-code",
   "custom-acp",
@@ -883,7 +885,9 @@ export function EditAccountModal({
       ),
     );
     setReuseDesktopDir(
-      nextPreset === "custom-acp" || ((nextPreset === "workbuddy" || nextPreset === "zcode") && nextId === meta.idPrefix),
+      nextPreset === "custom-acp" ||
+        ((nextPreset === "workbuddy" || nextPreset === "zcode" || nextPreset === "minimax-code") &&
+          nextId === meta.idPrefix),
     );
     setCustomTokenEnv("");
     setCustomDirEnv("");
@@ -999,7 +1003,7 @@ export function EditAccountModal({
         return `${hostHome}${sep}${activeDomesticMeta.defaultDesktopDir}`;
       }
       const idForDir = providerId.trim() || activeDomesticMeta.idPrefix;
-      return `${hostHome}${sep}.${idForDir}`;
+      return `${hostHome}${sep}${domesticAccountDirectory(idForDir)}`;
     }
     const idForDir =
       providerId.trim() || (kind === "codex-official" ? suggestedNextCodexId : suggestedNextClaudeId);

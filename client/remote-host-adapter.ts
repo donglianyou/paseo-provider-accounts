@@ -9,6 +9,9 @@ import {
   MANAGED_BUILTIN_IDS,
   PROVIDER_ID_REGEX,
   classifyProviderMeta,
+  domesticAccountDirectory,
+  miniMaxLoginCommand,
+  usesCopiedMiniMaxLogin,
   deriveCodeBuddyRegion,
   enrichModelsWithThinkingOptions,
   formatCommandString,
@@ -515,7 +518,13 @@ export async function listAccountsViaPaseoClient(serverId: string): Promise<List
     const disableWebSearch =
       Array.isArray(cfg.disallowedTools) && cfg.disallowedTools.includes("WebSearch");
     const restoredCmd = resolveRestoredCommand(cfg);
-    const commandPreview = restoredCmd && restoredCmd.length > 0 ? formatCommandString(restoredCmd) : null;
+    const copiedMiniMaxLogin =
+      domesticPreset === "minimax-code" && usesCopiedMiniMaxLogin(restoredCmd);
+    const commandPreview = copiedMiniMaxLogin
+      ? "mcode acp"
+      : restoredCmd && restoredCmd.length > 0
+        ? formatCommandString(restoredCmd)
+        : null;
 
     let providerStatus: ProviderHealth = "unavailable";
     if (!enabled) providerStatus = "disabled";
@@ -674,7 +683,15 @@ export async function listAccountsViaPaseoClient(serverId: string): Promise<List
       ...(domesticPreset === "custom-acp" && { customTokenEnv: acpEnv?.tokenEnv, customDirEnv: acpEnv?.isolatedDirEnv }),
       codebuddyRegion,
       commandPreview,
-      terminalLoginCommand: null,
+      terminalLoginCommand:
+        domesticPreset === "minimax-code"
+          ? miniMaxLoginCommand(
+              restoredCmd?.at(-1) === "acp" ? restoredCmd.slice(0, -1) : ["mcode"],
+              env.MINIMAX_DATA_DIR || null,
+              isWindowsPath(config.plugins?.["provider-accounts"]?.path ?? "") ||
+                isWindowsPath(inferredHome ?? ""),
+            )
+          : null,
       extendsProvider: typeof cfg.extends === "string" ? cfg.extends : null,
       enabled,
       isBuiltin,
@@ -1530,17 +1547,30 @@ export async function saveAccountViaPaseoClient(
     }
   } else if (input.kind === "domestic-acp") {
     const presetMeta = DOMESTIC_ACP_PRESETS[effectiveDomesticPreset];
-    const customCmdTokens = input.customCommand ? tokenizeCommandString(input.customCommand) : [];
+    const requestedCommand = input.customCommand ? tokenizeCommandString(input.customCommand) : [];
+    const copiedMiniMaxLogin =
+      effectiveDomesticPreset === "minimax-code" &&
+      usesCopiedMiniMaxLogin(previous.command);
+    const customCmdTokens =
+      effectiveDomesticPreset === "minimax-code" &&
+      usesCopiedMiniMaxLogin(requestedCommand)
+        ? [...presetMeta.defaultCommand]
+        : requestedCommand;
     const command =
       customCmdTokens.length > 0
         ? options.crossHostDeploy
-          ? deploymentCommand(customCmdTokens, previous.command, effectiveDomesticPreset)
+          ? deploymentCommand(
+              customCmdTokens,
+              copiedMiniMaxLogin ? undefined : previous.command,
+              effectiveDomesticPreset,
+            )
           : isQoderPreset(effectiveDomesticPreset) && isLegacyNpxQoderCommand(customCmdTokens)
             ? [...presetMeta.defaultCommand]
             : customCmdTokens
         : Array.isArray(previous.command) &&
             previous.command.length > 0 &&
             effectiveMode === "edit" &&
+            !copiedMiniMaxLogin &&
             !(isQoderPreset(effectiveDomesticPreset) && isLegacyNpxQoderCommand(previous.command))
           ? previous.command
           : [...presetMeta.defaultCommand];
@@ -1563,19 +1593,31 @@ export async function saveAccountViaPaseoClient(
     )
       ? existingDir
       : undefined;
-    const reuseDesktop = input.reuseDesktopDir ??
-      (effectiveDomesticPreset === "custom-acp" && !input.isolatedDir && !validExistingDir);
-    if (effectiveDomesticPreset === "custom-acp" && dirEnv && !reuseDesktop && !validExistingDir && !input.isolatedDir) {
+    const reuseDesktop =
+      input.reuseDesktopDir ??
+      ((effectiveDomesticPreset === "custom-acp" || copiedMiniMaxLogin) &&
+        !input.isolatedDir &&
+        !validExistingDir);
+    if (
+      effectiveDomesticPreset === "custom-acp" &&
+      dirEnv &&
+      !reuseDesktop &&
+      !validExistingDir &&
+      !input.isolatedDir
+    ) {
       // Provider commands may still point into the source host's home after an older deployment.
       inferredHome = inferRemoteHome({}, await collectRemoteHintPaths(client));
     }
-    const dir = options.crossHostDeploy && validExistingDir ? validExistingDir : reuseDesktop || !dirEnv
-      ? effectiveDomesticPreset === "workbuddy" && inferredHome
-        ? joinRemoteHome(inferredHome, ".workbuddy")
-        : ""
-      : input.isolatedDir?.trim() ||
-        validExistingDir ||
-        (inferredHome ? joinRemoteHome(inferredHome, `.${id}`) : "");
+    const dir =
+      options.crossHostDeploy && validExistingDir
+        ? validExistingDir
+        : reuseDesktop || !dirEnv
+          ? effectiveDomesticPreset === "workbuddy" && inferredHome
+            ? joinRemoteHome(inferredHome, ".workbuddy")
+            : ""
+          : input.isolatedDir?.trim() ||
+            validExistingDir ||
+            (inferredHome ? joinRemoteHome(inferredHome, domesticAccountDirectory(id)) : "");
 
     if (dirEnv && !reuseDesktop && !dir) {
       throw new Error(
@@ -1593,6 +1635,7 @@ export async function saveAccountViaPaseoClient(
       // Clear any stale PAT on the target so the freshly synced browser login takes effect cleanly.
       delete nextEnv[names.tokenEnv];
     }
+    if (copiedMiniMaxLogin) delete nextEnv.PASEO_ACCOUNT_LOGIN;
     writeAcpEnvironment(nextEnv, effectiveDomesticPreset, names, dir, input.apiKey);
     if (names.tokenEnv && nextEnv[names.tokenEnv]?.trim()) {
       hasDeployedAcpKey = true;

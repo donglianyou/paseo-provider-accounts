@@ -17,6 +17,9 @@ import {
   MANAGED_BUILTIN_IDS,
   PROVIDER_ID_REGEX,
   classifyProviderMeta,
+  domesticAccountDirectory,
+  miniMaxLoginCommand,
+  usesCopiedMiniMaxLogin,
   deriveCodeBuddyRegion,
   enrichModelsWithThinkingOptions,
   formatCommandString,
@@ -1866,6 +1869,20 @@ export function resolveDomesticDefaultCommand(preset: DomesticAcpPreset): string
     return [resolveQoderCnExecutable(), "--acp"];
   }
 
+  if (preset === "minimax-code") {
+    const installed = findCliInPathAndCommonDirs(["mcode"], {
+      extraCandidates: [
+        path.join(
+          home,
+          ".minimax-code",
+          "bin",
+          process.platform === "win32" ? "mcode.exe" : "mcode",
+        ),
+      ],
+    });
+    return [installed ?? "mcode", "acp"];
+  }
+
   if (preset === "kimi") {
     return [findCliInPathAndCommonDirs(["kimi"]) ?? "kimi", "acp"];
   }
@@ -1992,6 +2009,10 @@ function buildTerminalLoginCommand(
     const bin = command?.[0] ? quoteShell(command[0]) : "codebuddy";
     return `${formatEnvPrefix("CODEBUDDY_CONFIG_DIR", isolatedDir)}${bin}`;
   }
+  if (preset === "minimax-code") {
+    const launch = command?.at(-1) === "acp" ? command : resolveDomesticDefaultCommand(preset);
+    return miniMaxLoginCommand(launch.slice(0, -1), isolatedDir, isWin);
+  }
   if (preset === "zcode") {
     return `${formatEnvPrefix("ZCODE_HOME", isolatedDir)}npx -y zcode-acp-server@0.88.1 setup --provider bigmodel`;
   }
@@ -2069,7 +2090,11 @@ async function buildManagedAccount(
     Array.isArray(cfg.disallowedTools) && cfg.disallowedTools.includes("WebSearch");
   const restoredCommand = resolveRestoredCommand(cfg);
   const commandPreview =
-    restoredCommand && restoredCommand.length > 0 ? formatCommandString(restoredCommand) : null;
+    domesticPreset === "minimax-code" && usesCopiedMiniMaxLogin(restoredCommand)
+      ? formatCommandString(DOMESTIC_ACP_PRESETS[domesticPreset].defaultCommand)
+      : restoredCommand && restoredCommand.length > 0
+        ? formatCommandString(restoredCommand)
+        : null;
 
   let providerStatus: ProviderHealth = "unavailable";
   if (!enabled) {
@@ -2937,17 +2962,25 @@ export async function saveAccount(
   } else if (input.kind === "domestic-acp") {
     const presetMeta = DOMESTIC_ACP_PRESETS[effectiveDomesticPreset];
     const customCmdTokens = input.customCommand ? tokenizeCommandString(input.customCommand) : [];
+    const copiedMiniMaxLogin =
+      effectiveDomesticPreset === "minimax-code" &&
+      usesCopiedMiniMaxLogin(previous.command);
     const rawCommand =
       customCmdTokens.length > 0
         ? customCmdTokens
         : Array.isArray(previous.command) &&
             previous.command.length > 0 &&
             input.mode === "edit" &&
+            !copiedMiniMaxLogin &&
             !(isQoderPreset(effectiveDomesticPreset) && isLegacyNpxQoderCommand(previous.command))
           ? previous.command
           : resolveDomesticDefaultCommand(effectiveDomesticPreset);
     const command =
-      isQoderPreset(effectiveDomesticPreset) && isLegacyNpxQoderCommand(rawCommand)
+      effectiveDomesticPreset === "minimax-code" &&
+      (usesCopiedMiniMaxLogin(rawCommand) ||
+        (rawCommand.length === 2 && rawCommand[0] === "mcode" && rawCommand[1] === "acp"))
+        ? resolveDomesticDefaultCommand(effectiveDomesticPreset)
+        : isQoderPreset(effectiveDomesticPreset) && isLegacyNpxQoderCommand(rawCommand)
         ? [
             effectiveDomesticPreset === "qoder-cn"
               ? resolveQoderCnExecutable()
@@ -2963,15 +2996,18 @@ export async function saveAccount(
     const names = resolveAcpEnvironment(effectiveDomesticPreset, command, previousEnv, input);
     const dirEnv = names.isolatedDirEnv;
     const existingDir = dirEnv ? previousEnv[dirEnv] : undefined;
-    const reuseDesktop = input.reuseDesktopDir ??
-      (effectiveDomesticPreset === "custom-acp" && !input.isolatedDir && !existingDir);
+    const reuseDesktop =
+      input.reuseDesktopDir ??
+      ((effectiveDomesticPreset === "custom-acp" || copiedMiniMaxLogin) &&
+        !input.isolatedDir &&
+        !existingDir);
     let resolvedDir: string | null = null;
     if (dirEnv && !reuseDesktop) {
       resolvedDir = input.isolatedDir?.trim()
         ? expandUserPath(input.isolatedDir)
         : existingDir
           ? expandUserPath(existingDir)
-          : path.join(os.homedir(), `.${id}`);
+          : path.join(os.homedir(), domesticAccountDirectory(id));
       await mkdir(resolvedDir, { recursive: true, mode: 0o700 });
     } else if (effectiveDomesticPreset === "workbuddy") {
       resolvedDir = path.join(os.homedir(), ".workbuddy");
@@ -2985,6 +3021,7 @@ export async function saveAccount(
     };
     applyProxyEnv(nextEnv, proxyUrl, input.noProxy ?? previousEnv.NO_PROXY, input.baseUrl);
 
+    if (copiedMiniMaxLogin) delete nextEnv.PASEO_ACCOUNT_LOGIN;
     writeAcpEnvironment(nextEnv, effectiveDomesticPreset, names, resolvedDir, input.apiKey);
 
     if (effectiveDomesticPreset === "workbuddy" || effectiveDomesticPreset === "codebuddy") {
