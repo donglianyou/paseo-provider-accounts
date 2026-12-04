@@ -935,6 +935,7 @@ async function main() {
 
 const isEntrypoint =
   Boolean(process.argv[1]) &&
+  typeof import.meta.url === "string" &&
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isEntrypoint) {
