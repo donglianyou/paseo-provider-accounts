@@ -2,7 +2,7 @@ import { stat, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { parseEnv } from "node:util";
-import { parse } from "yaml";
+import { parseSimpleYaml } from "./simple-yaml";
 import { z } from "zod";
 
 export async function inspectDeepSeekHarness(
@@ -24,7 +24,7 @@ export async function inspectDeepSeekHarness(
         version: z.literal(1),
         refs: z.record(z.string(), z.string()).optional(),
       })
-      .safeParse(parse(await readFile(file, "utf8"), { maxAliasCount: 0, logLevel: "silent" }));
+      .safeParse(parseSimpleYaml(await readFile(file, "utf8")));
     if (!store.success) return null;
     storedKey = store.data.refs?.DEEPSEEK_API_KEY;
   } catch (error) {

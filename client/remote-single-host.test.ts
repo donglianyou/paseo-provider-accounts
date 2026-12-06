@@ -1,0 +1,230 @@
+import { beforeEach, describe, expect, test, vi } from "vitest";
+
+const { mockClient, getPaseoClientMock } = vi.hoisted(() => {
+  const mockClient = {
+    config: {
+      get: vi.fn(),
+      patch: vi.fn(),
+    },
+    providers: {
+      refresh: vi.fn(),
+      snapshot: vi.fn(),
+    },
+    workspaces: {
+      list: vi.fn(),
+    },
+    terminals: {
+      create: vi.fn(),
+    },
+  };
+  return {
+    mockClient,
+    getPaseoClientMock: vi.fn(() => mockClient),
+  };
+});
+
+vi.mock("@getpaseo/plugin/client", () => ({
+  getPaseoClient: getPaseoClientMock,
+}));
+
+import { LOAD_CODEX_SOURCE, LOAD_SSH_PROXY_LAUNCHER, type ManagedAccount } from "../shared/contracts";
+import {
+  clearStagedRuntimeCache,
+  isWindowsRemoteConfig,
+  stageRuntimeBundleViaPaseoClient,
+} from "./remote-exec";
+import {
+  saveCodexSourceViaPaseoClient,
+  saveProxySourceViaPaseoClient,
+} from "./remote-host-adapter";
+import { readRemoteAccountQuotaViaPaseoClient } from "./remote-quota";
+import { validateRemoteSshRoute } from "./remote-routes";
+
+const baseCodexAccount = {
+  id: "codex-official-1",
+  label: "Codex Official 1",
+  kind: "codex-official",
+  isBuiltin: false,
+  enabled: true,
+  providerStatus: "ready",
+  authState: "logged_in",
+  models: [],
+  isolatedDir: "/home/paseo/.codex-1",
+  supportsDeviceLogin: true,
+} as unknown as ManagedAccount;
+
+describe("single-host remote pluginless operations", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearStagedRuntimeCache();
+    mockClient.config.get.mockResolvedValue({ config: { pluginsEnabled: false, providers: {} } });
+    mockClient.config.patch.mockResolvedValue({ config: { providers: {} } });
+    mockClient.providers.refresh.mockResolvedValue(undefined);
+    mockClient.providers.snapshot.mockResolvedValue({ entries: [] });
+    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+  });
+
+  test("detects Windows remote hosts from workspaces or provider config without plugin path", () => {
+    expect(isWindowsRemoteConfig({}, ["E:\\www\\project"])).toBe(true);
+    expect(isWindowsRemoteConfig({ providers: { x: { command: ["node.exe", "-v"] } } })).toBe(true);
+    expect(isWindowsRemoteConfig({ providers: { x: { command: ["node", "-v"] } } }, ["/home/paseo/app"])).toBe(false);
+  });
+
+  test("saveCodexSourceViaPaseoClient works without provider-accounts installed on target and invokes ensureRuntime", async () => {
+    mockClient.workspaces.list.mockResolvedValue({ entries: [{ id: "wks_1", cwd: "C:\\work\\repo" }] });
+    const ensureRuntime = vi.fn(async () => undefined);
+
+    const res = await saveCodexSourceViaPaseoClient(
+      "srv_win",
+      { serverId: "srv_idc", providerId: "codex-official-1", hostLabel: "IDC US" },
+      baseCodexAccount,
+      { mode: "create", kind: "codex-official", label: "Codex Official 1", enabled: true },
+      { ensureRuntime },
+    );
+
+    expect(ensureRuntime).toHaveBeenCalledTimes(1);
+    expect(res.id).toBe("codex-official-1-from-srv-idc");
+    const patched = mockClient.config.patch.mock.calls[0]?.[0] as {
+      providers: Record<string, { command: string[] }>;
+    };
+    expect(patched.providers[res.id]?.command[0]).toBe("node.exe");
+    expect(patched.providers[res.id]?.command[3]).toBe(LOAD_CODEX_SOURCE);
+  });
+
+  test("saveProxySourceViaPaseoClient works without provider-accounts installed on target and invokes ensureRuntime", async () => {
+    const ensureRuntime = vi.fn(async () => undefined);
+
+    const res = await saveProxySourceViaPaseoClient(
+      "srv_mac",
+      "antigravity",
+      { serverId: "srv_idc", hostLabel: "IDC US" },
+      { enabled: true, ensureRuntime },
+    );
+
+    expect(ensureRuntime).toHaveBeenCalledTimes(1);
+    expect(res.id).toBe("antigravity");
+    const patched = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
+      providers: { antigravity: { command: string[] } };
+    };
+    expect(patched.providers.antigravity.command[0]).toBe("node");
+    expect(patched.providers.antigravity.command[3]).toBe(LOAD_SSH_PROXY_LAUNCHER);
+  });
+
+  test("stageRuntimeBundleViaPaseoClient skips staging when plugin is enabled on target, and falls back to one-shot provider when no workspace exists", async () => {
+    mockClient.config.get.mockResolvedValueOnce({
+      config: {
+        pluginsEnabled: true,
+        plugins: { "provider-accounts": { enabled: true, path: "/opt/plugins/provider-accounts" } },
+      },
+    });
+    await stageRuntimeBundleViaPaseoClient("srv_with_plugin", { version: "v1", gzipBase64: "abc" });
+    expect(mockClient.config.patch).not.toHaveBeenCalled();
+
+    let tempId = "";
+    let nonce = "";
+    mockClient.config.patch.mockImplementation(async (patch: Record<string, unknown>) => {
+      const providers = patch.providers as Record<string, { env?: Record<string, string> }> | undefined;
+      if (providers) {
+        tempId = Object.keys(providers)[0] ?? "";
+        nonce = providers[tempId]?.env?.PASEO_RT_NONCE ?? "";
+      }
+      return { config: {} };
+    });
+    mockClient.providers.snapshot.mockImplementation(async () => ({
+      entries: [{ provider: tempId, status: "error", error: `PASEO_RT_OK:${nonce}` }],
+    }));
+
+    await stageRuntimeBundleViaPaseoClient("srv_no_plugin", { version: "v2", gzipBase64: "H4sIAAAAAAAA/w==" });
+    expect(tempId).toMatch(/^paseo-rt-stage-/);
+    expect(mockClient.config.patch).toHaveBeenCalledWith({ removeProviders: [tempId] });
+  });
+
+  test("readRemoteAccountQuotaViaPaseoClient queries plugin host directly for bound Codex source and relays via remoteRelayQuotaRpc", async () => {
+    const readLocalQuota = vi.fn(async () => ({
+      status: "available" as const,
+      remainingPct: 88,
+      resetsAt: null,
+    }));
+    const readRemoteRelayQuota = vi.fn(async () => ({
+      status: "available" as const,
+      remainingPct: null,
+      resetsAt: null,
+      balances: [{ currency: "USD", amount: 12.5 }],
+    }));
+
+    const codexBound: ManagedAccount = {
+      ...baseCodexAccount,
+      id: "codex-from-idc",
+      codexSource: { serverId: "srv_idc", providerId: "codex-official-1", hostLabel: "IDC US" },
+    };
+    const codexRes = await readRemoteAccountQuotaViaPaseoClient({
+      serverId: "srv_mac",
+      pluginHostId: "srv_idc",
+      account: codexBound,
+      readLocalQuota,
+      readRemoteRelayQuota,
+    });
+    expect(readLocalQuota).toHaveBeenCalledWith({ provider: "codex-official-1" });
+    expect(codexRes.remainingPct).toBe(88);
+
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        providers: {
+          "claude-relay-1": {
+            env: {
+              ANTHROPIC_BASE_URL: "https://relay.example.com",
+              ANTHROPIC_AUTH_TOKEN: "sk-test-token",
+            },
+          },
+        },
+      },
+    });
+    const relayAccount = {
+      id: "claude-relay-1",
+      label: "Claude Relay",
+      kind: "claude-relay",
+      isBuiltin: false,
+      enabled: true,
+      providerStatus: "ready",
+      authState: "api_key",
+      baseUrl: "https://relay.example.com",
+      models: [],
+    } as unknown as ManagedAccount;
+    const relayRes = await readRemoteAccountQuotaViaPaseoClient({
+      serverId: "srv_mac",
+      pluginHostId: "srv_idc",
+      account: relayAccount,
+      readLocalQuota,
+      readRemoteRelayQuota,
+    });
+    expect(readRemoteRelayQuota).toHaveBeenCalledWith({
+      kind: "claude-relay",
+      antigravityMode: null,
+      baseUrl: "https://relay.example.com",
+      apiKey: "sk-test-token",
+      proxyUrl: null,
+    });
+    expect(relayRes.balances?.[0]?.amount).toBe(12.5);
+  });
+
+  test("validateRemoteSshRoute validates clean inputs and rejects traversal paths", () => {
+    expect(
+      validateRemoteSshRoute({
+        serverId: "srv_idc",
+        sshHost: "idc-us",
+        container: "paseo-daemon",
+        containerUser: "paseo",
+        containerHome: "/home/paseo",
+        owner: "1000:1000",
+      }),
+    ).toMatchObject({ serverId: "srv_idc", sshHost: "idc-us", containerHome: "/home/paseo" });
+
+    expect(() =>
+      validateRemoteSshRoute({
+        serverId: "srv_idc",
+        sshHost: "idc-us",
+        containerHome: "/home/../root",
+      }),
+    ).toThrow(/clean absolute path/);
+  });
+});

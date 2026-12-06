@@ -16,8 +16,6 @@ export const RUNTIME_LAUNCHER_FILES = [
   "ssh-proxy-launcher.mjs",
 ] as const;
 
-export const RUNTIME_ALL_FILES = ["remote-agent.mjs", ...RUNTIME_LAUNCHER_FILES] as const;
-
 export interface BuildRuntimeBundleOptions {
   bypassCache?: boolean;
   serverDirOverride?: string;
@@ -25,8 +23,8 @@ export interface BuildRuntimeBundleOptions {
 
 const bundleCache = new Map<string, RuntimeBundleOutput>();
 
-function hasAllRuntimeFiles(dir: string): boolean {
-  return RUNTIME_ALL_FILES.every((file) => existsSync(path.join(dir, file)));
+function hasAllLauncherFiles(dir: string): boolean {
+  return RUNTIME_LAUNCHER_FILES.every((file) => existsSync(path.join(dir, file)));
 }
 
 async function resolvePluginServerDir(
@@ -35,7 +33,7 @@ async function resolvePluginServerDir(
 ): Promise<string> {
   if (override) {
     const resolved = path.resolve(override);
-    if (hasAllRuntimeFiles(resolved)) return resolved;
+    if (hasAllLauncherFiles(resolved)) return resolved;
     throw new Error(`Runtime bundle serverDirOverride is missing required files: ${resolved}`);
   }
 
@@ -68,7 +66,7 @@ async function resolvePluginServerDir(
     const resolved = path.resolve(candidate);
     if (seen.has(resolved)) continue;
     seen.add(resolved);
-    if (hasAllRuntimeFiles(resolved)) {
+    if (hasAllLauncherFiles(resolved)) {
       return resolved;
     }
   }
@@ -88,12 +86,12 @@ export async function buildRuntimeBundle(
     if (cached) return cached;
   }
 
-  const allFiles: Record<string, string> = {};
+  const files: Record<string, string> = {};
   const hash = createHash("sha256");
 
-  for (const name of [...RUNTIME_ALL_FILES].sort()) {
+  for (const name of [...RUNTIME_LAUNCHER_FILES].sort()) {
     const content = await readFile(path.join(serverDir, name), "utf8");
-    allFiles[name] = content;
+    files[name] = content;
     hash.update(name, "utf8");
     hash.update("\0", "utf8");
     hash.update(content, "utf8");
@@ -101,18 +99,10 @@ export async function buildRuntimeBundle(
   }
 
   const version = hash.digest("hex").slice(0, 24);
-  const launcherFiles: Record<string, string> = {};
-  for (const name of RUNTIME_LAUNCHER_FILES) {
-    launcherFiles[name] = allFiles[name]!;
-  }
-
-  const fullPayload = JSON.stringify({ version, files: allFiles });
-  const launcherPayload = JSON.stringify({ version, files: launcherFiles });
-
+  const payload = JSON.stringify({ version, files });
   const result: RuntimeBundleOutput = {
     version,
-    gzipBase64: gzipSync(Buffer.from(fullPayload, "utf8")).toString("base64"),
-    launcherGzipBase64: gzipSync(Buffer.from(launcherPayload, "utf8")).toString("base64"),
+    gzipBase64: gzipSync(Buffer.from(payload, "utf8")).toString("base64"),
   };
 
   if (!options?.bypassCache) {

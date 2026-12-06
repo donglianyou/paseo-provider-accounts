@@ -1,6 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { parse as parseYaml } from "yaml";
+import { parseSimpleYaml } from "./simple-yaml";
 import type { AccountCheckinRecord } from "../shared/contracts";
 import { asStringRecord } from "./accounts";
 import {
@@ -63,7 +63,7 @@ async function readMiniMaxConfigYaml(
     const info = await stat(filePath);
     if (info.size > 1024 * 1024) return null;
     const raw = await readFile(filePath, "utf8");
-    const parsed = asRow(parseYaml(raw, { maxAliasCount: 0, logLevel: "silent" }));
+    const parsed = asRow(parseSimpleYaml(raw));
     const options = asRow(asRow(asRow(parsed.provider).minimax).options);
     return {
       baseURL: asString(options.baseURL),

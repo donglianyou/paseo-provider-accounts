@@ -1,6 +1,6 @@
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import { portableLoginEntry } from "../shared/portable-login.mjs";
-import { detectRemoteBrowserAccess, openBrowserHostAccounts } from "./web";
+import { detectRemoteBrowserAccess } from "./web";
 import { translateDiagnostic } from "./diagnostics";
 import { messages, type Translate } from "./messages";
 import { useTranslation } from "@getpaseo/plugin/client";
@@ -21,6 +21,7 @@ import {
   exportWorkBuddyAuthRpc,
   getAccountCheckinCapability,
   getCheckinStateRpc,
+  getRuntimeBundleRpc,
   importQoderAuthRpc,
   importWorkBuddyAuthRpc,
   isQoderPreset,
@@ -32,6 +33,7 @@ import {
   listSshRoutesRpc,
   logoutAccountRpc,
   pollLoginRpc,
+  remoteRelayQuotaRpc,
   runCheckinRpc,
   saveAccountRpc,
   saveSshRouteRpc,
@@ -54,6 +56,7 @@ import {
   type ManagedAccount,
   type QoderBrowserAuth,
   type QoderExportedAuth,
+  type RuntimeBundleOutput,
   type SaveAccountInput,
   type WorkBuddyExportedAuth,
   type WorkBuddySyncedAuth,
@@ -74,6 +77,23 @@ import {
   saveProxySourceViaPaseoClient,
   toggleAccountViaPaseoClient,
 } from "./remote-host-adapter";
+import { stageRuntimeBundleViaPaseoClient } from "./remote-exec";
+import {
+  cancelRemoteLogin,
+  isRemoteLoginJobId,
+  logoutAccountViaPaseoClient,
+  pollRemoteLogin,
+  startRemoteLoginViaPaseoClient,
+  submitRemoteLoginCode,
+} from "./remote-login";
+import { readRemoteAccountQuotaViaPaseoClient } from "./remote-quota";
+import {
+  deleteSshRouteViaPaseoClient,
+  listSshRoutesViaPaseoClient,
+  saveSshRouteViaPaseoClient,
+  testProxyViaPaseoClient,
+  testSshRouteViaPaseoClient,
+} from "./remote-routes";
 import { HelpGuideModal, type HelpGuideTab } from "./help-guide-modal";
 import { SshRouteModal } from "./ssh-route-modal";
 import { ActionButton, EmptyCard, FilterTabs, StatusPill } from "./ui-kit";
@@ -306,6 +326,8 @@ export function AccountsManagerView({
   const updateCheckinSettings = useRpc(updateCheckinSettingsRpc);
   const runCheckin = useRpc(runCheckinRpc);
   const readQuota = useRpc(accountQuotaRpc);
+  const readRemoteRelayQuota = useRpc(remoteRelayQuotaRpc);
+  const getRuntimeBundle = useRpc(getRuntimeBundleRpc);
   const saveAccount = useRpc(saveAccountRpc);
   const deployKey = useRpc(deployAcpKeyRpc);
   const exportQoderAuth = useRpc(exportQoderAuthRpc);
@@ -415,11 +437,37 @@ export function AccountsManagerView({
   const canDeployToOtherHosts = onlineHosts.some((h) => h.serverId !== activeHost.serverId);
   const data = loadedAccounts?.serverId === activeHost.serverId ? loadedAccounts.data : null;
 
-  const openQuotaOnHost = useCallback(async (provider: string) => {
-    if (!(await openBrowserHostAccounts(activeHost.serverId, provider))) {
-      throw new Error("Target account manager is unavailable");
-    }
-  }, [activeHost.serverId]);
+  const runtimeBundleRef = useRef<RuntimeBundleOutput | null>(null);
+  const ensureRemoteRuntime = useCallback(
+    async (targetServerId: string) => {
+      if (targetServerId === host.id) return;
+      if (!runtimeBundleRef.current) {
+        runtimeBundleRef.current = await getRuntimeBundle({});
+      }
+      await stageRuntimeBundleViaPaseoClient(targetServerId, runtimeBundleRef.current);
+    },
+    [host.id, getRuntimeBundle],
+  );
+
+  const readQuotaForActiveHost = useCallback(
+    async ({ provider }: { provider: string }) => {
+      if (isLocalPluginHost) {
+        return readQuota({ provider });
+      }
+      const targetAccount = loadedAccounts?.data.accounts.find((a) => a.id === provider);
+      if (!targetAccount) {
+        return { status: "unavailable" as const, remainingPct: null, resetsAt: null };
+      }
+      return readRemoteAccountQuotaViaPaseoClient({
+        serverId: activeHost.serverId,
+        pluginHostId: host.id,
+        account: targetAccount,
+        readLocalQuota: readQuota,
+        readRemoteRelayQuota,
+      });
+    },
+    [isLocalPluginHost, readQuota, loadedAccounts, activeHost.serverId, host.id, readRemoteRelayQuota],
+  );
 
   const load = useCallback(
     async (silent = false) => {
@@ -509,7 +557,10 @@ export function AccountsManagerView({
 
     const jobId = loginJob.jobId;
     pollTimerRef.current = setInterval(() => {
-      void pollLogin({ jobId })
+      const pollPromise = isRemoteLoginJobId(jobId)
+        ? pollRemoteLogin(jobId)
+        : pollLogin({ jobId });
+      void pollPromise
         .then(acceptLoginUpdate)
         .catch(() => undefined);
     }, 1200);
@@ -640,18 +691,15 @@ export function AccountsManagerView({
       },
       method: LoginMethod,
     ) => {
-      if (!isLocalPluginHost) {
-        toast.show(
-          t("manager.signInCurrentlyTargetsSelectInThe", { label: host.label, label2: activeHost.label }),
-          { variant: "warning" },
-        );
-        return;
-      }
       setBusyId(account.id);
       setLoginTarget(account);
       setLoginMethod(method);
       try {
-        const snapshot = await startLogin({ id: account.id, method });
+        const snapshot = isLocalPluginHost
+          ? await startLogin({ id: account.id, method })
+          : await startRemoteLoginViaPaseoClient(activeHost.serverId, account.id, method, {
+              ensureRuntime: () => ensureRemoteRuntime(activeHost.serverId),
+            });
         currentLogin.current = snapshot;
         setLoginJob(snapshot);
         if (snapshot.status === "succeeded") {
@@ -664,11 +712,15 @@ export function AccountsManagerView({
         setBusyId(null);
       }
     },
-    [isLocalPluginHost, host.label, activeHost.label, startLogin, toast, load],
+    [isLocalPluginHost, activeHost.serverId, startLogin, ensureRemoteRuntime, toast, load, t],
   );
 
   const handleSubmitLoginCode = async (code: string) => {
-    if (loginJob) acceptLoginUpdate(await submitLoginCode({ jobId: loginJob.jobId, code }));
+    if (!loginJob) return;
+    const next = isRemoteLoginJobId(loginJob.jobId)
+      ? await submitRemoteLoginCode(loginJob.jobId, code)
+      : await submitLoginCode({ jobId: loginJob.jobId, code });
+    acceptLoginUpdate(next);
   };
   const handleRetryLogin = () => {
     if (loginTarget) void handleTriggerLogin(loginTarget, loginMethod);
@@ -678,7 +730,11 @@ export function AccountsManagerView({
     if (!loginTarget) return;
     if (loginJob?.status === "running") {
       try {
-        await cancelLogin({ jobId: loginJob.jobId });
+        if (isRemoteLoginJobId(loginJob.jobId)) {
+          await cancelRemoteLogin(loginJob.jobId);
+        } else {
+          await cancelLogin({ jobId: loginJob.jobId });
+        }
       } catch {
         // Ignore cancel errors.
       }
@@ -892,6 +948,7 @@ export function AccountsManagerView({
             },
             sourceAccount,
             input,
+            { ensureRuntime: () => ensureRemoteRuntime(target) },
           );
       }
 
@@ -906,12 +963,16 @@ export function AccountsManagerView({
               : "codex";
         pushProxySource = (target) =>
           target === proxySrc.serverId
-            ? saveAccountViaPaseoClient(target, buildRemotePayload(), { allowUpsert: true })
+            ? saveAccountViaPaseoClient(target, buildRemotePayload(), {
+                allowUpsert: true,
+                ensureRuntime: () => ensureRemoteRuntime(target),
+              })
             : saveProxySourceViaPaseoClient(target, agentId, proxySrc, {
                 enabled: input.enabled,
                 apiKey: input.apiKey,
                 claudeOauthToken: input.claudeOauthToken,
                 noProxy: input.noProxy,
+                ensureRuntime: () => ensureRemoteRuntime(target),
               });
       }
 
@@ -980,6 +1041,7 @@ export function AccountsManagerView({
                       allowUpsert: isDeployToAnotherHost,
                       crossHostDeploy: isDeployToAnotherHost,
                       deployModelKey: deployKeyTo(onlyTarget),
+                      ensureRuntime: () => ensureRemoteRuntime(onlyTarget),
                       ...(isDeployToAnotherHost && qoderBrowserAuth
                         ? {
                             qoderBrowserAuth,
@@ -1010,6 +1072,16 @@ export function AccountsManagerView({
           }
           toast.show(message, { variant: "success" });
           await load(true);
+          if (options.postCreateLogin && !isDeployToAnotherHost) {
+            await handleTriggerLogin(
+              {
+                id: saved.id,
+                label: saved.label,
+                supportsDeviceLogin: input.kind === "codex-official",
+              },
+              options.postCreateLogin,
+            );
+          }
         }
         return;
       }
@@ -1046,6 +1118,7 @@ export function AccountsManagerView({
             allowUpsert: true,
             crossHostDeploy: isDeployTarget,
             deployModelKey: deployKeyTo(serverId),
+            ensureRuntime: () => ensureRemoteRuntime(serverId),
             ...(isDeployTarget && qoderBrowserAuth
               ? {
                   qoderBrowserAuth,
@@ -1209,15 +1282,11 @@ export function AccountsManagerView({
   };
 
   const handleLogout = async (account: ManagedAccount) => {
-    if (!isLocalPluginHost) {
-      toast.show(t("manager.switchToThePluginOnToSign", { label: activeHost.label }), {
-        variant: "warning",
-      });
-      return;
-    }
     setBusyId(account.id);
     try {
-      const res = await logoutAccount({ id: account.id });
+      const res = isLocalPluginHost
+        ? await logoutAccount({ id: account.id })
+        : await logoutAccountViaPaseoClient(activeHost.serverId, account.id);
       toast.show(translateDiagnostic(t, res.message), { variant: "success" });
       await load(true);
     } catch (err) {
@@ -1247,7 +1316,11 @@ export function AccountsManagerView({
   const handleCancelLogin = async () => {
     if (!loginJob) return;
     try {
-      await cancelLogin({ jobId: loginJob.jobId });
+      if (isRemoteLoginJobId(loginJob.jobId)) {
+        await cancelRemoteLogin(loginJob.jobId);
+      } else {
+        await cancelLogin({ jobId: loginJob.jobId });
+      }
     } catch {
       // Ignore cancel errors if already stopped.
     }
@@ -1831,8 +1904,8 @@ export function AccountsManagerView({
               key={`${activeHost.serverId}:${account.id}:${loadedAccounts?.generation}`}
               account={account}
               hostHome={data?.hostHome ?? ""}
-              readQuota={readQuota}
-              openQuotaOnHost={isLocalPluginHost ? undefined : openQuotaOnHost}
+              readQuota={readQuotaForActiveHost}
+              openQuotaOnHost={undefined}
               initialQuota={isLocalPluginHost && account.id === pendingQuotaProvider}
               onInitialQuotaStarted={clearPendingQuota}
               targetHostLabel={activeHost.label}
@@ -1891,7 +1964,7 @@ export function AccountsManagerView({
         sourceHostLabel={host.label}
         activeHostId={activeHost.serverId}
         targetHostLabel={activeHost.label}
-        supportsDirectLogin={isLocalPluginHost}
+        supportsDirectLogin={isTargetOnline}
         preferDeviceLogin={isRemoteBrowser || hostEntries.length > 1}
         detectedProxy={data?.detectedProxy ?? null}
         savedLanProxy={lanProxyProfile.primaryProxy || null}
@@ -1916,11 +1989,15 @@ export function AccountsManagerView({
         currentHostId={activeHost.serverId}
         currentHostLabel={activeHost.label}
         network={data?.network}
-        canTestConnectivity={isLocalPluginHost}
+        canTestConnectivity={isTargetOnline}
         applying={applyingLanProxy}
         theme={theme}
         onClose={() => setLanModalOpen(false)}
-        onTestProxy={(proxyUrl) => testProxy({ proxyUrl })}
+        onTestProxy={(proxyUrl) =>
+          isLocalPluginHost
+            ? testProxy({ proxyUrl })
+            : testProxyViaPaseoClient(activeHost.serverId, proxyUrl)
+        }
         onApply={handleApplyLanProxy}
       />
 
@@ -1929,12 +2006,28 @@ export function AccountsManagerView({
         currentHostId={activeHost.serverId}
         currentHostLabel={activeHost.label}
         hosts={hostEntries}
-        canManageLocally={isLocalPluginHost}
+        canManageLocally={isTargetOnline}
         theme={theme}
-        onListRoutes={() => listSshRoutes({})}
-        onSaveRoute={(route) => saveSshRoute(route)}
-        onDeleteRoute={(serverId) => deleteSshRoute({ serverId })}
-        onTestRoute={(route) => testSshRoute(route)}
+        onListRoutes={() =>
+          isLocalPluginHost
+            ? listSshRoutes({})
+            : listSshRoutesViaPaseoClient(activeHost.serverId)
+        }
+        onSaveRoute={(route) =>
+          isLocalPluginHost
+            ? saveSshRoute(route)
+            : saveSshRouteViaPaseoClient(activeHost.serverId, route)
+        }
+        onDeleteRoute={(serverId) =>
+          isLocalPluginHost
+            ? deleteSshRoute({ serverId })
+            : deleteSshRouteViaPaseoClient(activeHost.serverId, serverId)
+        }
+        onTestRoute={(route) =>
+          isLocalPluginHost
+            ? testSshRoute(route)
+            : testSshRouteViaPaseoClient(activeHost.serverId, route)
+        }
         onClose={() => setSshRouteModalOpen(false)}
       />
 
@@ -1942,7 +2035,7 @@ export function AccountsManagerView({
         key={loginJob?.jobId ?? "closed"}
         open={loginJob !== null}
         accountLabel={loginTarget?.label ?? ""}
-        targetHostLabel={host.label}
+        targetHostLabel={activeHost.label}
         isolatedDir={loginTarget?.isolatedDir ?? null}
         isRemoteAccess={isRemoteBrowser}
         loginMethod={loginMethod}

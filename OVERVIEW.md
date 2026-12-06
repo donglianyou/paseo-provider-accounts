@@ -1,8 +1,8 @@
 # Provider accounts and relay manager
 
-Manage built-in and isolated coding agent accounts from Paseo. Switch between official services and compatible third-party relays, and configure account and proxy settings across connected hosts.
+Manage built-in and isolated coding agent accounts from Paseo. Switch between official services and compatible third-party relays, and configure account, login, quota, and proxy settings across all connected hosts from a single host installation.
 
-The plugin reads the selected host's provider configuration and login status. It updates the provider entries and CLI settings used to start agents. Isolated accounts can use separate configuration directories. Depending on the CLI, you can sign in with a browser or device code, configure an API key or personal access token, or use a CLI login command in a terminal.
+The plugin reads the selected host's provider configuration and login status, including remote hosts where this plugin is not installed. It updates the provider entries and CLI settings used to start agents, stages standalone cross-host launcher scripts under `$PASEO_HOME/plugin-data/provider-accounts/runtime/` when needed, and manages SSH routes, proxy connectivity checks, and interactive CLI login or sign-out on the selected host. Isolated accounts can use separate configuration directories. Depending on the CLI, you can sign in with a browser or device code, configure an API key or personal access token, or use a CLI login command in a terminal.
 
 On a signed-in or API-key account card, choose **Check quota**. Subscriptions can report a remaining percentage, credits, or a reset time. Supported billing APIs show the available balance in each currency. For example, DeepSeek can return both CNY and USD. When a provider requires its billing console, open the usage page from the result. The selected host runs the query using that account’s credentials.
 

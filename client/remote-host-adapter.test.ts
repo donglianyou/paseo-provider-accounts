@@ -716,19 +716,13 @@ test("keeps the MiniMax package already set up on the target when using its logi
   expect(host.config.patch.mock.lastCall?.[0].providers[id].command).toEqual(previous);
 });
 
-test.each(["minimax-code", "zcode"] as const)("deploys a %s model key through the target plugin before refreshing", async preset => {
+test.each(["minimax-code", "zcode"] as const)("deploys a %s model key even without Provider Accounts installed on the target", async preset => {
   const { defaultCommand, tokenEnv } = DOMESTIC_ACP_PRESETS[preset];
   const args = { ...input, domesticPreset: preset, customCommand: formatCommandString(defaultCommand) };
   const deployModelKey = vi.fn(async () => {
     expect(host.config.patch).toHaveBeenCalled();
     expect(host.providers.refresh).not.toHaveBeenCalled();
   });
-  await expect(saveAccountViaPaseoClient("target", args, { ...deploy, deployModelKey })).rejects.toThrow("enable the current Provider Accounts plugin");
-  expect(host.config.patch).not.toHaveBeenCalled();
-
-  host.config.get.mockResolvedValue({ config: {
-    providers: {}, pluginsEnabled: true, plugins: { "provider-accounts": { path: "/home/target/plugin", enabled: true } },
-  } });
   host.providers.snapshot.mockResolvedValue({ entries: [{ provider: id, status: "ready", models: [{ id: "test-model" }] }] });
   await saveAccountViaPaseoClient("target", args, { ...deploy, deployModelKey });
   expect(host.config.patch.mock.lastCall?.[0].providers[id].command).toEqual(domesticLaunchCommand([...defaultCommand], preset));

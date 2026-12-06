@@ -1,6 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { parse } from "yaml";
+import { parseSimpleYaml } from "./simple-yaml";
 import { z } from "zod";
 import type { AccountQuotaResult, ManagedAccount } from "../shared/contracts";
 import { asStringRecord, expandUserPath, type RawProviderConfig } from "./accounts";
@@ -43,9 +43,7 @@ async function profile(dir: string | null) {
   try {
     const file = path.join(expandUserPath(dir), "config.yaml");
     if ((await stat(file)).size > 1024 * 1024) return;
-    const config = configSchema.safeParse(
-      parse(await readFile(file, "utf8"), { maxAliasCount: 0, logLevel: "silent" }),
-    );
+    const config = configSchema.safeParse(parseSimpleYaml(await readFile(file, "utf8")));
     if (
       !config.success ||
       (config.data.defaultModel && !config.data.defaultModel.startsWith("minimax/"))

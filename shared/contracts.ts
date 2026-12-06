@@ -1040,7 +1040,6 @@ export type ListAccountsOutput = z.infer<typeof ListAccountsOutputSchema>;
 export const RuntimeBundleOutputSchema = z.object({
   version: z.string().min(1),
   gzipBase64: z.string().min(1),
-  launcherGzipBase64: z.string().min(1),
 });
 export type RuntimeBundleOutput = z.infer<typeof RuntimeBundleOutputSchema>;
 
@@ -1184,6 +1183,18 @@ export function isAccountQuotaEligible(account: Pick<ManagedAccount, "authState"
 export const accountQuotaRpc = defineRpc({
   name: "accounts.quota",
   input: z.object({ provider: z.string().regex(PROVIDER_ID_REGEX) }),
+  output: AccountQuotaResultSchema,
+});
+
+export const remoteRelayQuotaRpc = defineRpc({
+  name: "accounts.remote-relay-quota",
+  input: z.object({
+    kind: AccountKindSchema,
+    antigravityMode: AntigravitySubmodeSchema.nullable().optional(),
+    baseUrl: z.string().nullable(),
+    apiKey: z.string().min(1),
+    proxyUrl: z.string().nullable().optional(),
+  }),
   output: AccountQuotaResultSchema,
 });
 

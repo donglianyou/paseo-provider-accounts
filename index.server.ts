@@ -19,6 +19,7 @@ import {
   logoutAccountRpc,
   pollLoginRpc,
   readProxySourceBinding,
+  remoteRelayQuotaRpc,
   runCheckinRpc,
   saveAccountRpc,
   saveSshRouteRpc,
@@ -47,6 +48,7 @@ import {
   type RawProviderConfig,
 } from "./server/accounts";
 import { readAccountQuota } from "./server/account-quota";
+import { readApiBalance } from "./server/api-balance";
 import { CheckinManager } from "./server/checkin-manager";
 import { codexPoolMembers, readCodexQuota } from "./server/codex-quota";
 import { deployAcpKey } from "./server/deploy-acp-key";
@@ -172,6 +174,18 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(accountQuotaRpc, ({ provider }, { paseo }) => readAccountQuota(paseo, provider));
+
+  server.handle(remoteRelayQuotaRpc, async (input) => {
+    const balance = await readApiBalance(
+      {
+        baseUrl: input.baseUrl,
+        kind: input.kind,
+        proxyUrl: input.proxyUrl ?? null,
+      },
+      input.apiKey,
+    );
+    return balance ?? { status: "unsupported" as const, remainingPct: null, resetsAt: null };
+  });
 
   server.handle(codexQuotaRpc, async ({ provider }, { paseo }) => {
     const { config } = await paseo.config.get();

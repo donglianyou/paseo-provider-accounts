@@ -10,6 +10,8 @@ import {
   DOMESTIC_ACP_PRESETS,
   domesticAccountDirectory,
   ISOLATED_DIR_ENV_KEYS,
+  LOAD_CODEX_SOURCE,
+  LOAD_SSH_PROXY_LAUNCHER,
   MANAGED_BUILTIN_IDS,
   MINIMAX_ACP_PACKAGE_COMMAND,
   PROVIDER_ID_REGEX,
@@ -65,6 +67,7 @@ import {
   extractLastFramedJson,
   utf8ToBase64,
 } from "../shared/encoding";
+import { detectRemoteIsWindows } from "./remote-exec";
 
 type HostPaseoClient = ReturnType<
   typeof getPaseoClient
@@ -838,14 +841,6 @@ export async function listAccountsViaPaseoClient(serverId: string): Promise<List
   };
 }
 
-// Resolve the current install at launch, including after a replica revision changes.
-// Single-line, double-quote-free ESM loaders so Windows cmd.exe never truncates or misquotes `-e`.
-const LOAD_CODEX_SOURCE =
-  "import { readFile } from 'node:fs/promises'; import { homedir } from 'node:os'; import { join } from 'node:path'; import { pathToFileURL } from 'node:url'; const home = process.env.PASEO_HOME || join(homedir(), '.paseo'); const { plugins, pluginsEnabled } = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')); const inst = plugins?.['provider-accounts']; if (pluginsEnabled === false || !inst?.path || inst.enabled === false) throw new Error('Enable the Provider Accounts plugin on the target host first.'); const launcher = join(inst.path, 'server', 'codex-source.mjs'); process.argv.splice(1, 0, launcher); await import(pathToFileURL(launcher).href);";
-
-const LOAD_SSH_PROXY_LAUNCHER =
-  "import { readFile } from 'node:fs/promises'; import { homedir } from 'node:os'; import { join } from 'node:path'; import { pathToFileURL } from 'node:url'; const home = process.env.PASEO_HOME || join(homedir(), '.paseo'); const { plugins, pluginsEnabled } = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')); const inst = plugins?.['provider-accounts']; if (pluginsEnabled === false || !inst?.path || inst.enabled === false) throw new Error('Enable the Provider Accounts plugin on the target host first.'); const launcher = join(inst.path, 'server', 'ssh-proxy-launcher.mjs'); process.argv.splice(1, 0, launcher); await import(pathToFileURL(launcher).href);";
-
 // Single-line, double-quote-free ESM one-shot hydrator that writes Qoder / Qoder CN
 // `.auth/machine_id` and `.auth/user` atomically on any remote host (POSIX or Windows),
 // even when `provider-accounts` is not installed on that target.
@@ -1421,16 +1416,14 @@ export async function saveCodexSourceViaPaseoClient(
   source: CodexSourceBinding,
   account: ManagedAccount,
   input: SaveAccountInput,
+  options: { ensureRuntime?: () => Promise<void> } = {},
 ): Promise<{ id: string; label: string }> {
   const client = getPaseoClient(serverId);
   const { config } = await client.config.get();
-  const plugin = config.plugins?.["provider-accounts"];
-  if (!config.pluginsEnabled || !plugin || plugin.enabled === false || !plugin.path) {
-    throw new Error("Enable the Provider Accounts plugin on the target host first.");
-  }
+  await options.ensureRuntime?.();
   const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
 
-  const isWindowsTarget = typeof plugin.path === "string" && plugin.path.includes("\\");
+  const isWindowsTarget = await detectRemoteIsWindows(client, config);
   const nodeBin = isWindowsTarget ? "node.exe" : "node";
 
   if (input.overwriteTargetBuiltin) {
@@ -1506,14 +1499,12 @@ export async function saveProxySourceViaPaseoClient(
     apiKey?: string;
     claudeOauthToken?: string;
     noProxy?: string;
+    ensureRuntime?: () => Promise<void>;
   } = {},
 ): Promise<{ id: string; label: string }> {
   const client = getPaseoClient(serverId);
   const { config } = await client.config.get();
-  const plugin = config.plugins?.["provider-accounts"];
-  if (!config.pluginsEnabled || !plugin || plugin.enabled === false || !plugin.path) {
-    throw new Error("Enable the Provider Accounts plugin on the target host first.");
-  }
+  await options.ensureRuntime?.();
   const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
   const previous = rawProviders[agentId] ?? {};
   const previousEnv = asStringRecord(previous.env);
@@ -1557,7 +1548,7 @@ export async function saveProxySourceViaPaseoClient(
     }
   }
 
-  const isWindowsTarget = typeof plugin.path === "string" && plugin.path.includes("\\");
+  const isWindowsTarget = await detectRemoteIsWindows(client, config);
   const nodeBin = isWindowsTarget ? "node.exe" : "node";
 
   if (agentId in rawProviders) {
@@ -1603,6 +1594,7 @@ export async function saveAccountViaPaseoClient(
     workbuddyAuth?: WorkBuddySyncedAuth;
     hydrateWorkBuddyAuth?: (configDir?: string) => Promise<void
 >;
+    ensureRuntime?: () => Promise<void>;
   } = {},
 ): Promise<{ id: string; label: string; warning?: string }> {
   const client: HostPaseoClient = getPaseoClient(serverId);
@@ -1805,6 +1797,7 @@ export async function saveAccountViaPaseoClient(
           apiKey: input.apiKey,
           claudeOauthToken: input.claudeOauthToken,
           noProxy: input.noProxy,
+          ensureRuntime: options.ensureRuntime,
         });
       }
 
@@ -1822,6 +1815,7 @@ export async function saveAccountViaPaseoClient(
           enabled,
           apiKey: effectiveAntigravityMode === "api-key" ? input.apiKey : undefined,
           noProxy: input.noProxy,
+          ensureRuntime: options.ensureRuntime,
         });
       }
       const restoredCmd = resolveRestoredCommand(previous);
@@ -2068,8 +2062,6 @@ export async function saveAccountViaPaseoClient(
             ? previous.command
             : [...MINIMAX_ACP_PACKAGE_COMMAND]
           : portableCommand;
-      } else if (usesManagedLauncher && (!config.pluginsEnabled || !targetPlugin?.path || targetPlugin.enabled === false)) {
-        throw new Error("Install and enable the current Provider Accounts plugin on the target host to send this API key.");
       }
     }
 
