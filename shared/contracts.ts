@@ -1497,6 +1497,54 @@ export const importWorkBuddyAuthRpc = defineRpc({
   output: z.object({ ok: z.literal(true), snapshotPath: z.string().min(1) }),
 });
 
+export const MINIMAX_AUTH_SOURCE_SERVER_ENV = "PASEO_MINIMAX_AUTH_SOURCE_SERVER";
+export const MINIMAX_AUTH_SOURCE_DIR_ENV = "PASEO_MINIMAX_AUTH_SOURCE_DIR";
+
+export const MiniMaxRegionSchema = z.enum(["cn", "en"]);
+export type MiniMaxRegion = z.infer<typeof MiniMaxRegionSchema>;
+
+export const MiniMaxSyncedAuthSchema = z.object({
+  kind: z.literal("oauth"),
+  region: MiniMaxRegionSchema,
+  recordJson: z.string().min(1).max(32_768),
+  stateJson: z.string().min(1).max(16_384).optional(),
+  sourceDataDir: z.string().trim().optional(),
+});
+export type MiniMaxSyncedAuth = z.infer<typeof MiniMaxSyncedAuthSchema>;
+
+export const MiniMaxExportedAuthSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("api-key"),
+    tokenEnv: z.literal("MINIMAX_API_KEY"),
+    token: z.string().min(1),
+  }),
+  MiniMaxSyncedAuthSchema,
+]);
+export type MiniMaxExportedAuth = z.infer<typeof MiniMaxExportedAuthSchema>;
+
+export const exportMiniMaxAuthRpc = defineRpc({
+  name: "accounts.minimax.export-auth",
+  input: z.object({
+    id: z.string().regex(PROVIDER_ID_REGEX),
+    sourceServerId: z.string().min(1).optional(),
+  }),
+  output: MiniMaxExportedAuthSchema,
+});
+
+export const importMiniMaxAuthRpc = defineRpc({
+  name: "accounts.minimax.import-auth",
+  input: z.object({
+    id: z.string().regex(PROVIDER_ID_REGEX),
+    configDir: z.string().trim().optional(),
+    auth: MiniMaxSyncedAuthSchema,
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    region: MiniMaxRegionSchema,
+    credentialPath: z.string().min(1),
+  }),
+});
+
 export const AntigravityExportedAuthSchema = z.object({
   tokenJson: z.string().min(1).max(32_768),
   email: z.string().nullable().optional(),
@@ -1829,6 +1877,12 @@ export function isWorkBuddyPreset(
   preset: DomesticAcpPreset | null | undefined,
 ): preset is "workbuddy" {
   return preset === "workbuddy";
+}
+
+export function isMiniMaxPreset(
+  preset: DomesticAcpPreset | null | undefined,
+): preset is "minimax-code" {
+  return preset === "minimax-code";
 }
 
 export function isDomesticBootstrapCommand(

@@ -13,6 +13,8 @@ import {
   LOAD_CODEX_SOURCE,
   LOAD_SSH_PROXY_LAUNCHER,
   MANAGED_BUILTIN_IDS,
+  MINIMAX_AUTH_SOURCE_DIR_ENV,
+  MINIMAX_AUTH_SOURCE_SERVER_ENV,
   PROVIDER_ID_REGEX,
   RELAY_CHECKIN_PATH_ENV,
   RELAY_CHECKIN_TOKEN_ENV,
@@ -25,6 +27,7 @@ import {
   enrichModelsWithThinkingOptions,
   formatCommandString,
   isLegacyNpxQoderCommand,
+  isMiniMaxPreset,
   isQoderPreset,
   isRelayAccountKind,
   isWorkBuddyPreset,
@@ -50,6 +53,9 @@ import {
   type DomesticAcpPreset,
   type ListAccountsOutput,
   type ManagedAccount,
+  type MiniMaxExportedAuth,
+  type MiniMaxRegion,
+  type MiniMaxSyncedAuth,
   type ModelEntry,
   type ModelThinkingOption,
   type ProviderHealth,
@@ -919,6 +925,11 @@ export const QODER_AUTH_HYDRATE_SCRIPT =
 export const WORKBUDDY_AUTH_HYDRATE_SCRIPT =
   "import { randomBytes } from 'node:crypto'; import { mkdir, rename, rm, writeFile } from 'node:fs/promises'; import { homedir } from 'node:os'; import { join } from 'node:path'; const b64 = (process.env.PASEO_WORKBUDDY_SYNC_PAYLOAD_B64 || '').trim(); if (!b64) process.exit(1); const payload = Buffer.from(b64, 'base64').toString('utf8'); const parsed = JSON.parse(payload); if (!parsed || typeof parsed !== 'object' || (!parsed.session && !parsed.authToken)) process.exit(1); const rawDir = (process.env.CODEBUDDY_CONFIG_DIR || '').trim(); const home = homedir(); const baseDir = !rawDir ? join(home, '.workbuddy') : rawDir === '~' ? home : (rawDir.startsWith('~/') || rawDir.startsWith('~\\\\')) ? join(home, rawDir.slice(2)) : rawDir; await mkdir(baseDir, { recursive: true, mode: 0o700 }); const dest = join(baseDir, 'paseo-auth-snapshot.json'); const tmp = dest + '.' + randomBytes(6).toString('hex') + '.tmp'; try { await writeFile(tmp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); await rename(tmp, dest); } finally { await rm(tmp, { force: true }).catch(() => undefined); } const nonce = process.env.PASEO_WORKBUDDY_SYNC_NONCE || ''; if (nonce) console.error('PASEO_WORKBUDDY_SYNC_OK:' + nonce);";
 
+export const MINIMAX_AUTH_HYDRATE_SCRIPT =
+  "import { createHash, randomBytes } from 'node:crypto'; import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { join, resolve } from 'node:path'; const b64 = (process.env.PASEO_MINIMAX_SYNC_PAYLOAD_B64 || '').trim(); if (!b64) process.exit(1); const parsed = JSON.parse(Buffer.from(b64, 'base64').toString('utf8')); const region = parsed && (parsed.region === 'cn' || parsed.region === 'en') ? parsed.region : null; const r = parsed && parsed.record; if (!region || !r || typeof r !== 'object' || Array.isArray(r) || !Number.isInteger(r.schemaVersion) || r.schemaVersion < 1 || typeof r.accessToken !== 'string' || !r.accessToken || typeof r.refreshToken !== 'string' || !r.refreshToken || r.tokenType !== 'Bearer' || r.clientId !== 'mcode-public' || !Array.isArray(r.scopes) || r.audience !== 'agent-backend' || typeof r.expiresAtMs !== 'number' || !Number.isFinite(r.expiresAtMs) || !Number.isSafeInteger(r.generation) || r.generation < 0) process.exit(1); const rawDir = (process.env.MINIMAX_DATA_DIR || '').trim(); const home = homedir(); const dataDir = resolve(!rawDir ? join(home, '.minimax') : rawDir === '~' ? home : (rawDir.startsWith('~/') || rawDir.startsWith('~\\\\')) ? join(home, rawDir.slice(2)) : rawDir); const authHome = join(dataDir, 'auth'); const prodDir = join(authHome, 'prod'); const regDir = join(prodDir, region); const nsDir = join(regDir, 'mcode-public'); const prefDir = join(dataDir, 'preferences'); const isWin = process.platform === 'win32'; mkdirSync(dataDir, { recursive: true, mode: 0o700 }); for (const d of [authHome, prodDir, regDir, nsDir, prefDir]) { mkdirSync(d, { recursive: true, mode: 0o700 }); if (!isWin) chmodSync(d, 0o700); } const nul = String.fromCharCode(0); const acct = createHash('sha256').update(authHome + nul + 'mcode-public').digest('base64url'); const key = 'com.minimax.mcode.oauth.prod.' + region + nul + acct; const wr = (dst, txt) => { const tmp = dst + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(tmp, txt, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); if (!isWin) chmodSync(tmp, 0o600); renameSync(tmp, dst); } finally { rmSync(tmp, { force: true }); } }; wr(join(nsDir, 'auth.json'), JSON.stringify({ schemaVersion: 1, records: { [key]: r } }, null, 2) + '\\n'); wr(join(nsDir, 'auth-state.json'), JSON.stringify({ schemaVersion: 2, status: 'authenticated', storeKind: 'file', clientId: r.clientId, scopes: r.scopes, audience: r.audience, buildEnv: 'prod', region, generation: r.generation, expiresAtMs: r.expiresAtMs }, null, 2) + '\\n'); const prefPath = join(prefDir, 'mcode-region.json'); let prev = {}; try { const p = JSON.parse(readFileSync(prefPath, 'utf8')); if (p && p.version === 1 && p.regions && typeof p.regions === 'object') { for (const [k, v] of Object.entries(p.regions)) { if ((k === 'dev' || k === 'test' || k === 'staging' || k === 'prod') && (v === 'cn' || v === 'en')) prev[k] = v; } } } catch {} wr(prefPath, JSON.stringify({ version: 1, regions: { ...prev, prod: region }, updatedAtMs: Date.now() }, null, 2) + '\\n'); console.error('PASEO_MINIMAX_SYNC_OK:' + (process.env.PASEO_MINIMAX_SYNC_NONCE || '')); process.exit(1);";
+
+const MAX_MINIMAX_RECORD_BYTES = 32_768;
+
 const MAX_QODER_USER_BYTES = 32_768;
 const MAX_QODER_MACHINE_ID_BYTES = 256;
 const MAX_WORKBUDDY_SESSION_BYTES = 65_536;
@@ -1460,6 +1471,256 @@ async function hydrateRemoteWorkBuddyAuth(
     if (!terminalHydrated) {
       throw new Error(`Failed to sync WorkBuddy sign-in to target host: ${acpHydrationFailure}`);
     }
+  }
+}
+
+export const MINIMAX_AUTH_EXPORT_SCRIPT = `
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const home = os.homedir();
+const exp = (v) => !v ? '' : (v === '~' ? home : (v.startsWith('~/') || v.startsWith('~\\\\')) ? path.join(home, v.slice(2)) : v);
+const dataDir = path.resolve(exp(String(payload.dataDir || '').trim()) || path.join(home, '.minimax'));
+const authHome = path.join(dataDir, 'auth');
+let pref = null;
+try {
+  const pr = JSON.parse(fs.readFileSync(path.join(dataDir, 'preferences', 'mcode-region.json'), 'utf8'));
+  const r = pr && pr.version === 1 && pr.regions ? pr.regions.prod : null;
+  if (r === 'cn' || r === 'en') pref = r;
+} catch {}
+const account = crypto.createHash('sha256').update(authHome + '\\0mcode-public').digest('base64url');
+const validRec = (r) => Boolean(
+  r && typeof r === 'object' && !Array.isArray(r) &&
+  Number.isInteger(r.schemaVersion) && r.schemaVersion >= 1 &&
+  typeof r.accessToken === 'string' && r.accessToken.length > 0 &&
+  typeof r.refreshToken === 'string' && r.refreshToken.length > 0 &&
+  r.tokenType === 'Bearer' && r.clientId === 'mcode-public' &&
+  Array.isArray(r.scopes) && r.scopes.every((s) => typeof s === 'string') &&
+  r.audience === 'agent-backend' &&
+  typeof r.expiresAtMs === 'number' && Number.isFinite(r.expiresAtMs) &&
+  Number.isSafeInteger(r.generation) && r.generation >= 0
+);
+const found = [];
+for (const region of ['cn', 'en']) {
+  const ns = path.join(authHome, 'prod', region, 'mcode-public');
+  const svc = 'com.minimax.mcode.oauth.prod.' + region;
+  const exactKey = svc + '\\0' + account;
+  try {
+    const a = JSON.parse(fs.readFileSync(path.join(ns, 'auth.json'), 'utf8'));
+    const recs = a && typeof a === 'object' && a.records && typeof a.records === 'object' && !Array.isArray(a.records) ? a.records : null;
+    if (!recs) continue;
+    let rec = recs[exactKey];
+    if (!validRec(rec)) {
+      for (const [k, v] of Object.entries(recs)) {
+        if (k.startsWith(svc + '\\0') && validRec(v)) { rec = v; break; }
+      }
+    }
+    if (!validRec(rec)) {
+      const vals = Object.values(recs).filter(validRec);
+      if (vals.length === 1) rec = vals[0];
+    }
+    if (!validRec(rec)) continue;
+    let st = null;
+    try { st = JSON.parse(fs.readFileSync(path.join(ns, 'auth-state.json'), 'utf8')); } catch {}
+    const isAuth = st && typeof st === 'object' && st.status === 'authenticated';
+    found.push({ region, rec, score: (isAuth ? 4 : 0) + (region === pref ? 2 : 0) });
+  } catch {}
+}
+found.sort((a, b) => (b.score - a.score) || ((b.rec.expiresAtMs || 0) - (a.rec.expiresAtMs || 0)) || ((b.rec.generation || 0) - (a.rec.generation || 0)));
+if (!found.length) {
+  throw new Error('MiniMax Code sign-in credentials were not found on the source host.');
+}
+const best = found[0];
+const stateObj = {
+  schemaVersion: 2,
+  status: 'authenticated',
+  storeKind: 'file',
+  clientId: best.rec.clientId,
+  scopes: best.rec.scopes,
+  audience: best.rec.audience,
+  buildEnv: 'prod',
+  region: best.region,
+  generation: best.rec.generation,
+  expiresAtMs: best.rec.expiresAtMs,
+};
+return {
+  kind: 'oauth',
+  region: best.region,
+  recordJson: JSON.stringify(best.rec),
+  stateJson: JSON.stringify(stateObj),
+  sourceDataDir: dataDir,
+};
+`;
+
+export const MINIMAX_AUTH_HYDRATE_TERMINAL_SCRIPT = `
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const region = payload.region === 'en' ? 'en' : payload.region === 'cn' ? 'cn' : null;
+const r = JSON.parse(String(payload.recordJson || ''));
+if (!region || !r || typeof r !== 'object' || Array.isArray(r) ||
+    !Number.isInteger(r.schemaVersion) || r.schemaVersion < 1 ||
+    typeof r.accessToken !== 'string' || !r.accessToken ||
+    typeof r.refreshToken !== 'string' || !r.refreshToken ||
+    r.tokenType !== 'Bearer' || r.clientId !== 'mcode-public' ||
+    !Array.isArray(r.scopes) || r.audience !== 'agent-backend' ||
+    typeof r.expiresAtMs !== 'number' || !Number.isFinite(r.expiresAtMs) ||
+    !Number.isSafeInteger(r.generation) || r.generation < 0) {
+  throw new Error('MiniMax OAuth credential payload is invalid.');
+}
+const home = os.homedir();
+const rawDir = String(payload.configDir || '').trim();
+const exp = (v) => !v ? '' : (v === '~' ? home : (v.startsWith('~/') || v.startsWith('~\\\\')) ? path.join(home, v.slice(2)) : v);
+const dataDir = path.resolve(exp(rawDir) || path.join(home, '.minimax'));
+const authHome = path.join(dataDir, 'auth');
+const prodDir = path.join(authHome, 'prod');
+const regDir = path.join(prodDir, region);
+const nsDir = path.join(regDir, 'mcode-public');
+const prefDir = path.join(dataDir, 'preferences');
+const isWin = process.platform === 'win32';
+fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+for (const d of [authHome, prodDir, regDir, nsDir, prefDir]) {
+  fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+  if (!isWin) fs.chmodSync(d, 0o700);
+}
+const acct = crypto.createHash('sha256').update(authHome + '\\0mcode-public').digest('base64url');
+const key = 'com.minimax.mcode.oauth.prod.' + region + '\\0' + acct;
+const writeAtomic = (dst, txt) => {
+  const tmp = dst + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
+  try {
+    fs.writeFileSync(tmp, txt, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    if (!isWin) fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, dst);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+};
+writeAtomic(path.join(nsDir, 'auth.json'), JSON.stringify({ schemaVersion: 1, records: { [key]: r } }, null, 2) + '\\n');
+writeAtomic(path.join(nsDir, 'auth-state.json'), JSON.stringify({
+  schemaVersion: 2,
+  status: 'authenticated',
+  storeKind: 'file',
+  clientId: r.clientId,
+  scopes: r.scopes,
+  audience: r.audience,
+  buildEnv: 'prod',
+  region,
+  generation: r.generation,
+  expiresAtMs: r.expiresAtMs,
+}, null, 2) + '\\n');
+const prefPath = path.join(prefDir, 'mcode-region.json');
+let prev = {};
+try {
+  const p = JSON.parse(fs.readFileSync(prefPath, 'utf8'));
+  if (p && p.version === 1 && p.regions && typeof p.regions === 'object') {
+    for (const [k, v] of Object.entries(p.regions)) {
+      if ((k === 'dev' || k === 'test' || k === 'staging' || k === 'prod') && (v === 'cn' || v === 'en')) prev[k] = v;
+    }
+  }
+} catch {}
+writeAtomic(prefPath, JSON.stringify({ version: 1, regions: { ...prev, prod: region }, updatedAtMs: Date.now() }, null, 2) + '\\n');
+return { ok: true };
+`;
+
+export async function exportMiniMaxAuthViaPaseoClient(
+  serverId: string,
+  id: string,
+): Promise<MiniMaxExportedAuth> {
+  const client: HostPaseoClient = getPaseoClient(serverId);
+  const { config } = await client.config.get();
+  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  const cfg = rawProviders[id];
+  const env = asStringRecord(cfg?.env);
+
+  const apiKey = env.MINIMAX_API_KEY?.trim();
+  if (apiKey) {
+    return { kind: "api-key", tokenEnv: "MINIMAX_API_KEY", token: apiKey };
+  }
+
+  const res = await runRemoteNodeJson<{
+    kind?: unknown;
+    region?: unknown;
+    recordJson?: unknown;
+    stateJson?: unknown;
+    sourceDataDir?: unknown;
+  }>(client, {
+    name: "minimax-auth-export",
+    script: MINIMAX_AUTH_EXPORT_SCRIPT,
+    payload: { dataDir: env.MINIMAX_DATA_DIR?.trim() || "" },
+    timeoutMs: 15_000,
+  });
+
+  const region: MiniMaxRegion | null =
+    res?.region === "cn" || res?.region === "en" ? res.region : null;
+  if (
+    res?.kind !== "oauth" ||
+    !region ||
+    typeof res.recordJson !== "string" ||
+    !res.recordJson.trim() ||
+    res.recordJson.includes("\0") ||
+    res.recordJson.length > MAX_MINIMAX_RECORD_BYTES
+  ) {
+    throw new Error("MiniMax Code credentials on the source host are incomplete or invalid.");
+  }
+
+  return {
+    kind: "oauth",
+    region,
+    recordJson: res.recordJson.trim(),
+    ...(typeof res.stateJson === "string" && res.stateJson.trim()
+      ? { stateJson: res.stateJson.trim() }
+      : {}),
+    ...(typeof res.sourceDataDir === "string" && res.sourceDataDir.trim()
+      ? { sourceDataDir: res.sourceDataDir.trim() }
+      : {}),
+  };
+}
+
+async function hydrateRemoteMiniMaxAuth(
+  client: HostPaseoClient,
+  opts: {
+    configDir?: string;
+    isWindowsTarget: boolean;
+    auth: MiniMaxSyncedAuth;
+  },
+): Promise<void> {
+  const nonce = randomNonce();
+  const recordObj = JSON.parse(opts.auth.recordJson) as Record<string, unknown>;
+  const payloadB64 = utf8ToBase64(
+    JSON.stringify({ region: opts.auth.region, record: recordObj }),
+  );
+  try {
+    await runRemoteOneShotProvider(client, {
+      idPrefix: "minimax-auth-sync",
+      script: MINIMAX_AUTH_HYDRATE_SCRIPT,
+      env: {
+        ...(opts.configDir ? { MINIMAX_DATA_DIR: opts.configDir } : {}),
+        PASEO_MINIMAX_SYNC_PAYLOAD_B64: payloadB64,
+        PASEO_MINIMAX_SYNC_NONCE: nonce,
+      },
+      okMarker: `PASEO_MINIMAX_SYNC_OK:${nonce}`,
+      isWindows: opts.isWindowsTarget,
+    });
+    return;
+  } catch (oneShotErr) {
+    const workspaceId = await pickRemoteWorkspaceId(client);
+    if (!workspaceId || typeof client.terminals?.create !== "function") {
+      throw new Error(
+        `Failed to sync MiniMax Code sign-in to target host: ${oneShotErr instanceof Error ? oneShotErr.message : String(oneShotErr)}`,
+      );
+    }
+    await runRemoteNodeJson(client, {
+      name: "minimax-auth-hydrate",
+      script: MINIMAX_AUTH_HYDRATE_TERMINAL_SCRIPT,
+      payload: {
+        configDir: opts.configDir ?? "",
+        region: opts.auth.region,
+        recordJson: opts.auth.recordJson,
+      },
+      timeoutMs: 15_000,
+    });
   }
 }
 
@@ -2041,6 +2302,9 @@ export async function saveAccountViaPaseoClient(
     workbuddyAuth?: WorkBuddySyncedAuth;
     hydrateWorkBuddyAuth?: (configDir?: string) => Promise<void
 >;
+    minimaxAuth?: MiniMaxSyncedAuth;
+    minimaxAuthSource?: { serverId: string; dataDir?: string };
+    hydrateMiniMaxAuth?: (configDir?: string) => Promise<void>;
     antigravityAuth?: AntigravityExportedAuth;
     hydrateAntigravityAuth?: () => Promise<void>;
     antigravityAuthWarning?: string;
@@ -2069,9 +2333,12 @@ export async function saveAccountViaPaseoClient(
           effectiveDomesticPreset !== "custom-acp" &&
           (!input.reuseDesktopDir ||
             isQoderPreset(effectiveDomesticPreset) ||
-            isWorkBuddyPreset(effectiveDomesticPreset))))) ||
+            isWorkBuddyPreset(effectiveDomesticPreset) ||
+            isMiniMaxPreset(effectiveDomesticPreset))))) ||
     (input.kind === "domestic-acp" &&
-      (isQoderPreset(effectiveDomesticPreset) || isWorkBuddyPreset(effectiveDomesticPreset)) &&
+      (isQoderPreset(effectiveDomesticPreset) ||
+        isWorkBuddyPreset(effectiveDomesticPreset) ||
+        isMiniMaxPreset(effectiveDomesticPreset)) &&
       options.crossHostDeploy &&
       pluginHintPaths.length === 0);
   if (shouldCollectHints) {
@@ -2136,12 +2403,15 @@ export async function saveAccountViaPaseoClient(
     input.apiKey?.trim() ||
       options.deployModelKey ||
       options.qoderBrowserAuth ||
-      options.workbuddyAuth,
+      options.workbuddyAuth ||
+      options.minimaxAuth,
   );
   let qoderSyncTargetDir = "";
   let qoderSyncIsWindowsTarget = false;
   let workbuddySyncTargetDir = "";
   let workbuddySyncIsWindowsTarget = false;
+  let minimaxSyncTargetDir = "";
+  let minimaxSyncIsWindowsTarget = false;
 
   if (id === "codex" || id === "claude") {
     const restoredCmd = resolveRestoredCommand(previous);
@@ -2502,6 +2772,20 @@ export async function saveAccountViaPaseoClient(
       delete nextEnv.CODEBUDDY_CREDENTIALS_IN_MEMORY;
     }
     if (copiedMiniMaxLogin) delete nextEnv.PASEO_ACCOUNT_LOGIN;
+    if (options.minimaxAuth && !input.apiKey?.trim() && isMiniMaxPreset(effectiveDomesticPreset)) {
+      delete nextEnv.MINIMAX_API_KEY;
+      const sourceServerId = options.minimaxAuthSource?.serverId?.trim();
+      const sourceDataDir =
+        options.minimaxAuthSource?.dataDir?.trim() || options.minimaxAuth.sourceDataDir?.trim();
+      if (sourceServerId) {
+        nextEnv[MINIMAX_AUTH_SOURCE_SERVER_ENV] = sourceServerId;
+        if (sourceDataDir) nextEnv[MINIMAX_AUTH_SOURCE_DIR_ENV] = sourceDataDir;
+        else delete nextEnv[MINIMAX_AUTH_SOURCE_DIR_ENV];
+      }
+    } else if (isMiniMaxPreset(effectiveDomesticPreset) && input.apiKey?.trim()) {
+      delete nextEnv[MINIMAX_AUTH_SOURCE_SERVER_ENV];
+      delete nextEnv[MINIMAX_AUTH_SOURCE_DIR_ENV];
+    }
     writeAcpEnvironment(nextEnv, effectiveDomesticPreset, names, dir, input.apiKey);
     if (names.tokenEnv && nextEnv[names.tokenEnv]?.trim()) {
       hasDeployedAcpKey = true;
@@ -2513,6 +2797,10 @@ export async function saveAccountViaPaseoClient(
     if (isWorkBuddyPreset(effectiveDomesticPreset)) {
       workbuddySyncTargetDir = dir;
       workbuddySyncIsWindowsTarget = isWindowsTargetForAcp || dir.includes("\\");
+    }
+    if (isMiniMaxPreset(effectiveDomesticPreset)) {
+      minimaxSyncTargetDir = dir;
+      minimaxSyncIsWindowsTarget = isWindowsTargetForAcp || dir.includes("\\");
     }
 
     if (effectiveDomesticPreset === "workbuddy" || effectiveDomesticPreset === "codebuddy") {
@@ -2702,6 +2990,22 @@ export async function saveAccountViaPaseoClient(
         configDir: workbuddySyncTargetDir || undefined,
         isWindowsTarget: workbuddySyncIsWindowsTarget,
         auth: options.workbuddyAuth,
+      });
+    }
+  }
+
+  if (
+    options.minimaxAuth &&
+    input.kind === "domestic-acp" &&
+    isMiniMaxPreset(effectiveDomesticPreset)
+  ) {
+    if (options.hydrateMiniMaxAuth) {
+      await options.hydrateMiniMaxAuth(minimaxSyncTargetDir || undefined);
+    } else {
+      await hydrateRemoteMiniMaxAuth(client, {
+        configDir: minimaxSyncTargetDir || undefined,
+        isWindowsTarget: minimaxSyncIsWindowsTarget,
+        auth: options.minimaxAuth,
       });
     }
   }

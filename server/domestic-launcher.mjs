@@ -1,11 +1,14 @@
 import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readdirSync,
+  readFileSync,
   renameSync,
   rmSync,
   statSync,
@@ -23,6 +26,344 @@ const npmCli = existsSync(siblingNpm) ? siblingNpm : win ? "npm.cmd" : "npm";
 
 export const MINIMAX_RUNTIME_VERSION = "0.8.4";
 export const supportsActions = true;
+
+const MINIMAX_CLIENT_ID = "mcode-public";
+const MINIMAX_BUILD_ENV = "prod";
+const MINIMAX_AUDIENCE = "agent-backend";
+const MINIMAX_REFRESH_WINDOW_MS = 15 * 60_000;
+const SAFE_SSH_HOST = /^[a-zA-Z0-9][a-zA-Z0-9._@:-]*$/;
+const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
+
+const REMOTE_READ_MINIMAX_AUTH_SCRIPT =
+  "const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),crypto=require('node:crypto');" +
+  "const rawDir=process.argv[1]||'';" +
+  "const home=os.homedir();" +
+  "const exp=(v)=>!v?'':v==='~'?home:(v.startsWith('~/')||v.startsWith('~\\\\'))?path.join(home,v.slice(2)):v;" +
+  "const dataDir=path.resolve(exp(rawDir)||path.join(home,'.minimax'));" +
+  "const authHome=path.join(dataDir,'auth');" +
+  "let pref=null;try{const pr=JSON.parse(fs.readFileSync(path.join(dataDir,'preferences','mcode-region.json'),'utf8'));const r=pr?.regions?.prod;if(r==='cn'||r==='en')pref=r;}catch{}" +
+  "const account=crypto.createHash('sha256').update(authHome+'\\0mcode-public').digest('base64url');" +
+  "const validRec=(r)=>Boolean(r&&typeof r==='object'&&!Array.isArray(r)&&Number.isInteger(r.schemaVersion)&&r.schemaVersion>=1&&typeof r.accessToken==='string'&&r.accessToken.length>0&&typeof r.refreshToken==='string'&&r.refreshToken.length>0&&r.tokenType==='Bearer'&&r.clientId==='mcode-public'&&Array.isArray(r.scopes)&&r.scopes.every((s)=>typeof s==='string')&&r.audience==='agent-backend'&&typeof r.expiresAtMs==='number'&&Number.isFinite(r.expiresAtMs)&&Number.isSafeInteger(r.generation)&&r.generation>=0);" +
+  "const found=[];" +
+  "for(const region of ['cn','en']){" +
+  "const ns=path.join(authHome,'prod',region,'mcode-public');" +
+  "const svc='com.minimax.mcode.oauth.prod.'+region;" +
+  "const exactKey=svc+'\\0'+account;" +
+  "try{const a=JSON.parse(fs.readFileSync(path.join(ns,'auth.json'),'utf8'));" +
+  "const recs=a&&typeof a==='object'&&a.records&&typeof a.records==='object'&&!Array.isArray(a.records)?a.records:null;" +
+  "if(!recs)continue;" +
+  "let rec=recs[exactKey];" +
+  "if(!validRec(rec)){for(const[k,v]of Object.entries(recs)){if(k.startsWith(svc+'\\0')&&validRec(v)){rec=v;break;}}}" +
+  "if(!validRec(rec)){const vals=Object.values(recs).filter(validRec);if(vals.length===1)rec=vals[0];}" +
+  "if(!validRec(rec))continue;" +
+  "let st=null;try{st=JSON.parse(fs.readFileSync(path.join(ns,'auth-state.json'),'utf8'));}catch{}" +
+  "const isAuth=st&&typeof st==='object'&&st.status==='authenticated';" +
+  "found.push({region,rec,score:(isAuth?4:0)+(region===pref?2:0)});" +
+  "}catch{}}" +
+  "found.sort((a,b)=>(b.score-a.score)||((b.rec.expiresAtMs||0)-(a.rec.expiresAtMs||0))||((b.rec.generation||0)-(a.rec.generation||0)));" +
+  "if(!found.length){process.exit(1);}" +
+  "const best=found[0];" +
+  "process.stdout.write(JSON.stringify({region:best.region,record:best.rec}));";
+
+function resolveSshExecutable() {
+  if (win) {
+    const sysRoot = process.env.SystemRoot || "C:\\Windows";
+    const pathDirs = (process.env.PATH || process.env.Path || "")
+      .split(path.delimiter)
+      .map((d) => d.trim())
+      .filter(Boolean);
+    const candidates = [
+      path.join(sysRoot, "System32", "OpenSSH", "ssh.exe"),
+      "C:\\Program Files\\Git\\usr\\bin\\ssh.exe",
+      "C:\\Program Files (x86)\\Git\\usr\\bin\\ssh.exe",
+      ...pathDirs.map((d) => path.join(d, "ssh.exe")),
+    ];
+    return candidates.find((c) => existsSync(c)) || "ssh";
+  }
+  return existsSync("/usr/bin/ssh") ? "/usr/bin/ssh" : "ssh";
+}
+
+function isValidMiniMaxRecord(r) {
+  return Boolean(
+    r &&
+      typeof r === "object" &&
+      !Array.isArray(r) &&
+      Number.isInteger(r.schemaVersion) &&
+      r.schemaVersion >= 1 &&
+      typeof r.accessToken === "string" &&
+      r.accessToken.length > 0 &&
+      !r.accessToken.includes("\0") &&
+      typeof r.refreshToken === "string" &&
+      r.refreshToken.length > 0 &&
+      !r.refreshToken.includes("\0") &&
+      r.tokenType === "Bearer" &&
+      r.clientId === MINIMAX_CLIENT_ID &&
+      Array.isArray(r.scopes) &&
+      r.scopes.every((s) => typeof s === "string") &&
+      r.audience === MINIMAX_AUDIENCE &&
+      typeof r.expiresAtMs === "number" &&
+      Number.isFinite(r.expiresAtMs) &&
+      Number.isSafeInteger(r.generation) &&
+      r.generation >= 0,
+  );
+}
+
+function computeMiniMaxAuthKey(dataDir, region) {
+  const resolvedDataDir = path.resolve(dataDir);
+  const authHome = path.join(resolvedDataDir, "auth");
+  const service = `com.minimax.mcode.oauth.${MINIMAX_BUILD_ENV}.${region}`;
+  const account = createHash("sha256")
+    .update(`${authHome}\0${MINIMAX_CLIENT_ID}`)
+    .digest("base64url");
+  return {
+    resolvedDataDir,
+    authHome,
+    prodDir: path.join(authHome, MINIMAX_BUILD_ENV),
+    regionDir: path.join(authHome, MINIMAX_BUILD_ENV, region),
+    namespaceHome: path.join(authHome, MINIMAX_BUILD_ENV, region, MINIMAX_CLIENT_ID),
+    preferencesDir: path.join(resolvedDataDir, "preferences"),
+    service,
+    recordKey: `${service}\0${account}`,
+  };
+}
+
+function readLocalMiniMaxAuthSnapshot(dataDir) {
+  const resolved = path.resolve(dataDir);
+  let pref = null;
+  try {
+    const pr = JSON.parse(readFileSync(path.join(resolved, "preferences", "mcode-region.json"), "utf8"));
+    if (pr?.version === 1 && (pr?.regions?.prod === "cn" || pr?.regions?.prod === "en")) {
+      pref = pr.regions.prod;
+    }
+  } catch {
+    // Missing or unreadable preferences file.
+  }
+  const found = [];
+  for (const region of ["cn", "en"]) {
+    const info = computeMiniMaxAuthKey(resolved, region);
+    try {
+      const a = JSON.parse(readFileSync(path.join(info.namespaceHome, "auth.json"), "utf8"));
+      const recs = a && typeof a === "object" && a.records && typeof a.records === "object" ? a.records : null;
+      const rec = recs ? recs[info.recordKey] : null;
+      if (!isValidMiniMaxRecord(rec)) continue;
+      let status = null;
+      try {
+        const st = JSON.parse(readFileSync(path.join(info.namespaceHome, "auth-state.json"), "utf8"));
+        status = typeof st?.status === "string" ? st.status : null;
+      } catch {
+        // Missing auth-state.json.
+      }
+      found.push({
+        region,
+        record: rec,
+        authenticated: status === "authenticated",
+        score: (status === "authenticated" ? 4 : 0) + (region === pref ? 2 : 0),
+      });
+    } catch {
+      // Region missing.
+    }
+  }
+  found.sort(
+    (a, b) =>
+      b.score - a.score ||
+      (b.record.expiresAtMs || 0) - (a.record.expiresAtMs || 0) ||
+      (b.record.generation || 0) - (a.record.generation || 0),
+  );
+  return found[0] ?? null;
+}
+
+function writeFileAtomicPrivate(filePath, content) {
+  const tmp = `${filePath}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    if (!win) chmodSync(tmp, 0o600);
+    renameSync(tmp, filePath);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+function writeLocalMiniMaxAuthSnapshot(dataDir, region, record) {
+  const info = computeMiniMaxAuthKey(dataDir, region);
+  mkdirSync(info.resolvedDataDir, { recursive: true, mode: 0o700 });
+  for (const dir of [info.authHome, info.prodDir, info.regionDir, info.namespaceHome, info.preferencesDir]) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!win) chmodSync(dir, 0o700);
+  }
+  const authDoc = {
+    schemaVersion: 1,
+    records: {
+      [info.recordKey]: record,
+    },
+  };
+  const stateDoc = {
+    schemaVersion: 2,
+    status: "authenticated",
+    storeKind: "file",
+    clientId: record.clientId,
+    scopes: [...record.scopes],
+    audience: record.audience,
+    buildEnv: MINIMAX_BUILD_ENV,
+    region,
+    generation: record.generation,
+    expiresAtMs: record.expiresAtMs,
+  };
+  writeFileAtomicPrivate(path.join(info.namespaceHome, "auth.json"), `${JSON.stringify(authDoc, null, 2)}\n`);
+  writeFileAtomicPrivate(path.join(info.namespaceHome, "auth-state.json"), `${JSON.stringify(stateDoc, null, 2)}\n`);
+
+  const prefPath = path.join(info.preferencesDir, "mcode-region.json");
+  let existingRegions = {};
+  try {
+    const prev = JSON.parse(readFileSync(prefPath, "utf8"));
+    if (prev?.version === 1 && prev.regions && typeof prev.regions === "object") {
+      for (const [k, v] of Object.entries(prev.regions)) {
+        if ((k === "dev" || k === "test" || k === "staging" || k === "prod") && (v === "cn" || v === "en")) {
+          existingRegions[k] = v;
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable existing preferences.
+  }
+  writeFileAtomicPrivate(
+    prefPath,
+    `${JSON.stringify({ version: 1, regions: { ...existingRegions, [MINIMAX_BUILD_ENV]: region }, updatedAtMs: Date.now() }, null, 2)}\n`,
+  );
+}
+
+function quoteShellArg(arg) {
+  return `'${String(arg).replaceAll("'", "'\\''")}'`;
+}
+
+function buildRemoteMiniMaxReadCommand(route, remoteDataDir) {
+  const nodeArgs = ["node", "-e", REMOTE_READ_MINIMAX_AUTH_SCRIPT, remoteDataDir || ""];
+  if (route.container) {
+    if (!SAFE_ID.test(route.container)) return null;
+    const containerUser = (route.containerUser || "").trim();
+    const containerHome = (route.containerHome || "").trim();
+    if (containerUser && !SAFE_ID.test(containerUser)) return null;
+    if (
+      containerHome &&
+      (!/^\/[a-zA-Z0-9_./-]+$/.test(containerHome) || path.posix.normalize(containerHome) !== containerHome)
+    ) {
+      return null;
+    }
+    const dockerArgs = [
+      "docker",
+      "exec",
+      ...(containerUser ? ["-u", containerUser] : []),
+      ...(containerHome ? ["-w", containerHome, "-e", `HOME=${containerHome}`] : []),
+      route.container,
+      ...nodeArgs,
+    ];
+    return dockerArgs.map(quoteShellArg).join(" ");
+  }
+  return nodeArgs.map(quoteShellArg).join(" ");
+}
+
+export function syncMiniMaxAuthFromSource({
+  dataDir,
+  sourceServerId,
+  sourceDataDir = "",
+  paseoHome = (process.env.PASEO_HOME || "").trim() || path.join(home, ".paseo"),
+  now = Date.now(),
+  runSsh,
+} = {}) {
+  if (!sourceServerId || !dataDir) return { updated: false, reason: "missing-params" };
+  const local = readLocalMiniMaxAuthSnapshot(dataDir);
+  const localFresh =
+    Boolean(local) &&
+    local.authenticated &&
+    Number.isFinite(local.record.expiresAtMs) &&
+    local.record.expiresAtMs - now >= MINIMAX_REFRESH_WINDOW_MS;
+  if (localFresh) {
+    return { updated: false, reason: "fresh" };
+  }
+
+  let route = null;
+  try {
+    const routesPath = path.join(paseoHome, "plugin-data", "provider-accounts", "codex-source-routes.json");
+    const parsed = JSON.parse(readFileSync(routesPath, "utf8"));
+    if (Array.isArray(parsed)) {
+      route = parsed.find((r) => r && r.serverId === sourceServerId) || null;
+    } else if (parsed && typeof parsed === "object") {
+      if (Array.isArray(parsed.routes)) {
+        route = parsed.routes.find((r) => r && r.serverId === sourceServerId) || null;
+      } else if (parsed[sourceServerId] && typeof parsed[sourceServerId] === "object") {
+        route = { serverId: sourceServerId, ...parsed[sourceServerId] };
+      }
+    }
+  } catch {
+    return { updated: false, reason: "no-routes" };
+  }
+  if (!route || typeof route.sshHost !== "string" || !SAFE_SSH_HOST.test(route.sshHost.trim())) {
+    return { updated: false, reason: "no-route" };
+  }
+
+  const remoteCmd = buildRemoteMiniMaxReadCommand(route, sourceDataDir);
+  if (!remoteCmd) return { updated: false, reason: "invalid-route" };
+
+  let stdout = "";
+  try {
+    if (typeof runSsh === "function") {
+      stdout = String(runSsh(route, remoteCmd) || "");
+    } else {
+      const sshBin = resolveSshExecutable();
+      const sshEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([k]) => !/^(http_proxy|https_proxy|all_proxy)$/i.test(k)),
+      );
+      const res = spawnSync(
+        sshBin,
+        [
+          "-T",
+          "-oBatchMode=yes",
+          "-oStrictHostKeyChecking=yes",
+          "-oConnectTimeout=8",
+          "-oControlMaster=no",
+          "-oControlPath=none",
+          "-oProxyCommand=none",
+          "-oProxyJump=none",
+          route.sshHost.trim(),
+          remoteCmd,
+        ],
+        { env: sshEnv, windowsHide: true, encoding: "utf8", timeout: 12_000, maxBuffer: 256 * 1024 },
+      );
+      if (res.status !== 0 || !res.stdout) {
+        return { updated: false, reason: "ssh-failed" };
+      }
+      stdout = res.stdout;
+    }
+  } catch {
+    return { updated: false, reason: "ssh-error" };
+  }
+
+  let parsedRemote;
+  try {
+    parsedRemote = JSON.parse(stdout.trim());
+  } catch {
+    return { updated: false, reason: "invalid-json" };
+  }
+  const region = parsedRemote?.region === "en" ? "en" : parsedRemote?.region === "cn" ? "cn" : null;
+  const record = parsedRemote?.record;
+  if (!region || !isValidMiniMaxRecord(record)) {
+    return { updated: false, reason: "invalid-record" };
+  }
+
+  const shouldOverwrite =
+    !local ||
+    !local.authenticated ||
+    local.record.expiresAtMs <= now ||
+    record.expiresAtMs > local.record.expiresAtMs ||
+    record.generation > local.record.generation ||
+    (record.loginEpoch && record.loginEpoch !== local.record.loginEpoch);
+
+  if (!shouldOverwrite) {
+    return { updated: false, reason: "local-newer" };
+  }
+
+  writeLocalMiniMaxAuthSnapshot(dataDir, region, record);
+  return { updated: true, region };
+}
 
 function quoteWindowsBinary(bin) {
   return win && bin.includes(" ") ? `"${bin}"` : bin;
@@ -314,10 +655,22 @@ export async function launch(preset, action = "acp") {
         : ["--acp"];
   } else if (preset === "minimax-code") {
     const rawDataDir = (process.env.MINIMAX_DATA_DIR || "").trim();
+    const effectiveDataDir = rawDataDir ? expandHomeDir(rawDataDir) : path.join(home, ".minimax");
     if (rawDataDir) {
-      const resolvedDataDir = expandHomeDir(rawDataDir);
-      mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
-      process.env.MINIMAX_DATA_DIR = resolvedDataDir;
+      mkdirSync(effectiveDataDir, { recursive: true, mode: 0o700 });
+      process.env.MINIMAX_DATA_DIR = effectiveDataDir;
+    }
+    const sourceServerId = (process.env.PASEO_MINIMAX_AUTH_SOURCE_SERVER || "").trim();
+    if (action === "acp" && !process.env.MINIMAX_API_KEY && sourceServerId) {
+      try {
+        syncMiniMaxAuthFromSource({
+          dataDir: effectiveDataDir,
+          sourceServerId,
+          sourceDataDir: (process.env.PASEO_MINIMAX_AUTH_SOURCE_DIR || "").trim(),
+        });
+      } catch {
+        // Best-effort refresh; fall back to local MiniMax credentials if source host is unreachable.
+      }
     }
     const resolved = await resolveMiniMaxInvocation();
     bin = resolved.bin;

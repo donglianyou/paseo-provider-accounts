@@ -18,6 +18,8 @@ import {
   LOAD_SSH_PROXY_LAUNCHER,
   MANAGED_BUILTIN_IDS,
   MINIMAX_ACP_PACKAGE_VERSION,
+  MINIMAX_AUTH_SOURCE_DIR_ENV,
+  MINIMAX_AUTH_SOURCE_SERVER_ENV,
   PROVIDER_ID_REGEX,
   RELAY_CHECKIN_PATH_ENV,
   RELAY_CHECKIN_TOKEN_ENV,
@@ -3082,6 +3084,10 @@ export async function saveAccount(
     applyProxyEnv(nextEnv, proxyUrl, input.noProxy ?? previousEnv.NO_PROXY, input.baseUrl);
 
     if (copiedMiniMaxLogin) delete nextEnv.PASEO_ACCOUNT_LOGIN;
+    if (effectiveDomesticPreset === "minimax-code" && input.apiKey?.trim()) {
+      delete nextEnv[MINIMAX_AUTH_SOURCE_SERVER_ENV];
+      delete nextEnv[MINIMAX_AUTH_SOURCE_DIR_ENV];
+    }
     writeAcpEnvironment(nextEnv, effectiveDomesticPreset, names, resolvedDir, input.apiKey);
 
     if (effectiveDomesticPreset === "workbuddy" || effectiveDomesticPreset === "codebuddy") {
@@ -3509,6 +3515,15 @@ export async function logoutAccount(
       ? expandUserPath(env.MINIMAX_DATA_DIR)
       : path.join(os.homedir(), ".minimax");
     await rm(path.join(dataDir, "auth"), { recursive: true, force: true }).catch(() => undefined);
+    if (env[MINIMAX_AUTH_SOURCE_SERVER_ENV] || env[MINIMAX_AUTH_SOURCE_DIR_ENV]) {
+      const cleanedEnv = { ...env };
+      delete cleanedEnv[MINIMAX_AUTH_SOURCE_SERVER_ENV];
+      delete cleanedEnv[MINIMAX_AUTH_SOURCE_DIR_ENV];
+      await paseo.config.patch({ removeProviders: [id] }).catch(() => undefined);
+      await paseo.config
+        .patch({ providers: { [id]: { ...cfg, env: cleanedEnv } } })
+        .catch(() => undefined);
+    }
     await paseo.providers.refresh({ providers: [id] }).catch(() => undefined);
     return {
       ok: true,

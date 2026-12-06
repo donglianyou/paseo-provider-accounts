@@ -11,6 +11,7 @@ import {
   domesticAccountDirectory,
   enrichModelsWithThinkingOptions,
   inferModelThinkingOptions,
+  isMiniMaxPreset,
   isQoderPreset,
   isRelayAccountKind,
   isWorkBuddyPreset,
@@ -556,7 +557,9 @@ export function EditAccountModal({
     const sourceHasSessionSync =
       editing !== null &&
       editing.kind === "domestic-acp" &&
-      (isQoderPreset(editing.domesticPreset) || isWorkBuddyPreset(editing.domesticPreset)) &&
+      (isQoderPreset(editing.domesticPreset) ||
+        isWorkBuddyPreset(editing.domesticPreset) ||
+        isMiniMaxPreset(editing.domesticPreset)) &&
       (editing.hasApiKey || editing.authState === "logged_in" || editing.providerStatus === "ready");
     setShareModelKey(
       Boolean(
@@ -992,7 +995,9 @@ export function EditAccountModal({
     if (!editing || editing.kind !== "domestic-acp") return false;
     if (editing.hasApiKey || editing.hasPortableLogin) return true;
     if (
-      (isQoderPreset(editing.domesticPreset) || isWorkBuddyPreset(editing.domesticPreset)) &&
+      (isQoderPreset(editing.domesticPreset) ||
+        isWorkBuddyPreset(editing.domesticPreset) ||
+        isMiniMaxPreset(editing.domesticPreset)) &&
       (editing.authState === "logged_in" || editing.providerStatus === "ready")
     ) {
       return true;
@@ -1005,7 +1010,8 @@ export function EditAccountModal({
   }, [editing]);
   const isQoderForm = isDomestic && isQoderPreset(domesticPreset);
   const isWorkBuddyForm = isDomestic && isWorkBuddyPreset(domesticPreset);
-  const isSessionSyncForm = isQoderForm || isWorkBuddyForm;
+  const isMiniMaxForm = isDomestic && isMiniMaxPreset(domesticPreset);
+  const isSessionSyncForm = isQoderForm || isWorkBuddyForm || isMiniMaxForm;
   const qoderPatGuideUrl =
     domesticPreset === "qoder-cn"
       ? "https://qoder.cn/account/integrations"

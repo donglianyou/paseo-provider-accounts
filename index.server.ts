@@ -9,11 +9,13 @@ import {
   deleteSshRouteRpc,
   discoverModelsRpc,
   exportAntigravityAuthRpc,
+  exportMiniMaxAuthRpc,
   exportQoderAuthRpc,
   exportWorkBuddyAuthRpc,
   getCheckinStateRpc,
   getRuntimeBundleRpc,
   importAntigravityAuthRpc,
+  importMiniMaxAuthRpc,
   importQoderAuthRpc,
   importWorkBuddyAuthRpc,
   listAccountsRpc,
@@ -55,6 +57,7 @@ import { CheckinManager } from "./server/checkin-manager";
 import { codexPoolMembers, readCodexQuota } from "./server/codex-quota";
 import { deployAcpKey } from "./server/deploy-acp-key";
 import { exportAntigravityAuth, importAntigravityAuth } from "./server/antigravity-auth-sync";
+import { exportMiniMaxAuth, importMiniMaxAuth } from "./server/minimax-auth-sync";
 import { exportQoderAuth, importQoderAuth } from "./server/qoder-auth-sync";
 import { exportWorkBuddyAuth, importWorkBuddyAuth } from "./server/workbuddy-auth-sync";
 import { LoginManager } from "./server/login-manager";
@@ -239,6 +242,14 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(importWorkBuddyAuthRpc, async (input, { paseo }) => {
     return importWorkBuddyAuth(paseo, input);
+  });
+
+  server.handle(exportMiniMaxAuthRpc, async (input, { paseo }) => {
+    return exportMiniMaxAuth(paseo, input);
+  });
+
+  server.handle(importMiniMaxAuthRpc, async (input, { paseo }) => {
+    return importMiniMaxAuth(paseo, input);
   });
 
   server.handle(exportAntigravityAuthRpc, async (input, { paseo }) => {

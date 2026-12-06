@@ -18,14 +18,17 @@ import {
   deleteSshRouteRpc,
   discoverModelsRpc,
   exportAntigravityAuthRpc,
+  exportMiniMaxAuthRpc,
   exportQoderAuthRpc,
   exportWorkBuddyAuthRpc,
   getAccountCheckinCapability,
   getCheckinStateRpc,
   getRuntimeBundleRpc,
   importAntigravityAuthRpc,
+  importMiniMaxAuthRpc,
   importQoderAuthRpc,
   importWorkBuddyAuthRpc,
+  isMiniMaxPreset,
   isQoderPreset,
   isRelayAccountKind,
   isWorkBuddyPreset,
@@ -57,6 +60,8 @@ import {
   type LoginJobSnapshot,
   type LoginMethod,
   type ManagedAccount,
+  type MiniMaxExportedAuth,
+  type MiniMaxSyncedAuth,
   type QoderBrowserAuth,
   type QoderExportedAuth,
   type RuntimeBundleOutput,
@@ -73,6 +78,7 @@ import {
   applyLanProxyToHost,
   deleteAccountViaPaseoClient,
   exportAntigravityAuthViaPaseoClient,
+  exportMiniMaxAuthViaPaseoClient,
   exportQoderAuthViaPaseoClient,
   exportWorkBuddyAuthViaPaseoClient,
   listAccountsViaPaseoClient,
@@ -339,6 +345,8 @@ export function AccountsManagerView({
   const importQoderAuth = useRpc(importQoderAuthRpc);
   const exportWorkBuddyAuth = useRpc(exportWorkBuddyAuthRpc);
   const importWorkBuddyAuth = useRpc(importWorkBuddyAuthRpc);
+  const exportMiniMaxAuth = useRpc(exportMiniMaxAuthRpc);
+  const importMiniMaxAuth = useRpc(importMiniMaxAuthRpc);
   const exportAntigravityAuth = useRpc(exportAntigravityAuthRpc);
   const importAntigravityAuth = useRpc(importAntigravityAuthRpc);
   const toggleAccount = useRpc(toggleAccountRpc);
@@ -800,6 +808,10 @@ export function AccountsManagerView({
         input.kind === "domestic-acp" &&
         isWorkBuddyPreset(input.domesticPreset) &&
         deployTargets.length > 0;
+      const isMiniMaxDeploy =
+        input.kind === "domestic-acp" &&
+        isMiniMaxPreset(input.domesticPreset) &&
+        deployTargets.length > 0;
 
       const effectiveAntigravityMode =
         input.kind === "antigravity"
@@ -820,6 +832,7 @@ export function AccountsManagerView({
                 options.deployModelKey &&
                 !isQoderDeploy &&
                 !isWorkBuddyDeploy &&
+                !isMiniMaxDeploy &&
                 !input.apiKey?.trim());
       const inheritedSecrets = shouldInheritSourceSecrets && input.id
         ? await readSourceAccountSecretsViaPaseoClient(deployOriginId, input.id, {
@@ -856,6 +869,7 @@ export function AccountsManagerView({
         options.deployModelKey &&
         !isQoderDeploy &&
         !isWorkBuddyDeploy &&
+        !isMiniMaxDeploy &&
         !isManagedDomesticPreset(input.domesticPreset) &&
         !inheritedApiKey &&
         deployOriginId !== host.id
@@ -946,10 +960,63 @@ export function AccountsManagerView({
       const syncedWorkBuddyApiKey =
         exportedWorkBuddyAuth?.kind === "api-key" ? exportedWorkBuddyAuth.token : undefined;
 
+      let exportedMiniMaxAuth: MiniMaxExportedAuth | null = null;
+      if (
+        options.deployModelKey &&
+        isMiniMaxDeploy &&
+        input.id &&
+        isMiniMaxPreset(input.domesticPreset) &&
+        !input.apiKey?.trim()
+      ) {
+        if (deployOriginId === host.id) {
+          exportedMiniMaxAuth = await exportMiniMaxAuth({
+            id: input.id,
+            sourceServerId: deployOriginId,
+          });
+        } else {
+          try {
+            exportedMiniMaxAuth = await exportMiniMaxAuthViaPaseoClient(
+              deployOriginId,
+              input.id,
+            );
+          } catch (directErr) {
+            try {
+              exportedMiniMaxAuth = await exportMiniMaxAuth({
+                id: input.id,
+                sourceServerId: deployOriginId,
+              });
+            } catch {
+              throw directErr;
+            }
+          }
+        }
+      }
+      const minimaxAuth: MiniMaxSyncedAuth | undefined =
+        exportedMiniMaxAuth?.kind === "oauth"
+          ? {
+              kind: "oauth",
+              region: exportedMiniMaxAuth.region,
+              recordJson: exportedMiniMaxAuth.recordJson,
+              ...(exportedMiniMaxAuth.stateJson ? { stateJson: exportedMiniMaxAuth.stateJson } : {}),
+              ...(exportedMiniMaxAuth.sourceDataDir
+                ? { sourceDataDir: exportedMiniMaxAuth.sourceDataDir }
+                : {}),
+            }
+          : undefined;
+      const minimaxAuthSource = minimaxAuth
+        ? {
+            serverId: deployOriginId,
+            ...(minimaxAuth.sourceDataDir ? { dataDir: minimaxAuth.sourceDataDir } : {}),
+          }
+        : undefined;
+      const syncedMiniMaxApiKey =
+        exportedMiniMaxAuth?.kind === "api-key" ? exportedMiniMaxAuth.token : undefined;
+
       const deployKeyTo = (targetId: string) =>
         options.deployModelKey &&
         !isQoderDeploy &&
         !isWorkBuddyDeploy &&
+        !isMiniMaxDeploy &&
         !inheritedApiKey &&
         targetId !== deployOriginId
           ? async (id: string) => {
@@ -981,6 +1048,17 @@ export function AccountsManagerView({
                 id: input.id!,
                 ...(configDir ? { configDir } : {}),
                 auth: workbuddyAuth,
+              });
+            }
+          : undefined;
+
+      const hydrateMiniMaxFor = (targetId: string) =>
+        minimaxAuth && targetId === host.id && input.id
+          ? async (configDir?: string) => {
+              await importMiniMaxAuth({
+                id: input.id!,
+                ...(configDir ? { configDir } : {}),
+                auth: minimaxAuth,
               });
             }
           : undefined;
@@ -1089,7 +1167,8 @@ export function AccountsManagerView({
           input.kind === "claude-official" ||
           input.kind === "domestic-acp"
         ) {
-          const syncedApiKey = syncedQoderPat ?? syncedWorkBuddyApiKey ?? inheritedApiKey;
+          const syncedApiKey =
+            syncedQoderPat ?? syncedWorkBuddyApiKey ?? syncedMiniMaxApiKey ?? inheritedApiKey;
           return {
             ...input,
             ...(syncedApiKey && !input.apiKey?.trim() ? { apiKey: syncedApiKey } : {}),
@@ -1193,6 +1272,13 @@ export function AccountsManagerView({
                             hydrateWorkBuddyAuth: hydrateWorkBuddyFor(onlyTarget),
                           }
                         : {}),
+                      ...(isDeployToAnotherHost && minimaxAuth
+                        ? {
+                            minimaxAuth,
+                            minimaxAuthSource,
+                            hydrateMiniMaxAuth: hydrateMiniMaxFor(onlyTarget),
+                          }
+                        : {}),
                       ...(isDeployToAnotherHost && exportedAntigravityAuth
                         ? {
                             antigravityAuth: exportedAntigravityAuth,
@@ -1217,7 +1303,7 @@ export function AccountsManagerView({
           } else if (isDeployToAnotherHost && pushProxySource) {
             const proxyOriginLabel = options.deployProxySource?.hostLabel ?? deployOriginLabel;
             message = t("manager.sentToUsingTheSshRouteVia", { targetLabel, label: saved.label, proxyOriginLabel });
-          } else if (isDeployToAnotherHost && (qoderBrowserAuth || syncedQoderPat || workbuddyAuth || syncedWorkBuddyApiKey || exportedAntigravityAuth)) {
+          } else if (isDeployToAnotherHost && (qoderBrowserAuth || syncedQoderPat || workbuddyAuth || syncedWorkBuddyApiKey || minimaxAuth || syncedMiniMaxApiKey || exportedAntigravityAuth)) {
             message = t("manager.sentToAndSyncedSignInFrom", { targetLabel, label: saved.label, deployOriginLabel });
           } else if (input.mode === "create") {
             message = t("manager.addedTo2", { targetLabel, label: saved.label });
@@ -1287,6 +1373,13 @@ export function AccountsManagerView({
               ? {
                   workbuddyAuth,
                   hydrateWorkBuddyAuth: hydrateWorkBuddyFor(serverId),
+                }
+              : {}),
+            ...(isDeployTarget && minimaxAuth
+              ? {
+                  minimaxAuth,
+                  minimaxAuthSource,
+                  hydrateMiniMaxAuth: hydrateMiniMaxFor(serverId),
                 }
               : {}),
             ...(isDeployTarget && exportedAntigravityAuth

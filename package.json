@@ -1,6 +1,6 @@
 {
   "name": "paseo-provider-accounts",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "description": "Manage built-in and isolated agent accounts, switch between official and relay endpoints, and sync SSH or LAN proxy routes across Paseo hosts.",
   "license": "MIT",
   "type": "module",

@@ -4,6 +4,8 @@ import {
   DOMESTIC_ACP_PRESETS,
   domesticLaunchCommand,
   formatCommandString,
+  MINIMAX_AUTH_SOURCE_DIR_ENV,
+  MINIMAX_AUTH_SOURCE_SERVER_ENV,
   normalizePortableAcpCommand,
   RELAY_CHECKIN_PATH_ENV,
   RELAY_CHECKIN_TOKEN_ENV,
@@ -1112,4 +1114,142 @@ test("saves, lists/masks, preserves, clears, and cleans up relay check-in config
   expect(builtinOfficialEnv[RELAY_CHECKIN_TOKEN_ENV]).toBeUndefined();
   expect(builtinOfficialEnv[RELAY_CHECKIN_USER_ENV]).toBeUndefined();
   expect(builtinOfficialEnv[RELAY_CHECKIN_PATH_ENV]).toBeUndefined();
+});
+
+test("deploys IDC minimax-code and minimax-code-2 with synced OAuth, portable bootstrap, and source env tracking", async () => {
+  const sampleRecord = {
+    schemaVersion: 1,
+    accessToken: "mm-token-idc",
+    refreshToken: "mm-refresh-idc",
+    tokenType: "Bearer",
+    clientId: "mcode-public",
+    scopes: ["agent.default"],
+    audience: "agent-backend",
+    expiresAtMs: 1_900_000_000_000,
+    generation: 3,
+  };
+  const minimaxAuth = {
+    kind: "oauth" as const,
+    region: "cn" as const,
+    recordJson: JSON.stringify(sampleRecord),
+    sourceDataDir: "/home/paseo/.minimax",
+  };
+
+  // 1. Primary minimax-code from IDC hardcoded binary path -> portable bootstrap + default ~/.minimax hydration
+  host.config.get.mockResolvedValue({
+    config: {
+      plugins: { "provider-accounts": { path: "/Users/dong/.paseo/plugins/provider-accounts", enabled: true } },
+      providers: {
+        "minimax-code": {
+          extends: "acp",
+          env: { PASEO_ACP_PRESET: "minimax-code", MINIMAX_API_KEY: "sk-stale" },
+        },
+      },
+    },
+  });
+  host.providers.snapshot.mockResolvedValue({
+    entries: [{ provider: "minimax-code", status: "ready", models: [{ id: "MiniMax-M3.1" }] }],
+  });
+  const hydrateMiniMaxAuth = vi.fn(async () => undefined);
+
+  const savedPrimary = await saveAccountViaPaseoClient(
+    "mac-mini",
+    {
+      mode: "edit",
+      kind: "domestic-acp",
+      domesticPreset: "minimax-code",
+      id: "minimax-code",
+      label: "MiniMax Code",
+      reuseDesktopDir: true,
+      customCommand: "/home/paseo/.local/share/paseo-tools/idc-acp-20261201/node_modules/.bin/mcode acp",
+      models: [],
+    },
+    {
+      ...deploy,
+      minimaxAuth,
+      minimaxAuthSource: { serverId: "srv_hFu7C5xAUcwT", dataDir: "/home/paseo/.minimax" },
+      hydrateMiniMaxAuth,
+    },
+  );
+  expect(savedPrimary.id).toBe("minimax-code");
+  expect(savedPrimary.warning).toBeUndefined();
+  expect(hydrateMiniMaxAuth).toHaveBeenCalledWith(undefined);
+  const patchedPrimary = host.config.patch.mock.lastCall?.[0].providers["minimax-code"];
+  expect(patchedPrimary.command).toEqual(domesticLaunchCommand(["mcode", "acp"], "minimax-code"));
+  expect(patchedPrimary.env.MINIMAX_DATA_DIR).toBeUndefined();
+  expect(patchedPrimary.env.MINIMAX_API_KEY).toBeUndefined();
+  expect(patchedPrimary.env[MINIMAX_AUTH_SOURCE_SERVER_ENV]).toBe("srv_hFu7C5xAUcwT");
+  expect(patchedPrimary.env[MINIMAX_AUTH_SOURCE_DIR_ENV]).toBe("/home/paseo/.minimax");
+
+  // 2. Secondary minimax-code-2 to Windows -> node.exe bootstrap + isolated dir hydration + strict auth check
+  host.config.patch.mockClear();
+  hydrateMiniMaxAuth.mockClear();
+  host.config.get.mockResolvedValue({
+    config: {
+      plugins: { "provider-accounts": { path: "C:\\Users\\dev\\.paseo\\plugins\\provider-accounts", enabled: true } },
+      providers: {},
+    },
+  });
+  host.providers.snapshot.mockResolvedValue({
+    entries: [{ provider: "minimax-code-2", status: "ready", models: [{ id: "MiniMax-M3.1" }] }],
+  });
+
+  await saveAccountViaPaseoClient(
+    "windows",
+    {
+      mode: "edit",
+      kind: "domestic-acp",
+      domesticPreset: "minimax-code",
+      id: "minimax-code-2",
+      label: "MiniMax Code (2号)",
+      reuseDesktopDir: false,
+      customCommand: formatCommandString(domesticLaunchCommand(["mcode", "acp"], "minimax-code")),
+      models: [],
+    },
+    {
+      ...deploy,
+      minimaxAuth: { ...minimaxAuth, sourceDataDir: "/home/paseo/.minimax-code-2" },
+      minimaxAuthSource: { serverId: "srv_hFu7C5xAUcwT", dataDir: "/home/paseo/.minimax-code-2" },
+      hydrateMiniMaxAuth,
+    },
+  );
+  expect(hydrateMiniMaxAuth).toHaveBeenCalledWith("C:\\Users\\dev\\.minimax-code-2");
+  const patchedWin = host.config.patch.mock.lastCall?.[0].providers["minimax-code-2"];
+  expect(patchedWin.command).toEqual(
+    domesticLaunchCommand(["mcode", "acp"], "minimax-code", { isWindows: true }),
+  );
+  expect(patchedWin.env.MINIMAX_DATA_DIR).toBe("C:\\Users\\dev\\.minimax-code-2");
+  expect(patchedWin.env[MINIMAX_AUTH_SOURCE_SERVER_ENV]).toBe("srv_hFu7C5xAUcwT");
+  expect(patchedWin.env[MINIMAX_AUTH_SOURCE_DIR_ENV]).toBe("/home/paseo/.minimax-code-2");
+
+  // 3. When minimaxAuth was synced and target still reports Authentication required, fail loudly instead of warning.
+  host.providers.snapshot.mockResolvedValue({
+    entries: [
+      {
+        provider: "minimax-code-2",
+        status: "error",
+        error: "Authentication required: Run `mcode login` and try again.",
+      },
+    ],
+  });
+  await expect(
+    saveAccountViaPaseoClient(
+      "windows",
+      {
+        mode: "edit",
+        kind: "domestic-acp",
+        domesticPreset: "minimax-code",
+        id: "minimax-code-2",
+        label: "MiniMax Code (2号)",
+        reuseDesktopDir: false,
+        models: [],
+      },
+      {
+        ...deploy,
+        minimaxAuth,
+        minimaxAuthSource: { serverId: "srv_hFu7C5xAUcwT" },
+        hydrateMiniMaxAuth,
+      },
+    ),
+  ).rejects.toThrow("Authentication required");
 });

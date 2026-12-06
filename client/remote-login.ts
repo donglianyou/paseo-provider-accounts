@@ -3,6 +3,8 @@ import {
   DOMESTIC_ACP_PRESETS,
   ISOLATED_DIR_ENV_KEYS,
   LOAD_SSH_PROXY_LAUNCHER,
+  MINIMAX_AUTH_SOURCE_DIR_ENV,
+  MINIMAX_AUTH_SOURCE_SERVER_ENV,
   classifyProviderMeta,
   domesticActionCommand,
   isManagedBuiltinId,
@@ -559,6 +561,19 @@ export async function logoutAccountViaPaseoClient(
     },
     timeoutMs: 20_000,
   });
+  if (
+    meta.kind === "domestic-acp" &&
+    meta.domesticPreset === "minimax-code" &&
+    (env[MINIMAX_AUTH_SOURCE_SERVER_ENV] || env[MINIMAX_AUTH_SOURCE_DIR_ENV])
+  ) {
+    const cleanedEnv = { ...env };
+    delete cleanedEnv[MINIMAX_AUTH_SOURCE_SERVER_ENV];
+    delete cleanedEnv[MINIMAX_AUTH_SOURCE_DIR_ENV];
+    await client.config.patch({ removeProviders: [providerId] }).catch(() => undefined);
+    await client.config
+      .patch({ providers: { [providerId]: { ...cfg, env: cleanedEnv } } })
+      .catch(() => undefined);
+  }
   await client.providers.refresh({ providers: [providerId] }).catch(() => undefined);
   return res;
 }
