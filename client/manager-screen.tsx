@@ -57,6 +57,7 @@ import {
   saveProxySourceViaPaseoClient,
   toggleAccountViaPaseoClient,
 } from "./remote-host-adapter";
+import { HelpGuideModal, type HelpGuideTab } from "./help-guide-modal";
 import { SshRouteModal } from "./ssh-route-modal";
 import { ActionButton, EmptyCard, FilterTabs, StatusPill } from "./ui-kit";
 
@@ -92,7 +93,30 @@ const screenStyles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    flexWrap: "wrap",
     gap: 8,
+  },
+  hostBarMeta: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  hostBarHelpButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  hostBarHelpText: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  hostBarHint: {
+    fontSize: 11,
+    lineHeight: 16,
   },
   hostPills: {
     flexDirection: "row",
@@ -306,6 +330,12 @@ export function AccountsManagerView({
 
   const [lanModalOpen, setLanModalOpen] = useState(false);
   const [sshRouteModalOpen, setSshRouteModalOpen] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [guideTab, setGuideTab] = useState<HelpGuideTab>("hosts");
+  const openGuide = useCallback((tab: HelpGuideTab) => {
+    setGuideTab(tab);
+    setGuideOpen(true);
+  }, []);
   const [applyingLanProxy, setApplyingLanProxy] = useState(false);
   const [localProfileOverride, setLocalProfileOverride] = useState<LanProxyProfile | null>(null);
 
@@ -1097,9 +1127,28 @@ export function AccountsManagerView({
                 {t("manager.selectAHostToManage")}
               </Text>
             </View>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {t("manager.online", { count: onlineHosts.length, count2: hostEntries.length })}
-            </Text>
+            <View style={screenStyles.hostBarMeta}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("manager.online", { count: onlineHosts.length, count2: hostEntries.length })}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => openGuide("hosts")}
+                style={({ pressed }) => [
+                  screenStyles.hostBarHelpButton,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                    opacity: pressed ? 0.78 : 1,
+                  },
+                ]}
+              >
+                <Icon name="CircleHelp" size={12} color={theme.colors.accent} />
+                <Text style={[screenStyles.hostBarHelpText, { color: theme.colors.foregroundMuted }]}>
+                  {t("manager.hostSelectorDifference")}
+                </Text>
+              </Pressable>
+            </View>
           </View>
           <View style={screenStyles.hostPills}>
             {hostEntries.map((item) => {
@@ -1143,6 +1192,9 @@ export function AccountsManagerView({
               );
             })}
           </View>
+          <Text style={[screenStyles.hostBarHint, { color: theme.colors.foregroundMuted }]}>
+            {t("manager.hostBarHint")}
+          </Text>
         </View>
       ) : null}
 
@@ -1186,6 +1238,14 @@ export function AccountsManagerView({
               disabled={!isTargetOnline}
               theme={theme}
               onPress={() => void load(true)}
+            />
+            <ActionButton
+              label={t("manager.guide")}
+              icon="BookOpen"
+              variant="outline"
+              size="md"
+              theme={theme}
+              onPress={() => openGuide(hostEntries.length > 1 ? "hosts" : "workflow")}
             />
             <ActionButton
               label={t("manager.sshRoutes")}
@@ -1557,6 +1617,17 @@ export function AccountsManagerView({
           setLoginJob(null);
           void load(true);
         }}
+      />
+
+      <HelpGuideModal
+        open={guideOpen}
+        initialTab={guideTab}
+        pluginHostLabel={host.label}
+        activeHostLabel={activeHost.label}
+        isLocalPluginHost={isLocalPluginHost}
+        hostCount={hostEntries.length}
+        theme={theme}
+        onClose={() => setGuideOpen(false)}
       />
     </View>
   );
