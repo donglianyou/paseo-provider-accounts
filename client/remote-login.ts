@@ -4,6 +4,7 @@ import {
   ISOLATED_DIR_ENV_KEYS,
   LOAD_SSH_PROXY_LAUNCHER,
   classifyProviderMeta,
+  domesticActionCommand,
   isManagedBuiltinId,
   isQoderPreset,
   readCodexSourceBinding,
@@ -183,6 +184,10 @@ export async function startRemoteLoginViaPaseoClient(
     } else if (preset === "kimi") {
       args = ["login"];
       initialMessage = "Starting Kimi Code sign-in on target host...";
+    } else if (preset === "minimax-code") {
+      args = ["login", "--no-browser"];
+      initialMessage =
+        "Starting MiniMax Code sign-in on target host. Follow the authorization link below...";
     } else {
       const title = DOMESTIC_ACP_PRESETS[preset].title;
       throw new Error(
@@ -209,6 +214,12 @@ export async function startRemoteLoginViaPaseoClient(
   let spawnBin = binary;
   let spawnArgs = args;
   const spawnEnv: Record<string, string> = { ...env };
+  if (meta.kind === "domestic-acp" && meta.domesticPreset === "minimax-code") {
+    await options?.ensureRuntime?.().catch(() => undefined);
+    const loginCmd = domesticActionCommand("minimax-code", "login", { isWindows });
+    spawnBin = loginCmd[0]!;
+    spawnArgs = loginCmd.slice(1);
+  }
   if (proxySource) {
     await options?.ensureRuntime?.();
     spawnBin = isWindows ? "node.exe" : "node";
@@ -502,6 +513,16 @@ if (kind === 'domestic-acp' && (preset === 'qoder' || preset === 'qoder-cn')) {
     message: env[tokenKey]
       ? 'Cleared local ' + label + ' sign-in files. This account still has ' + tokenKey + ' configured. Open Edit to update it.'
       : 'Signed out of the local ' + label + ' account.',
+  };
+}
+if (kind === 'domestic-acp' && preset === 'minimax-code') {
+  const dir = env.MINIMAX_DATA_DIR ? exp(env.MINIMAX_DATA_DIR.trim()) : path.join(h, '.minimax');
+  fs.rmSync(path.join(dir, 'auth'), { recursive: true, force: true });
+  return {
+    ok: true,
+    message: env.MINIMAX_API_KEY
+      ? 'Cleared local MiniMax Code sign-in files. This account still has MINIMAX_API_KEY configured. Open Edit to update it.'
+      : 'Signed out of the local MiniMax Code account.',
   };
 }
 throw new Error('Sign-out is unavailable for this provider type. Open Edit to change the key or switch modes.');

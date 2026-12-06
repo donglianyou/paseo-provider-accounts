@@ -1,9 +1,9 @@
 const ANSI_PATTERN = /\u001B\[[0-?]*[ -/]*[@-~]/g;
 const AUTH_URL_PATTERN = /https:\/\/[^\s"'<>)\]]+/gi;
 const PREFERRED_AUTH_HOST_PATTERN =
-  /openai\.com|chatgpt\.com|anthropic\.com|claude\.ai|google\.com|googleapis\.com|trae\.cn|trae\.ai|marscode|qoder\.com(?:\.cn)?|qoder\.cn|aliyun|workbuddy\.cn|codebuddy\.cn|qq\.com|weixin|kimi\.com|moonshot\.cn|bigmodel\.cn|z\.ai/i;
+  /openai\.com|chatgpt\.com|anthropic\.com|claude\.ai|google\.com|googleapis\.com|trae\.cn|trae\.ai|marscode|qoder\.com(?:\.cn)?|qoder\.cn|aliyun|workbuddy\.cn|codebuddy\.cn|qq\.com|weixin|kimi\.com|moonshot\.cn|bigmodel\.cn|z\.ai|minimax\.cn|minimax\.io|minimaxi\.com/i;
 const DEVICE_CODE_CONTEXT_PATTERN =
-  /(?:code|enter|one-time)[^\nA-Z0-9]{0,24}([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b/i;
+  /(?:user_code=|code|enter|one-time)[^\nA-Z0-9]{0,24}([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b/i;
 const DEVICE_CODE_STANDALONE_PATTERN = /\b([A-Z0-9]{4}-[A-Z0-9]{5})\b/;
 const AUTH_CODE_PROMPT_PATTERN =
   /paste\s+(?:the\s+)?(?:authorization\s+code|auth\s+code|code|callback\s+url)|paste\s+code\s+here|authorization\s+code[\s\S]{0,80}press\s+enter|enter\s+(?:the\s+)?(?:authorization\s+code|auth\s+code|verification\s+code)|\u7c98\u8d34\u6388\u6743\u7801|\u8f93\u5165\u6388\u6743\u7801|\u7c98\u8d34\u56de\u8c03/i;

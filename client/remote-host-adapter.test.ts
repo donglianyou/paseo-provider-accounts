@@ -692,28 +692,95 @@ test("recognizes MiniMax accounts created before the preset existed", () => {
   expect(domesticLaunchCommand(command, "minimax-code")).toEqual(domesticLaunchCommand(["mcode", "acp"], "minimax-code"));
 });
 
-test.each([
-  ["minimax-code", ["npx", "-y", "-p", "@minimax-ai/code@0.7.7", "mcode", "acp"]],
-  ["zcode", ["npx", "-y", "zcode-acp-server@0.88.1", "server"]],
-] as const)("deploys %s with the target's login even without Provider Accounts installed", async (preset, command) => {
-  const standard = [...DOMESTIC_ACP_PRESETS[preset].defaultCommand];
-  const source = domesticLaunchCommand(standard, preset);
+test("deploys zcode with the target's login even without Provider Accounts installed", async () => {
+  const standard = [...DOMESTIC_ACP_PRESETS.zcode.defaultCommand];
+  const source = domesticLaunchCommand(standard, "zcode");
   host.providers.snapshot.mockResolvedValue({ entries: [{ provider: id, status: "ready", models: [{ id: "test-model" }] }] });
   await saveAccountViaPaseoClient("target", {
-    ...input, domesticPreset: preset, customCommand: formatCommandString(source),
+    ...input, domesticPreset: "zcode", customCommand: formatCommandString(source),
   }, deploy);
-  expect(host.config.patch.mock.lastCall?.[0].providers[id].command).toEqual(command);
+  expect(host.config.patch.mock.lastCall?.[0].providers[id].command).toEqual(["npx", "-y", "zcode-acp-server@0.88.1", "server"]);
   expect(host.providers.refresh).toHaveBeenCalledWith({ providers: [id] });
 });
 
-test("keeps the MiniMax package already set up on the target when using its login", async () => {
+test("deploys minimax-code using the concurrency-safe domestic bootstrap across POSIX and Windows hosts", async () => {
+  const source = domesticLaunchCommand(["mcode", "acp"], "minimax-code");
+  host.providers.snapshot.mockResolvedValue({ entries: [{ provider: id, status: "ready", models: [{ id: "m4" }] }] });
+  await saveAccountViaPaseoClient("target", {
+    ...input, domesticPreset: "minimax-code", customCommand: formatCommandString(source),
+  }, deploy);
+  expect(host.config.patch.mock.lastCall?.[0].providers[id].command).toEqual(source);
+  expect(host.providers.refresh).toHaveBeenCalledWith({ providers: [id] });
+
+  // Upgrades legacy npx package command on Windows to node.exe domestic bootstrap to avoid npx tar races.
   const previous = ["npx", "-y", "-p", "@minimax-ai/code@0.6.13", "mcode", "acp"];
-  host.config.get.mockResolvedValue({ config: { providers: { [id]: { extends: "acp", command: previous } } } });
-  host.providers.snapshot.mockResolvedValue({ entries: [{ provider: id, status: "ready", models: [{ id: "test-model" }] }] });
+  host.config.get.mockResolvedValue({
+    config: {
+      plugins: { "provider-accounts": { path: "C:\\Users\\dev\\.paseo\\plugins\\provider-accounts", enabled: true } },
+      providers: { [id]: { extends: "acp", command: previous } },
+    },
+  });
   await saveAccountViaPaseoClient("windows", {
     ...input, domesticPreset: "minimax-code", customCommand: "mcode acp",
   }, deploy);
-  expect(host.config.patch.mock.lastCall?.[0].providers[id].command).toEqual(previous);
+  expect(host.config.patch.mock.lastCall?.[0].providers[id].command).toEqual(
+    domesticLaunchCommand(["mcode", "acp"], "minimax-code", { isWindows: true }),
+  );
+});
+
+test("adding minimax-code-2 across hosts warns instead of failing when target needs host sign-in, but still fails if API key is invalid", async () => {
+  host.config.get.mockResolvedValue({
+    config: {
+      plugins: { "provider-accounts": { path: "/home/dev/.paseo/plugins/provider-accounts", enabled: true } },
+      providers: {},
+    },
+  });
+  host.providers.snapshot.mockResolvedValue({
+    entries: [
+      {
+        provider: "minimax-code-2",
+        status: "error",
+        error: "Authentication required: Run `mcode login` and try again.",
+      },
+    ],
+  });
+
+  const saved = await saveAccountViaPaseoClient(
+    "remote-host",
+    {
+      mode: "create",
+      kind: "domestic-acp",
+      domesticPreset: "minimax-code",
+      id: "minimax-code-2",
+      label: "MiniMax Code (2号)",
+      reuseDesktopDir: false,
+      models: [],
+    },
+    deploy,
+  );
+  expect(saved.id).toBe("minimax-code-2");
+  expect(saved.warning).toContain("MiniMax API key");
+  const patched = host.config.patch.mock.lastCall?.[0].providers["minimax-code-2"];
+  expect(patched.command).toEqual(domesticLaunchCommand(["mcode", "acp"], "minimax-code"));
+  expect(patched.env.MINIMAX_DATA_DIR).toBe("/home/dev/.minimax-code-2");
+
+  // With an API key supplied, Authentication required still fails loudly.
+  await expect(
+    saveAccountViaPaseoClient(
+      "remote-host",
+      {
+        mode: "create",
+        kind: "domestic-acp",
+        domesticPreset: "minimax-code",
+        id: "minimax-code-2",
+        label: "MiniMax Code (2号)",
+        reuseDesktopDir: false,
+        apiKey: "sk-bad-minimax-key",
+        models: [],
+      },
+      deploy,
+    ),
+  ).rejects.toThrow("Authentication required");
 });
 
 test.each(["minimax-code", "zcode"] as const)("deploys a %s model key even without Provider Accounts installed on the target", async preset => {
@@ -903,7 +970,7 @@ test.each([
   });
 
   const provider = host.config.patch.mock.lastCall?.[0].providers[miniMaxId];
-  expect(provider.command).toEqual(["mcode", "acp"]);
+  expect(provider.command).toEqual(domesticLaunchCommand(["mcode", "acp"], "minimax-code"));
   expect(provider.env).toMatchObject({ PASEO_ACP_PRESET: miniMaxId, KEEP_SETTING: "true" });
   expect(provider.env).not.toHaveProperty("PASEO_ACCOUNT_LOGIN");
 });

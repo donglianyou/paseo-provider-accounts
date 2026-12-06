@@ -14,6 +14,8 @@ import {
   classifyProviderMeta,
   deploymentCommand,
   DOMESTIC_ACP_PRESETS,
+  domesticActionCommand,
+  domesticLaunchCommand,
   formatModelsText,
   inferModelThinkingOptions,
   isLegacyNpxQoderCommand,
@@ -1878,5 +1880,156 @@ process.exit(0);
         models: [{ id: "claude-sonnet-4", label: "Claude Sonnet 4" }],
       }),
     ).rejects.toThrow(/relative path/i);
+  });
+
+  test("MiniMax Code bootstrap stays double-quote-free, resolves acp-releases/runtime, parses OAuth login output, and supports logout", async () => {
+    const launchCmd = domesticLaunchCommand(["mcode", "acp"], "minimax-code");
+    const loginCmd = domesticActionCommand("minimax-code", "login");
+    const bootstrapScript = launchCmd[3]!;
+    expect(bootstrapScript).not.toContain('"');
+    expect(bootstrapScript).not.toContain("\n");
+    expect(loginCmd[4]).toBe("minimax-code");
+    expect(loginCmd[5]).toBe("login");
+
+    // Verify MiniMax OAuth device login output parsing.
+    const sampleLoginOutput = [
+      "Open: https://account.minimax.cn/oauth-authorize?user_code=VV3P-FEEJ&client_surface=tui&download_source=mcode-internal",
+      "Code: VV3P-FEEJ",
+      "Waiting for authorization…",
+    ].join("\n");
+    expect(extractAuthUrl(sampleLoginOutput)).toBe(
+      "https://account.minimax.cn/oauth-authorize?user_code=VV3P-FEEJ&client_surface=tui&download_source=mcode-internal",
+    );
+    expect(extractDeviceCode(sampleLoginOutput)).toBe("VV3P-FEEJ");
+
+    // End-to-end execution of inline fallback resolving acp-releases cli.js without plugin or PATH mcode.
+    const tmpHome = await mkdtemp(path.join(os.tmpdir(), "paseo-mm-boot-"));
+    const execFileAsync = promisify(execFile);
+    try {
+      const fakeCliDir = path.join(
+        tmpHome,
+        ".minimax-code",
+        "acp-releases",
+        "minimax-ai__code@0.8.0-abi137",
+        "node_modules",
+        "@minimax-ai",
+        "code",
+      );
+      await mkdir(fakeCliDir, { recursive: true });
+      await writeFile(
+        path.join(fakeCliDir, "cli.js"),
+        "console.log(JSON.stringify({ argv: process.argv.slice(2), dir: process.env.MINIMAX_DATA_DIR }));\n",
+        "utf8",
+      );
+
+      const env = {
+        HOME: tmpHome,
+        USERPROFILE: tmpHome,
+        PASEO_HOME: path.join(tmpHome, ".paseo"),
+        PATH: path.dirname(process.execPath),
+        MINIMAX_DATA_DIR: "~/.minimax-code-2",
+      };
+      const acpRun = await execFileAsync(process.execPath, launchCmd.slice(1), { env });
+      const acpPayload = JSON.parse(acpRun.stdout.trim()) as { argv: string[]; dir: string };
+      expect(acpPayload.argv).toEqual(["acp"]);
+      expect(acpPayload.dir).toBe(path.join(tmpHome, ".minimax-code-2"));
+      expect(existsSync(path.join(tmpHome, ".minimax-code-2"))).toBe(true);
+
+      const loginRun = await execFileAsync(process.execPath, loginCmd.slice(1), { env });
+      const loginPayload = JSON.parse(loginRun.stdout.trim()) as { argv: string[]; dir: string };
+      expect(loginPayload.argv).toEqual(["login", "--no-browser"]);
+      expect(loginPayload.dir).toBe(path.join(tmpHome, ".minimax-code-2"));
+
+      // Verify logoutAccount clears MINIMAX_DATA_DIR/auth and listAccounts exposes canLogin/canLogout.
+      const dataDir = path.join(tmpHome, ".minimax-code-2");
+      await mkdir(path.join(dataDir, "auth", "prod", "cn", "mcode-public"), { recursive: true });
+      await writeFile(
+        path.join(dataDir, "auth", "prod", "cn", "mcode-public", "auth.json"),
+        '{"schemaVersion":1,"records":{}}',
+        "utf8",
+      );
+      const providers: Record<string, RawProviderConfig> = {
+        "minimax-code-2": {
+          extends: "acp",
+          label: "MiniMax Code (2号)",
+          command: launchCmd,
+          env: { PASEO_ACP_PRESET: "minimax-code", MINIMAX_DATA_DIR: dataDir },
+        },
+      };
+      const fakePaseo = {
+        config: {
+          get: async () => ({ config: { providers: structuredClone(providers) } }),
+          patch: async () => {},
+        },
+        providers: {
+          snapshot: async () => ({
+            entries: [{ provider: "minimax-code-2", status: "ready", enabled: true, models: [{ id: "m4", label: "M4" }] }],
+          }),
+          refresh: async () => {},
+        },
+      } as unknown as PluginHandlerContext["paseo"];
+
+      const listed = await listAccounts(fakePaseo);
+      const mm = listed.accounts.find((a) => a.id === "minimax-code-2");
+      expect(mm?.domesticPreset).toBe("minimax-code");
+      expect(mm?.canLogin).toBe(true);
+      expect(mm?.canLogout).toBe(true);
+
+      const logoutRes = await logoutAccount(fakePaseo, "minimax-code-2");
+      expect(logoutRes.ok).toBe(true);
+      expect(existsSync(path.join(dataDir, "auth"))).toBe(false);
+
+      // Verify server/domestic-launcher.mjs works directly when configured as plugin and honors supportsActions.
+      const pluginPaseoHome = path.join(tmpHome, ".paseo-plugin");
+      await mkdir(pluginPaseoHome, { recursive: true });
+      await writeFile(
+        path.join(pluginPaseoHome, "config.json"),
+        JSON.stringify({
+          pluginsEnabled: true,
+          plugins: { "provider-accounts": { path: process.cwd(), enabled: true } },
+        }),
+        "utf8",
+      );
+      const pluginEnv = { ...env, PASEO_HOME: pluginPaseoHome };
+      const pluginAcpRun = await execFileAsync(process.execPath, launchCmd.slice(1), { env: pluginEnv });
+      expect(JSON.parse(pluginAcpRun.stdout.trim())).toEqual({
+        argv: ["acp"],
+        dir: path.join(tmpHome, ".minimax-code-2"),
+      });
+      const pluginLoginRun = await execFileAsync(process.execPath, loginCmd.slice(1), { env: pluginEnv });
+      expect(JSON.parse(pluginLoginRun.stdout.trim())).toEqual({
+        argv: ["login", "--no-browser"],
+        dir: path.join(tmpHome, ".minimax-code-2"),
+      });
+
+      // Verify older plugin without supportsActions falls back to inline login rather than launching ACP.
+      const legacyPluginDir = path.join(tmpHome, "legacy-plugin");
+      await mkdir(path.join(legacyPluginDir, "server"), { recursive: true });
+      await writeFile(
+        path.join(legacyPluginDir, "server", "domestic-launcher.mjs"),
+        "export async function launch() { console.log('LEGACY_ACP_CALLED'); }\n",
+        "utf8",
+      );
+      const legacyPaseoHome = path.join(tmpHome, ".paseo-legacy");
+      await mkdir(legacyPaseoHome, { recursive: true });
+      await writeFile(
+        path.join(legacyPaseoHome, "config.json"),
+        JSON.stringify({
+          pluginsEnabled: true,
+          plugins: { "provider-accounts": { path: legacyPluginDir, enabled: true } },
+        }),
+        "utf8",
+      );
+      const legacyLoginRun = await execFileAsync(process.execPath, loginCmd.slice(1), {
+        env: { ...env, PASEO_HOME: legacyPaseoHome },
+      });
+      expect(legacyLoginRun.stdout).not.toContain("LEGACY_ACP_CALLED");
+      expect(JSON.parse(legacyLoginRun.stdout.trim())).toEqual({
+        argv: ["login", "--no-browser"],
+        dir: path.join(tmpHome, ".minimax-code-2"),
+      });
+    } finally {
+      await rm(tmpHome, { recursive: true, force: true });
+    }
   });
 });

@@ -6,7 +6,6 @@ import {
   deploymentCommand,
   isDomesticBootstrapCommand,
   isManagedDomesticPreset,
-  isMiniMaxPackageCommand,
   normalizePortableAcpCommand,
   DOMESTIC_ACP_PRESETS,
   domesticAccountDirectory,
@@ -14,7 +13,6 @@ import {
   LOAD_CODEX_SOURCE,
   LOAD_SSH_PROXY_LAUNCHER,
   MANAGED_BUILTIN_IDS,
-  MINIMAX_ACP_PACKAGE_COMMAND,
   PROVIDER_ID_REGEX,
   RELAY_CHECKIN_PATH_ENV,
   RELAY_CHECKIN_TOKEN_ENV,
@@ -799,13 +797,19 @@ export async function listAccountsViaPaseoClient(
       kind === "claude-official" ||
       (kind === "antigravity" && antigravityMode === "google-oauth") ||
       (kind === "domestic-acp" &&
-        (domesticPreset === "trae" || isQoderPreset(domesticPreset) || domesticPreset === "kimi"));
+        (domesticPreset === "trae" ||
+          isQoderPreset(domesticPreset) ||
+          domesticPreset === "kimi" ||
+          domesticPreset === "minimax-code"));
     const supportsDeviceLogin = kind === "codex-official" && !codexSource;
     const canLogout =
       (kind === "codex-official" && !codexSource) ||
       kind === "claude-official" ||
       (kind === "antigravity" && antigravityMode === "google-oauth") ||
-      (kind === "domestic-acp" && (domesticPreset === "trae" || isQoderPreset(domesticPreset)));
+      (kind === "domestic-acp" &&
+        (domesticPreset === "trae" ||
+          isQoderPreset(domesticPreset) ||
+          domesticPreset === "minimax-code"));
 
     return {
       id,
@@ -2521,24 +2525,16 @@ export async function saveAccountViaPaseoClient(
       else delete nextEnv[presetMeta.hostEnv];
     }
 
-    let launchCommand =
-      effectiveDomesticPreset === "minimax-code" && copiedMiniMaxLogin && !hasDeployedAcpKey
-        ? command
-        : domesticLaunchCommand(command, effectiveDomesticPreset, {
-            isWindows: isWindowsTargetForAcp,
-          });
-    const portablePreset =
-      effectiveDomesticPreset === "minimax-code" || effectiveDomesticPreset === "zcode";
+    let launchCommand = domesticLaunchCommand(command, effectiveDomesticPreset, {
+      isWindows: isWindowsTargetForAcp,
+    });
+    const portablePreset = effectiveDomesticPreset === "zcode";
     if (options.crossHostDeploy && portablePreset) {
       const portableCommand = normalizePortableAcpCommand(launchCommand, effectiveDomesticPreset);
       const usesManagedLauncher = portableCommand[0] !== launchCommand[0];
       if (usesManagedLauncher && !hasDeployedAcpKey) {
         // The target's CLI can use its own login even if Provider Accounts is older or absent there.
-        launchCommand = effectiveDomesticPreset === "minimax-code"
-          ? previous.command && isMiniMaxPackageCommand(previous.command)
-            ? previous.command
-            : [...MINIMAX_ACP_PACKAGE_COMMAND]
-          : portableCommand;
+        launchCommand = portableCommand;
       }
     }
 
@@ -2738,8 +2734,17 @@ export async function saveAccountViaPaseoClient(
         entry.error ?? "",
       );
     if (entry?.status !== "ready") {
-      if (!isManagedDomesticPreset(effectiveDomesticPreset) && !hasDeployedAcpKey && isAuthPending) {
-        deployWarning = "Sign in on the target host, or enter a PAT and send the account again.";
+      if (
+        !hasDeployedAcpKey &&
+        isAuthPending &&
+        (!isManagedDomesticPreset(effectiveDomesticPreset) ||
+          effectiveDomesticPreset === "minimax-code" ||
+          input.mode === "create")
+      ) {
+        deployWarning =
+          effectiveDomesticPreset === "minimax-code"
+            ? "Sign in on the target host, or enter a MiniMax API key and send the account again."
+            : "Sign in on the target host, or enter a PAT and send the account again.";
       } else {
         throw new Error(
           `Saved settings for ${input.label}, but the target host is not ready: ${entry?.error || entry?.status || "Provider not found"}. Check the target launch command and sign-in status.`,

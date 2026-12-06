@@ -662,7 +662,12 @@
     "launchArgumentsContainASourceHostPath": "Аргументы запуска содержат путь источника-хостинга. Первым делом настройку соответствующего сценария или пути файла на целевом хостинге, а затем перепробуйте развертывание.",
     "customAcpAgent": "Специальный агент АКТ",
     "qoderInternationalQoderCom": "Qoder International (qoder.com)",
-    "qoderCnQoderCn": "КОДЕР КН (qoder.cn)"
+    "qoderCnQoderCn": "КОДЕР КН (qoder.cn)",
+    "signInOnTheTargetHostOrMiniMax": "Войдите на целевом хосте или укажите API-ключ MiniMax и отправьте аккаунт повторно.",
+    "startingMinimaxSignIn": "Запуск входа в MiniMax Code. Откройте ссылку авторизации ниже и подтвердите код устройства...",
+    "startingMinimaxSignInRemote": "Запуск входа в MiniMax Code на целевом хосте. Перейдите по ссылке авторизации ниже...",
+    "signedOutMinimax": "Выход из локального аккаунта MiniMax Code выполнен.",
+    "clearedMinimaxSignInWithKey": "Локальные файлы входа MiniMax Code удалены. Для аккаунта всё ещё задан MINIMAX_API_KEY — измените его в «Редактировать»."
   },
   "sshRoutes": {
     "enterTheSourceServerIdAndSsh": "Введите исходный идентификатор сервера и псевдоним SSH, например, реле-хост.",

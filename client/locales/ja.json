@@ -662,7 +662,12 @@
     "launchArgumentsContainASourceHostPath": "起動したアーグメントにはソース-ホストのパスが含まれています.最初にターゲットホストの対応スクリプトまたはファイルパスを設定し,再展開を試みてください.",
     "customAcpAgent": "定番アコープエージェント",
     "qoderInternationalQoderCom": "Qoder International (qoder.com)",
-    "qoderCnQoderCn": "Qoder CN (qoder.cn)"
+    "qoderCnQoderCn": "Qoder CN (qoder.cn)",
+    "signInOnTheTargetHostOrMiniMax": "ターゲットホストでサインインするか、MiniMax APIキーを入力してアカウントを再送信してください。",
+    "startingMinimaxSignIn": "MiniMax Codeのサインインを開始しています。以下の認証リンクを開いてデバイスコードを確認してください...",
+    "startingMinimaxSignInRemote": "ターゲットホストでMiniMax Codeのサインインを開始しています。以下の認証リンクを開いてください...",
+    "signedOutMinimax": "ローカルのMiniMax Codeアカウントからサインアウトしました。",
+    "clearedMinimaxSignInWithKey": "ローカルのMiniMax Codeサインインファイルを削除しました。MINIMAX_API_KEYが設定されたままのため、編集から更新してください。"
   },
   "sshRoutes": {
     "enterTheSourceServerIdAndSsh": "ソースサーバー ID と SSH アライアスを入力します.例えば,リレーホスト.",

@@ -662,7 +662,12 @@
     "launchArgumentsContainASourceHostPath": "Los argumentos de lanzamiento contienen un camino de origen-host. Configure el guión o el camino de archivo correspondiente en el host objetivo primero, y luego vuelva a intentar la implementación.",
     "customAcpAgent": "Agente ACP personalizado",
     "qoderInternationalQoderCom": "El proyecto de ley de la Unión Europea (UE) no se ha aprobado.",
-    "qoderCnQoderCn": "C.N. de la marca (qoder.cn)"
+    "qoderCnQoderCn": "C.N. de la marca (qoder.cn)",
+    "signInOnTheTargetHostOrMiniMax": "Inicia sesión en el host de destino o introduce una clave API de MiniMax y vuelve a enviar la cuenta.",
+    "startingMinimaxSignIn": "Iniciando sesión en MiniMax Code. Abre el enlace de autorización y confirma el código de dispositivo...",
+    "startingMinimaxSignInRemote": "Iniciando sesión en MiniMax Code en el host de destino. Sigue el enlace de autorización...",
+    "signedOutMinimax": "Sesión cerrada en la cuenta local de MiniMax Code.",
+    "clearedMinimaxSignInWithKey": "Se borraron los archivos locales de inicio de sesión de MiniMax Code. Esta cuenta todavía tiene MINIMAX_API_KEY configurada; edítala para actualizarla."
   },
   "sshRoutes": {
     "enterTheSourceServerIdAndSsh": "Introduzca el código fuente Server ID y alias SSH, por ejemplo, relay-host.",

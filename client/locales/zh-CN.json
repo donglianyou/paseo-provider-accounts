@@ -662,7 +662,12 @@
     "launchArgumentsContainASourceHostPath": "启动参数包含源-主机路径. 首先在目标主机上配置匹配的脚本或文件路径,然后再尝试部署.",
     "customAcpAgent": "定制ACP代理",
     "qoderInternationalQoderCom": "国际人 (qoder.com)",
-    "qoderCnQoderCn": "码码中文 (qoder.cn)"
+    "qoderCnQoderCn": "码码中文 (qoder.cn)",
+    "signInOnTheTargetHostOrMiniMax": "待在目标机登录（或填写 MiniMax API Key 后重新下发即可免登录）",
+    "startingMinimaxSignIn": "正在启动 MiniMax Code 登录，请打开下方授权链接并核对设备码...",
+    "startingMinimaxSignInRemote": "正在目标主机启动 MiniMax Code 登录，请打开下方授权链接并核对设备码...",
+    "signedOutMinimax": "已退出当前主机的 MiniMax Code 登录。",
+    "clearedMinimaxSignInWithKey": "已清理当前主机的 MiniMax Code 本地登录文件；该账号仍配置了 MINIMAX_API_KEY，可在「编辑」中修改。"
   },
   "sshRoutes": {
     "enterTheSourceServerIdAndSsh": "请填写来源主机 Server ID 和 SSH 别名（例如 relay-host）。",

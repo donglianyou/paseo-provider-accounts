@@ -9,6 +9,7 @@ import {
   DOMESTIC_ACP_PRESETS,
   ISOLATED_DIR_ENV_KEYS,
   classifyProviderMeta,
+  domesticActionCommand,
   isQoderPreset,
   readCodexSourceBinding,
   readProxySourceBinding,
@@ -221,6 +222,14 @@ export class LoginManager {
         binary = binary || "kimi";
         args = ["login"];
         initialMessage = "Starting Kimi Code sign-in. Follow the authorization link below...";
+      } else if (preset === "minimax-code") {
+        const loginCmd = domesticActionCommand("minimax-code", "login", {
+          isWindows: process.platform === "win32",
+        });
+        binary = loginCmd[0]!;
+        args = loginCmd.slice(1);
+        initialMessage =
+          "Starting MiniMax Code sign-in. Open the authorization link below and confirm the device code...";
       } else {
         const presetTitle = DOMESTIC_ACP_PRESETS[preset].title;
         throw new Error(

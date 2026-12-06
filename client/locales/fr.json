@@ -662,7 +662,12 @@
     "launchArgumentsContainASourceHostPath": "Les arguments de lancement contiennent un chemin source-hôte. Configurez d'abord le script ou le chemin du fichier correspondant sur l'hôte cible, puis réessayez le déploiement.",
     "customAcpAgent": "Agent ACP sur mesure",
     "qoderInternationalQoderCom": "Qoder International (qoder.com)",
-    "qoderCnQoderCn": "Qoder CN (qoder.cn)"
+    "qoderCnQoderCn": "Qoder CN (qoder.cn)",
+    "signInOnTheTargetHostOrMiniMax": "Connectez-vous sur l'hôte cible ou saisissez une clé API MiniMax puis renvoyez le compte.",
+    "startingMinimaxSignIn": "Démarrage de la connexion MiniMax Code. Ouvrez le lien d'autorisation ci-dessous et confirmez le code d'appareil...",
+    "startingMinimaxSignInRemote": "Démarrage de la connexion MiniMax Code sur l'hôte cible. Suivez le lien d'autorisation ci-dessous...",
+    "signedOutMinimax": "Déconnecté du compte MiniMax Code local.",
+    "clearedMinimaxSignInWithKey": "Fichiers locaux de connexion MiniMax Code supprimés. Ce compte dispose toujours de MINIMAX_API_KEY ; ouvrez Modifier pour la mettre à jour."
   },
   "sshRoutes": {
     "enterTheSourceServerIdAndSsh": "Entrez l'identifiant de source du serveur et l'alias SSH, par exemple relais-hôte.",

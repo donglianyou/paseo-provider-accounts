@@ -662,7 +662,12 @@
     "launchArgumentsContainASourceHostPath": "Launch arguments contain a source-host path. Configure the matching script or file path on the target host first, then retry deployment.",
     "customAcpAgent": "Custom ACP Agent",
     "qoderInternationalQoderCom": "Qoder International (qoder.com)",
-    "qoderCnQoderCn": "Qoder CN (qoder.cn)"
+    "qoderCnQoderCn": "Qoder CN (qoder.cn)",
+    "signInOnTheTargetHostOrMiniMax": "Sign in on the target host, or enter a MiniMax API key and send the account again.",
+    "startingMinimaxSignIn": "Starting MiniMax Code sign-in. Open the authorization link below and confirm the device code...",
+    "startingMinimaxSignInRemote": "Starting MiniMax Code sign-in on target host. Follow the authorization link below...",
+    "signedOutMinimax": "Signed out of the local MiniMax Code account.",
+    "clearedMinimaxSignInWithKey": "Cleared local MiniMax Code sign-in files. This account still has MINIMAX_API_KEY configured. Open Edit to update it."
   },
   "sshRoutes": {
     "enterTheSourceServerIdAndSsh": "Enter the source Server ID and SSH alias, for example relay-host.",

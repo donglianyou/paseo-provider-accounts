@@ -17,6 +17,7 @@ import {
   ISOLATED_DIR_ENV_KEYS,
   LOAD_SSH_PROXY_LAUNCHER,
   MANAGED_BUILTIN_IDS,
+  MINIMAX_ACP_PACKAGE_VERSION,
   PROVIDER_ID_REGEX,
   RELAY_CHECKIN_PATH_ENV,
   RELAY_CHECKIN_TOKEN_ENV,
@@ -1980,7 +1981,11 @@ function buildTerminalLoginCommand(
       normalized?.at(-1) === "acp" && normalized[0] !== "mcode"
         ? normalized
         : resolveDomesticDefaultCommand(preset);
-    return miniMaxLoginCommand(launch.slice(0, -1), isolatedDir, isWin);
+    const base =
+      launch[0] === "mcode"
+        ? ["npx", "-y", "-p", `@minimax-ai/code@${MINIMAX_ACP_PACKAGE_VERSION}`, "mcode"]
+        : launch.slice(0, -1);
+    return miniMaxLoginCommand(base, isolatedDir, isWin);
   }
   if (preset === "zcode") {
     return `${formatEnvPrefix("ZCODE_HOME", isolatedDir)}npx -y --package=zcode-acp-server@0.88.1 zcode-acp setup --provider bigmodel`;
@@ -3033,18 +3038,16 @@ export async function saveAccount(
           ? previous.command
           : defaultCommand;
     const command =
-      effectiveDomesticPreset === "minimax-code" &&
-      (usesCopiedMiniMaxLogin(rawCommand) ||
-        (rawCommand.length === 2 && rawCommand[0] === "mcode" && rawCommand[1] === "acp"))
-        ? resolveDomesticDefaultCommand(effectiveDomesticPreset)
+      effectiveDomesticPreset === "minimax-code" && usesCopiedMiniMaxLogin(rawCommand)
+        ? [...presetMeta.defaultCommand]
         : isQoderPreset(effectiveDomesticPreset) && isLegacyNpxQoderCommand(rawCommand)
-        ? [
-            effectiveDomesticPreset === "qoder-cn"
-              ? resolveQoderCnExecutable()
-              : resolveQoderExecutable(),
-            ...normalizePortableAcpCommand(rawCommand, effectiveDomesticPreset).slice(1),
-          ]
-        : rawCommand;
+          ? [
+              effectiveDomesticPreset === "qoder-cn"
+                ? resolveQoderCnExecutable()
+                : resolveQoderExecutable(),
+              ...normalizePortableAcpCommand(rawCommand, effectiveDomesticPreset).slice(1),
+            ]
+          : rawCommand;
 
     if (command.length === 0) {
       throw new Error("Enter a valid ACP launch command.");
@@ -3108,12 +3111,9 @@ export async function saveAccount(
       }
     }
 
-    const launchCommand =
-      effectiveDomesticPreset === "minimax-code" && !nextEnv.MINIMAX_API_KEY
-        ? command
-        : domesticLaunchCommand(command, effectiveDomesticPreset, {
-            isWindows: process.platform === "win32",
-          });
+    const launchCommand = domesticLaunchCommand(command, effectiveDomesticPreset, {
+      isWindows: process.platform === "win32",
+    });
     if (
       effectiveDomesticPreset === "trae" &&
       launchCommand === command &&
@@ -3501,6 +3501,20 @@ export async function logoutAccount(
       message: env[tokenEnvKey]
         ? `Cleared local ${label} sign-in files. This account still has ${tokenEnvKey} configured. Open Edit to update it.`
         : `Signed out of the local ${label} account. Sign in in a browser to switch accounts, or enter a working PAT in Edit.`,
+    };
+  }
+
+  if (meta.kind === "domestic-acp" && meta.domesticPreset === "minimax-code") {
+    const dataDir = env.MINIMAX_DATA_DIR
+      ? expandUserPath(env.MINIMAX_DATA_DIR)
+      : path.join(os.homedir(), ".minimax");
+    await rm(path.join(dataDir, "auth"), { recursive: true, force: true }).catch(() => undefined);
+    await paseo.providers.refresh({ providers: [id] }).catch(() => undefined);
+    return {
+      ok: true,
+      message: env.MINIMAX_API_KEY
+        ? "Cleared local MiniMax Code sign-in files. This account still has MINIMAX_API_KEY configured. Open Edit to update it."
+        : "Signed out of the local MiniMax Code account.",
     };
   }
 

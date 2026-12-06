@@ -662,7 +662,12 @@
     "launchArgumentsContainASourceHostPath": "تحتوي حجج الإطلاق على مسار المصدر إلى المضيف. قم بتهيئة النص المماثل أو مسار الملف على المضيف المستهدف أولاً ، ثم حاول تعزيزه مرة أخرى.",
     "customAcpAgent": "وكيل ACP حسب الطلب",
     "qoderInternationalQoderCom": "قودر إنترناشيونال (qoder.com)",
-    "qoderCnQoderCn": "المخططات المختلفة (qoder.cn)"
+    "qoderCnQoderCn": "المخططات المختلفة (qoder.cn)",
+    "signInOnTheTargetHostOrMiniMax": "سجّل الدخول على المضيف الهدف، أو أدخل مفتاح MiniMax API وأعد إرسال الحساب.",
+    "startingMinimaxSignIn": "جارٍ بدء تسجيل الدخول إلى MiniMax Code. افتح رابط التفويض أدناه وأكّد رمز الجهاز...",
+    "startingMinimaxSignInRemote": "جارٍ بدء تسجيل الدخول إلى MiniMax Code على المضيف الهدف. اتبع رابط التفويض أدناه...",
+    "signedOutMinimax": "تم تسجيل الخروج من حساب MiniMax Code المحلي.",
+    "clearedMinimaxSignInWithKey": "تم مسح ملفات تسجيل الدخول المحلية لـ MiniMax Code. لا يزال هذا الحساب يحتوي على MINIMAX_API_KEY؛ افتح التعديل لتحديثه."
   },
   "sshRoutes": {
     "enterTheSourceServerIdAndSsh": "ادخل عنوان المصدر Server ID و SSH، على سبيل المثال رلي-host.",
