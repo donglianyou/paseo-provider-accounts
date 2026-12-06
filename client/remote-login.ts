@@ -60,13 +60,20 @@ function asStringRecord(raw: unknown): Record<string, string> {
   return out;
 }
 
-function resolveRemoteBinary(providerId: string, cfg: RawProviderConfig, preset?: string): string {
+export function resolveRemoteBinary(
+  providerId: string,
+  cfg: RawProviderConfig,
+  preset?: string,
+): string {
+  const isAntigravity = providerId === "antigravity" || cfg.extends === "antigravity";
+  const normalizeBin = (bin: string) =>
+    isAntigravity && bin.trim().toLowerCase() === "antigravity" ? "agy" : bin.trim();
   const env = asStringRecord(cfg.env);
   if (env.PASEO_ORIGINAL_COMMAND) {
     try {
       const parsed = JSON.parse(env.PASEO_ORIGINAL_COMMAND);
       if (Array.isArray(parsed) && typeof parsed[0] === "string" && parsed[0].trim()) {
-        return parsed[0].trim();
+        return normalizeBin(parsed[0]);
       }
     } catch {
       // Ignore invalid JSON.
@@ -75,16 +82,40 @@ function resolveRemoteBinary(providerId: string, cfg: RawProviderConfig, preset?
   if (Array.isArray(cfg.command) && typeof cfg.command[0] === "string" && cfg.command[0].trim()) {
     const first = cfg.command[0].trim();
     if (!/^(?:node|node\.exe)$/i.test(first.split(/[\\/]/).pop() ?? "")) {
-      return first;
+      return normalizeBin(first);
     }
   }
   if (providerId === "codex" || cfg.extends === "codex") return "codex";
   if (providerId === "claude" || cfg.extends === "claude") return "claude";
-  if (providerId === "antigravity" || cfg.extends === "antigravity") return "antigravity";
+  if (isAntigravity) return "agy";
   if (preset && preset in DOMESTIC_ACP_PRESETS) {
     return DOMESTIC_ACP_PRESETS[preset as keyof typeof DOMESTIC_ACP_PRESETS].defaultCommand[0] ?? preset;
   }
   return providerId;
+}
+
+function resolveExplicitRemoteCommand(providerId: string, cfg: RawProviderConfig): string[] | null {
+  const isAntigravity = providerId === "antigravity" || cfg.extends === "antigravity";
+  const env = asStringRecord(cfg.env);
+  const clean = (arr: unknown): string[] | null => {
+    if (!Array.isArray(arr) || arr.length === 0 || typeof arr[0] !== "string" || !arr[0].trim()) {
+      return null;
+    }
+    const first = arr[0].trim();
+    if (/^(?:node|node\.exe)$/i.test(first.split(/[\\/]/).pop() ?? "")) return null;
+    if (isAntigravity && first.toLowerCase() === "antigravity") return null;
+    if (/^(?:agy|claude|codex)$/i.test(first) && arr.length === 1) return null;
+    return arr.map(String);
+  };
+  if (env.PASEO_ORIGINAL_COMMAND) {
+    try {
+      const parsed = clean(JSON.parse(env.PASEO_ORIGINAL_COMMAND));
+      if (parsed) return parsed;
+    } catch {
+      // Ignore invalid JSON.
+    }
+  }
+  return clean(cfg.command);
 }
 
 export function isRemoteLoginJobId(jobId: string): boolean {
@@ -195,7 +226,12 @@ export async function startRemoteLoginViaPaseoClient(
       `--paseo-agent=${agentArg}`,
       ...args,
     ];
-    spawnEnv.PASEO_PROXY_SOURCE_TARGET_CMD = JSON.stringify([binary]);
+    const explicitCmd = resolveExplicitRemoteCommand(providerId, cfg);
+    if (explicitCmd) {
+      spawnEnv.PASEO_PROXY_SOURCE_TARGET_CMD = JSON.stringify(explicitCmd);
+    } else {
+      delete spawnEnv.PASEO_PROXY_SOURCE_TARGET_CMD;
+    }
   }
 
   const nonce = randomNonce();
@@ -211,8 +247,11 @@ export async function startRemoteLoginViaPaseoClient(
     `const h=os.homedir(),exp=v=>v==='~'?h:(v.startsWith('~/')||v.startsWith('~'+p.sep))?p.join(h,v.slice(2)):v;` +
     `const env={...process.env,...pkt.env};` +
     `for(const k of pkt.dirKeys){if(env[k]){env[k]=exp(env[k].trim());try{fs.mkdirSync(env[k],{recursive:true,mode:0o700})}catch{}}}` +
+    `let bin=pkt.bin;` +
+    `if(bin==='agy'){const cands=process.platform==='win32'?[p.join(process.env.LOCALAPPDATA||p.join(h,'AppData','Local'),'agy','bin','agy.exe'),p.join(h,'.local','bin','agy.exe'),p.join(h,'.antigravity','bin','agy.exe')]:[p.join(h,'.local','bin','agy'),'/opt/homebrew/bin/agy','/usr/local/bin/agy'];const found=cands.find(c=>fs.existsSync(c));if(found)bin=found;}` +
+    `const useShell=process.platform==='win32'&&(/\\.(?:cmd|bat)$/i.test(bin)||(!bin.includes('\\\\')&&!bin.includes('/')&&!/\\.[a-z0-9]+$/i.test(bin)));` +
     `console.log('RL_'+'S_'+n);` +
-    `const ch=cp.spawn(pkt.bin,pkt.args,{env,stdio:'inherit',shell:process.platform==='win32'});` +
+    `const ch=cp.spawn(bin,pkt.args,{env,stdio:'inherit',...(useShell?{shell:true}:{})});` +
     `ch.on('error',err=>{console.error(err.message);console.log('RL_'+'X_'+n+':1');process.exit(1)});` +
     `ch.on('close',code=>{console.log('RL_'+'X_'+n+':'+(code==null?1:code));process.exit(0)})` +
     `}catch(err){console.error(String(err&&err.message||err));console.log('RL_'+'X_'+n+':1');process.exit(1)}};` +
@@ -247,9 +286,13 @@ export async function startRemoteLoginViaPaseoClient(
         dirKeys: [...ISOLATED_DIR_ENV_KEYS],
       }),
     );
+    const loginChunks = chunkBase64Lines(encoded, 180);
     term.write(`ST_${nonce}\r`);
-    for (const chunk of chunkBase64Lines(encoded, 180)) {
-      term.write(`${chunk}\r`);
+    for (let idx = 0; idx < loginChunks.length; idx += 1) {
+      term.write(`${loginChunks[idx]}\r`);
+      if ((idx + 1) % 2 === 0) {
+        await delay(25);
+      }
     }
     term.write(`END_${nonce}\r`);
 
@@ -425,10 +468,20 @@ if (kind === 'claude-official' || id === 'claude') {
   return { ok: true, message: id === 'claude' ? 'Signed out of built-in Claude.' : 'Cleared local credentials from the isolated Claude directory.' };
 }
 if (id === 'antigravity' && antigravityMode === 'google-oauth') {
-  const dir = (process.env.ANTIGRAVITY_HOME || '').trim() || path.join(h, '.gemini', 'antigravity-cli');
-  const tokenPath = path.join(dir, 'antigravity-oauth-token');
-  const existed = fs.existsSync(tokenPath);
-  if (existed) fs.rmSync(tokenPath, { force: true });
+  const dirs = [path.join(h, '.gemini', 'antigravity-cli')];
+  const customDir = (env.ANTIGRAVITY_HOME || process.env.ANTIGRAVITY_HOME || '').trim();
+  if (customDir) {
+    const resolved = exp(customDir);
+    if (!dirs.includes(resolved)) dirs.push(resolved);
+  }
+  let existed = false;
+  for (const dir of dirs) {
+    const tokenPath = path.join(dir, 'antigravity-oauth-token');
+    if (fs.existsSync(tokenPath)) {
+      existed = true;
+      fs.rmSync(tokenPath, { force: true });
+    }
+  }
   return { ok: true, message: existed ? 'Cleared the local Antigravity OAuth tokens. Sign in again to switch accounts.' : 'If your sign-in is stored in the system keychain, use Google sign-in to switch accounts.' };
 }
 if (kind === 'domestic-acp' && preset === 'trae') {

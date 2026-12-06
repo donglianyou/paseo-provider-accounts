@@ -42,7 +42,9 @@ import {
   readProxySourceBinding,
   slugifyProviderId,
   tokenizeCommandString,
+  upgradeStaleWrapperCommand,
   type AccountKind,
+  type AntigravityExportedAuth,
   type AuthState,
   type CodeBuddyRegion,
   type CodexSourceBinding,
@@ -67,7 +69,17 @@ import {
   extractLastFramedJson,
   utf8ToBase64,
 } from "../shared/encoding";
-import { detectRemoteIsWindows } from "./remote-exec";
+import {
+  detectRemoteIsWindows,
+  hasEnabledLocalPlugin,
+  pickRemoteWorkspaceId,
+  runRemoteNodeJson,
+  runRemoteOneShotProvider,
+} from "./remote-exec";
+import {
+  ensureRemoteSshRouteViaPaseoClient,
+  type EnsureRemoteSshRouteResult,
+} from "./remote-routes";
 
 type HostPaseoClient = ReturnType<
   typeof getPaseoClient
@@ -254,6 +266,7 @@ function stripSourceBindingEnv(env: Record<string, string>): void {
   delete env.PASEO_PROXY_SOURCE_FIXED_URL;
   delete env.PASEO_PROXY_SOURCE_TARGET_CMD;
   delete env.PASEO_ORIGINAL_COMMAND;
+  delete env.PASEO_ANTIGRAVITY_USE_TOKEN_FILE;
 }
 
 function stripRelayCheckinEnv(env: Record<string, string>): void {
@@ -433,7 +446,10 @@ function buildAntigravityBuiltinAdditionalModels(existing: unknown): ModelEntry[
   ];
 }
 
-export async function listAccountsViaPaseoClient(serverId: string): Promise<ListAccountsOutput> {
+export async function listAccountsViaPaseoClient(
+  serverId: string,
+  options?: { ensureRuntime?: () => Promise<void> },
+): Promise<ListAccountsOutput> {
   const client: HostPaseoClient = getPaseoClient(serverId);
   let [{ config }, snapshot] = await Promise.all([
     client.config.get(),
@@ -446,26 +462,38 @@ export async function listAccountsViaPaseoClient(serverId: string): Promise<List
   );
 
   // Reconcile remote host model thinkingOptions (e.g. Antigravity Carbon Low/Medium/High, Codex/Antigravity relays)
+  // and upgrade any legacy wrapper `-e` scripts to standalone-capable loaders.
   const patchProviders: Record<string, RawProviderConfig> = {};
   const toRefresh: string[] = [];
+  let hasAnyWrapper = false;
   for (const [id, cfg] of Object.entries(rawProviders)) {
-    const meta = classifyProviderMeta(id, cfg);
-    if (meta.kind === "antigravity" && meta.antigravityMode === "api-key" && cfg.extends === "acp") {
-      const prevModels = asModels(cfg.models);
+    let workingCfg = cfg;
+    if (isWrapperCommand(cfg.command)) {
+      hasAnyWrapper = true;
+      const upgraded = upgradeStaleWrapperCommand(cfg.command);
+      if (upgraded) {
+        workingCfg = { ...workingCfg, command: upgraded };
+        patchProviders[id] = workingCfg;
+        if (cfg.enabled ?? true) toRefresh.push(id);
+      }
+    }
+    const meta = classifyProviderMeta(id, workingCfg);
+    if (meta.kind === "antigravity" && meta.antigravityMode === "api-key" && workingCfg.extends === "acp") {
+      const prevModels = asModels(workingCfg.models);
       const desiredModels = enrichModelsWithThinkingOptions(
         prevModels.length > 0 ? prevModels : ANTIGRAVITY_DEFAULT_ACP_MODELS,
         "antigravity",
       );
       if (JSON.stringify(prevModels) !== JSON.stringify(desiredModels)) {
-        patchProviders[id] = { ...cfg, models: desiredModels };
-        if (cfg.enabled ?? true) toRefresh.push(id);
+        patchProviders[id] = { ...workingCfg, models: desiredModels };
+        if (workingCfg.enabled ?? true) toRefresh.push(id);
       }
     } else if (
       meta.kind === "codex-relay" ||
       meta.kind === "claude-relay" ||
       (meta.kind === "antigravity" && meta.antigravityMode === "relay")
     ) {
-      const prevModels = asModels(cfg.models);
+      const prevModels = asModels(workingCfg.models);
       if (prevModels.length > 0) {
         const ctx =
           meta.kind === "antigravity"
@@ -475,11 +503,14 @@ export async function listAccountsViaPaseoClient(serverId: string): Promise<List
               : "claude-relay";
         const enriched = enrichModelsWithThinkingOptions(prevModels, ctx);
         if (JSON.stringify(prevModels) !== JSON.stringify(enriched)) {
-          patchProviders[id] = { ...cfg, models: enriched };
-          if (cfg.enabled ?? true) toRefresh.push(id);
+          patchProviders[id] = { ...workingCfg, models: enriched };
+          if (workingCfg.enabled ?? true) toRefresh.push(id);
         }
       }
     }
+  }
+  if (hasAnyWrapper && !hasEnabledLocalPlugin(config)) {
+    await options?.ensureRuntime?.().catch(() => undefined);
   }
   if (snapshotMap.has("antigravity") || "antigravity" in rawProviders) {
     const currentAgy = patchProviders.antigravity ?? rawProviders.antigravity ?? {};
@@ -745,6 +776,19 @@ export async function listAccountsViaPaseoClient(serverId: string): Promise<List
       ? env[RELAY_CHECKIN_PATH_ENV]?.trim() || null
       : null;
 
+    const canLogin =
+      (kind === "codex-official" && !codexSource) ||
+      kind === "claude-official" ||
+      (kind === "antigravity" && antigravityMode === "google-oauth") ||
+      (kind === "domestic-acp" &&
+        (domesticPreset === "trae" || isQoderPreset(domesticPreset) || domesticPreset === "kimi"));
+    const supportsDeviceLogin = kind === "codex-official" && !codexSource;
+    const canLogout =
+      (kind === "codex-official" && !codexSource) ||
+      kind === "claude-official" ||
+      (kind === "antigravity" && antigravityMode === "google-oauth") ||
+      (kind === "domestic-acp" && (domesticPreset === "trae" || isQoderPreset(domesticPreset)));
+
     return {
       id,
       label: cfg.label || defaultBuiltinLabels[id] || entry?.label || id,
@@ -773,9 +817,9 @@ export async function listAccountsViaPaseoClient(serverId: string): Promise<List
       enabled,
       isBuiltin,
       canDelete,
-      canLogin: false,
-      supportsDeviceLogin: false,
-      canLogout: false,
+      canLogin,
+      supportsDeviceLogin,
+      canLogout,
       authState,
       authSummary,
       accountEmail: null,
@@ -864,20 +908,6 @@ function randomNonce(): string {
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function pickRemoteWorkspaceId(client: HostPaseoClient): Promise<string | null> {
-  const res = await Promise.resolve()
-    .then(() => client.workspaces?.list?.())
-    .catch(() => null);
-  const entries = (res as { entries?: Array<{ id?: unknown }> } | null)?.entries;
-  if (!Array.isArray(entries)) return null;
-  for (const item of entries) {
-    if (typeof item?.id === "string" && item.id.trim()) {
-      return item.id.trim();
-    }
-  }
-  return null;
 }
 
 async function tryHydrateRemoteQoderViaTerminal(
@@ -1490,6 +1520,122 @@ export async function saveCodexSourceViaPaseoClient(
   return { id, label };
 }
 
+const MAX_ANTIGRAVITY_TOKEN_BYTES = 32_768;
+
+const ANTIGRAVITY_AUTH_EXPORT_SCRIPT = `
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const candidates = [path.join(os.homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token')];
+if ((process.env.ANTIGRAVITY_HOME || '').trim()) {
+  candidates.push(path.join(process.env.ANTIGRAVITY_HOME.trim(), 'antigravity-oauth-token'));
+}
+for (const p of candidates) {
+  try {
+    const raw = fs.readFileSync(p, 'utf8');
+    const parsed = JSON.parse(raw);
+    const tok = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.token : null;
+    if (tok && typeof tok === 'object' && !Array.isArray(tok) &&
+        ((typeof tok.refresh_token === 'string' && tok.refresh_token.trim()) ||
+         (typeof tok.access_token === 'string' && tok.access_token.trim()))) {
+      return {
+        tokenJson: JSON.stringify(parsed),
+        email: typeof parsed.id_token_email === 'string' && parsed.id_token_email.trim() ? parsed.id_token_email.trim() : null,
+      };
+    }
+  } catch {}
+}
+throw new Error('Antigravity OAuth token file was not found on the source host (desktop hosts using OS keychain do not store a portable token file).');
+`;
+
+const ANTIGRAVITY_AUTH_HYDRATE_ONESHOT_SCRIPT =
+  "import { randomBytes } from 'node:crypto'; import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { dirname, join } from 'node:path'; const raw = Buffer.from(process.env.PASEO_AGY_SYNC_PAYLOAD_B64 || '', 'base64').toString('utf8'); const parsed = JSON.parse(raw); const tok = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.token : null; if (!tok || typeof tok !== 'object' || (!(typeof tok.refresh_token === 'string' && tok.refresh_token.trim()) && !(typeof tok.access_token === 'string' && tok.access_token.trim()))) { console.error('PASEO_AGY_SYNC_INVALID'); process.exit(1); } const dest = join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token'); mkdirSync(dirname(dest), { recursive: true, mode: 0o700 }); const tmp = dest + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(tmp, JSON.stringify(parsed) + '\\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(tmp, dest); } finally { rmSync(tmp, { force: true }); } console.error('PASEO_AGY_SYNC_OK:' + (process.env.PASEO_AGY_SYNC_NONCE || '')); process.exit(1);";
+
+const ANTIGRAVITY_AUTH_HYDRATE_TERMINAL_SCRIPT = `
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const parsed = JSON.parse(String(payload.tokenJson || ''));
+const tok = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.token : null;
+if (!tok || typeof tok !== 'object' ||
+    (!(typeof tok.refresh_token === 'string' && tok.refresh_token.trim()) &&
+     !(typeof tok.access_token === 'string' && tok.access_token.trim()))) {
+  throw new Error('Antigravity OAuth token payload is invalid.');
+}
+const dest = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+const tmp = dest + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
+try {
+  fs.writeFileSync(tmp, JSON.stringify(parsed) + '\\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  fs.renameSync(tmp, dest);
+} finally {
+  fs.rmSync(tmp, { force: true });
+}
+return { ok: true };
+`;
+
+export async function exportAntigravityAuthViaPaseoClient(
+  serverId: string,
+): Promise<AntigravityExportedAuth> {
+  const client = getPaseoClient(serverId);
+  const res = await runRemoteNodeJson<{ tokenJson?: unknown; email?: unknown }>(client, {
+    name: "antigravity-auth-export",
+    script: ANTIGRAVITY_AUTH_EXPORT_SCRIPT,
+    payload: {},
+    timeoutMs: 15_000,
+  });
+  if (
+    typeof res?.tokenJson !== "string" ||
+    !res.tokenJson.trim() ||
+    res.tokenJson.includes("\0") ||
+    res.tokenJson.length > MAX_ANTIGRAVITY_TOKEN_BYTES
+  ) {
+    throw new Error("Antigravity OAuth token on the source host is incomplete or invalid.");
+  }
+  return {
+    tokenJson: res.tokenJson.trim(),
+    email: typeof res.email === "string" && res.email.trim() ? res.email.trim() : null,
+  };
+}
+
+async function hydrateRemoteAntigravityAuth(
+  client: HostPaseoClient,
+  opts: {
+    isWindowsTarget: boolean;
+    tokenJson: string;
+  },
+): Promise<void> {
+  const nonce = randomNonce();
+  const payloadB64 = utf8ToBase64(opts.tokenJson);
+  try {
+    await runRemoteOneShotProvider(client, {
+      idPrefix: "agy-auth-sync",
+      script: ANTIGRAVITY_AUTH_HYDRATE_ONESHOT_SCRIPT,
+      env: {
+        PASEO_AGY_SYNC_PAYLOAD_B64: payloadB64,
+        PASEO_AGY_SYNC_NONCE: nonce,
+      },
+      okMarker: `PASEO_AGY_SYNC_OK:${nonce}`,
+      isWindows: opts.isWindowsTarget,
+    });
+    return;
+  } catch (oneShotErr) {
+    const workspaceId = await pickRemoteWorkspaceId(client);
+    if (!workspaceId || typeof client.terminals?.create !== "function") {
+      throw new Error(
+        `Failed to sync Antigravity sign-in to target host: ${oneShotErr instanceof Error ? oneShotErr.message : String(oneShotErr)}`,
+      );
+    }
+    await runRemoteNodeJson(client, {
+      name: "antigravity-auth-hydrate",
+      script: ANTIGRAVITY_AUTH_HYDRATE_TERMINAL_SCRIPT,
+      payload: { tokenJson: opts.tokenJson },
+      timeoutMs: 15_000,
+    });
+  }
+}
+
 export async function saveProxySourceViaPaseoClient(
   serverId: string,
   agentId: "antigravity" | "claude" | "codex",
@@ -1500,15 +1646,57 @@ export async function saveProxySourceViaPaseoClient(
     claudeOauthToken?: string;
     noProxy?: string;
     ensureRuntime?: () => Promise<void>;
+    ensureRoute?: () => Promise<EnsureRemoteSshRouteResult>;
+    antigravityAuth?: AntigravityExportedAuth;
+    hydrateAntigravityAuth?: () => Promise<void>;
+    antigravityAuthWarning?: string;
   } = {},
-): Promise<{ id: string; label: string }> {
+): Promise<{ id: string; label: string; warning?: string }> {
   const client = getPaseoClient(serverId);
   const { config } = await client.config.get();
   await options.ensureRuntime?.();
   const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
   const previous = rawProviders[agentId] ?? {};
   const previousEnv = asStringRecord(previous.env);
-  const originalCmd = resolveRestoredCommand(previous);
+  const restoredOriginalCmd = resolveRestoredCommand(previous);
+  const originalCmd =
+    agentId === "antigravity" &&
+    restoredOriginalCmd &&
+    restoredOriginalCmd[0]?.trim().toLowerCase() === "antigravity"
+      ? undefined
+      : restoredOriginalCmd;
+
+  const isWindowsTarget = await detectRemoteIsWindows(client, config);
+  const nodeBin = isWindowsTarget ? "node.exe" : "node";
+
+  const warnings: string[] = [];
+  if (options.antigravityAuthWarning) {
+    warnings.push(options.antigravityAuthWarning);
+  }
+
+  let routeResult: EnsureRemoteSshRouteResult | null = null;
+  if (!source.fixedProxyUrl?.trim()) {
+    try {
+      routeResult = options.ensureRoute
+        ? await options.ensureRoute()
+        : await ensureRemoteSshRouteViaPaseoClient(serverId, source.serverId);
+    } catch {
+      routeResult = { status: "missing" };
+    }
+  }
+
+  let hydratedAntigravityAuth = false;
+  if (agentId === "antigravity" && options.antigravityAuth) {
+    if (options.hydrateAntigravityAuth) {
+      await options.hydrateAntigravityAuth();
+    } else {
+      await hydrateRemoteAntigravityAuth(client, {
+        isWindowsTarget,
+        tokenJson: options.antigravityAuth.tokenJson,
+      });
+    }
+    hydratedAntigravityAuth = true;
+  }
 
   const nextEnv: Record<string, string> = { ...previousEnv };
   stripSourceBindingEnv(nextEnv);
@@ -1531,6 +1719,9 @@ export async function saveProxySourceViaPaseoClient(
     nextEnv.PASEO_ORIGINAL_COMMAND = JSON.stringify(originalCmd);
     nextEnv.PASEO_PROXY_SOURCE_TARGET_CMD = JSON.stringify(originalCmd);
   }
+  if (agentId === "antigravity" && (hydratedAntigravityAuth || previousEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE === "1")) {
+    nextEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE = "1";
+  }
   if (options.noProxy?.trim()) {
     nextEnv.NO_PROXY = options.noProxy.trim();
   } else {
@@ -1547,9 +1738,6 @@ export async function saveProxySourceViaPaseoClient(
       nextEnv.ANTHROPIC_API_KEY = options.apiKey.trim();
     }
   }
-
-  const isWindowsTarget = await detectRemoteIsWindows(client, config);
-  const nodeBin = isWindowsTarget ? "node.exe" : "node";
 
   if (agentId in rawProviders) {
     await client.config.patch({ removeProviders: [agentId] });
@@ -1576,8 +1764,25 @@ export async function saveProxySourceViaPaseoClient(
   });
   await client.providers.refresh({ providers: [agentId] }).catch(() => undefined);
 
+  const snap = await client.providers.snapshot().catch(() => null);
+  const liveEntry = snap?.entries.find((e) => e.provider === agentId);
+  if (!source.fixedProxyUrl?.trim() && routeResult?.status === "missing") {
+    warnings.push(
+      `Target host has no SSH route configured for ${source.hostLabel} (${source.serverId}). Open SSH Routes on the target host to configure it.`,
+    );
+  } else if (liveEntry && (liveEntry.status === "error" || liveEntry.status === "unavailable")) {
+    warnings.push(
+      liveEntry.error ||
+        `${agentId} is ${liveEntry.status} on the target host. Check that the CLI is installed and the SSH route / sign-in is ready.`,
+    );
+  }
+
   const nameMap = { antigravity: "Antigravity (built-in)", claude: "Claude (built-in)", codex: "Codex (built-in)" };
-  return { id: agentId, label: `${nameMap[agentId]} · Via ${source.hostLabel}` };
+  return {
+    id: agentId,
+    label: `${nameMap[agentId]} · Via ${source.hostLabel}`,
+    ...(warnings.length > 0 ? { warning: warnings.join(" ") } : {}),
+  };
 }
 
 export async function saveAccountViaPaseoClient(
@@ -1594,6 +1799,9 @@ export async function saveAccountViaPaseoClient(
     workbuddyAuth?: WorkBuddySyncedAuth;
     hydrateWorkBuddyAuth?: (configDir?: string) => Promise<void
 >;
+    antigravityAuth?: AntigravityExportedAuth;
+    hydrateAntigravityAuth?: () => Promise<void>;
+    antigravityAuthWarning?: string;
     ensureRuntime?: () => Promise<void>;
   } = {},
 ): Promise<{ id: string; label: string; warning?: string }> {
@@ -1816,6 +2024,9 @@ export async function saveAccountViaPaseoClient(
           apiKey: effectiveAntigravityMode === "api-key" ? input.apiKey : undefined,
           noProxy: input.noProxy,
           ensureRuntime: options.ensureRuntime,
+          antigravityAuth: effectiveAntigravityMode === "google-oauth" ? options.antigravityAuth : undefined,
+          hydrateAntigravityAuth: effectiveAntigravityMode === "google-oauth" ? options.hydrateAntigravityAuth : undefined,
+          antigravityAuthWarning: effectiveAntigravityMode === "google-oauth" ? options.antigravityAuthWarning : undefined,
         });
       }
       const restoredCmd = resolveRestoredCommand(previous);
@@ -1832,6 +2043,20 @@ export async function saveAccountViaPaseoClient(
       } else {
         delete nextEnv.GEMINI_API_KEY;
         delete nextEnv.GOOGLE_API_KEY;
+        if (options.antigravityAuth) {
+          if (options.hydrateAntigravityAuth) {
+            await options.hydrateAntigravityAuth();
+          } else {
+            const isWindowsTarget = await detectRemoteIsWindows(client, config);
+            await hydrateRemoteAntigravityAuth(client, {
+              isWindowsTarget,
+              tokenJson: options.antigravityAuth.tokenJson,
+            });
+          }
+          if (!nextEnv.SSH_CONNECTION && !nextEnv.SSH_CLIENT && !nextEnv.SSH_TTY) {
+            nextEnv.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22";
+          }
+        }
       }
       const directCmd = normalizeAntigravityDirectCommand(restoredCmd);
       applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy);
@@ -2246,7 +2471,7 @@ export async function saveAccountViaPaseoClient(
     await options.deployModelKey(id);
     hasDeployedAcpKey = true;
   }
-  let deployWarning: string | undefined;
+  let deployWarning: string | undefined = options.antigravityAuthWarning;
   if (options.crossHostDeploy && input.kind === "domestic-acp" && enabled) {
     await client.providers.refresh({ providers: [id] });
     const snapshot = await client.providers.snapshot();

@@ -6,7 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  applyAntigravityTokenFileEnv,
   readSharedTunnelProxy,
+  resolveAntigravityTokenFilePath,
   resolveTargetCommand,
   startHttpToSocksBridge,
 } from "./ssh-proxy-launcher.mjs";
@@ -522,6 +524,44 @@ describe("resolveTargetCommand and readSharedTunnelProxy", () => {
     });
     expect(stale.bin).not.toBe("/nonexistent/path/to/agy");
     expect(stale.args).toEqual(["acp", "--disable-telemetry"]);
+
+    // Misconfigured bare "antigravity" binary normalizes to host default agy executable
+    const wrongBin = resolveTargetCommand("antigravity", ["acp"], {
+      PASEO_PROXY_SOURCE_TARGET_CMD: JSON.stringify(["antigravity", "acp"]),
+    });
+    expect(wrongBin.bin.toLowerCase()).not.toBe("antigravity");
+    expect(wrongBin.args).toEqual(["acp", "--disable-telemetry"]);
+  });
+
+  it("injects SSH_CONNECTION when PASEO_ANTIGRAVITY_USE_TOKEN_FILE=1 and token file exists", async () => {
+    const fakeHome = await mkdtemp(path.join(os.tmpdir(), "paseo-agy-token-env-"));
+    cleanups.push(() => rm(fakeHome, { recursive: true, force: true }));
+    const tokenPath = resolveAntigravityTokenFilePath(["acp", "--disable-telemetry"], fakeHome);
+    expect(tokenPath).toBe(path.join(fakeHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"));
+
+    // Without token file on disk, do not force SSH_CONNECTION for normal ACP runs
+    const withoutFile: Record<string, string | undefined> = {};
+    applyAntigravityTokenFileEnv(
+      withoutFile,
+      "antigravity",
+      ["acp", "--disable-telemetry"],
+      { PASEO_ANTIGRAVITY_USE_TOKEN_FILE: "1" },
+      fakeHome,
+    );
+    expect(withoutFile.SSH_CONNECTION).toBeUndefined();
+
+    // Once token file exists, inject SSH_CONNECTION so desktop agy reads the token file instead of OS keyring
+    await mkdir(path.dirname(tokenPath), { recursive: true });
+    await writeFile(tokenPath, JSON.stringify({ token: { refresh_token: "1//ok" } }), { mode: 0o600 });
+    const withFile: Record<string, string | undefined> = {};
+    applyAntigravityTokenFileEnv(
+      withFile,
+      "antigravity",
+      ["acp", "--disable-telemetry"],
+      { PASEO_ANTIGRAVITY_USE_TOKEN_FILE: "1" },
+      fakeHome,
+    );
+    expect(withFile.SSH_CONNECTION).toBe("127.0.0.1 1 127.0.0.1 22");
   });
 
   it("reads a live shared tunnel state file from PASEO_HOME", async () => {

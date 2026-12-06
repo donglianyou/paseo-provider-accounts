@@ -1,9 +1,13 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { beforeEach, describe, expect, test } from "vitest";
 import {
   RUNTIME_LAUNCHER_FILES,
   buildRuntimeBundle,
   clearRuntimeBundleCache,
+  ensureLocalStandaloneRuntime,
 } from "./runtime-bundle";
 
 describe("buildRuntimeBundle", () => {
@@ -32,6 +36,27 @@ describe("buildRuntimeBundle", () => {
     for (const filename of RUNTIME_LAUNCHER_FILES) {
       expect(typeof decoded.files[filename]).toBe("string");
       expect(decoded.files[filename]!.length).toBeGreaterThan(200);
+    }
+  });
+
+  test("ensureLocalStandaloneRuntime writes all launcher files and skips redundant writes", async () => {
+    const fakePaseo = {
+      config: {
+        get: async () => ({ config: {} }),
+      },
+    } as Parameters<typeof buildRuntimeBundle>[0];
+    const tmpHome = await mkdtemp(path.join(os.tmpdir(), "paseo-rt-home-"));
+    try {
+      const first = await ensureLocalStandaloneRuntime(fakePaseo, { paseoHome: tmpHome });
+      expect(first.staged).toBe(true);
+      const ver = (await readFile(path.join(first.dir, ".version"), "utf8")).trim();
+      expect(ver).toBe(first.version);
+
+      const second = await ensureLocalStandaloneRuntime(fakePaseo, { paseoHome: tmpHome });
+      expect(second.staged).toBe(false);
+      expect(second.version).toBe(first.version);
+    } finally {
+      await rm(tmpHome, { recursive: true, force: true });
     }
   });
 });

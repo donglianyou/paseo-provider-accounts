@@ -265,7 +265,9 @@
     "relayCheckinUserPlaceholder": "مثل 12345",
     "relayCheckinPathLabel": "مسار تسجيل الحضور المخصص (اختياري)",
     "relayCheckinPathHint": "اتركه فارغاً لتجربة /api/user/checkin و /api/user/sign_in و /api/user/self/checkin تلقائياً.",
-    "relayCheckinInvalidPath": "يجب أن يكون مسار تسجيل الحضور مساراً نسبياً يبدأ بـ /."
+    "relayCheckinInvalidPath": "يجب أن يكون مسار تسجيل الحضور مساراً نسبياً يبدأ بـ /.",
+    "syncAntigravitySignIn": "مزامنة تسجيل دخول Antigravity من {{value}} (دون إعادة تسجيل)",
+    "syncAntigravitySignInHint": "ينسخ ملف antigravity-oauth-token من المضيف المصدر (بصلاحية 0600 دون حفظه في config.json) لتشغيل Antigravity فوراً على المضيفات المستهدفة. يتم التخطي إذا كان المصدر يعتمد على سلسلة مفاتيح النظام فقط."
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "أدخل عنوان الوكيل الأول قبل الاختبار.",
@@ -412,7 +414,8 @@
     "useTheBuiltInCardsToSwitch": "استخدم البطاقات المدمجة لتحويل الحسابات، أو اختيار نقطة نهاية رسمية أو إرسال، أو إرسال الحساب إلى مضيفين آخرين باستخدام توجيه SSH.",
     "guide": "دليل الاستخدام",
     "hostSelectorDifference": "الفرق بين المضيفين",
-    "hostBarHint": "يبدّل المضيف الذي تعرض إعداداته أو تعدّلها (بما في ذلك المضيفون دون هذه الإضافة). استخدم قائمة المضيف أعلى اليمين لتسجيل الدخول المحلي وفحص الحصة ومسارات SSH."
+    "hostBarHint": "يبدّل المضيف الذي تعرض إعداداته أو تعدّلها (بما في ذلك المضيفون دون هذه الإضافة). استخدم قائمة المضيف أعلى اليمين لتسجيل الدخول المحلي وفحص الحصة ومسارات SSH.",
+    "hostsUpdatedWithWarnings": "تم تحديث {{succeeded}} مضيفاً، مع تحذيرات: {{value}}"
   },
   "diagnostics": {
     "builtInCodex": "Codex (مدمج)",

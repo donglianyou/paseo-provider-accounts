@@ -1075,6 +1075,25 @@ function buildStandaloneRuntimeLoader(filename: string): string {
 export const LOAD_CODEX_SOURCE = buildStandaloneRuntimeLoader("codex-source.mjs");
 export const LOAD_SSH_PROXY_LAUNCHER = buildStandaloneRuntimeLoader("ssh-proxy-launcher.mjs");
 
+export function upgradeStaleWrapperCommand(command: unknown): string[] | null {
+  if (!Array.isArray(command) || command.length < 4) return null;
+  if (command[0] !== "node" && command[0] !== "node.exe") return null;
+  if (!command.includes("--input-type=module")) return null;
+  const evalIdx = command.indexOf("-e");
+  if (evalIdx < 0 || typeof command[evalIdx + 1] !== "string") return null;
+  const currentScript = command[evalIdx + 1];
+  let desiredScript: string | null = null;
+  if (currentScript.includes("ssh-proxy-launcher.mjs")) {
+    desiredScript = LOAD_SSH_PROXY_LAUNCHER;
+  } else if (currentScript.includes("codex-source.mjs")) {
+    desiredScript = LOAD_CODEX_SOURCE;
+  }
+  if (!desiredScript || currentScript === desiredScript) return null;
+  const next = [...command.map(String)];
+  next[evalIdx + 1] = desiredScript;
+  return next;
+}
+
 export const SaveAccountInputSchema = z.object({
   mode: z.enum(["create", "edit"]),
   id: z.string().trim().optional(),
@@ -1474,6 +1493,31 @@ export const importWorkBuddyAuthRpc = defineRpc({
     auth: WorkBuddySyncedAuthSchema,
   }),
   output: z.object({ ok: z.literal(true), snapshotPath: z.string().min(1) }),
+});
+
+export const AntigravityExportedAuthSchema = z.object({
+  tokenJson: z.string().min(1).max(32_768),
+  email: z.string().nullable().optional(),
+});
+export type AntigravityExportedAuth = z.infer<typeof AntigravityExportedAuthSchema>;
+
+export const exportAntigravityAuthRpc = defineRpc({
+  name: "accounts.antigravity.export-auth",
+  input: z.object({
+    sourceServerId: z.string().trim().min(1).optional(),
+  }),
+  output: AntigravityExportedAuthSchema,
+});
+
+export const importAntigravityAuthRpc = defineRpc({
+  name: "accounts.antigravity.import-auth",
+  input: z.object({
+    tokenJson: z.string().min(1).max(32_768),
+  }),
+  output: z.object({
+    ok: z.literal(true),
+    email: z.string().nullable().optional(),
+  }),
 });
 
 export const saveAccountRpc = defineRpc({

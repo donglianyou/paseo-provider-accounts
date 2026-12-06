@@ -265,7 +265,9 @@
     "relayCheckinUserPlaceholder": "e.g. 12345",
     "relayCheckinPathLabel": "Custom check-in path (optional)",
     "relayCheckinPathHint": "Leave blank to auto-try /api/user/checkin, /api/user/sign_in, and /api/user/self/checkin.",
-    "relayCheckinInvalidPath": "Check-in path must be a relative path starting with /."
+    "relayCheckinInvalidPath": "Check-in path must be a relative path starting with /.",
+    "syncAntigravitySignIn": "Sync Antigravity sign-in from {{value}} (no re-login)",
+    "syncAntigravitySignInHint": "Copies the source host’s antigravity-oauth-token file (0600, never stored in config.json) so target hosts can use Antigravity immediately. If the source uses a desktop OS keychain without a token file, sign-in sync is skipped."
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "Enter the primary proxy address before testing.",
@@ -395,7 +397,7 @@
     "primaryProxySupportsHttpAndSocks5For": "Primary proxy: {{primaryProxy}}{{value}}. Supports HTTP and SOCKS5 for official providers. Existing SSH routes and relays keep their settings.",
     "backupProxy2": " · Backup proxy: {{backupProxy}}",
     "sendAnAccountFromABuiltIn": "Send an account from a built-in agent card to use its SSH route, or configure and sync a LAN HTTP or local SOCKS5 proxy here.",
-    "youAreViewingSendACodexAccount": "You are viewing {{label}}. Send a Codex account from {{label2}} to reuse its sign-in, or route Antigravity or Claude through {{label3}} with SSH. To sign in locally or edit SSH routes on {{label4}}, select that host first.",
+    "youAreViewingSendACodexAccount": "You are viewing {{label}}. Send a Codex account from {{label2}} to reuse its sign-in, or send Antigravity / Claude via {{label3}} over SSH (Antigravity can also sync its token file). You can sign in and edit SSH routes for {{label4}} directly from this bar.",
     "all": "All",
     "builtInAgents2": "Built-in agents",
     "regionalAcp": "Regional / ACP",
@@ -412,7 +414,8 @@
     "useTheBuiltInCardsToSwitch": "Use the built-in cards to switch accounts, choose an official or relay endpoint, or send the account to other hosts using SSH routing.",
     "guide": "Guide",
     "hostSelectorDifference": "Host roles",
-    "hostBarHint": "Switches which host's config you view or edit (including hosts without this plugin). Use the top-right host menu for local sign-in, quota checks, and SSH routes."
+    "hostBarHint": "Switch the host to view, sign in, or edit accounts and SSH routes (including hosts without this plugin). Use the top-right host picker when multiple hosts have this plugin installed for local check-in or quota.",
+    "hostsUpdatedWithWarnings": "Updated {{succeeded}} host(s), with warnings: {{value}}"
   },
   "diagnostics": {
     "builtInCodex": "Codex (built-in)",

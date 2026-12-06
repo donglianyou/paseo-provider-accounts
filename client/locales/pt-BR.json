@@ -265,7 +265,9 @@
     "relayCheckinUserPlaceholder": "ex. 12345",
     "relayCheckinPathLabel": "Caminho de check-in personalizado (opcional)",
     "relayCheckinPathHint": "Deixe em branco para tentar /api/user/checkin, /api/user/sign_in e /api/user/self/checkin.",
-    "relayCheckinInvalidPath": "O caminho de check-in deve ser um caminho relativo começando com /."
+    "relayCheckinInvalidPath": "O caminho de check-in deve ser um caminho relativo começando com /.",
+    "syncAntigravitySignIn": "Sincronizar login do Antigravity de {{value}} (sem novo login)",
+    "syncAntigravitySignInHint": "Copia o arquivo antigravity-oauth-token do host de origem (0600, nunca salvo em config.json) para uso imediato nos hosts de destino. Se a origem usar apenas o chaveiro do sistema, a sincronização é ignorada."
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "Digite o endereço de proxy principal antes do teste.",
@@ -412,7 +414,8 @@
     "useTheBuiltInCardsToSwitch": "Use os cartões incorporados para trocar contas, escolher um endpoint oficial ou de relaxe ou enviar a conta para outros hosts usando roteamento SSH.",
     "guide": "Guia",
     "hostSelectorDifference": "Papel dos hosts",
-    "hostBarHint": "Altera qual host você visualiza ou edita (inclusive hosts sem este plugin). Use o menu superior direito para login local, consulta de cota e rotas SSH."
+    "hostBarHint": "Altera qual host você visualiza ou edita (inclusive hosts sem este plugin). Use o menu superior direito para login local, consulta de cota e rotas SSH.",
+    "hostsUpdatedWithWarnings": "{{succeeded}} host(s) atualizado(s), com avisos: {{value}}"
   },
   "diagnostics": {
     "builtInCodex": "Codex (integrado)",

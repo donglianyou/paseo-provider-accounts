@@ -265,7 +265,9 @@
     "relayCheckinUserPlaceholder": "例: 12345",
     "relayCheckinPathLabel": "カスタムチェックインパス (任意)",
     "relayCheckinPathHint": "空欄の場合、/api/user/checkin、/api/user/sign_in、/api/user/self/checkin を順に試行します。",
-    "relayCheckinInvalidPath": "チェックインパスは / で始まる相対パスにしてください。"
+    "relayCheckinInvalidPath": "チェックインパスは / で始まる相対パスにしてください。",
+    "syncAntigravitySignIn": "{{value}} の Antigravity ログイン状態を同期（再ログイン不要）",
+    "syncAntigravitySignInHint": "送信元ホストの antigravity-oauth-token ファイル（0600、config.json には保存しません）を同期し、対象ホストで再ログインせずにすぐ使えるようにします。デスクトップのキーチェーンのみの場合は同期をスキップします。"
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "テスト前に,主要代理アドレスを入力します.",
@@ -412,7 +414,8 @@
     "useTheBuiltInCardsToSwitch": "SSH ルーティングを使用して内蔵カードを使用してアカウントを切り替えるか,公式またはレレーエンドポイントを選択するか,アカウントを他のホストに送信する.",
     "guide": "使い方ガイド",
     "hostSelectorDifference": "ホストの違い",
-    "hostBarHint": "ここで設定を表示・編集する対象ホストを切り替えます（未導入ホストも含む）。ローカルログイン・クォータ確認・SSH ルートは右上のメニューから切り替えてください。"
+    "hostBarHint": "ここで設定を表示・編集する対象ホストを切り替えます（未導入ホストも含む）。ローカルログイン・クォータ確認・SSH ルートは右上のメニューから切り替えてください。",
+    "hostsUpdatedWithWarnings": "{{succeeded}} 台のホストを更新しました（警告あり: {{value}}）"
   },
   "diagnostics": {
     "builtInCodex": "Codex (組み込み)",

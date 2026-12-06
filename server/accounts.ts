@@ -49,6 +49,7 @@ import {
   resolveSupportedThinkingOption,
   slugifyProviderId,
   tokenizeCommandString,
+  upgradeStaleWrapperCommand,
   type AccountKind,
   type AntigravityHostSyncResult,
   type AntigravityLocalSyncStats,
@@ -629,35 +630,39 @@ async function inspectAntigravityOAuthFile(): Promise<{
   email: string | null;
   authMethod: string | null;
 }> {
-  const appDataDir =
-    process.env.ANTIGRAVITY_HOME?.trim() ||
-    path.join(os.homedir(), ".gemini", "antigravity-cli");
-  const tokenPath = path.join(appDataDir, "antigravity-oauth-token");
-  try {
-    const parsed: unknown = JSON.parse(await readFile(tokenPath, "utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { loggedIn: false, email: null, authMethod: null };
-    }
-    const rec = parsed as Record<string, unknown>;
-    const tokenObj =
-      rec.token && typeof rec.token === "object" && !Array.isArray(rec.token)
-        ? (rec.token as Record<string, unknown>)
-        : null;
-    const hasToken =
-      (typeof tokenObj?.access_token === "string" && tokenObj.access_token.length > 0) ||
-      (typeof tokenObj?.refresh_token === "string" && tokenObj.refresh_token.length > 0);
-    const email =
-      typeof rec.id_token_email === "string" && rec.id_token_email.trim()
-        ? rec.id_token_email.trim()
-        : null;
-    const authMethod =
-      typeof rec.auth_method === "string" && rec.auth_method.trim()
-        ? rec.auth_method.trim()
-        : null;
-    return { loggedIn: hasToken, email, authMethod };
-  } catch {
-    return { loggedIn: false, email: null, authMethod: null };
+  const candidates = [path.join(os.homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token")];
+  const customHome = process.env.ANTIGRAVITY_HOME?.trim();
+  if (customHome) {
+    const customPath = path.join(customHome, "antigravity-oauth-token");
+    if (!candidates.includes(customPath)) candidates.push(customPath);
   }
+  for (const tokenPath of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(await readFile(tokenPath, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const rec = parsed as Record<string, unknown>;
+      const tokenObj =
+        rec.token && typeof rec.token === "object" && !Array.isArray(rec.token)
+          ? (rec.token as Record<string, unknown>)
+          : null;
+      const hasToken =
+        (typeof tokenObj?.access_token === "string" && tokenObj.access_token.length > 0) ||
+        (typeof tokenObj?.refresh_token === "string" && tokenObj.refresh_token.length > 0);
+      if (!hasToken) continue;
+      const email =
+        typeof rec.id_token_email === "string" && rec.id_token_email.trim()
+          ? rec.id_token_email.trim()
+          : null;
+      const authMethod =
+        typeof rec.auth_method === "string" && rec.auth_method.trim()
+          ? rec.auth_method.trim()
+          : null;
+      return { loggedIn: true, email, authMethod };
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return { loggedIn: false, email: null, authMethod: null };
 }
 
 export interface InspectedQoderAuth {
@@ -906,6 +911,7 @@ function stripSourceBindingEnv(env: Record<string, string>): void {
   delete env.PASEO_PROXY_SOURCE_FIXED_URL;
   delete env.PASEO_PROXY_SOURCE_TARGET_CMD;
   delete env.PASEO_ORIGINAL_COMMAND;
+  delete env.PASEO_ANTIGRAVITY_USE_TOKEN_FILE;
 }
 
 export function expandUserPath(rawPath: string): string {
@@ -1083,6 +1089,11 @@ export async function healMissingAccountDirs(paseo: PaseoApi): Promise<string[]>
           ...expandedEnvOverrides,
         },
       };
+    }
+
+    const upgradedWrapper = upgradeStaleWrapperCommand((nextCfg ?? cfg).command);
+    if (upgradedWrapper) {
+      nextCfg = { ...(nextCfg ?? cfg), command: upgradedWrapper };
     }
 
     const meta = classifyProviderMeta(id, nextCfg ?? cfg);
@@ -2118,6 +2129,7 @@ async function buildManagedAccount(
   let authState: AuthState = "unknown";
   let authSummary = "";
   let accountEmail: string | null = null;
+  let antigravityPortableOAuth = false;
   let planType: string | null = null;
   let isolatedDir: string | null = null;
   let baseUrl: string | null = null;
@@ -2282,6 +2294,7 @@ async function buildManagedAccount(
       canLogout = true;
       const oauthInfo = await inspectAntigravityOAuthFile();
       if (oauthInfo.loggedIn) {
+        antigravityPortableOAuth = true;
         authState = "logged_in";
         accountEmail = oauthInfo.email;
         planType = oauthInfo.authMethod === "consumer" ? "Google personal" : oauthInfo.authMethod;
@@ -2447,7 +2460,9 @@ async function buildManagedAccount(
     isolatedDir,
     baseUrl,
     hasApiKey: Boolean(rawKey && rawKey.trim()),
-    hasPortableLogin: domesticPreset !== "minimax-code" && Boolean(env.PASEO_ACCOUNT_LOGIN),
+    hasPortableLogin:
+      (kind === "antigravity" && antigravityMode === "google-oauth" && antigravityPortableOAuth) ||
+      (domesticPreset !== "minimax-code" && Boolean(env.PASEO_ACCOUNT_LOGIN)),
     maskedApiKey: maskSecret(rawKey),
     ...(isRelay
       ? {
@@ -3415,13 +3430,18 @@ export async function logoutAccount(
   }
 
   if (id === "antigravity" && meta.antigravityMode === "google-oauth") {
-    const appDataDir =
-      process.env.ANTIGRAVITY_HOME?.trim() ||
-      path.join(os.homedir(), ".gemini", "antigravity-cli");
-    const tokenPath = path.join(appDataDir, "antigravity-oauth-token");
-    const hadFile = existsSync(tokenPath);
-    if (hadFile) {
-      await rm(tokenPath, { force: true }).catch(() => undefined);
+    const candidates = [path.join(os.homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token")];
+    const customHome = (env.ANTIGRAVITY_HOME || process.env.ANTIGRAVITY_HOME)?.trim();
+    if (customHome) {
+      const customPath = path.join(customHome, "antigravity-oauth-token");
+      if (!candidates.includes(customPath)) candidates.push(customPath);
+    }
+    let hadFile = false;
+    for (const tokenPath of candidates) {
+      if (existsSync(tokenPath)) {
+        hadFile = true;
+        await rm(tokenPath, { force: true }).catch(() => undefined);
+      }
     }
     await paseo.providers.refresh({ providers: [id] }).catch(() => undefined);
     void refreshLocalUsageCache();

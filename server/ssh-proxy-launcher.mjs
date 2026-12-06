@@ -86,7 +86,11 @@ function resolveDefaultTargetCommand(agentKind) {
   const isWin = process.platform === "win32";
   if (agentKind === "antigravity") {
     const candidates = isWin
-      ? [path.join(process.env.LOCALAPPDATA ?? home, "agy", "bin", "agy.exe")]
+      ? [
+          path.join(process.env.LOCALAPPDATA ?? path.join(home, "AppData", "Local"), "agy", "bin", "agy.exe"),
+          path.join(home, ".local", "bin", "agy.exe"),
+          path.join(home, ".antigravity", "bin", "agy.exe"),
+        ]
       : [
           path.join(home, ".local", "bin", "agy"),
           "/opt/homebrew/bin/agy",
@@ -648,7 +652,10 @@ export function resolveTargetCommand(agentKind, forwardedArgs, env = process.env
   }
   if (!base) {
     base = resolveDefaultTargetCommand(agentKind);
-  } else if (path.isAbsolute(base[0]) && !existsSync(base[0])) {
+  } else if (
+    (agentKind === "antigravity" && base[0].trim().toLowerCase() === "antigravity") ||
+    (path.isAbsolute(base[0]) && !existsSync(base[0]))
+  ) {
     const fallback = resolveDefaultTargetCommand(agentKind);
     base = [fallback[0], ...base.slice(1)];
   }
@@ -767,11 +774,42 @@ export async function readSharedTunnelProxy(sourceServerId, options = {}) {
 function stripInternalEnv(baseEnv) {
   const out = { ...baseEnv };
   for (const key of Object.keys(out)) {
-    if (/^(paseo_proxy_source_|paseo_original_command$)/i.test(key)) {
+    if (/^(paseo_proxy_source_|paseo_original_command$|paseo_antigravity_use_token_file$)/i.test(key)) {
       delete out[key];
     }
   }
   return out;
+}
+
+export function resolveAntigravityTokenFilePath(args, home = homedir()) {
+  let geminiDir = ".gemini";
+  let appDataDir = "antigravity-cli";
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if ((arg === "--gemini-dir" || arg === "--gemini_dir") && typeof args[i + 1] === "string" && args[i + 1].trim()) {
+      geminiDir = args[i + 1].trim();
+      i += 1;
+    } else if ((arg === "--app-data-dir" || arg === "--app_data_dir") && typeof args[i + 1] === "string" && args[i + 1].trim()) {
+      appDataDir = args[i + 1].trim();
+      i += 1;
+    }
+  }
+  const baseGemini = path.isAbsolute(geminiDir) ? geminiDir : path.join(home, geminiDir);
+  return path.join(baseGemini, appDataDir, "antigravity-oauth-token");
+}
+
+export function applyAntigravityTokenFileEnv(childEnv, agentKind, args, sourceEnv = process.env, home = homedir()) {
+  if (agentKind !== "antigravity" || sourceEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE !== "1") {
+    return childEnv;
+  }
+  if (childEnv.SSH_CONNECTION || childEnv.SSH_CLIENT || childEnv.SSH_TTY) {
+    return childEnv;
+  }
+  const tokenPath = resolveAntigravityTokenFilePath(args, home);
+  if (existsSync(tokenPath) || args.includes("--login")) {
+    childEnv.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22";
+  }
+  return childEnv;
 }
 
 async function readSshRoute(sourceServerId) {
@@ -953,6 +991,7 @@ async function main() {
   }
 
   const childEnv = stripInternalEnv(process.env);
+  applyAntigravityTokenFileEnv(childEnv, agentKind, args, process.env);
   if (proxyUrl) {
     delete childEnv.http_proxy;
     delete childEnv.https_proxy;

@@ -8,10 +8,12 @@ import {
   deployAcpKeyRpc,
   deleteSshRouteRpc,
   discoverModelsRpc,
+  exportAntigravityAuthRpc,
   exportQoderAuthRpc,
   exportWorkBuddyAuthRpc,
   getCheckinStateRpc,
   getRuntimeBundleRpc,
+  importAntigravityAuthRpc,
   importQoderAuthRpc,
   importWorkBuddyAuthRpc,
   listAccountsRpc,
@@ -52,10 +54,11 @@ import { readApiBalance } from "./server/api-balance";
 import { CheckinManager } from "./server/checkin-manager";
 import { codexPoolMembers, readCodexQuota } from "./server/codex-quota";
 import { deployAcpKey } from "./server/deploy-acp-key";
+import { exportAntigravityAuth, importAntigravityAuth } from "./server/antigravity-auth-sync";
 import { exportQoderAuth, importQoderAuth } from "./server/qoder-auth-sync";
 import { exportWorkBuddyAuth, importWorkBuddyAuth } from "./server/workbuddy-auth-sync";
 import { LoginManager } from "./server/login-manager";
-import { buildRuntimeBundle } from "./server/runtime-bundle";
+import { buildRuntimeBundle, ensureLocalStandaloneRuntime } from "./server/runtime-bundle";
 import { deleteSshRoute, listSshRoutes, saveSshRoute, testSshRoute } from "./server/ssh-routes";
 import { SshTunnelManager } from "./server/ssh-tunnel-manager";
 
@@ -69,6 +72,7 @@ export default function contribute(server: PluginServerContext) {
     checkinManager.attachPaseo(paseo);
     if (reconciledOnce) return;
     reconciledOnce = true;
+    void ensureLocalStandaloneRuntime(paseo).catch(() => undefined);
     void healMissingAccountDirs(paseo).catch(() => {
       reconciledOnce = false;
     });
@@ -235,6 +239,14 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(importWorkBuddyAuthRpc, async (input, { paseo }) => {
     return importWorkBuddyAuth(paseo, input);
+  });
+
+  server.handle(exportAntigravityAuthRpc, async (input, { paseo }) => {
+    return exportAntigravityAuth(paseo, input);
+  });
+
+  server.handle(importAntigravityAuthRpc, async (input, { paseo }) => {
+    return importAntigravityAuth(paseo, input);
   });
 
   server.handle(saveAccountRpc, async (input, { paseo }) => {

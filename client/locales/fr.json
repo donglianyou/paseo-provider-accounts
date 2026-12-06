@@ -265,7 +265,9 @@
     "relayCheckinUserPlaceholder": "ex. 12345",
     "relayCheckinPathLabel": "Chemin d'enregistrement personnalisé (optionnel)",
     "relayCheckinPathHint": "Laissez vide pour essayer /api/user/checkin, /api/user/sign_in et /api/user/self/checkin.",
-    "relayCheckinInvalidPath": "Le chemin d'enregistrement doit être un chemin relatif commençant par /."
+    "relayCheckinInvalidPath": "Le chemin d'enregistrement doit être un chemin relatif commençant par /.",
+    "syncAntigravitySignIn": "Synchroniser la session Antigravity depuis {{value}} (sans reconnexion)",
+    "syncAntigravitySignInHint": "Copie le fichier antigravity-oauth-token de l’hôte source (0600, jamais enregistré dans config.json) afin que les hôtes cibles utilisent Antigravity immédiatement. Ignoré si la source utilise uniquement le trousseau du système."
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "Entrez l'adresse de proxy primaire avant le test.",
@@ -412,7 +414,8 @@
     "useTheBuiltInCardsToSwitch": "Utilisez les cartes intégrées pour changer de compte, choisir un terminal officiel ou de relais ou envoyer le compte à d'autres hôtes en utilisant le routage SSH.",
     "guide": "Guide",
     "hostSelectorDifference": "Rôle des hôtes",
-    "hostBarHint": "Change l'hôte dont vous consultez ou modifiez la configuration (y compris sans ce plugin). Utilisez le menu en haut à droite pour la connexion locale, les quotas et les routes SSH."
+    "hostBarHint": "Change l'hôte dont vous consultez ou modifiez la configuration (y compris sans ce plugin). Utilisez le menu en haut à droite pour la connexion locale, les quotas et les routes SSH.",
+    "hostsUpdatedWithWarnings": "{{succeeded}} hôte(s) mis à jour, avec avertissements : {{value}}"
   },
   "diagnostics": {
     "builtInCodex": "Codex (intégré)",

@@ -37,3 +37,16 @@ export function readSharedTunnelProxy(
   sourceServerId: string,
   options?: { paseoHome?: string; expectedSshHost?: string; waitMs?: number },
 ): Promise<string | null>;
+
+export function resolveAntigravityTokenFilePath(
+  args: string[],
+  home?: string,
+): string;
+
+export function applyAntigravityTokenFileEnv(
+  childEnv: Record<string, string | undefined>,
+  agentKind: string,
+  args: string[],
+  sourceEnv?: Record<string, string | undefined>,
+  home?: string,
+): Record<string, string | undefined>;

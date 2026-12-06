@@ -241,6 +241,7 @@ export interface SaveAccountSubmitOptions {
   targetServerIds: string[];
   deployModelKey?: boolean;
   deployProxySource?: ProxySourceBinding | null;
+  syncAntigravityAuth?: boolean;
 }
 
 export interface EditAccountModalProps {
@@ -467,6 +468,7 @@ export function EditAccountModal({
   const [localProxySourceFixedUrl, setLocalProxySourceFixedUrl] = useState("");
   const [deployViaSourceSshProxy, setDeployViaSourceSshProxy] = useState(true);
   const [deployFixedTunnelUrl, setDeployFixedTunnelUrl] = useState("");
+  const [syncAntigravityAuth, setSyncAntigravityAuth] = useState(true);
   const [overwriteTargetBuiltin, setOverwriteTargetBuiltin] = useState(false);
 
   const onlineHosts = useMemo(() => hosts.filter((h) => h.status === "online"), [hosts]);
@@ -538,6 +540,13 @@ export function EditAccountModal({
     setClaudeOauthToken("");
     setDeployViaSourceSshProxy(true);
     setDeployFixedTunnelUrl("");
+    setSyncAntigravityAuth(
+      Boolean(
+        editing?.kind === "antigravity" &&
+          (editing.antigravityMode ?? (editing.id === "antigravity" ? "google-oauth" : "api-key")) === "google-oauth" &&
+          (editing.hasPortableLogin || editing.authState === "logged_in"),
+      ),
+    );
     setOverwriteTargetBuiltin(false);
     const sourceCommand = tokenizeCommandString(editing?.commandPreview ?? "");
     const sourceUsesDsh = editing?.domesticPreset === "custom-acp" &&
@@ -1014,6 +1023,8 @@ export function EditAccountModal({
   const supportsCrossHostSshProxyDeploy =
     pushesToOtherHosts &&
     ((isAntigravity && antigravityMode !== "relay") || kind === "claude-official");
+  const supportsCrossHostAntigravityAuthSync =
+    isEdit && pushesToOtherHosts && isAntigravity && antigravityMode === "google-oauth";
 
   const supportsCrossHostCodexSourceDeploy = pushesToOtherHosts && kind === "codex-official";
   const supportsBuiltinRelayCrossHostToggle =
@@ -1196,6 +1207,9 @@ export function EditAccountModal({
         postCreateLogin: nextLogin,
         targetServerIds: effectiveTargetIds,
         deployProxySource,
+        syncAntigravityAuth: Boolean(
+          supportsCrossHostAntigravityAuthSync && syncAntigravityAuth,
+        ),
         deployModelKey: Boolean(
           isEdit &&
             isDomestic &&
@@ -2891,6 +2905,33 @@ export function EditAccountModal({
                       />
                     </View>
                   ) : null}
+                </View>
+              ) : null}
+
+              {supportsCrossHostAntigravityAuthSync ? (
+                <View
+                  style={[
+                    modalStyles.advancedBox,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.accent },
+                  ]}
+                >
+                  <View style={modalStyles.switchRow}>
+                    <View style={{ flex: 1, gap: 2 }}>
+                      <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                        {t("editor.syncAntigravitySignIn", { value: targetHostLabel })}
+                      </Text>
+                      <Text style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}>
+                        {t("editor.syncAntigravitySignInHint")}
+                      </Text>
+                    </View>
+                    <Switch
+                      value={syncAntigravityAuth}
+                      trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
+                      thumbColor="#ffffff"
+                      onValueChange={setSyncAntigravityAuth}
+                      disabled={saving}
+                    />
+                  </View>
                 </View>
               ) : null}
             </View>

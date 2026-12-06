@@ -27,16 +27,24 @@ vi.mock("@getpaseo/plugin/client", () => ({
   getPaseoClient: getPaseoClientMock,
 }));
 
-import { LOAD_CODEX_SOURCE, LOAD_SSH_PROXY_LAUNCHER, type ManagedAccount } from "../shared/contracts";
+import {
+  LOAD_CODEX_SOURCE,
+  LOAD_SSH_PROXY_LAUNCHER,
+  upgradeStaleWrapperCommand,
+  type ManagedAccount,
+} from "../shared/contracts";
 import {
   clearStagedRuntimeCache,
   isWindowsRemoteConfig,
+  listRemoteWorkspaces,
   stageRuntimeBundleViaPaseoClient,
 } from "./remote-exec";
 import {
+  listAccountsViaPaseoClient,
   saveCodexSourceViaPaseoClient,
   saveProxySourceViaPaseoClient,
 } from "./remote-host-adapter";
+import { resolveRemoteBinary } from "./remote-login";
 import { readRemoteAccountQuotaViaPaseoClient } from "./remote-quota";
 import { validateRemoteSshRoute } from "./remote-routes";
 
@@ -226,5 +234,125 @@ describe("single-host remote pluginless operations", () => {
         containerHome: "/home/../root",
       }),
     ).toThrow(/clean absolute path/);
+  });
+
+  test("listRemoteWorkspaces reads workspaceDirectory and projectRootPath and detects Windows forward slashes", async () => {
+    mockClient.workspaces.list.mockResolvedValueOnce({
+      entries: [{ id: "wks_win", workspaceDirectory: "D:/Projects/demo" }],
+    });
+    const list = await listRemoteWorkspaces(mockClient as never);
+    expect(list).toEqual([{ id: "wks_win", cwd: "D:/Projects/demo" }]);
+    expect(isWindowsRemoteConfig({}, list.map((w) => w.cwd))).toBe(true);
+  });
+
+  test("stageRuntimeBundleViaPaseoClient prefers one-shot provider even when workspaces exist", async () => {
+    mockClient.workspaces.list.mockResolvedValue({
+      entries: [{ id: "wks_mac", workspaceDirectory: "/Users/dong/app" }],
+    });
+    let tempId = "";
+    let nonce = "";
+    mockClient.config.patch.mockImplementation(async (patch: Record<string, unknown>) => {
+      const providers = patch.providers as Record<string, { env?: Record<string, string> }> | undefined;
+      if (providers) {
+        tempId = Object.keys(providers)[0] ?? "";
+        nonce = providers[tempId]?.env?.PASEO_RT_NONCE ?? "";
+      }
+      return { config: {} };
+    });
+    mockClient.providers.snapshot.mockImplementation(async () => ({
+      entries: [{ provider: tempId, status: "error", error: `PASEO_RT_OK:${nonce}` }],
+    }));
+
+    await stageRuntimeBundleViaPaseoClient("srv_mac_ws", { version: "v3", gzipBase64: "H4sIAAAAAAAA/w==" });
+    expect(mockClient.terminals.create).not.toHaveBeenCalled();
+    expect(tempId).toMatch(/^paseo-rt-stage-/);
+  });
+
+  test("saveProxySourceViaPaseoClient hydrates Antigravity OAuth token, sets token-file flag, and reports missing route warning", async () => {
+    const ensureRuntime = vi.fn(async () => undefined);
+    const hydrateAntigravityAuth = vi.fn(async () => undefined);
+    const ensureRoute = vi.fn(async () => ({ status: "missing" as const }));
+    mockClient.providers.snapshot.mockResolvedValue({
+      entries: [{ provider: "antigravity", status: "unavailable" }],
+    });
+
+    const res = await saveProxySourceViaPaseoClient(
+      "srv_mac",
+      "antigravity",
+      { serverId: "srv_idc", hostLabel: "IDC US" },
+      {
+        enabled: true,
+        ensureRuntime,
+        ensureRoute,
+        antigravityAuth: {
+          tokenJson: JSON.stringify({ token: { refresh_token: "1//demo" } }),
+          email: "demo@example.com",
+        },
+        hydrateAntigravityAuth,
+      },
+    );
+
+    expect(ensureRuntime).toHaveBeenCalledTimes(1);
+    expect(ensureRoute).toHaveBeenCalledTimes(1);
+    expect(hydrateAntigravityAuth).toHaveBeenCalledTimes(1);
+    expect(res.warning).toMatch(/no SSH route configured/i);
+    const patched = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
+      providers: { antigravity: { env: Record<string, string> } };
+    };
+    expect(patched.providers.antigravity.env.PASEO_ANTIGRAVITY_USE_TOKEN_FILE).toBe("1");
+    expect(JSON.stringify(patched)).not.toContain("1//demo");
+  });
+
+  test("listAccountsViaPaseoClient enables remote login/logout, heals stale wrappers, and stages runtime", async () => {
+    const legacyCommand = [
+      "node",
+      "--input-type=module",
+      "-e",
+      "throw new Error('Enable the Provider Accounts plugin on the target host first.'); // ssh-proxy-launcher.mjs",
+      "--",
+      "--paseo-agent=antigravity",
+      "acp",
+      "--disable-telemetry",
+    ];
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        pluginsEnabled: false,
+        providers: {
+          antigravity: {
+            enabled: true,
+            command: legacyCommand,
+            env: {
+              PASEO_PROXY_SOURCE_SERVER: "srv_idc",
+              PASEO_PROXY_SOURCE_LABEL: "IDC US",
+              PASEO_PROXY_SOURCE_AGENT: "antigravity",
+            },
+          },
+        },
+      },
+    });
+    mockClient.providers.snapshot.mockResolvedValue({
+      entries: [{ provider: "antigravity", status: "ready", models: [] }],
+    });
+
+    const ensureRuntime = vi.fn(async () => undefined);
+    const res = await listAccountsViaPaseoClient("srv_mac", { ensureRuntime });
+
+    expect(ensureRuntime).toHaveBeenCalledTimes(1);
+    const agy = res.accounts.find((a) => a.id === "antigravity");
+    expect(agy?.canLogin).toBe(true);
+    expect(agy?.canLogout).toBe(true);
+
+    const upgraded = upgradeStaleWrapperCommand(legacyCommand);
+    expect(upgraded?.[3]).toBe(LOAD_SSH_PROXY_LAUNCHER);
+    expect(upgraded?.slice(4)).toEqual(["--", "--paseo-agent=antigravity", "acp", "--disable-telemetry"]);
+  });
+
+  test("resolveRemoteBinary resolves built-in antigravity and stale antigravity command to agy", () => {
+    expect(resolveRemoteBinary("antigravity", {})).toBe("agy");
+    expect(
+      resolveRemoteBinary("antigravity", {
+        env: { PASEO_ORIGINAL_COMMAND: JSON.stringify(["antigravity", "acp"]) },
+      }),
+    ).toBe("agy");
   });
 });

@@ -65,26 +65,31 @@ export function extractLastFramedBase64(
   return lastFound;
 }
 
+function looksLikeWindowsPath(value: string): boolean {
+  const trimmed = value.trim();
+  return /^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("\\\\") || trimmed.includes("\\");
+}
+
 export function isWindowsRemoteConfig(
   config: RemoteConfigLike,
   workspaceCwds: readonly string[] = [],
 ): boolean {
   for (const cwd of workspaceCwds) {
-    if (/^[a-zA-Z]:\\/.test(cwd) || cwd.includes("\\")) return true;
+    if (looksLikeWindowsPath(cwd)) return true;
   }
   for (const plugin of Object.values(config.plugins ?? {})) {
-    if (typeof plugin?.path === "string" && (/^[a-zA-Z]:\\/.test(plugin.path) || plugin.path.includes("\\"))) {
+    if (typeof plugin?.path === "string" && looksLikeWindowsPath(plugin.path)) {
       return true;
     }
   }
   for (const prov of Object.values(config.providers ?? {})) {
     if (Array.isArray(prov?.command)) {
       const first = typeof prov.command[0] === "string" ? prov.command[0] : "";
-      if (/^[a-zA-Z]:\\/.test(first) || /\.(?:exe|cmd|bat)$/i.test(first)) return true;
+      if (/^[a-zA-Z]:[\\/]/.test(first) || /\.(?:exe|cmd|bat)$/i.test(first)) return true;
     }
     if (prov?.env && typeof prov.env === "object" && !Array.isArray(prov.env)) {
       for (const val of Object.values(prov.env as Record<string, unknown>)) {
-        if (typeof val === "string" && /^[a-zA-Z]:\\/.test(val.trim())) return true;
+        if (typeof val === "string" && /^[a-zA-Z]:[\\/]/.test(val.trim())) return true;
       }
     }
   }
@@ -97,16 +102,28 @@ export async function listRemoteWorkspaces(
   const res = await Promise.resolve()
     .then(() => client.workspaces?.list?.())
     .catch(() => null);
-  const entries = (res as { entries?: Array<{ id?: unknown; cwd?: unknown }> } | null)?.entries;
-  if (!Array.isArray(entries)) return [];
+  const rec = res && typeof res === "object" ? (res as unknown as Record<string, unknown>) : null;
+  const rawEntries = Array.isArray(rec?.entries)
+    ? rec.entries
+    : Array.isArray(rec?.workspaces)
+      ? rec.workspaces
+      : null;
+  if (!Array.isArray(rawEntries)) return [];
   const result: Array<{ id: string; cwd: string }> = [];
-  for (const item of entries) {
-    if (typeof item?.id === "string" && item.id.trim()) {
-      result.push({
-        id: item.id.trim(),
-        cwd: typeof item.cwd === "string" ? item.cwd.trim() : "",
-      });
+  for (const rawItem of rawEntries) {
+    if (!rawItem || typeof rawItem !== "object") continue;
+    const item = rawItem as Record<string, unknown>;
+    const rawId = typeof item.id === "string" ? item.id : typeof item.workspaceId === "string" ? item.workspaceId : "";
+    if (!rawId.trim()) continue;
+    let cwd = "";
+    for (const key of ["workspaceDirectory", "projectRootPath", "cwd", "path"]) {
+      const val = item[key];
+      if (typeof val === "string" && val.trim()) {
+        cwd = val.trim();
+        break;
+      }
     }
+    result.push({ id: rawId.trim(), cwd });
   }
   return result;
 }
@@ -121,11 +138,32 @@ export async function detectRemoteIsWindows(
   config: RemoteConfigLike,
 ): Promise<boolean> {
   if (isWindowsRemoteConfig(config)) return true;
-  const workspaces = await listRemoteWorkspaces(client);
-  return isWindowsRemoteConfig(
-    config,
-    workspaces.map((w) => w.cwd),
-  );
+  const [workspaces, projectsRes] = await Promise.all([
+    listRemoteWorkspaces(client),
+    Promise.resolve()
+      .then(() => client.projects?.list?.())
+      .catch(() => null),
+  ]);
+  const hintPaths = workspaces.map((w) => w.cwd);
+  const projRec =
+    projectsRes && typeof projectsRes === "object"
+      ? (projectsRes as unknown as Record<string, unknown>)
+      : null;
+  const projList = Array.isArray(projRec?.entries)
+    ? projRec.entries
+    : Array.isArray(projRec?.projects)
+      ? projRec.projects
+      : [];
+  for (const rawProj of projList) {
+    if (!rawProj || typeof rawProj !== "object") continue;
+    const item = rawProj as Record<string, unknown>;
+    for (const key of ["rootPath", "path", "projectRootPath"]) {
+      if (typeof item[key] === "string" && item[key].trim()) {
+        hintPaths.push(item[key].trim());
+      }
+    }
+  }
+  return isWindowsRemoteConfig(config, hintPaths);
 }
 
 export function hasEnabledLocalPlugin(config: RemoteConfigLike): boolean {
@@ -198,9 +236,13 @@ export async function runRemoteNodeJson<T>(
     }
 
     const encoded = utf8ToBase64(JSON.stringify({ script: opts.script, payload: opts.payload }));
+    const chunks = chunkBase64Lines(encoded, 180);
     term.write(`ST_${nonce}\r`);
-    for (const chunk of chunkBase64Lines(encoded, 180)) {
-      term.write(`${chunk}\r`);
+    for (let idx = 0; idx < chunks.length; idx += 1) {
+      term.write(`${chunks[idx]}\r`);
+      if ((idx + 1) % 2 === 0) {
+        await delay(25);
+      }
     }
     term.write(`END_${nonce}\r`);
 
@@ -263,6 +305,49 @@ export async function runRemoteOneShotProvider(
   }
 }
 
+export async function runRemoteOneShotProviderJson<T>(
+  client: HostPaseoClient,
+  opts: {
+    idPrefix: string;
+    script: string;
+    env: Record<string, string>;
+    beginMarker: string;
+    endMarker: string;
+    isWindows: boolean;
+  },
+): Promise<T> {
+  const tempId = `${opts.idPrefix}-${randomNonce().slice(0, 8)}`;
+  const nodeBin = opts.isWindows ? "node.exe" : "node";
+  await client.config.patch({
+    providers: {
+      [tempId]: {
+        extends: "acp",
+        label: "Temporary Provider Accounts sync",
+        enabled: true,
+        command: [nodeBin, "--input-type=module", "-e", opts.script],
+        env: opts.env,
+      },
+    },
+  });
+  try {
+    await client.providers.refresh({ providers: [tempId] }).catch(() => undefined);
+    const snap = await client.providers.snapshot().catch(() => null);
+    const entry = snap?.entries.find((e) => e.provider === tempId);
+    const errText = typeof entry?.error === "string" ? entry.error : "";
+    const startIdx = errText.indexOf(opts.beginMarker);
+    const endIdx = startIdx >= 0 ? errText.indexOf(opts.endMarker, startIdx + opts.beginMarker.length) : -1;
+    if (startIdx < 0 || endIdx < 0) {
+      throw new Error(errText || "Remote one-shot provider probe did not return a framed result.");
+    }
+    const b64 = errText
+      .slice(startIdx + opts.beginMarker.length, endIdx)
+      .replace(/[^A-Za-z0-9+/=]/g, "");
+    return JSON.parse(base64ToUtf8(b64)) as T;
+  } finally {
+    await client.config.patch({ removeProviders: [tempId] }).catch(() => undefined);
+  }
+}
+
 const STAGE_RUNTIME_TERMINAL_SCRIPT = `
 const fs = require('fs');
 const os = require('os');
@@ -318,18 +403,6 @@ export async function stageRuntimeBundleViaPaseoClient(
     return;
   }
 
-  const workspaceId = await pickRemoteWorkspaceId(client);
-  if (workspaceId && typeof client.terminals?.create === "function") {
-    await runRemoteNodeJson(client, {
-      name: "provider-accounts-stage-runtime",
-      script: STAGE_RUNTIME_TERMINAL_SCRIPT,
-      payload: { version: bundle.version, gzipBase64: bundle.gzipBase64 },
-      timeoutMs: 20_000,
-    });
-    stagedRuntimeCache.add(cacheKey);
-    return;
-  }
-
   const isWindows = await detectRemoteIsWindows(client, config as RemoteConfigLike);
   const chunks = chunkBase64Lines(bundle.gzipBase64, 7_500);
   const nonce = randomNonce();
@@ -341,14 +414,30 @@ export async function stageRuntimeBundleViaPaseoClient(
   chunks.forEach((chunk, idx) => {
     env[`PASEO_RT_${idx}`] = chunk;
   });
-  await runRemoteOneShotProvider(client, {
-    idPrefix: "paseo-rt-stage",
-    script: STAGE_RUNTIME_ONESHOT_SCRIPT,
-    env,
-    okMarker: `PASEO_RT_OK:${nonce}`,
-    isWindows,
-  });
-  stagedRuntimeCache.add(cacheKey);
+
+  try {
+    await runRemoteOneShotProvider(client, {
+      idPrefix: "paseo-rt-stage",
+      script: STAGE_RUNTIME_ONESHOT_SCRIPT,
+      env,
+      okMarker: `PASEO_RT_OK:${nonce}`,
+      isWindows,
+    });
+    stagedRuntimeCache.add(cacheKey);
+    return;
+  } catch (oneShotErr) {
+    const workspaceId = await pickRemoteWorkspaceId(client);
+    if (!workspaceId || typeof client.terminals?.create !== "function") {
+      throw oneShotErr;
+    }
+    await runRemoteNodeJson(client, {
+      name: "provider-accounts-stage-runtime",
+      script: STAGE_RUNTIME_TERMINAL_SCRIPT,
+      payload: { version: bundle.version, gzipBase64: bundle.gzipBase64 },
+      timeoutMs: 20_000,
+    });
+    stagedRuntimeCache.add(cacheKey);
+  }
 }
 
 export function clearStagedRuntimeCache(): void {

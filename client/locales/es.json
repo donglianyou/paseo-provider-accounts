@@ -265,7 +265,9 @@
     "relayCheckinUserPlaceholder": "ej. 12345",
     "relayCheckinPathLabel": "Ruta de registro personalizada (opcional)",
     "relayCheckinPathHint": "Déjalo vacío para probar /api/user/checkin, /api/user/sign_in y /api/user/self/checkin.",
-    "relayCheckinInvalidPath": "La ruta de registro debe ser una ruta relativa que empiece por /."
+    "relayCheckinInvalidPath": "La ruta de registro debe ser una ruta relativa que empiece por /.",
+    "syncAntigravitySignIn": "Sincronizar sesión de Antigravity desde {{value}} (sin volver a iniciar sesión)",
+    "syncAntigravitySignInHint": "Copia el archivo antigravity-oauth-token del host de origen (0600, nunca guardado en config.json) para que los hosts de destino usen Antigravity de inmediato. Si el origen solo usa el llavero del sistema, se omite."
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "Introduzca la dirección de proxy principal antes de la prueba.",
@@ -412,7 +414,8 @@
     "useTheBuiltInCardsToSwitch": "Utilice las tarjetas integradas para cambiar de cuenta, elegir un punto final oficial o de relaje o enviar la cuenta a otros hosts utilizando el enrutamiento SSH.",
     "guide": "Guía",
     "hostSelectorDifference": "Roles de host",
-    "hostBarHint": "Cambia el host cuya configuración ves o editas (incluidos hosts sin este complemento). Usa el menú superior derecho para iniciar sesión local, consultar cuota y rutas SSH."
+    "hostBarHint": "Cambia el host cuya configuración ves o editas (incluidos hosts sin este complemento). Usa el menú superior derecho para iniciar sesión local, consultar cuota y rutas SSH.",
+    "hostsUpdatedWithWarnings": "Se actualizaron {{succeeded}} host(s), con advertencias: {{value}}"
   },
   "diagnostics": {
     "builtInCodex": "Codex (integrado)",

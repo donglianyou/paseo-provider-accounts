@@ -1,9 +1,10 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RuntimeBundleOutput } from "../shared/contracts";
 
@@ -109,6 +110,56 @@ export async function buildRuntimeBundle(
     bundleCache.set(serverDir, result);
   }
   return result;
+}
+
+export async function ensureLocalStandaloneRuntime(
+  paseo: PaseoApi,
+  options?: BuildRuntimeBundleOptions & { paseoHome?: string },
+): Promise<{ staged: boolean; version: string; dir: string }> {
+  const bundle = await buildRuntimeBundle(paseo, options);
+  const paseoHome =
+    options?.paseoHome?.trim() ||
+    process.env.PASEO_HOME?.trim() ||
+    path.join(os.homedir(), ".paseo");
+  const dir = path.join(paseoHome, "plugin-data", "provider-accounts", "runtime");
+  const versionFile = path.join(dir, ".version");
+
+  try {
+    const currentVersion = (await readFile(versionFile, "utf8")).trim();
+    if (currentVersion === bundle.version && hasAllLauncherFiles(dir)) {
+      return { staged: false, version: bundle.version, dir };
+    }
+  } catch {
+    // Missing or unreadable version marker; rewrite runtime files below.
+  }
+
+  const decoded = JSON.parse(
+    gunzipSync(Buffer.from(bundle.gzipBase64, "base64")).toString("utf8"),
+  ) as { version?: string; files?: Record<string, string> };
+
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  for (const name of RUNTIME_LAUNCHER_FILES) {
+    const content = decoded.files?.[name];
+    if (typeof content !== "string") continue;
+    const dest = path.join(dir, name);
+    const tmp = `${dest}.${randomBytes(6).toString("hex")}.tmp`;
+    try {
+      await writeFile(tmp, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      await rename(tmp, dest);
+    } finally {
+      await rm(tmp, { force: true }).catch(() => undefined);
+    }
+  }
+
+  const verTmp = `${versionFile}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    await writeFile(verTmp, `${bundle.version}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    await rename(verTmp, versionFile);
+  } finally {
+    await rm(verTmp, { force: true }).catch(() => undefined);
+  }
+
+  return { staged: true, version: bundle.version, dir };
 }
 
 export function clearRuntimeBundleCache(): void {

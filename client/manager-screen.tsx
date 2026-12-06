@@ -17,11 +17,13 @@ import {
   deployAcpKeyRpc,
   deleteSshRouteRpc,
   discoverModelsRpc,
+  exportAntigravityAuthRpc,
   exportQoderAuthRpc,
   exportWorkBuddyAuthRpc,
   getAccountCheckinCapability,
   getCheckinStateRpc,
   getRuntimeBundleRpc,
+  importAntigravityAuthRpc,
   importQoderAuthRpc,
   importWorkBuddyAuthRpc,
   isQoderPreset,
@@ -45,6 +47,7 @@ import {
   toggleAccountRpc,
   updateCheckinSettingsRpc,
   type AccountCheckinRecord,
+  type AntigravityExportedAuth,
   type AntigravitySubmode,
   type CheckinStateOutput,
   type DomesticAcpPreset,
@@ -69,6 +72,7 @@ import { LoginModal } from "./login-modal";
 import {
   applyLanProxyToHost,
   deleteAccountViaPaseoClient,
+  exportAntigravityAuthViaPaseoClient,
   exportQoderAuthViaPaseoClient,
   exportWorkBuddyAuthViaPaseoClient,
   listAccountsViaPaseoClient,
@@ -334,6 +338,8 @@ export function AccountsManagerView({
   const importQoderAuth = useRpc(importQoderAuthRpc);
   const exportWorkBuddyAuth = useRpc(exportWorkBuddyAuthRpc);
   const importWorkBuddyAuth = useRpc(importWorkBuddyAuthRpc);
+  const exportAntigravityAuth = useRpc(exportAntigravityAuthRpc);
+  const importAntigravityAuth = useRpc(importAntigravityAuthRpc);
   const toggleAccount = useRpc(toggleAccountRpc);
   const deleteAccount = useRpc(deleteAccountRpc);
   const logoutAccount = useRpc(logoutAccountRpc);
@@ -501,7 +507,9 @@ export function AccountsManagerView({
             setCheckinState(nextCheckin);
           }
         } else {
-          const result = await listAccountsViaPaseoClient(activeHost.serverId);
+          const result = await listAccountsViaPaseoClient(activeHost.serverId, {
+            ensureRuntime: () => ensureRemoteRuntime(activeHost.serverId),
+          });
           if (generation === loadGeneration.current) {
             setLoadedAccounts({ serverId: activeHost.serverId, generation, data: result });
           }
@@ -523,6 +531,7 @@ export function AccountsManagerView({
       isLocalPluginHost,
       activeHost.label,
       activeHost.serverId,
+      ensureRemoteRuntime,
       listAccounts,
       getCheckinState,
     ],
@@ -919,6 +928,47 @@ export function AccountsManagerView({
             }
           : undefined;
 
+      let exportedAntigravityAuth: AntigravityExportedAuth | undefined;
+      let antigravityAuthSkipWarning: string | undefined;
+      if (
+        options.syncAntigravityAuth &&
+        input.kind === "antigravity" &&
+        (input.antigravityMode ?? "google-oauth") === "google-oauth" &&
+        deployTargets.length > 0
+      ) {
+        try {
+          if (deployOriginId === host.id) {
+            exportedAntigravityAuth = await exportAntigravityAuth({
+              sourceServerId: deployOriginId,
+            });
+          } else {
+            try {
+              exportedAntigravityAuth = await exportAntigravityAuthViaPaseoClient(deployOriginId);
+            } catch (directErr) {
+              try {
+                exportedAntigravityAuth = await exportAntigravityAuth({
+                  sourceServerId: deployOriginId,
+                });
+              } catch {
+                throw directErr;
+              }
+            }
+          }
+        } catch (authErr) {
+          antigravityAuthSkipWarning =
+            authErr instanceof Error ? authErr.message : String(authErr);
+        }
+      }
+
+      const hydrateAntigravityFor = (targetId: string) =>
+        exportedAntigravityAuth && targetId === host.id
+          ? async () => {
+              await importAntigravityAuth({
+                tokenJson: exportedAntigravityAuth!.tokenJson,
+              });
+            }
+          : undefined;
+
       let pushCodexSource: ((target: string) => Promise<{ id: string; label: string }>) | undefined;
       if (input.kind === "codex-official" && deployTargets.length > 0 && !input.proxySource) {
         let sourceAccount: ManagedAccount;
@@ -952,7 +1002,9 @@ export function AccountsManagerView({
           );
       }
 
-      let pushProxySource: ((target: string) => Promise<{ id: string; label: string }>) | undefined;
+      let pushProxySource:
+        | ((target: string) => Promise<{ id: string; label: string; warning?: string }>)
+        | undefined;
       if (options.deployProxySource && deployTargets.length > 0) {
         const proxySrc = options.deployProxySource;
         const agentId: "antigravity" | "claude" | "codex" =
@@ -966,6 +1018,15 @@ export function AccountsManagerView({
             ? saveAccountViaPaseoClient(target, buildRemotePayload(), {
                 allowUpsert: true,
                 ensureRuntime: () => ensureRemoteRuntime(target),
+                ...(exportedAntigravityAuth
+                  ? {
+                      antigravityAuth: exportedAntigravityAuth,
+                      hydrateAntigravityAuth: hydrateAntigravityFor(target),
+                    }
+                  : {}),
+                ...(antigravityAuthSkipWarning
+                  ? { antigravityAuthWarning: antigravityAuthSkipWarning }
+                  : {}),
               })
             : saveProxySourceViaPaseoClient(target, agentId, proxySrc, {
                 enabled: input.enabled,
@@ -973,6 +1034,15 @@ export function AccountsManagerView({
                 claudeOauthToken: input.claudeOauthToken,
                 noProxy: input.noProxy,
                 ensureRuntime: () => ensureRemoteRuntime(target),
+                ...(agentId === "antigravity" && exportedAntigravityAuth
+                  ? {
+                      antigravityAuth: exportedAntigravityAuth,
+                      hydrateAntigravityAuth: hydrateAntigravityFor(target),
+                    }
+                  : {}),
+                ...(agentId === "antigravity" && antigravityAuthSkipWarning
+                  ? { antigravityAuthWarning: antigravityAuthSkipWarning }
+                  : {}),
               });
       }
 
@@ -1054,23 +1124,36 @@ export function AccountsManagerView({
                             hydrateWorkBuddyAuth: hydrateWorkBuddyFor(onlyTarget),
                           }
                         : {}),
+                      ...(isDeployToAnotherHost && exportedAntigravityAuth
+                        ? {
+                            antigravityAuth: exportedAntigravityAuth,
+                            hydrateAntigravityAuth: hydrateAntigravityFor(onlyTarget),
+                          }
+                        : {}),
+                      ...(isDeployToAnotherHost && antigravityAuthSkipWarning
+                        ? { antigravityAuthWarning: antigravityAuthSkipWarning }
+                        : {}),
                     },
                   );
           setModalOpen(false);
+          const savedWarning =
+            "warning" in saved && typeof saved.warning === "string" && saved.warning
+              ? translateDiagnostic(t, saved.warning)
+              : null;
           let message = t("manager.saved", { label: saved.label });
-          if (isDeployToAnotherHost && pushCodexSource) {
+          if (isDeployToAnotherHost && savedWarning) {
+            message = t("manager.sentTo", { targetLabel, label: saved.label, warning: savedWarning });
+          } else if (isDeployToAnotherHost && pushCodexSource) {
             message = t("manager.sentToUsingTheCodexSignIn", { targetLabel, label: saved.label, deployOriginLabel });
           } else if (isDeployToAnotherHost && pushProxySource) {
             const proxyOriginLabel = options.deployProxySource?.hostLabel ?? deployOriginLabel;
             message = t("manager.sentToUsingTheSshRouteVia", { targetLabel, label: saved.label, proxyOriginLabel });
-          } else if (isDeployToAnotherHost && (qoderBrowserAuth || syncedQoderPat || workbuddyAuth || syncedWorkBuddyApiKey)) {
+          } else if (isDeployToAnotherHost && (qoderBrowserAuth || syncedQoderPat || workbuddyAuth || syncedWorkBuddyApiKey || exportedAntigravityAuth)) {
             message = t("manager.sentToAndSyncedSignInFrom", { targetLabel, label: saved.label, deployOriginLabel });
-          } else if (isDeployToAnotherHost && "warning" in saved && typeof saved.warning === "string" && saved.warning) {
-            message = t("manager.sentTo", { targetLabel, label: saved.label, warning: translateDiagnostic(t, saved.warning) });
           } else if (input.mode === "create") {
             message = t("manager.addedTo2", { targetLabel, label: saved.label });
           }
-          toast.show(message, { variant: "success" });
+          toast.show(message, { variant: savedWarning ? "warning" : "success" });
           await load(true);
           if (options.postCreateLogin && !isDeployToAnotherHost) {
             await handleTriggerLogin(
@@ -1110,8 +1193,11 @@ export function AccountsManagerView({
             return { label: targetLabel };
           }
           if (isDeployTarget && pushProxySource) {
-            await pushProxySource(serverId);
-            return { label: targetLabel };
+            const proxyRes = await pushProxySource(serverId);
+            return {
+              label: targetLabel,
+              ...(proxyRes.warning ? { warning: translateDiagnostic(t, proxyRes.warning) } : {}),
+            };
           }
           const remoteInput = isDeployTarget ? buildRemotePayload() : input;
           const savedRemote = await saveAccountViaPaseoClient(serverId, remoteInput, {
@@ -1131,6 +1217,15 @@ export function AccountsManagerView({
                   hydrateWorkBuddyAuth: hydrateWorkBuddyFor(serverId),
                 }
               : {}),
+            ...(isDeployTarget && exportedAntigravityAuth
+              ? {
+                  antigravityAuth: exportedAntigravityAuth,
+                  hydrateAntigravityAuth: hydrateAntigravityFor(serverId),
+                }
+              : {}),
+            ...(isDeployTarget && antigravityAuthSkipWarning
+              ? { antigravityAuthWarning: antigravityAuthSkipWarning }
+              : {}),
           });
           return { label: targetLabel, ...(savedRemote.warning ? { warning: translateDiagnostic(t, savedRemote.warning) } : {}) };
         }),
@@ -1141,6 +1236,10 @@ export function AccountsManagerView({
         .map((r) => r.value);
       const succeeded = fulfilled.length;
       const warnedHosts = fulfilled.filter((item) => item.warning).map((item) => item.label);
+      const warnedSummary = fulfilled
+        .filter((item) => item.warning)
+        .map((item) => `${item.label}: ${item.warning}`)
+        .join("; ");
       const failed = results
         .map((r, idx) =>
           r.status === "rejected"
@@ -1155,16 +1254,18 @@ export function AccountsManagerView({
       if (failed.length === 0) {
         const proxyOriginLabel = options.deployProxySource?.hostLabel ?? deployOriginLabel;
         toast.show(
-          pushCodexSource
-            ? t("manager.hostsUpdatedModelsUseTheCodexSign", { succeeded, deployOriginLabel })
-            : pushProxySource
-              ? t("manager.hostsUpdatedProviderTrafficUsesTheSsh", { succeeded, proxyOriginLabel })
-              : warnedHosts.length > 0
-                ? t("manager.hostsUpdatedSignInRequiredOnEnter", { succeeded, value: warnedHosts.join("、") })
-                : qoderBrowserAuth || syncedQoderPat || workbuddyAuth || syncedWorkBuddyApiKey
-                  ? t("manager.hostsUpdatedSignInSyncedFrom", { succeeded, deployOriginLabel })
-                  : t("manager.syncedToAllSelectedHosts", { succeeded }),
-          { variant: "success" },
+          warnedHosts.length > 0 && (pushProxySource || exportedAntigravityAuth || antigravityAuthSkipWarning)
+            ? t("manager.hostsUpdatedWithWarnings", { succeeded, value: warnedSummary })
+            : pushCodexSource
+              ? t("manager.hostsUpdatedModelsUseTheCodexSign", { succeeded, deployOriginLabel })
+              : pushProxySource
+                ? t("manager.hostsUpdatedProviderTrafficUsesTheSsh", { succeeded, proxyOriginLabel })
+                : warnedHosts.length > 0
+                  ? t("manager.hostsUpdatedSignInRequiredOnEnter", { succeeded, value: warnedHosts.join("、") })
+                  : qoderBrowserAuth || syncedQoderPat || workbuddyAuth || syncedWorkBuddyApiKey || exportedAntigravityAuth
+                    ? t("manager.hostsUpdatedSignInSyncedFrom", { succeeded, deployOriginLabel })
+                    : t("manager.syncedToAllSelectedHosts", { succeeded }),
+          { variant: warnedHosts.length > 0 ? "warning" : "success" },
         );
       } else {
         toast.show(t("manager.hostsUpdatedFailed", { succeeded, count: failed.length, value: failed[0] }), {

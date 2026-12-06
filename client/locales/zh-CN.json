@@ -265,7 +265,9 @@
     "relayCheckinUserPlaceholder": "例如 12345",
     "relayCheckinPathLabel": "自定义签到路径（可选）",
     "relayCheckinPathHint": "留空时将自动尝试 /api/user/checkin、/api/user/sign_in 和 /api/user/self/checkin。",
-    "relayCheckinInvalidPath": "签到路径必须是以 / 开头的相对路径。"
+    "relayCheckinInvalidPath": "签到路径必须是以 / 开头的相对路径。",
+    "syncAntigravitySignIn": "同步「{{value}}」的 Antigravity 登录态（免重新登录）",
+    "syncAntigravitySignInHint": "将来源主机的 antigravity-oauth-token 文件（0600 权限，不写入 config.json）同步到目标机，实现免重新登录复用。若来源主机仅保存在系统钥匙串中，则自动跳过登录同步。"
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "请先填写主代理地址再测试。",
@@ -395,7 +397,7 @@
     "primaryProxySupportsHttpAndSocks5For": "已配置主出口：{{primaryProxy}}{{value}}（支持 http:// 与 socks5://；仅下发海外官方 Provider，中转站与 SSH 跨机链路保持不受影响）",
     "backupProxy2": " · 备用出口：{{backupProxy}}",
     "sendAnAccountFromABuiltIn": "从内置助手账号卡片下发配置可使用该账号的 SSH 路由，也可在此配置并下发局域网 HTTP 代理或本机 SOCKS5 代理。",
-    "youAreViewingSendACodexAccount": "当前查看主机为「{{label}}」。从右上角「{{label2}}」下发 Codex 官方账号可直接复用模型登录，下发 Antigravity / Claude 可借道「{{label3}}」SSH 出口免 VPN 使用。要在「{{label4}}」执行本地登录或配置 SSH 路由时，请在右上角选中它。",
+    "youAreViewingSendACodexAccount": "当前查看主机为「{{label}}」。从「{{label2}}」下发 Codex 官方账号可直接复用登录，下发 Antigravity / Claude 可借道「{{label3}}」SSH 出口免 VPN 使用（Antigravity 支持同步登录态免重登）。你可以直接在此为「{{label4}}」发起登录或配置 SSH 链路。",
     "all": "全部",
     "builtInAgents2": "内置 Agent",
     "regionalAcp": "国产 / ACP",
@@ -412,7 +414,8 @@
     "useTheBuiltInCardsToSwitch": "在内置助手卡片上切换账号、选择官方或中转服务，或通过 SSH 路由将账号配置下发到其他主机。",
     "guide": "使用说明",
     "hostSelectorDifference": "主机区别",
-    "hostBarHint": "此处切换查看/配置的目标主机（含未装插件的主机）；本机登录、查额度与 SSH 链路请从右上角切换。"
+    "hostBarHint": "在此切换要管理的目标主机（含未安装插件的主机），可直接查看账号、发起登录和配置 SSH 链路；多台主机都安装插件时，右上角可切换执行各机本地签到。",
+    "hostsUpdatedWithWarnings": "已下发到 {{succeeded}} 台主机，但有以下告警：{{value}}"
   },
   "diagnostics": {
     "builtInCodex": "Codex (内置)",
