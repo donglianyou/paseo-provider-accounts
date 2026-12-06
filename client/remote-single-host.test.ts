@@ -46,7 +46,7 @@ import {
 } from "./remote-host-adapter";
 import { resolveRemoteBinary } from "./remote-login";
 import { readRemoteAccountQuotaViaPaseoClient } from "./remote-quota";
-import { validateRemoteSshRoute } from "./remote-routes";
+import { ensureRemoteSshRouteViaPaseoClient, validateRemoteSshRoute } from "./remote-routes";
 
 const baseCodexAccount = {
   id: "codex-official-1",
@@ -354,5 +354,57 @@ describe("single-host remote pluginless operations", () => {
         env: { PASEO_ORIGINAL_COMMAND: JSON.stringify(["antigravity", "acp"]) },
       }),
     ).toBe("agy");
+  });
+
+  test("ensureRemoteSshRouteViaPaseoClient probes SSH without failing on non-zero docker exec exit status", async () => {
+    let tempId = "";
+    let nonce = "";
+    let script = "";
+    mockClient.config.patch.mockImplementation(async (patch: Record<string, unknown>) => {
+      const providers = patch.providers as
+        | Record<string, { command?: string[]; env?: Record<string, string> }>
+        | undefined;
+      if (providers) {
+        tempId = Object.keys(providers)[0] ?? "";
+        nonce = providers[tempId]?.env?.PASEO_ROUTE_NONCE ?? "";
+        script = providers[tempId]?.command?.[3] ?? "";
+      }
+      return { config: {} };
+    });
+    mockClient.providers.snapshot.mockImplementation(async () => {
+      const payload = Buffer.from(
+        JSON.stringify({
+          status: "discovered",
+          route: {
+            serverId: "srv_idc",
+            sshHost: "coolify-us",
+            socksProxy: "socks5://127.0.0.1:17891",
+          },
+        }),
+        "utf8",
+      ).toString("base64");
+      return {
+        entries: [
+          {
+            provider: tempId,
+            status: "error",
+            error: `PASEO_ER_B:${nonce}:${payload}:PASEO_ER_E:${nonce}`,
+          },
+        ],
+      };
+    });
+
+    const result = await ensureRemoteSshRouteViaPaseoClient("srv_mac", "srv_idc");
+    expect(result).toEqual({
+      status: "discovered",
+      route: {
+        serverId: "srv_idc",
+        sshHost: "coolify-us",
+        socksProxy: "socks5://127.0.0.1:17891",
+      },
+    });
+    expect(script).toContain("|| true; done; true");
+    expect(script).toContain("if (out.includes('PASEO_SSH_OK'))");
+    expect(script).not.toContain("res.status === 0 && out.includes('PASEO_SSH_OK')");
   });
 });
