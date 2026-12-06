@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -34,6 +34,21 @@ function resolveLocalCodexBinary(configuredExecutor) {
     }
   }
   const homeDir = homedir();
+  const findWinPaseo = (segs) => {
+    if (process.platform !== "win32") return [];
+    const localAppData = process.env.LOCALAPPDATA ?? path.join(homeDir, "AppData", "Local");
+    const out = [path.join(localAppData, "Paseo", ...segs)];
+    try {
+      for (const entry of readdirSync(localAppData, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const candidate = path.join(localAppData, entry.name, "Paseo", ...segs);
+        if (existsSync(candidate)) out.push(candidate);
+      }
+    } catch {
+      // Ignore unreadable %LOCALAPPDATA%.
+    }
+    return out;
+  };
   const candidates =
     process.platform === "win32"
       ? [
@@ -51,6 +66,8 @@ function resolveLocalCodexBinary(configuredExecutor) {
             "bin",
             "codex.exe",
           ),
+          ...findWinPaseo(["providers", "codex", "codex.exe"]),
+          ...findWinPaseo(["npm-global", "codex.cmd"]),
           path.join(homeDir, ".local", "opt", "codex", "codex.exe"),
           path.join(homeDir, ".local", "opt", "codex", "codex.cmd"),
         ]
@@ -209,7 +226,15 @@ if (shouldPassthroughToLocalCodex()) {
     return entry;
   }
 
-  const sshBin = process.platform === "win32" ? "ssh" : "/usr/bin/ssh";
+  const sshBin =
+    process.platform === "win32"
+      ? [
+          path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "OpenSSH", "ssh.exe"),
+          "C:\\Program Files\\Git\\usr\\bin\\ssh.exe",
+        ].find((c) => existsSync(c)) ?? "ssh"
+      : existsSync("/usr/bin/ssh")
+        ? "/usr/bin/ssh"
+        : "ssh";
 
   async function runSsh(command, operation, cacheVersion = false) {
     try {

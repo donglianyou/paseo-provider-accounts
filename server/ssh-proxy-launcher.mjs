@@ -1,11 +1,16 @@
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const DEFAULT_NO_PROXY =
   "localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
@@ -81,31 +86,104 @@ function mergeNoProxy(existing, extra) {
   return out.join(",");
 }
 
+function findWindowsPaseoCandidates(subpathSegments, home = homedir()) {
+  if (process.platform !== "win32") return [];
+  const localAppData = process.env.LOCALAPPDATA ?? path.join(home, "AppData", "Local");
+  const results = [];
+  const seen = new Set();
+  const push = (candidate) => {
+    const resolved = path.resolve(candidate);
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      results.push(resolved);
+    }
+  };
+  push(path.join(localAppData, "Paseo", ...subpathSegments));
+  const paseoHome = (process.env.PASEO_HOME ?? "").trim();
+  if (paseoHome) {
+    const resolvedHome = path.resolve(paseoHome);
+    push(path.join(resolvedHome, ...subpathSegments));
+    const parent = path.dirname(resolvedHome);
+    push(path.join(parent, ...subpathSegments));
+    push(path.join(parent, "Paseo", ...subpathSegments));
+  }
+  try {
+    for (const entry of readdirSync(localAppData, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const candidate = path.join(localAppData, entry.name, "Paseo", ...subpathSegments);
+      if (existsSync(candidate)) push(candidate);
+    }
+  } catch {
+    // Ignore unreadable %LOCALAPPDATA%.
+  }
+  return results;
+}
+
+function findInPathDirs(names) {
+  const pathRaw = process.env.PATH ?? process.env.Path ?? "";
+  const out = [];
+  for (const dir of pathRaw.split(path.delimiter)) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    for (const name of names) {
+      out.push(path.join(trimmed, name));
+    }
+  }
+  return out;
+}
+
+export function resolveSshExecutable() {
+  if (process.platform === "win32") {
+    const sysRoot = process.env.SystemRoot ?? "C:\\Windows";
+    const candidates = [
+      path.join(sysRoot, "System32", "OpenSSH", "ssh.exe"),
+      "C:\\Program Files\\Git\\usr\\bin\\ssh.exe",
+      "C:\\Program Files (x86)\\Git\\usr\\bin\\ssh.exe",
+      ...findInPathDirs(["ssh.exe"]),
+    ];
+    return candidates.find((c) => existsSync(c)) ?? "ssh";
+  }
+  return existsSync("/usr/bin/ssh") ? "/usr/bin/ssh" : "ssh";
+}
+
 function resolveDefaultTargetCommand(agentKind) {
   const home = homedir();
   const isWin = process.platform === "win32";
   if (agentKind === "antigravity") {
     const candidates = isWin
       ? [
+          ...findWindowsPaseoCandidates(["providers", "antigravity", "agy.exe"], home),
           path.join(process.env.LOCALAPPDATA ?? path.join(home, "AppData", "Local"), "agy", "bin", "agy.exe"),
           path.join(home, ".local", "bin", "agy.exe"),
           path.join(home, ".antigravity", "bin", "agy.exe"),
+          ...findInPathDirs(["agy.exe", "agy.cmd"]),
         ]
       : [
           path.join(home, ".local", "bin", "agy"),
+          path.join(home, ".antigravity", "bin", "agy"),
+          path.join(home, ".npm-global", "bin", "agy"),
           "/opt/homebrew/bin/agy",
           "/usr/local/bin/agy",
+          ...findInPathDirs(["agy"]),
         ];
     const bin = candidates.find((c) => existsSync(c)) ?? "agy";
     return [bin, "acp", "--disable-telemetry"];
   }
   if (agentKind === "claude") {
     const candidates = isWin
-      ? [path.join(home, ".local", "bin", "claude.exe")]
+      ? [
+          ...findWindowsPaseoCandidates(["providers", "claude", "claude.exe"], home),
+          ...findWindowsPaseoCandidates(["npm-global", "claude.cmd"], home),
+          path.join(home, ".local", "bin", "claude.exe"),
+          path.join(process.env.APPDATA ?? path.join(home, "AppData", "Roaming"), "npm", "claude.cmd"),
+          ...findInPathDirs(["claude.exe", "claude.cmd"]),
+        ]
       : [
           path.join(home, ".local", "bin", "claude"),
+          path.join(home, ".npm-global", "bin", "claude"),
           "/opt/homebrew/bin/claude",
           "/usr/local/bin/claude",
+          ...findInPathDirs(["claude"]),
         ];
     const bin = candidates.find((c) => existsSync(c)) ?? "claude";
     return [bin];
@@ -126,8 +204,11 @@ function resolveDefaultTargetCommand(agentKind) {
           "bin",
           "codex.exe",
         ),
+        ...findWindowsPaseoCandidates(["providers", "codex", "codex.exe"], home),
+        ...findWindowsPaseoCandidates(["npm-global", "codex.cmd"], home),
         path.join(home, ".local", "opt", "codex", "codex.exe"),
         path.join(home, ".local", "opt", "codex", "codex.cmd"),
+        ...findInPathDirs(["codex.exe", "codex.cmd"]),
       ]
     : [
         path.join(home, ".local", "opt", "codex", "paseo-codex"),
@@ -135,6 +216,7 @@ function resolveDefaultTargetCommand(agentKind) {
         "/opt/homebrew/bin/codex",
         "/usr/local/bin/codex",
         path.join(home, ".local", "bin", "codex"),
+        ...findInPathDirs(["codex"]),
       ];
   const bin = candidates.find((c) => existsSync(c)) ?? "codex";
   return [bin];
@@ -812,6 +894,245 @@ export function applyAntigravityTokenFileEnv(childEnv, agentKind, args, sourceEn
   return childEnv;
 }
 
+const IGNORED_SSH_ALIASES = new Set([
+  "github.com",
+  "gitlab.com",
+  "gitee.com",
+  "bitbucket.org",
+  "ssh.github.com",
+  "localhost",
+  "127.0.0.1",
+]);
+
+function expandIncludePaths(pattern, sshDir, userHome) {
+  let raw = pattern.trim().replace(/^["']|["']$/g, "");
+  if (!raw) return [];
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) {
+    raw = path.join(userHome, raw.slice(2));
+  } else if (!path.isAbsolute(raw)) {
+    raw = path.join(sshDir, raw);
+  }
+  if (!/[*?]/.test(raw)) {
+    return existsSync(raw) ? [raw] : [];
+  }
+  const dir = path.dirname(raw);
+  const base = path.basename(raw);
+  const regex = new RegExp(
+    "^" + base.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$",
+  );
+  try {
+    return readdirSync(dir)
+      .filter((name) => regex.test(name))
+      .map((name) => path.join(dir, name));
+  } catch {
+    return [];
+  }
+}
+
+export function parseSshConfigAliases(userHome = homedir()) {
+  const sshDir = path.join(userHome, ".ssh");
+  const aliases = [];
+  const visited = new Set();
+  const walk = (filePath, depth) => {
+    if (depth > 3 || aliases.length >= 12) return;
+    const resolved = path.resolve(filePath);
+    if (visited.has(resolved)) return;
+    visited.add(resolved);
+    let content;
+    try {
+      content = readFileSync(resolved, "utf8");
+    } catch {
+      return;
+    }
+    for (const line of content.split(/\r?\n/)) {
+      const inc = line.match(/^\s*Include\s+(.+)$/i);
+      if (inc) {
+        for (const token of inc[1].trim().split(/\s+/)) {
+          for (const target of expandIncludePaths(token, sshDir, userHome)) {
+            walk(target, depth + 1);
+            if (aliases.length >= 12) return;
+          }
+        }
+        continue;
+      }
+      const m = line.match(/^\s*Host\s+(.+)$/i);
+      if (!m) continue;
+      for (const token of m[1].trim().split(/\s+/)) {
+        const clean = token.trim();
+        if (!clean || /[*?!]/.test(clean) || IGNORED_SSH_ALIASES.has(clean.toLowerCase())) continue;
+        if (!SAFE_SSH_HOST.test(clean)) continue;
+        if (!aliases.includes(clean)) aliases.push(clean);
+        if (aliases.length >= 12) return;
+      }
+    }
+  };
+  walk(path.join(sshDir, "config"), 0);
+  return aliases;
+}
+
+function probeSocks5Port(host, port, timeoutMs = 350) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let buf = Buffer.alloc(0);
+    const sock = net.createConnection({ host, port });
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      sock.removeAllListeners();
+      sock.destroy();
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once("connect", () => sock.write(Buffer.from([0x05, 0x01, 0x00])));
+    sock.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length >= 2) done(buf[0] === 0x05 && buf[1] === 0x00);
+    });
+    sock.once("timeout", () => done(false));
+    sock.once("error", () => done(false));
+    sock.once("close", () => done(false));
+  });
+}
+
+function parseContainerMeta(stdout) {
+  const m = stdout.match(/PASEO_CONTAINER:([^\r\n]+)/);
+  if (!m) return {};
+  const [container, containerUser, containerHome, volumeHome, owner] = m[1].split("|");
+  const out = {};
+  if (container && SAFE_ID.test(container)) out.container = container;
+  if (containerUser && SAFE_ID.test(containerUser)) out.containerUser = containerUser;
+  if (containerHome && /^\/[a-zA-Z0-9_./-]+$/.test(containerHome)) out.containerHome = containerHome;
+  if (volumeHome && /^\/[a-zA-Z0-9_./-]+$/.test(volumeHome)) out.volumeHome = volumeHome;
+  if (owner && /^\d+:\d+$/.test(owner)) out.owner = owner;
+  return out;
+}
+
+export async function discoverAndSaveSshRoute(sourceServerId, options = {}) {
+  if (!sourceServerId || !SAFE_ID.test(sourceServerId)) return null;
+  const userHome = options.home ?? homedir();
+  const paseoHome = options.paseoHome || process.env.PASEO_HOME || path.join(userHome, ".paseo");
+  const aliases = options.aliases ?? parseSshConfigAliases(userHome);
+  if (aliases.length === 0) return null;
+
+  const sshBin = options.sshBin ?? resolveSshExecutable();
+  const baseArgs = [
+    "-T",
+    "-oBatchMode=yes",
+    "-oStrictHostKeyChecking=yes",
+    "-oConnectTimeout=6",
+    "-oControlMaster=no",
+    "-oControlPath=none",
+  ];
+  const probeCmd =
+    "echo PASEO_SSH_OK; cat ~/.paseo/server-id 2>/dev/null || true; " +
+    "for c in $(docker ps --format {{.Names}} 2>/dev/null | grep -i paseo | head -n 12); do " +
+    "sid=$(docker exec $c sh -c 'cat /home/paseo/.paseo/server-id /root/.paseo/server-id 2>/dev/null | head -n 1' 2>/dev/null || true); " +
+    "if [ -n \"$sid\" ]; then echo \"$sid\"; " +
+    "if [ \"$sid\" = '" + sourceServerId + "' ]; then " +
+    "meta=$(docker exec $c sh -c 'if [ -f /home/paseo/.paseo/server-id ]; then sf=/home/paseo/.paseo/server-id; ch=/home/paseo; elif [ -f /root/.paseo/server-id ]; then sf=/root/.paseo/server-id; ch=/root; else sf=\"\"; ch=\"$HOME\"; fi; st=\"\"; if [ -n \"$sf\" ]; then st=$(stat -c \"%U:%u:%g\" \"$sf\" 2>/dev/null || true); fi; case \"$st\" in *:*:*) cu=${st%%:*}; ow=${st#*:}; if [ -z \"$cu\" ] || [ \"$cu\" = UNKNOWN ]; then cu=$(id -un 2>/dev/null || true); fi;; *) cu=$(id -un 2>/dev/null || true); ow=\"$(id -u 2>/dev/null || true):$(id -g 2>/dev/null || true)\";; esac; printf \"%s|%s|%s\" \"$cu\" \"$ch\" \"$ow\"' 2>/dev/null || true); " +
+    "cu=${meta%%|*}; rest=${meta#*|}; ch=${rest%%|*}; ow=${rest#*|}; " +
+    "vh=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination \"'\"$ch\"'\"}}{{.Source}}{{end}}{{end}}' $c 2>/dev/null || true); " +
+    "echo \"PASEO_CONTAINER:$c|$cu|$ch|$vh|$ow\"; " +
+    "fi; fi; done; true";
+
+  const sshEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([k]) => !/^(http_proxy|https_proxy|all_proxy|paseo_proxy_source_.*|paseo_original_command)$/i.test(k),
+    ),
+  );
+
+  const probeAlias =
+    options.probeAlias ??
+    (async (alias) => {
+      try {
+        const { stdout } = await execFileAsync(sshBin, [...baseArgs, alias, probeCmd], {
+          encoding: "utf8",
+          timeout: 10_000,
+          windowsHide: true,
+          env: sshEnv,
+        });
+        return stdout || "";
+      } catch (err) {
+        return typeof err?.stdout === "string" ? err.stdout : "";
+      }
+    });
+
+  const [socks17891Ok, probeResults] = await Promise.all([
+    options.probeSocks ? options.probeSocks() : probeSocks5Port("127.0.0.1", 17891, 350),
+    Promise.all(aliases.map(async (alias) => ({ alias, out: await probeAlias(alias) }))),
+  ]);
+
+  let exact = null;
+  const working = [];
+  for (const item of probeResults) {
+    if (!item.out.includes("PASEO_SSH_OK")) continue;
+    working.push(item);
+    if (item.out.includes(sourceServerId)) {
+      exact = item;
+      break;
+    }
+  }
+  const chosen = exact ?? (working.length === 1 ? working[0] : null);
+  if (!chosen) return null;
+
+  const containerMeta = parseContainerMeta(chosen.out);
+  const rec = {
+    sshHost: chosen.alias,
+    ...containerMeta,
+    ...(socks17891Ok ? { socksProxy: "socks5://127.0.0.1:17891" } : {}),
+  };
+
+  const routeFile = path.join(paseoHome, "plugin-data", "provider-accounts", "codex-source-routes.json");
+  let map = {};
+  try {
+    const parsed = JSON.parse(await readFile(routeFile, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) map = parsed;
+  } catch {
+    // Missing or unreadable routes file; start fresh.
+  }
+  map[sourceServerId] = rec;
+  await mkdir(path.dirname(routeFile), { recursive: true, mode: 0o700 });
+  const tmp = `${routeFile}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmp, `${JSON.stringify(map, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    await rename(tmp, routeFile);
+  } finally {
+    await rm(tmp, { force: true }).catch(() => undefined);
+  }
+  return rec;
+}
+
+export function canReachUpstreamDirectly(agentKind, timeoutMs = 3_000) {
+  const urlString =
+    agentKind === "claude"
+      ? "https://api.anthropic.com/"
+      : agentKind === "codex"
+        ? "https://api.openai.com/"
+        : "https://accounts.google.com/generate_204";
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    const req = https.request(
+      urlString,
+      { method: "HEAD", timeout: timeoutMs, agent: false },
+      (res) => {
+        res.resume();
+        done(typeof res.statusCode === "number" && res.statusCode > 0);
+      },
+    );
+    req.once("timeout", () => {
+      req.destroy();
+      done(false);
+    });
+    req.once("error", () => done(false));
+    req.end();
+  });
+}
+
 async function readSshRoute(sourceServerId) {
   const paseoHome = process.env.PASEO_HOME || path.join(homedir(), ".paseo");
   const routeFile = path.join(paseoHome, "plugin-data", "provider-accounts", "codex-source-routes.json");
@@ -819,11 +1140,15 @@ async function readSshRoute(sourceServerId) {
   try {
     routes = JSON.parse(await readFile(routeFile, "utf8"));
   } catch {
+    const discovered = await discoverAndSaveSshRoute(sourceServerId);
+    if (discovered) return discovered;
     throw new Error(
       `Target host has no SSH route configured for source host (${sourceServerId}). Open SSH Routes in Provider Accounts to configure it.`,
     );
   }
   if (!SAFE_ID.test(sourceServerId) || !Object.hasOwn(routes, sourceServerId)) {
+    const discovered = await discoverAndSaveSshRoute(sourceServerId);
+    if (discovered) return discovered;
     throw new Error(
       `Target host is missing an SSH route for source host (${sourceServerId}). Add it in SSH Routes.`,
     );
@@ -837,7 +1162,7 @@ async function startEphemeralSshSocks(sshHost, signal) {
   }
   const port = await allocateLoopbackPort();
   signal?.throwIfAborted();
-  const sshBin = process.platform === "win32" ? "ssh" : "/usr/bin/ssh";
+  const sshBin = resolveSshExecutable();
   const sshArgs = [
     "-N",
     "-T",
@@ -959,17 +1284,31 @@ async function main() {
 
     // Prefer the configured route proxy when it is already listening.
     if (!proxyUrl && sourceServerId) {
-      const route = await readSshRoute(sourceServerId);
-      if (typeof route?.sshHost === "string") fallbackSshHost = route.sshHost.trim();
-      const routeProxy = normalizeProxy(route?.socksProxy);
-      if (routeProxy) {
-        const parsed = parseProxyHostPort(routeProxy);
-        if (parsed && (await probePort(parsed.host, parsed.port, 350))) {
-          proxyUrl = routeProxy;
+      let route = null;
+      try {
+        route = await readSshRoute(sourceServerId);
+      } catch (routeErr) {
+        if (
+          process.env.PASEO_PROXY_SOURCE_NO_DIRECT_FALLBACK !== "1" &&
+          (await canReachUpstreamDirectly(agentKind, 3_000))
+        ) {
+          route = null;
+        } else {
+          throw routeErr;
         }
       }
-      if (!proxyUrl && !SAFE_SSH_HOST.test(fallbackSshHost)) {
-        throw new Error("Invalid sshHost in SSH route configuration.");
+      if (route) {
+        if (typeof route?.sshHost === "string") fallbackSshHost = route.sshHost.trim();
+        const routeProxy = normalizeProxy(route?.socksProxy);
+        if (routeProxy) {
+          const parsed = parseProxyHostPort(routeProxy);
+          if (parsed && (await probePort(parsed.host, parsed.port, 350))) {
+            proxyUrl = routeProxy;
+          }
+        }
+        if (!proxyUrl && !SAFE_SSH_HOST.test(fallbackSshHost)) {
+          throw new Error("Invalid sshHost in SSH route configuration.");
+        }
       }
     } else if (!proxyUrl && fixedOverride) {
       // No sourceServerId fallback; pass configured fixed proxy even if probe failed so CLI reports it.

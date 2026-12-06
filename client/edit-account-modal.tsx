@@ -544,22 +544,24 @@ export function EditAccountModal({
       Boolean(
         editing?.kind === "antigravity" &&
           (editing.antigravityMode ?? (editing.id === "antigravity" ? "google-oauth" : "api-key")) === "google-oauth" &&
-          (editing.hasPortableLogin || editing.authState === "logged_in"),
+          (editing.hasPortableLogin ||
+            editing.authState === "logged_in" ||
+            editing.providerStatus === "ready"),
       ),
     );
     setOverwriteTargetBuiltin(false);
     const sourceCommand = tokenizeCommandString(editing?.commandPreview ?? "");
     const sourceUsesDsh = editing?.domesticPreset === "custom-acp" &&
       resolveAcpEnvironment("custom-acp", sourceCommand, {}).tokenEnv === "DEEPSEEK_API_KEY";
-    const sourceHasQoderSession =
+    const sourceHasSessionSync =
       editing !== null &&
       editing.kind === "domestic-acp" &&
-      isQoderPreset(editing.domesticPreset) &&
+      (isQoderPreset(editing.domesticPreset) || isWorkBuddyPreset(editing.domesticPreset)) &&
       (editing.hasApiKey || editing.authState === "logged_in" || editing.providerStatus === "ready");
     setShareModelKey(
       Boolean(
         editing?.kind === "domestic-acp" &&
-          (editing.hasApiKey || editing.hasPortableLogin || sourceHasQoderSession || sourceUsesDsh),
+          (editing.hasApiKey || editing.hasPortableLogin || sourceHasSessionSync || sourceUsesDsh),
       ),
     );
 

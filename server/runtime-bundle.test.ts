@@ -15,7 +15,7 @@ describe("buildRuntimeBundle", () => {
     clearRuntimeBundleCache();
   });
 
-  test("bundles all four standalone launcher files with deterministic version hash", async () => {
+  test("bundles all standalone launcher files including domestic-launcher.mjs with deterministic version hash", async () => {
     const fakePaseo = {
       config: {
         get: async () => ({ config: {} }),
@@ -27,12 +27,15 @@ describe("buildRuntimeBundle", () => {
 
     expect(first.version).toMatch(/^[a-f0-9]{24}$/);
     expect(second).toEqual(first);
+    expect(RUNTIME_LAUNCHER_FILES).toContain("domestic-launcher.mjs");
 
     const decoded = JSON.parse(
       gunzipSync(Buffer.from(first.gzipBase64, "base64")).toString("utf8"),
     ) as { version: string; files: Record<string, string> };
 
     expect(decoded.version).toBe(first.version);
+    expect(typeof decoded.files["domestic-launcher.mjs"]).toBe("string");
+    expect(decoded.files["domestic-launcher.mjs"]!.length).toBeGreaterThan(200);
     for (const filename of RUNTIME_LAUNCHER_FILES) {
       expect(typeof decoded.files[filename]).toBe("string");
       expect(decoded.files[filename]!.length).toBeGreaterThan(200);

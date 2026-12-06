@@ -28,6 +28,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
 }));
 
 import {
+  isDomesticBootstrapCommand,
   LOAD_CODEX_SOURCE,
   LOAD_SSH_PROXY_LAUNCHER,
   upgradeStaleWrapperCommand,
@@ -41,6 +42,8 @@ import {
 } from "./remote-exec";
 import {
   listAccountsViaPaseoClient,
+  readSourceAccountSecretsViaPaseoClient,
+  saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
   saveProxySourceViaPaseoClient,
 } from "./remote-host-adapter";
@@ -403,8 +406,189 @@ describe("single-host remote pluginless operations", () => {
         socksProxy: "socks5://127.0.0.1:17891",
       },
     });
-    expect(script).toContain("|| true; done; true");
+    expect(script).toContain("|| true");
+    expect(script).toContain(";; esac; done; true");
+    expect(script).toContain("PASEO_CONT:");
     expect(script).toContain("if (out.includes('PASEO_SSH_OK'))");
     expect(script).not.toContain("res.status === 0 && out.includes('PASEO_SSH_OK')");
+  });
+
+  test("saveProxySourceViaPaseoClient falls back to direct mode on overseas hosts without SSH route", async () => {
+    const ensureRuntime = vi.fn(async () => undefined);
+    const hydrateAntigravityAuth = vi.fn(async () => undefined);
+    const ensureRoute = vi.fn(async () => ({ status: "direct" as const }));
+    mockClient.providers.snapshot.mockResolvedValue({
+      entries: [{ provider: "antigravity", status: "ready", models: [] }],
+    });
+
+    const res = await saveProxySourceViaPaseoClient(
+      "srv_overseas",
+      "antigravity",
+      { serverId: "srv_idc", hostLabel: "IDC US" },
+      {
+        enabled: true,
+        ensureRuntime,
+        ensureRoute,
+        antigravityAuth: {
+          tokenJson: JSON.stringify({ token: { refresh_token: "1//direct" } }),
+          email: "demo@example.com",
+        },
+        hydrateAntigravityAuth,
+      },
+    );
+
+    expect(ensureRoute).toHaveBeenCalledTimes(1);
+    expect(hydrateAntigravityAuth).toHaveBeenCalledTimes(1);
+    expect(res.warning).toBeUndefined();
+    expect(res.label).toContain("Direct");
+    const patched = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
+      providers: { antigravity: { command?: string[]; env: Record<string, string> } };
+    };
+    expect(patched.providers.antigravity.command).toBeUndefined();
+    expect(patched.providers.antigravity.env.PASEO_PROXY_SOURCE_SERVER).toBeUndefined();
+    expect(patched.providers.antigravity.env.PASEO_ANTIGRAVITY_USE_TOKEN_FILE).toBe("1");
+    expect(patched.providers.antigravity.env.SSH_CONNECTION).toBe("127.0.0.1 1 127.0.0.1 22");
+  });
+
+  test("upgrades bare zcode command and bootstraps WorkBuddy with domestic-launcher runtime", async () => {
+    mockClient.config.get.mockResolvedValueOnce({
+      config: {
+        pluginsEnabled: false,
+        providers: {
+          zcode: {
+            extends: "acp",
+            enabled: true,
+            command: ["zcode-acp-server", "server"],
+            env: { PASEO_ACP_PRESET: "zcode" },
+          },
+        },
+      },
+    });
+    mockClient.providers.snapshot.mockResolvedValue({
+      entries: [{ provider: "zcode", status: "ready", models: [] }],
+    });
+
+    const ensureRuntime = vi.fn(async () => undefined);
+    await listAccountsViaPaseoClient("srv_mac", { ensureRuntime });
+
+    expect(ensureRuntime).toHaveBeenCalledTimes(1);
+    const upgradedPatch = mockClient.config.patch.mock.calls[0]?.[0] as {
+      providers: { zcode: { command: string[] } };
+    };
+    expect(upgradedPatch.providers.zcode.command[0]).toBe("node");
+    expect(isDomesticBootstrapCommand(upgradedPatch.providers.zcode.command, "zcode")).toBe(true);
+    expect(upgradedPatch.providers.zcode.command[4]).toBe("zcode");
+
+    vi.clearAllMocks();
+    mockClient.config.get.mockResolvedValue({
+      config: { pluginsEnabled: false, providers: {} },
+    });
+    mockClient.config.patch.mockResolvedValue({ config: { providers: {} } });
+    mockClient.providers.refresh.mockResolvedValue(undefined);
+    mockClient.providers.snapshot.mockResolvedValue({
+      entries: [{ provider: "workbuddy", status: "ready", models: [{ id: "auto", label: "Auto" }] }],
+    });
+    mockClient.workspaces.list.mockResolvedValue({
+      entries: [{ id: "wks_1", workspaceDirectory: "/home/paseo/app" }],
+    });
+
+    const ensureWorkBuddyRuntime = vi.fn(async () => undefined);
+    await saveAccountViaPaseoClient(
+      "srv_linux",
+      {
+        mode: "create",
+        id: "workbuddy",
+        kind: "domestic-acp",
+        domesticPreset: "workbuddy",
+        label: "WorkBuddy",
+        enabled: true,
+        reuseDesktopDir: true,
+      },
+      { allowUpsert: true, crossHostDeploy: true, ensureRuntime: ensureWorkBuddyRuntime },
+    );
+
+    expect(ensureWorkBuddyRuntime).toHaveBeenCalledTimes(1);
+    const wbPatch = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
+      providers: { workbuddy: { command: string[] } };
+    };
+    expect(isDomesticBootstrapCommand(wbPatch.providers.workbuddy.command, "workbuddy")).toBe(true);
+    expect(wbPatch.providers.workbuddy.command[4]).toBe("workbuddy");
+  });
+
+  test("readSourceAccountSecretsViaPaseoClient extracts credentials across relay, official, antigravity, and domestic-acp accounts", async () => {
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        providers: {
+          "codex-relay-1": {
+            env: {
+              OPENAI_API_KEY: "sk-codex",
+              PASEO_RELAY_CHECKIN_TOKEN: "chk-codex",
+            },
+          },
+          "claude-relay-1": {
+            env: {
+              ANTHROPIC_AUTH_TOKEN: "sk-claude-relay",
+              PASEO_RELAY_CHECKIN_TOKEN: "chk-claude",
+            },
+          },
+          "claude-off": {
+            env: {
+              CLAUDE_CODE_OAUTH_TOKEN: "oauth-claude",
+            },
+          },
+          "agy-key": {
+            env: {
+              GEMINI_API_KEY: "AIza-test",
+            },
+          },
+          "agy-pool": {
+            env: {
+              ANTHROPIC_API_KEY: "sk-agy-pool",
+              PASEO_RELAY_CHECKIN_TOKEN: "chk-agy",
+            },
+          },
+          "custom-acp-1": {
+            command: ["custom-cli", "acp"],
+            env: {
+              PASEO_ACP_TOKEN_ENV: "MY_CUSTOM_TOKEN",
+              MY_CUSTOM_TOKEN: "tok-custom",
+            },
+          },
+        },
+      },
+    });
+
+    expect(
+      await readSourceAccountSecretsViaPaseoClient("srv_src", "codex-relay-1", { kind: "codex-relay" }),
+    ).toEqual({ apiKey: "sk-codex", relayCheckinToken: "chk-codex" });
+
+    expect(
+      await readSourceAccountSecretsViaPaseoClient("srv_src", "claude-relay-1", { kind: "claude-relay" }),
+    ).toEqual({ apiKey: "sk-claude-relay", relayCheckinToken: "chk-claude" });
+
+    expect(
+      await readSourceAccountSecretsViaPaseoClient("srv_src", "claude-off", { kind: "claude-official" }),
+    ).toEqual({ claudeOauthToken: "oauth-claude" });
+
+    expect(
+      await readSourceAccountSecretsViaPaseoClient("srv_src", "agy-key", {
+        kind: "antigravity",
+        antigravityMode: "api-key",
+      }),
+    ).toEqual({ apiKey: "AIza-test" });
+
+    expect(
+      await readSourceAccountSecretsViaPaseoClient("srv_src", "agy-pool", {
+        kind: "antigravity",
+        antigravityMode: "relay",
+      }),
+    ).toEqual({ apiKey: "sk-agy-pool", relayCheckinToken: "chk-agy" });
+
+    expect(
+      await readSourceAccountSecretsViaPaseoClient("srv_src", "custom-acp-1", {
+        kind: "domestic-acp",
+        domesticPreset: "custom-acp",
+      }),
+    ).toEqual({ apiKey: "tok-custom" });
   });
 });

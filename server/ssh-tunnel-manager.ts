@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
@@ -150,7 +151,15 @@ export class SshTunnelManager {
 
   private getSshBin(): string {
     if (this.sshBinOverride) return this.sshBinOverride;
-    return process.platform === "win32" ? "ssh" : "/usr/bin/ssh";
+    if (process.platform === "win32") {
+      const sysRoot = process.env.SystemRoot ?? "C:\\Windows";
+      const candidates = [
+        path.join(sysRoot, "System32", "OpenSSH", "ssh.exe"),
+        "C:\\Program Files\\Git\\usr\\bin\\ssh.exe",
+      ];
+      return candidates.find((c) => existsSync(c)) ?? "ssh";
+    }
+    return existsSync("/usr/bin/ssh") ? "/usr/bin/ssh" : "ssh";
   }
 
   private async readRoute(serverId: string): Promise<SshSourceRoute | null> {

@@ -76,6 +76,7 @@ import {
   exportQoderAuthViaPaseoClient,
   exportWorkBuddyAuthViaPaseoClient,
   listAccountsViaPaseoClient,
+  readSourceAccountSecretsViaPaseoClient,
   saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
   saveProxySourceViaPaseoClient,
@@ -800,11 +801,63 @@ export function AccountsManagerView({
         isWorkBuddyPreset(input.domesticPreset) &&
         deployTargets.length > 0;
 
+      const effectiveAntigravityMode =
+        input.kind === "antigravity"
+          ? (input.antigravityMode ?? editing?.antigravityMode ?? "google-oauth")
+          : null;
+      const shouldInheritSourceSecrets =
+        deployTargets.length > 0 &&
+        Boolean(input.id) &&
+        ((input.kind === "codex-relay" ||
+          input.kind === "claude-relay" ||
+          (input.kind === "antigravity" &&
+            (effectiveAntigravityMode === "api-key" || effectiveAntigravityMode === "relay")))
+          ? !input.apiKey?.trim() ||
+            (!input.relayCheckinToken?.trim() && !input.clearRelayCheckinToken)
+          : input.kind === "claude-official"
+            ? !input.apiKey?.trim() && !input.claudeOauthToken?.trim()
+            : input.kind === "domestic-acp" &&
+                options.deployModelKey &&
+                !isQoderDeploy &&
+                !isWorkBuddyDeploy &&
+                !input.apiKey?.trim());
+      const inheritedSecrets = shouldInheritSourceSecrets && input.id
+        ? await readSourceAccountSecretsViaPaseoClient(deployOriginId, input.id, {
+            kind: input.kind,
+            antigravityMode: effectiveAntigravityMode,
+            domesticPreset: input.domesticPreset,
+            customTokenEnv: input.customTokenEnv,
+          }).catch(
+            () =>
+              ({}) as {
+                apiKey?: string;
+                claudeOauthToken?: string;
+                relayCheckinToken?: string;
+              },
+          )
+        : {};
+      const inheritedApiKey =
+        !input.apiKey?.trim() &&
+        !(input.kind === "claude-official" && input.claudeOauthToken?.trim())
+          ? inheritedSecrets.apiKey
+          : undefined;
+      const inheritedClaudeOauthToken =
+        input.kind === "claude-official" &&
+        !input.claudeOauthToken?.trim() &&
+        !input.apiKey?.trim()
+          ? inheritedSecrets.claudeOauthToken
+          : undefined;
+      const inheritedRelayCheckinToken =
+        !input.relayCheckinToken?.trim() && !input.clearRelayCheckinToken
+          ? inheritedSecrets.relayCheckinToken
+          : undefined;
+
       if (
         options.deployModelKey &&
         !isQoderDeploy &&
         !isWorkBuddyDeploy &&
         !isManagedDomesticPreset(input.domesticPreset) &&
+        !inheritedApiKey &&
         deployOriginId !== host.id
       ) {
         throw new Error(t("manager.openTheManagerOnTheSourceHost"));
@@ -894,7 +947,11 @@ export function AccountsManagerView({
         exportedWorkBuddyAuth?.kind === "api-key" ? exportedWorkBuddyAuth.token : undefined;
 
       const deployKeyTo = (targetId: string) =>
-        options.deployModelKey && !isQoderDeploy && !isWorkBuddyDeploy && targetId !== deployOriginId
+        options.deployModelKey &&
+        !isQoderDeploy &&
+        !isWorkBuddyDeploy &&
+        !inheritedApiKey &&
+        targetId !== deployOriginId
           ? async (id: string) => {
               await deployKey({
                 id,
@@ -969,7 +1026,9 @@ export function AccountsManagerView({
             }
           : undefined;
 
-      let pushCodexSource: ((target: string) => Promise<{ id: string; label: string }>) | undefined;
+      let pushCodexSource:
+        | ((target: string) => Promise<{ id: string; label: string; warning?: string }>)
+        | undefined;
       if (input.kind === "codex-official" && deployTargets.length > 0 && !input.proxySource) {
         let sourceAccount: ManagedAccount;
         if (deployOriginId === host.id) {
@@ -1002,6 +1061,50 @@ export function AccountsManagerView({
           );
       }
 
+      const buildRemotePayload = (): SaveAccountInput => {
+        const mergedSecrets: Partial<SaveAccountInput> = {
+          ...(inheritedApiKey ? { apiKey: inheritedApiKey } : {}),
+          ...(inheritedClaudeOauthToken ? { claudeOauthToken: inheritedClaudeOauthToken } : {}),
+          ...(inheritedRelayCheckinToken ? { relayCheckinToken: inheritedRelayCheckinToken } : {}),
+        };
+        if (
+          input.isBuiltinEdit &&
+          (input.kind === "codex-relay" || input.kind === "claude-relay") &&
+          !input.overwriteTargetBuiltin
+        ) {
+          return {
+            ...input,
+            ...mergedSecrets,
+            mode: "create",
+            id: undefined,
+            isBuiltinEdit: undefined,
+            label:
+              input.kind === "codex-relay"
+                ? t("manager.codexRelay", { deployOriginLabel })
+                : t("manager.claudeRelay", { deployOriginLabel }),
+          };
+        }
+        if (
+          input.kind === "codex-official" ||
+          input.kind === "claude-official" ||
+          input.kind === "domestic-acp"
+        ) {
+          const syncedApiKey = syncedQoderPat ?? syncedWorkBuddyApiKey ?? inheritedApiKey;
+          return {
+            ...input,
+            ...(syncedApiKey && !input.apiKey?.trim() ? { apiKey: syncedApiKey } : {}),
+            ...(inheritedClaudeOauthToken ? { claudeOauthToken: inheritedClaudeOauthToken } : {}),
+            isolatedDir: undefined,
+            customCommand:
+              input.kind === "domestic-acp" ? input.customCommand : undefined,
+          };
+        }
+        return {
+          ...input,
+          ...mergedSecrets,
+        };
+      };
+
       let pushProxySource:
         | ((target: string) => Promise<{ id: string; label: string; warning?: string }>)
         | undefined;
@@ -1030,8 +1133,8 @@ export function AccountsManagerView({
               })
             : saveProxySourceViaPaseoClient(target, agentId, proxySrc, {
                 enabled: input.enabled,
-                apiKey: input.apiKey,
-                claudeOauthToken: input.claudeOauthToken,
+                apiKey: input.apiKey?.trim() || inheritedApiKey,
+                claudeOauthToken: input.claudeOauthToken?.trim() || inheritedClaudeOauthToken,
                 noProxy: input.noProxy,
                 ensureRuntime: () => ensureRemoteRuntime(target),
                 ...(agentId === "antigravity" && exportedAntigravityAuth
@@ -1045,40 +1148,6 @@ export function AccountsManagerView({
                   : {}),
               });
       }
-
-      const buildRemotePayload = (): SaveAccountInput => {
-        if (
-          input.isBuiltinEdit &&
-          (input.kind === "codex-relay" || input.kind === "claude-relay") &&
-          !input.overwriteTargetBuiltin
-        ) {
-          return {
-            ...input,
-            mode: "create",
-            id: undefined,
-            isBuiltinEdit: undefined,
-            label:
-              input.kind === "codex-relay"
-                ? t("manager.codexRelay", { deployOriginLabel })
-                : t("manager.claudeRelay", { deployOriginLabel }),
-          };
-        }
-        if (
-          input.kind === "codex-official" ||
-          input.kind === "claude-official" ||
-          input.kind === "domestic-acp"
-        ) {
-          const syncedApiKey = syncedQoderPat ?? syncedWorkBuddyApiKey;
-          return {
-            ...input,
-            ...(syncedApiKey && !input.apiKey?.trim() ? { apiKey: syncedApiKey } : {}),
-            isolatedDir: undefined,
-            customCommand:
-              input.kind === "domestic-acp" ? input.customCommand : undefined,
-          };
-        }
-        return input;
-      };
 
       if (targets.length === 1) {
         const onlyTarget = targets[0] ?? activeHost.serverId;
@@ -1189,8 +1258,11 @@ export function AccountsManagerView({
             }
           }
           if (isDeployTarget && pushCodexSource) {
-            await pushCodexSource(serverId);
-            return { label: targetLabel };
+            const codexRes = await pushCodexSource(serverId);
+            return {
+              label: targetLabel,
+              ...(codexRes.warning ? { warning: translateDiagnostic(t, codexRes.warning) } : {}),
+            };
           }
           if (isDeployTarget && pushProxySource) {
             const proxyRes = await pushProxySource(serverId);
@@ -1254,7 +1326,7 @@ export function AccountsManagerView({
       if (failed.length === 0) {
         const proxyOriginLabel = options.deployProxySource?.hostLabel ?? deployOriginLabel;
         toast.show(
-          warnedHosts.length > 0 && (pushProxySource || exportedAntigravityAuth || antigravityAuthSkipWarning)
+          warnedHosts.length > 0 && (pushCodexSource || pushProxySource || exportedAntigravityAuth || antigravityAuthSkipWarning)
             ? t("manager.hostsUpdatedWithWarnings", { succeeded, value: warnedSummary })
             : pushCodexSource
               ? t("manager.hostsUpdatedModelsUseTheCodexSign", { succeeded, deployOriginLabel })

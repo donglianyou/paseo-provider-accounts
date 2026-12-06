@@ -1,14 +1,19 @@
 import { execFile } from "node:child_process";
+import { EventEmitter } from "node:events";
+import https from "node:https";
 import { promisify } from "node:util";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   applyAntigravityTokenFileEnv,
+  canReachUpstreamDirectly,
+  discoverAndSaveSshRoute,
   readSharedTunnelProxy,
   resolveAntigravityTokenFilePath,
+  resolveSshExecutable,
   resolveTargetCommand,
   startHttpToSocksBridge,
 } from "./ssh-proxy-launcher.mjs";
@@ -590,5 +595,89 @@ describe("resolveTargetCommand and readSharedTunnelProxy", () => {
     expect(
       await readSharedTunnelProxy("srv_test", { paseoHome: root, expectedSshHost: "other-host" }),
     ).toBeNull();
+  });
+
+  it("checks direct upstream reachability for overseas direct fallback", async () => {
+    const requestedUrls: string[] = [];
+    const spy = vi.spyOn(https, "request").mockImplementation(((url: unknown, _opts: unknown, cb?: unknown) => {
+      requestedUrls.push(String(url));
+      const req = new EventEmitter() as EventEmitter & { end: () => void; destroy: () => void };
+      req.destroy = () => {};
+      req.end = () => {
+        if (String(url).includes("googleapis") || String(url).includes("google.com")) {
+          const res = new EventEmitter() as EventEmitter & { statusCode: number; resume: () => void };
+          res.statusCode = 204;
+          res.resume = () => {};
+          if (typeof cb === "function") cb(res);
+        } else {
+          req.emit("error", new Error("ETIMEDOUT"));
+        }
+      };
+      return req as never;
+    }) as never);
+    cleanups.push(() => spy.mockRestore());
+
+    expect(await canReachUpstreamDirectly("antigravity", 200)).toBe(true);
+    expect(await canReachUpstreamDirectly("claude", 200)).toBe(false);
+    expect(requestedUrls).toEqual([
+      "https://accounts.google.com/generate_204",
+      "https://api.anthropic.com/",
+    ]);
+  });
+
+  it("resolves OpenSSH executable path on Windows and POSIX", async () => {
+    const posixBin = resolveSshExecutable();
+    expect(posixBin === "/usr/bin/ssh" || posixBin === "ssh" || posixBin.toLowerCase().endsWith("ssh.exe")).toBe(true);
+
+    const fakeSysRoot = await mkdtemp(path.join(os.tmpdir(), "paseo-win-ssh-"));
+    cleanups.push(() => rm(fakeSysRoot, { recursive: true, force: true }));
+    const openSshDir = path.join(fakeSysRoot, "System32", "OpenSSH");
+    const openSshExe = path.join(openSshDir, "ssh.exe");
+    await mkdir(openSshDir, { recursive: true });
+    await writeFile(openSshExe, "");
+
+    const origPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+    const origSysRoot = process.env.SystemRoot;
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    process.env.SystemRoot = fakeSysRoot;
+    cleanups.push(() => {
+      if (origPlatform) Object.defineProperty(process, "platform", origPlatform);
+      if (origSysRoot === undefined) delete process.env.SystemRoot;
+      else process.env.SystemRoot = origSysRoot;
+    });
+
+    expect(resolveSshExecutable()).toBe(openSshExe);
+  });
+
+  it("discovers and persists Docker container owner and home from server-id metadata", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paseo-discover-route-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+
+    const rec = await discoverAndSaveSshRoute("srv_coolify", {
+      paseoHome: root,
+      aliases: ["coolify-us"],
+      probeSocks: async () => true,
+      probeAlias: async () =>
+        [
+          "PASEO_SSH_OK",
+          "srv_coolify",
+          "PASEO_CONTAINER:paseo-agents|paseo|/home/paseo|/var/lib/docker/volumes/paseo/_data|1000:1000",
+        ].join("\n"),
+    });
+
+    expect(rec).toEqual({
+      sshHost: "coolify-us",
+      container: "paseo-agents",
+      containerUser: "paseo",
+      containerHome: "/home/paseo",
+      volumeHome: "/var/lib/docker/volumes/paseo/_data",
+      owner: "1000:1000",
+      socksProxy: "socks5://127.0.0.1:17891",
+    });
+
+    const saved = JSON.parse(
+      await readFile(path.join(root, "plugin-data", "provider-accounts", "codex-source-routes.json"), "utf8"),
+    ) as Record<string, unknown>;
+    expect(saved.srv_coolify).toEqual(rec);
   });
 });

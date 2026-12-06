@@ -36,7 +36,9 @@ prepare(tools, stage => {
   fs.writeFileSync(path.join(stage,"package.json"), JSON.stringify({private:true}));
   const win = process.platform === "win32";
   const args = ["install","--no-save","--no-audit","--no-fund",pkg+"@"+version];
-  const run = spawnSync(win ? "cmd.exe" : "npm", win ? ["/d","/c","npm",...args] : args,
+  const siblingNpm = path.join(path.dirname(process.execPath), win ? "npm.cmd" : "npm");
+  const npmBin = fs.existsSync(siblingNpm) ? siblingNpm : "npm";
+  const run = spawnSync(win ? "cmd.exe" : npmBin, win ? ["/d","/c",npmBin,...args] : args,
     {cwd:stage, windowsHide:true, stdio:["ignore",2,2], timeout:300000});
   if (run.status !== 0) throw Error("Could not install "+pkg+"@"+version);
 });
@@ -88,8 +90,9 @@ child.on("error",e=>{ console.error(e.message);process.exitCode=1; });
 child.on("exit",code=>{ process.exitCode=code??1; });
 `.replace(/\r?\n/g, " ").trim();
 
-export function portableLoginEntry(id, label, login) {
+export function portableLoginEntry(id, label, login, options = {}) {
   if (!["workbuddy", "minimax-code", "zcode"].includes(id) || !login || JSON.parse(login).provider !== id) throw Error("Invalid provider login");
-  return { extends:"acp", enabled:true, label, command:["node","--import=data:text/javascript;base64,"+btoa(portableLoginProgram),"-e","0",id],
+  const nodeBin = options?.isWindows ? "node.exe" : "node";
+  return { extends:"acp", enabled:true, label, command:[nodeBin,"--import=data:text/javascript;base64,"+btoa(portableLoginProgram),"-e","0",id],
     env:{PASEO_ACP_PRESET:id,PASEO_ACCOUNT_LOGIN:login,...(id==="workbuddy"?{CODEBUDDY_INTERNET_ENVIRONMENT:"internal"}:{})} };
 }

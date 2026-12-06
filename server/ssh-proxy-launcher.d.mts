@@ -50,3 +50,29 @@ export function applyAntigravityTokenFileEnv(
   sourceEnv?: Record<string, string | undefined>,
   home?: string,
 ): Record<string, string | undefined>;
+
+export function resolveSshExecutable(): string;
+
+export function parseSshConfigAliases(userHome?: string): string[];
+
+export function discoverAndSaveSshRoute(
+  sourceServerId: string,
+  options?: {
+    home?: string;
+    paseoHome?: string;
+    aliases?: string[];
+    sshBin?: string;
+    probeAlias?: (alias: string) => Promise<string>;
+    probeSocks?: () => Promise<boolean>;
+  },
+): Promise<{
+  sshHost: string;
+  container?: string;
+  containerUser?: string;
+  containerHome?: string;
+  volumeHome?: string;
+  owner?: string;
+  socksProxy?: string;
+} | null>;
+
+export function canReachUpstreamDirectly(agentKind: string, timeoutMs?: number): Promise<boolean>;

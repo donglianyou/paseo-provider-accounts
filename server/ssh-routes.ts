@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
@@ -216,7 +217,15 @@ export async function deleteSshRoute(serverId: string): Promise<{ ok: true }> {
 
 export async function testSshRoute(input: SshSourceRoute): Promise<SshRouteTestResult> {
   const validated = validateRouteInput(input);
-  const sshBin = process.platform === "win32" ? "ssh" : "/usr/bin/ssh";
+  const sshBin =
+    process.platform === "win32"
+      ? [
+          path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "OpenSSH", "ssh.exe"),
+          "C:\\Program Files\\Git\\usr\\bin\\ssh.exe",
+        ].find((c) => existsSync(c)) ?? "ssh"
+      : existsSync("/usr/bin/ssh")
+        ? "/usr/bin/ssh"
+        : "ssh";
   const sshArgs = [
     "-T",
     "-oBatchMode=yes",

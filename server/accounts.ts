@@ -2870,6 +2870,7 @@ export async function saveAccount(
       delete nextEnv.PASEO_ACCOUNT_KIND;
 
       const defaultGeminiDir = path.join(os.homedir(), ".gemini");
+      const preserveAgyTokenFile = previousEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE === "1";
       if (effectiveAntigravityMode === "api-key") {
         const apiKey =
           input.apiKey?.trim() || previousEnv.GEMINI_API_KEY || previousEnv.GOOGLE_API_KEY || "";
@@ -2883,6 +2884,9 @@ export async function saveAccount(
         delete nextEnv.GEMINI_API_KEY;
         delete nextEnv.GOOGLE_API_KEY;
         await clearAntigravityApiKeySettings(defaultGeminiDir);
+        if (preserveAgyTokenFile) {
+          nextEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE = "1";
+        }
       }
 
       const additionalModels = buildAntigravityBuiltinAdditionalModels(previous.additionalModels);
@@ -2900,6 +2904,15 @@ export async function saveAccount(
           additionalModels,
         };
       } else {
+        if (
+          effectiveAntigravityMode === "google-oauth" &&
+          preserveAgyTokenFile &&
+          !nextEnv.SSH_CONNECTION &&
+          !nextEnv.SSH_CLIENT &&
+          !nextEnv.SSH_TTY
+        ) {
+          nextEnv.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22";
+        }
         const directCmd = normalizeAntigravityDirectCommand(restoredCmd);
         applyProxyEnv(nextEnv, proxyUrl, input.noProxy);
         nextEntry = {

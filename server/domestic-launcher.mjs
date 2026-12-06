@@ -5,7 +5,8 @@ import path from "node:path";
 
 const home = homedir();
 const win = process.platform === "win32";
-const npm = win ? "npx.cmd" : "npx";
+const siblingNpx = path.join(path.dirname(process.execPath), win ? "npx.cmd" : "npx");
+const npm = existsSync(siblingNpx) ? siblingNpx : win ? "npx.cmd" : "npx";
 
 function quoteWindowsBinary(bin) {
   return win && bin.includes(" ") ? `"${bin}"` : bin;
@@ -30,12 +31,22 @@ export async function launch(preset) {
   let args;
   if (preset === "trae") {
     const name = win ? "traecli.exe" : "traecli";
-    const directories = [path.join(home, ".local", "bin"), path.join(home, ".trae", "bin")];
-    if (win) {
-      directories.unshift(
-        path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Programs", "TraeCLI", "bin"),
-      );
-    }
+    const directories = [
+      ...(win
+        ? [
+            path.join(
+              process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"),
+              "Programs",
+              "TraeCLI",
+              "bin",
+            ),
+          ]
+        : []),
+      path.join(home, ".local", "bin"),
+      path.join(home, ".trae", "bin"),
+      ...(process.env.PATH ?? "").split(path.delimiter).filter(Boolean),
+      ...(!win ? [path.join(home, ".npm-global", "bin"), "/opt/homebrew/bin", "/usr/local/bin"] : []),
+    ];
     bin = firstInstalled(directories.map((dir) => path.join(dir, name)), name);
     if (process.env.TRAECLI_PERSONAL_ACCESS_TOKEN) {
       configure(bin, ["login", "--with-trae-pat"], "TRAE PAT sign-in failed on this host.");
@@ -82,11 +93,18 @@ export async function launch(preset) {
             "npm-global",
             "codebuddy.cmd",
           ),
+          path.join(
+            process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"),
+            "Paseo",
+            "npm-global",
+            "codebuddy.cmd",
+          ),
           path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "npm", "codebuddy.cmd"),
         ]
       : [
           ...pathDirs.map((dir) => path.join(dir, "codebuddy")),
           path.join(home, ".npm-global/bin/codebuddy"),
+          path.join(home, ".local/bin/codebuddy"),
           "/usr/local/bin/codebuddy",
           "/opt/homebrew/bin/codebuddy",
         ];
@@ -101,8 +119,16 @@ export async function launch(preset) {
       path.join(home, ".minimax-code", "bin"),
       ...((process.env.PATH ?? "").split(path.delimiter).filter(Boolean)),
       ...(win
-        ? [path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "npm")]
-        : [path.join(home, ".local", "bin"), path.join(home, ".npm-global", "bin")]),
+        ? [
+            path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Dongliyun", "Paseo", "npm-global"),
+            path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "npm"),
+          ]
+        : [
+            path.join(home, ".local", "bin"),
+            path.join(home, ".npm-global", "bin"),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+          ]),
     ];
     bin = firstInstalled(directories.flatMap((dir) => names.map((name) => path.join(dir, name))), npm);
     const prefix = bin === npm ? ["-y", "--package=@minimax-ai/code@0.7.7", "mcode"] : [];
@@ -118,8 +144,23 @@ export async function launch(preset) {
     if (process.env.ZCODE_CODING_PLAN_API_KEY) {
       process.env.ZCODE_PROVIDER = "builtin:bigmodel-coding-plan";
     }
-    bin = npm;
-    args = ["-y", "zcode-acp-server@0.88.1", "server"];
+    const names = win ? ["zcode-acp-server.cmd", "zcode-acp-server.exe"] : ["zcode-acp-server"];
+    const directories = [
+      ...((process.env.PATH ?? "").split(path.delimiter).filter(Boolean)),
+      ...(win
+        ? [
+            path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Dongliyun", "Paseo", "npm-global"),
+            path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "npm"),
+          ]
+        : [
+            path.join(home, ".npm-global", "bin"),
+            path.join(home, ".local", "bin"),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+          ]),
+    ];
+    bin = firstInstalled(directories.flatMap((dir) => names.map((name) => path.join(dir, name))), npm);
+    args = bin === npm ? ["-y", "zcode-acp-server@0.88.1", "server"] : ["server"];
   } else {
     throw new Error("Unknown ACP preset.");
   }

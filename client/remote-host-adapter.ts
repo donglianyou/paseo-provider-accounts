@@ -4,6 +4,7 @@ import {
   ANTIGRAVITY_DEFAULT_ACP_MODELS,
   DEFAULT_LAN_NO_PROXY,
   deploymentCommand,
+  isDomesticBootstrapCommand,
   isManagedDomesticPreset,
   isMiniMaxPackageCommand,
   normalizePortableAcpCommand,
@@ -468,7 +469,9 @@ export async function listAccountsViaPaseoClient(
   let hasAnyWrapper = false;
   for (const [id, cfg] of Object.entries(rawProviders)) {
     let workingCfg = cfg;
-    if (isWrapperCommand(cfg.command)) {
+    const isStaleWrapper =
+      isWrapperCommand(cfg.command) || isDomesticBootstrapCommand(cfg.command);
+    if (isStaleWrapper) {
       hasAnyWrapper = true;
       const upgraded = upgradeStaleWrapperCommand(cfg.command);
       if (upgraded) {
@@ -478,6 +481,21 @@ export async function listAccountsViaPaseoClient(
       }
     }
     const meta = classifyProviderMeta(id, workingCfg);
+    if (
+      meta.kind === "domestic-acp" &&
+      meta.domesticPreset === "zcode" &&
+      Array.isArray(workingCfg.command) &&
+      workingCfg.command.length === 2 &&
+      workingCfg.command[0] === "zcode-acp-server" &&
+      workingCfg.command[1] === "server"
+    ) {
+      hasAnyWrapper = true;
+      const isWin = await detectRemoteIsWindows(client, config);
+      const wrappedZcode = domesticLaunchCommand(workingCfg.command, "zcode", { isWindows: isWin });
+      workingCfg = { ...workingCfg, command: wrappedZcode };
+      patchProviders[id] = workingCfg;
+      if (workingCfg.enabled ?? true) toRefresh.push(id);
+    }
     if (meta.kind === "antigravity" && meta.antigravityMode === "api-key" && workingCfg.extends === "acp") {
       const prevModels = asModels(workingCfg.models);
       const desiredModels = enrichModelsWithThinkingOptions(
@@ -1446,8 +1464,11 @@ export async function saveCodexSourceViaPaseoClient(
   source: CodexSourceBinding,
   account: ManagedAccount,
   input: SaveAccountInput,
-  options: { ensureRuntime?: () => Promise<void> } = {},
-): Promise<{ id: string; label: string }> {
+  options: {
+    ensureRuntime?: () => Promise<void>;
+    ensureRoute?: () => Promise<EnsureRemoteSshRouteResult>;
+  } = {},
+): Promise<{ id: string; label: string; warning?: string }> {
   const client = getPaseoClient(serverId);
   const { config } = await client.config.get();
   await options.ensureRuntime?.();
@@ -1455,6 +1476,9 @@ export async function saveCodexSourceViaPaseoClient(
 
   const isWindowsTarget = await detectRemoteIsWindows(client, config);
   const nodeBin = isWindowsTarget ? "node.exe" : "node";
+
+  let savedId: string;
+  let savedLabel: string;
 
   if (input.overwriteTargetBuiltin) {
     const previous = rawProviders.codex ?? {};
@@ -1468,7 +1492,8 @@ export async function saveCodexSourceViaPaseoClient(
     if (originalCmd && originalCmd.length > 0) {
       nextEnv.PASEO_ORIGINAL_COMMAND = JSON.stringify(originalCmd);
     }
-    const label = `Codex (built-in · source ${source.hostLabel})`;
+    savedId = "codex";
+    savedLabel = `Codex (built-in · source ${source.hostLabel})`;
     if ("codex" in rawProviders) {
       await client.config.patch({ removeProviders: ["codex"] });
     }
@@ -1486,38 +1511,67 @@ export async function saveCodexSourceViaPaseoClient(
         },
       },
     });
-    await client.providers.refresh({ providers: ["codex"] }).catch(() => undefined);
-    return { id: "codex", label };
+  } else {
+    const id = slugifyProviderId(`${source.providerId}-from-${source.serverId}`, "codex-from-host");
+    const previous = rawProviders[id];
+    if (previous) {
+      const existing = readCodexSourceBinding(asStringRecord(previous.env));
+      if (existing?.serverId !== source.serverId || existing.providerId !== source.providerId) {
+        throw new Error(`Provider ID ${id} is already in use on the target host.`);
+      }
+    }
+    savedId = id;
+    savedLabel = `${account.label} · ${source.hostLabel}`;
+    await client.config.patch({
+      providers: {
+        [id]: {
+          extends: "codex",
+          label: savedLabel,
+          description: `Model source ${source.hostLabel} · ${source.providerId}`,
+          enabled: input.enabled ?? previous?.enabled ?? true,
+          command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
+          env: {
+            PASEO_CODEX_SOURCE_SERVER: source.serverId,
+            PASEO_CODEX_SOURCE_PROVIDER: source.providerId,
+            PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
+          },
+          models: input.models ?? account.models,
+        },
+      },
+    });
   }
 
-  const id = slugifyProviderId(`${source.providerId}-from-${source.serverId}`, "codex-from-host");
-  const previous = rawProviders[id];
-  if (previous) {
-    const existing = readCodexSourceBinding(asStringRecord(previous.env));
-    if (existing?.serverId !== source.serverId || existing.providerId !== source.providerId) {
-      throw new Error(`Provider ID ${id} is already in use on the target host.`);
-    }
+  let routeResult: EnsureRemoteSshRouteResult | null = null;
+  try {
+    routeResult = options.ensureRoute
+      ? await options.ensureRoute()
+      : await ensureRemoteSshRouteViaPaseoClient(serverId, source.serverId, {
+          requireCodexContainer: true,
+        });
+  } catch {
+    routeResult = { status: "missing" };
   }
-  const label = `${account.label} · ${source.hostLabel}`;
-  await client.config.patch({
-    providers: {
-      [id]: {
-        extends: "codex",
-        label,
-        description: `Model source ${source.hostLabel} · ${source.providerId}`,
-        enabled: input.enabled ?? previous?.enabled ?? true,
-        command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
-        env: {
-          PASEO_CODEX_SOURCE_SERVER: source.serverId,
-          PASEO_CODEX_SOURCE_PROVIDER: source.providerId,
-          PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
-        },
-        models: input.models ?? account.models,
-      },
-    },
-  });
-  await client.providers.refresh({ providers: [id] });
-  return { id, label };
+
+  await client.providers.refresh({ providers: [savedId] }).catch(() => undefined);
+
+  let warning: string | undefined;
+  if (
+    routeResult?.status === "missing" ||
+    (routeResult?.route &&
+      (!routeResult.route.container ||
+        !routeResult.route.containerUser ||
+        !routeResult.route.containerHome ||
+        !routeResult.route.volumeHome ||
+        !routeResult.route.owner))
+  ) {
+    warning = `Target host needs a complete Codex SSH route (container & volume paths) for ${source.hostLabel} (${source.serverId}). Open SSH Routes on the target host to verify it.`;
+  }
+
+  return {
+    id: savedId,
+    label: savedLabel,
+    ...(warning ? { warning } : {}),
+  };
 }
 
 const MAX_ANTIGRAVITY_TOKEN_BYTES = 32_768;
@@ -1636,6 +1690,134 @@ async function hydrateRemoteAntigravityAuth(
   }
 }
 
+export const ANTIGRAVITY_APIKEY_SETTINGS_ONESHOT_SCRIPT =
+  "import { randomBytes } from 'node:crypto'; import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { join } from 'node:path'; const rel = (process.env.PASEO_AGY_GEM_DIR || '.gemini').trim(); if (!rel || rel.includes('..') || rel.includes('/') || rel.includes('\\\\')) process.exit(1); const dir = join(homedir(), rel); mkdirSync(dir, { recursive: true, mode: 0o700 }); const dst = join(dir, 'settings.json'); let cur = {}; if (existsSync(dst)) { try { const p = JSON.parse(readFileSync(dst, 'utf8')); if (p && typeof p === 'object' && !Array.isArray(p)) cur = p; } catch {} } const sec = cur.security && typeof cur.security === 'object' && !Array.isArray(cur.security) ? cur.security : {}; const auth = sec.auth && typeof sec.auth === 'object' && !Array.isArray(sec.auth) ? sec.auth : {}; const next = { ...cur, security: { ...sec, auth: { ...auth, selectedType: 'gemini-api-key' } } }; const tmp = dst + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(tmp, JSON.stringify(next, null, 2) + '\\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(tmp, dst); } finally { rmSync(tmp, { force: true }); } console.error('PASEO_AGY_SET_OK:' + (process.env.PASEO_AGY_SET_NONCE || '')); process.exit(1);";
+
+const ANTIGRAVITY_APIKEY_SETTINGS_TERMINAL_SCRIPT = `
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const rel = String(payload.relGeminiDir || '.gemini').trim();
+if (!rel || rel.includes('..') || rel.includes('/') || rel.includes('\\\\')) throw new Error('Invalid gemini dir');
+const dir = path.join(os.homedir(), rel);
+fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+const dst = path.join(dir, 'settings.json');
+let cur = {};
+if (fs.existsSync(dst)) {
+  try {
+    const p = JSON.parse(fs.readFileSync(dst, 'utf8'));
+    if (p && typeof p === 'object' && !Array.isArray(p)) cur = p;
+  } catch {}
+}
+const sec = cur.security && typeof cur.security === 'object' && !Array.isArray(cur.security) ? cur.security : {};
+const auth = sec.auth && typeof sec.auth === 'object' && !Array.isArray(sec.auth) ? sec.auth : {};
+const next = { ...cur, security: { ...sec, auth: { ...auth, selectedType: 'gemini-api-key' } } };
+const tmp = dst + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
+try {
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  fs.renameSync(tmp, dst);
+} finally {
+  fs.rmSync(tmp, { force: true });
+}
+return { ok: true };
+`;
+
+async function hydrateRemoteAntigravityApiKeySettings(
+  client: HostPaseoClient,
+  opts: { isWindowsTarget: boolean; relGeminiDir: string },
+): Promise<void> {
+  const nonce = randomNonce();
+  try {
+    await runRemoteOneShotProvider(client, {
+      idPrefix: "agy-key-set",
+      script: ANTIGRAVITY_APIKEY_SETTINGS_ONESHOT_SCRIPT,
+      env: {
+        PASEO_AGY_GEM_DIR: opts.relGeminiDir,
+        PASEO_AGY_SET_NONCE: nonce,
+      },
+      okMarker: `PASEO_AGY_SET_OK:${nonce}`,
+      isWindows: opts.isWindowsTarget,
+    });
+  } catch {
+    const workspaceId = await pickRemoteWorkspaceId(client);
+    if (!workspaceId || typeof client.terminals?.create !== "function") return;
+    await runRemoteNodeJson(client, {
+      name: "antigravity-key-settings",
+      script: ANTIGRAVITY_APIKEY_SETTINGS_TERMINAL_SCRIPT,
+      payload: { relGeminiDir: opts.relGeminiDir },
+      timeoutMs: 12_000,
+    }).catch(() => undefined);
+  }
+}
+
+export interface SourceAccountSecrets {
+  apiKey?: string;
+  claudeOauthToken?: string;
+  relayCheckinToken?: string;
+}
+
+export async function readSourceAccountSecretsViaPaseoClient(
+  serverId: string,
+  providerId: string,
+  opts: {
+    kind: AccountKind;
+    antigravityMode?: "google-oauth" | "api-key" | "relay" | null;
+    domesticPreset?: DomesticAcpPreset | null;
+    customTokenEnv?: string;
+  },
+): Promise<SourceAccountSecrets> {
+  const client = getPaseoClient(serverId);
+  const { config } = await client.config.get();
+  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  const cfg = rawProviders[providerId];
+  if (!cfg) return {};
+  const env = asStringRecord(cfg.env);
+  const out: SourceAccountSecrets = {};
+
+  if (opts.kind === "codex-relay") {
+    if (env.OPENAI_API_KEY?.trim()) out.apiKey = env.OPENAI_API_KEY.trim();
+    if (env[RELAY_CHECKIN_TOKEN_ENV]?.trim()) {
+      out.relayCheckinToken = env[RELAY_CHECKIN_TOKEN_ENV].trim();
+    }
+  } else if (opts.kind === "claude-relay") {
+    const tok = env.ANTHROPIC_AUTH_TOKEN?.trim() || env.ANTHROPIC_API_KEY?.trim();
+    if (tok) out.apiKey = tok;
+    if (env[RELAY_CHECKIN_TOKEN_ENV]?.trim()) {
+      out.relayCheckinToken = env[RELAY_CHECKIN_TOKEN_ENV].trim();
+    }
+  } else if (opts.kind === "claude-official") {
+    if (env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) {
+      out.claudeOauthToken = env.CLAUDE_CODE_OAUTH_TOKEN.trim();
+    } else if (env.ANTHROPIC_API_KEY?.trim()) {
+      out.apiKey = env.ANTHROPIC_API_KEY.trim();
+    }
+  } else if (opts.kind === "antigravity") {
+    if (opts.antigravityMode === "relay") {
+      const tok =
+        env.ANTHROPIC_AUTH_TOKEN?.trim() ||
+        env.ANTHROPIC_API_KEY?.trim() ||
+        env.OPENAI_API_KEY?.trim();
+      if (tok) out.apiKey = tok;
+      if (env[RELAY_CHECKIN_TOKEN_ENV]?.trim()) {
+        out.relayCheckinToken = env[RELAY_CHECKIN_TOKEN_ENV].trim();
+      }
+    } else if (opts.antigravityMode === "api-key") {
+      const key = env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim();
+      if (key) out.apiKey = key;
+    }
+  } else if (opts.kind === "domestic-acp" && opts.domesticPreset) {
+    const names = resolveAcpEnvironment(opts.domesticPreset, cfg.command, env, {
+      customTokenEnv: opts.customTokenEnv,
+    });
+    if (names.tokenEnv && env[names.tokenEnv]?.trim()) {
+      out.apiKey = env[names.tokenEnv]!.trim();
+    }
+  }
+
+  return out;
+}
+
 export async function saveProxySourceViaPaseoClient(
   serverId: string,
   agentId: "antigravity" | "claude" | "codex",
@@ -1679,7 +1861,7 @@ export async function saveProxySourceViaPaseoClient(
     try {
       routeResult = options.ensureRoute
         ? await options.ensureRoute()
-        : await ensureRemoteSshRouteViaPaseoClient(serverId, source.serverId);
+        : await ensureRemoteSshRouteViaPaseoClient(serverId, source.serverId, { agentId });
     } catch {
       routeResult = { status: "missing" };
     }
@@ -1697,6 +1879,12 @@ export async function saveProxySourceViaPaseoClient(
     }
     hydratedAntigravityAuth = true;
   }
+  if (agentId === "antigravity" && options.apiKey?.trim()) {
+    await hydrateRemoteAntigravityApiKeySettings(client, {
+      isWindowsTarget,
+      relGeminiDir: ".gemini",
+    });
+  }
 
   const nextEnv: Record<string, string> = { ...previousEnv };
   stripSourceBindingEnv(nextEnv);
@@ -1707,6 +1895,79 @@ export async function saveProxySourceViaPaseoClient(
   delete nextEnv.http_proxy;
   delete nextEnv.https_proxy;
   delete nextEnv.all_proxy;
+
+  const useDirectMode = !source.fixedProxyUrl?.trim() && routeResult?.status === "direct";
+
+  if (options.noProxy?.trim()) {
+    nextEnv.NO_PROXY = options.noProxy.trim();
+  } else {
+    nextEnv.NO_PROXY = mergeNoProxyValues(previousEnv.NO_PROXY, DEFAULT_LAN_NO_PROXY);
+  }
+
+  if (agentId === "antigravity") {
+    if (options.apiKey?.trim()) {
+      nextEnv.GEMINI_API_KEY = options.apiKey.trim();
+      delete nextEnv.GOOGLE_API_KEY;
+    } else if (hydratedAntigravityAuth) {
+      delete nextEnv.GEMINI_API_KEY;
+      delete nextEnv.GOOGLE_API_KEY;
+    }
+  }
+  if (agentId === "claude") {
+    if (options.claudeOauthToken?.trim()) {
+      nextEnv.CLAUDE_CODE_OAUTH_TOKEN = options.claudeOauthToken.trim();
+    } else if (options.apiKey?.trim()) {
+      nextEnv.ANTHROPIC_API_KEY = options.apiKey.trim();
+    }
+  }
+
+  const useTokenFile =
+    agentId === "antigravity" &&
+    !options.apiKey?.trim() &&
+    (hydratedAntigravityAuth || previousEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE === "1");
+  if (useTokenFile) {
+    nextEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE = "1";
+  }
+
+  if (agentId in rawProviders) {
+    await client.config.patch({ removeProviders: [agentId] });
+  }
+
+  const nameMap = { antigravity: "Antigravity (built-in)", claude: "Claude (built-in)", codex: "Codex (built-in)" };
+
+  if (useDirectMode) {
+    if (useTokenFile && !nextEnv.SSH_CONNECTION && !nextEnv.SSH_CLIENT && !nextEnv.SSH_TTY) {
+      nextEnv.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22";
+    }
+    const directCmd =
+      agentId === "antigravity" ? normalizeAntigravityDirectCommand(originalCmd) : originalCmd;
+    await client.config.patch({
+      providers: {
+        [agentId]: {
+          ...(directCmd ? { command: directCmd } : {}),
+          enabled: options.enabled ?? previous.enabled ?? true,
+          env: nextEnv,
+          ...(agentId === "antigravity"
+            ? { additionalModels: buildAntigravityBuiltinAdditionalModels(previous.additionalModels) }
+            : {}),
+        },
+      },
+    });
+    await client.providers.refresh({ providers: [agentId] }).catch(() => undefined);
+    const snap = await client.providers.snapshot().catch(() => null);
+    const liveEntry = snap?.entries.find((e) => e.provider === agentId);
+    if (liveEntry && (liveEntry.status === "error" || liveEntry.status === "unavailable")) {
+      warnings.push(
+        liveEntry.error ||
+          `${agentId} is ${liveEntry.status} on the target host. Check that the CLI is installed and sign-in is ready.`,
+      );
+    }
+    return {
+      id: agentId,
+      label: `${nameMap[agentId]} · Direct`,
+      ...(warnings.length > 0 ? { warning: warnings.join(" ") } : {}),
+    };
+  }
 
   nextEnv.PASEO_PROXY_SOURCE_SERVER = source.serverId;
   nextEnv.PASEO_PROXY_SOURCE_LABEL = source.hostLabel;
@@ -1719,29 +1980,7 @@ export async function saveProxySourceViaPaseoClient(
     nextEnv.PASEO_ORIGINAL_COMMAND = JSON.stringify(originalCmd);
     nextEnv.PASEO_PROXY_SOURCE_TARGET_CMD = JSON.stringify(originalCmd);
   }
-  if (agentId === "antigravity" && (hydratedAntigravityAuth || previousEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE === "1")) {
-    nextEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE = "1";
-  }
-  if (options.noProxy?.trim()) {
-    nextEnv.NO_PROXY = options.noProxy.trim();
-  } else {
-    nextEnv.NO_PROXY = mergeNoProxyValues(previousEnv.NO_PROXY, DEFAULT_LAN_NO_PROXY);
-  }
 
-  if (agentId === "antigravity" && options.apiKey?.trim()) {
-    nextEnv.GEMINI_API_KEY = options.apiKey.trim();
-  }
-  if (agentId === "claude") {
-    if (options.claudeOauthToken?.trim()) {
-      nextEnv.CLAUDE_CODE_OAUTH_TOKEN = options.claudeOauthToken.trim();
-    } else if (options.apiKey?.trim()) {
-      nextEnv.ANTHROPIC_API_KEY = options.apiKey.trim();
-    }
-  }
-
-  if (agentId in rawProviders) {
-    await client.config.patch({ removeProviders: [agentId] });
-  }
   await client.config.patch({
     providers: {
       [agentId]: {
@@ -1777,7 +2016,6 @@ export async function saveProxySourceViaPaseoClient(
     );
   }
 
-  const nameMap = { antigravity: "Antigravity (built-in)", claude: "Claude (built-in)", codex: "Codex (built-in)" };
   return {
     id: agentId,
     label: `${nameMap[agentId]} · Via ${source.hostLabel}`,
@@ -2040,9 +2278,17 @@ export async function saveAccountViaPaseoClient(
         if (!apiKey) throw new Error("Enter a Gemini API key.");
         nextEnv.GEMINI_API_KEY = apiKey;
         delete nextEnv.GOOGLE_API_KEY;
+        const isWindowsTarget = await detectRemoteIsWindows(client, config);
+        await hydrateRemoteAntigravityApiKeySettings(client, {
+          isWindowsTarget,
+          relGeminiDir: ".gemini",
+        });
       } else {
         delete nextEnv.GEMINI_API_KEY;
         delete nextEnv.GOOGLE_API_KEY;
+        const keepTokenFile =
+          Boolean(options.antigravityAuth) ||
+          previousEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE === "1";
         if (options.antigravityAuth) {
           if (options.hydrateAntigravityAuth) {
             await options.hydrateAntigravityAuth();
@@ -2053,6 +2299,9 @@ export async function saveAccountViaPaseoClient(
               tokenJson: options.antigravityAuth.tokenJson,
             });
           }
+        }
+        if (keepTokenFile) {
+          nextEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE = "1";
           if (!nextEnv.SSH_CONNECTION && !nextEnv.SSH_CLIENT && !nextEnv.SSH_TTY) {
             nextEnv.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22";
           }
@@ -2071,6 +2320,11 @@ export async function saveAccountViaPaseoClient(
         input.apiKey?.trim() || previousEnv.GEMINI_API_KEY || previousEnv.GOOGLE_API_KEY || "";
       if (!apiKey) throw new Error("Enter a Gemini API key.");
       const relGemDir = `.gemini-${id}`;
+      const isWindowsTarget = await detectRemoteIsWindows(client, config);
+      await hydrateRemoteAntigravityApiKeySettings(client, {
+        isWindowsTarget,
+        relGeminiDir: relGemDir,
+      });
       const nextEnv: Record<string, string> = {
         PASEO_ACCOUNT_KIND: "antigravity-acp",
         GEMINI_API_KEY: apiKey,
@@ -2167,13 +2421,11 @@ export async function saveAccountViaPaseoClient(
     const dirEnv = names.isolatedDirEnv;
     const existingDir = dirEnv ? previousEnv[dirEnv] : undefined;
     const isWindowsTargetForAcp =
-      typeof pluginPath === "string" && pluginPath.trim()
+      (typeof pluginPath === "string" && pluginPath.trim()
         ? isWindowsPath(pluginPath) || pluginPath.includes("\\")
         : inferredHome
           ? isWindowsPath(inferredHome) || inferredHome.includes("\\")
-          : Array.isArray(command) &&
-            typeof command[0] === "string" &&
-            (command[0].includes("\\") || /\.(?:exe|cmd|bat)$/i.test(command[0]));
+          : false) || (await detectRemoteIsWindows(client, config));
     const validExistingDir = isCompatibleTargetDir(
       existingDir,
       isWindowsTargetForAcp,
@@ -2288,6 +2540,10 @@ export async function saveAccountViaPaseoClient(
             : [...MINIMAX_ACP_PACKAGE_COMMAND]
           : portableCommand;
       }
+    }
+
+    if (isDomesticBootstrapCommand(launchCommand, effectiveDomesticPreset)) {
+      await options.ensureRuntime?.().catch(() => undefined);
     }
 
     const models = input.models !== undefined ? input.models : asModels(previous.models);
