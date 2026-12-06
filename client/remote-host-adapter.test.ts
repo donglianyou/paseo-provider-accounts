@@ -1,5 +1,15 @@
 import { beforeEach, expect, test, vi } from "vitest";
-import { formatCommandString, tokenizeCommandString } from "../shared/contracts";
+import {
+  classifyProviderMeta,
+  DOMESTIC_ACP_PRESETS,
+  domesticLaunchCommand,
+  formatCommandString,
+  normalizePortableAcpCommand,
+  RELAY_CHECKIN_PATH_ENV,
+  RELAY_CHECKIN_TOKEN_ENV,
+  RELAY_CHECKIN_USER_ENV,
+  tokenizeCommandString,
+} from "../shared/contracts";
 import { utf8ToBase64 } from "../shared/encoding";
 import {
   exportQoderAuthViaPaseoClient,
@@ -666,6 +676,207 @@ test("saveAccountViaPaseoClient ignores stale cross-OS QODER_CONFIG_DIR during c
   expect(finalPatch.providers.qoder.env.QODER_CONFIG_DIR).toBeUndefined();
 });
 
+test.each(["trae", "workbuddy"] as const)("deploys %s using the destination plugin and verifies its catalog", async preset => {
+  const standard = [...DOMESTIC_ACP_PRESETS[preset].defaultCommand];
+  const command = domesticLaunchCommand(standard, preset);
+  expect(normalizePortableAcpCommand(command, preset)).toEqual(standard);
+  await expect(saveAccountViaPaseoClient("target", {
+    ...input, domesticPreset: preset, customCommand: formatCommandString(standard),
+  }, deploy)).rejects.toThrow("0 available models");
+  expect(host.config.patch.mock.lastCall?.[0].providers[id].command).toEqual(command);
+});
+
+test("recognizes MiniMax accounts created before the preset existed", () => {
+  const command = ["npx", "-y", "-p", "@minimax-ai/code@0.6.13", "mcode", "acp"];
+  expect(classifyProviderMeta("main", {extends: "acp", command}).domesticPreset).toBe("minimax-code");
+  expect(domesticLaunchCommand(command, "minimax-code")).toEqual(domesticLaunchCommand(["mcode", "acp"], "minimax-code"));
+});
+
+test.each([
+  ["minimax-code", ["npx", "-y", "-p", "@minimax-ai/code@0.7.7", "mcode", "acp"]],
+  ["zcode", ["npx", "-y", "zcode-acp-server@0.88.1", "server"]],
+] as const)("deploys %s with the target's login even without Provider Accounts installed", async (preset, command) => {
+  const standard = [...DOMESTIC_ACP_PRESETS[preset].defaultCommand];
+  const source = domesticLaunchCommand(standard, preset);
+  host.providers.snapshot.mockResolvedValue({ entries: [{ provider: id, status: "ready", models: [{ id: "test-model" }] }] });
+  await saveAccountViaPaseoClient("target", {
+    ...input, domesticPreset: preset, customCommand: formatCommandString(source),
+  }, deploy);
+  expect(host.config.patch.mock.lastCall?.[0].providers[id].command).toEqual(command);
+  expect(host.providers.refresh).toHaveBeenCalledWith({ providers: [id] });
+});
+
+test("keeps the MiniMax package already set up on the target when using its login", async () => {
+  const previous = ["npx", "-y", "-p", "@minimax-ai/code@0.6.13", "mcode", "acp"];
+  host.config.get.mockResolvedValue({ config: { providers: { [id]: { extends: "acp", command: previous } } } });
+  host.providers.snapshot.mockResolvedValue({ entries: [{ provider: id, status: "ready", models: [{ id: "test-model" }] }] });
+  await saveAccountViaPaseoClient("windows", {
+    ...input, domesticPreset: "minimax-code", customCommand: "mcode acp",
+  }, deploy);
+  expect(host.config.patch.mock.lastCall?.[0].providers[id].command).toEqual(previous);
+});
+
+test.each(["minimax-code", "zcode"] as const)("deploys a %s model key through the target plugin before refreshing", async preset => {
+  const { defaultCommand, tokenEnv } = DOMESTIC_ACP_PRESETS[preset];
+  const args = { ...input, domesticPreset: preset, customCommand: formatCommandString(defaultCommand) };
+  const deployModelKey = vi.fn(async () => {
+    expect(host.config.patch).toHaveBeenCalled();
+    expect(host.providers.refresh).not.toHaveBeenCalled();
+  });
+  await expect(saveAccountViaPaseoClient("target", args, { ...deploy, deployModelKey })).rejects.toThrow("enable the current Provider Accounts plugin");
+  expect(host.config.patch).not.toHaveBeenCalled();
+
+  host.config.get.mockResolvedValue({ config: {
+    providers: {}, pluginsEnabled: true, plugins: { "provider-accounts": { path: "/home/target/plugin", enabled: true } },
+  } });
+  host.providers.snapshot.mockResolvedValue({ entries: [{ provider: id, status: "ready", models: [{ id: "test-model" }] }] });
+  await saveAccountViaPaseoClient("target", args, { ...deploy, deployModelKey });
+  expect(host.config.patch.mock.lastCall?.[0].providers[id].command).toEqual(domesticLaunchCommand([...defaultCommand], preset));
+  expect(host.config.patch.mock.lastCall?.[0].providers[id].env[tokenEnv!]).toBeUndefined();
+  expect(deployModelKey).toHaveBeenCalledExactlyOnceWith(id);
+});
+
+test("deploys workbuddy to Windows using node.exe and hydrates synced session snapshot", async () => {
+  host.config.get.mockResolvedValue({
+    config: {
+      pluginsEnabled: true,
+      plugins: {
+        "provider-accounts": {
+          path: "C:\\Users\\developer\\.paseo\\plugin-distribution\\replicas\\provider-accounts\\old-rev",
+          enabled: true,
+        },
+      },
+      providers: {
+        workbuddy: {
+          extends: "acp",
+          command: ["node", "--input-type=module", "-e", "old domestic-launcher.mjs", "workbuddy"],
+          env: {
+            PASEO_ACP_PRESET: "workbuddy",
+            CODEBUDDY_CONFIG_DIR: "C:\\Users\\developer\\.workbuddy",
+            CODEBUDDY_API_KEY: "stale-key",
+          },
+        },
+      },
+    },
+  });
+
+  let syncProviderId = "";
+  let syncNonce = "";
+  host.config.patch.mockImplementation(async (patch: Record<string, unknown>) => {
+    const providers = patch.providers as Record<string, { command?: string[]; env?: Record<string, string> }> | undefined;
+    const syncKey = providers ? Object.keys(providers).find((k) => k.startsWith("workbuddy-auth-sync-")) : undefined;
+    if (syncKey) {
+      syncProviderId = syncKey;
+      syncNonce = providers?.[syncKey]?.env?.PASEO_WORKBUDDY_SYNC_NONCE ?? "";
+      expect(providers?.[syncKey]?.command?.[0]).toBe("node.exe");
+    }
+    return { config: { providers: {} } };
+  });
+  host.providers.snapshot.mockImplementation(async () => ({
+    entries: [
+      ...(syncProviderId
+        ? [{ provider: syncProviderId, status: "error", error: `exit code 0\nPASEO_WORKBUDDY_SYNC_OK:${syncNonce}` }]
+        : []),
+      { provider: "workbuddy", status: "ready", models: [{ id: "hy4std", label: "Auto" }] },
+    ],
+  }));
+
+  const sessionJson = JSON.stringify({
+    account: { uid: "u-mac", nickname: "mac-user" },
+    auth: { accessToken: "jwt-from-mac", domain: "www.codebuddy.cn" },
+  });
+
+  const saved = await saveAccountViaPaseoClient(
+    "windows-dev",
+    {
+      mode: "edit",
+      kind: "domestic-acp",
+      domesticPreset: "workbuddy",
+      id: "workbuddy",
+      label: "WorkBuddy",
+      reuseDesktopDir: true,
+      customCommand: "codebuddy --acp",
+      codebuddyRegion: "internal",
+      models: [],
+    },
+    {
+      ...deploy,
+      workbuddyAuth: { kind: "session", sessionJson },
+    },
+  );
+
+  expect(saved.id).toBe("workbuddy");
+  const patchCalls = host.config.patch.mock.calls.map((c) => c[0] as Record<string, unknown>);
+  const finalSave = patchCalls.find(
+    (p) => p.providers && typeof p.providers === "object" && "workbuddy" in (p.providers as Record<string, unknown>),
+  ) as { providers: { workbuddy: { command: string[]; env: Record<string, string> } } };
+  expect(finalSave.providers.workbuddy.command[0]).toBe("node.exe");
+  expect(finalSave.providers.workbuddy.command).toEqual(
+    domesticLaunchCommand(["codebuddy", "--acp"], "workbuddy", { isWindows: true }),
+  );
+  expect(finalSave.providers.workbuddy.env.CODEBUDDY_CONFIG_DIR).toBe("C:\\Users\\developer\\.workbuddy");
+  expect(finalSave.providers.workbuddy.env.CODEBUDDY_AUTH_SNAPSHOT_PATH).toBe(
+    "C:\\Users\\developer\\.workbuddy\\paseo-auth-snapshot.json",
+  );
+  expect(finalSave.providers.workbuddy.env.CODEBUDDY_CREDENTIALS_IN_MEMORY).toBe("1");
+  expect(finalSave.providers.workbuddy.env.CODEBUDDY_API_KEY).toBeUndefined();
+});
+
+test("falls back to terminal hydration when WorkBuddy one-shot ACP sync fails", async () => {
+  host.config.get.mockResolvedValue({ config: { providers: {} } });
+  host.workspaces.list.mockResolvedValue({ entries: [{ id: "ws-win", directory: "E:\\work\\proj" }] });
+  let syncId = "";
+  let termNonce = "";
+  let sentEnd = false;
+  const kill = vi.fn().mockResolvedValue(undefined);
+  host.config.patch.mockImplementation(async (patch: Record<string, unknown>) => {
+    const providers = patch.providers as Record<string, unknown> | undefined;
+    const key = providers ? Object.keys(providers).find((k) => k.startsWith("workbuddy-auth-sync-")) : undefined;
+    if (key) syncId = key;
+    return { config: { providers: {} } };
+  });
+  host.providers.snapshot.mockImplementation(async () => ({
+    entries: [
+      ...(syncId ? [{ provider: syncId, status: "error", error: "spawn node ENOENT" }] : []),
+      { provider: "workbuddy", status: "ready", models: [{ id: "hy4std", label: "Auto" }] },
+    ],
+  }));
+  host.terminals.create.mockResolvedValue({
+    id: "term-wb",
+    write: (data: string) => {
+      const m = data.match(/n='([a-z0-9]+)'/);
+      if (m?.[1]) termNonce = m[1];
+      if (termNonce && data.includes(`END_${termNonce}`)) sentEnd = true;
+      return data.length;
+    },
+    capture: vi.fn().mockImplementation(async () => ({
+      lines: sentEnd ? [`WH_R_${termNonce}`, `WH_O_${termNonce}`] : [`WH_R_${termNonce}`],
+    })),
+    kill,
+  });
+
+  const saved = await saveAccountViaPaseoClient(
+    "linux-host",
+    {
+      mode: "edit",
+      kind: "domestic-acp",
+      domesticPreset: "workbuddy",
+      id: "workbuddy",
+      label: "WorkBuddy",
+      reuseDesktopDir: true,
+      customCommand: "codebuddy --acp",
+      models: [],
+    },
+    {
+      ...deploy,
+      workbuddyAuth: { kind: "auth-token", token: "tok-123" },
+    },
+  );
+  expect(saved.id).toBe("workbuddy");
+  expect(sentEnd).toBe(true);
+  expect(kill).toHaveBeenCalledTimes(1);
+});
+
 test.each([
   { command: ["node", "--input-type=module", "-e", "process.env.PASEO_ACCOUNT_LOGIN", "minimax-code"] },
   { command: ["node", "--import=data:text/javascript;base64,bGVnYWN5", "-e", "0", "minimax-code"] },
@@ -701,4 +912,143 @@ test.each([
   expect(provider.command).toEqual(["mcode", "acp"]);
   expect(provider.env).toMatchObject({ PASEO_ACP_PRESET: miniMaxId, KEEP_SETTING: "true" });
   expect(provider.env).not.toHaveProperty("PASEO_ACCOUNT_LOGIN");
+});
+
+test("saves, lists/masks, preserves, clears, and cleans up relay check-in config, and rejects invalid paths", async () => {
+  // 1. Save a new Claude relay with check-in token, user ID, and relative path (missing leading slash gets normalized).
+  host.config.get.mockResolvedValue({ config: { providers: {} } });
+  host.providers.snapshot.mockResolvedValue({
+    entries: [{ provider: "my-relay", status: "ready" }],
+  });
+
+  await saveAccountViaPaseoClient("remote", {
+    mode: "create",
+    id: "my-relay",
+    kind: "claude-relay",
+    label: "My NewAPI Relay",
+    baseUrl: "https://relay.example.com",
+    apiKey: "sk-relay-main-key",
+    relayCheckinToken: "sys-access-token-987654321",
+    relayCheckinUser: "42",
+    relayCheckinPath: "api/user/checkin",
+    models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", isDefault: true }],
+  });
+
+  const savedRelayEnv = host.config.patch.mock.lastCall?.[0].providers["my-relay"].env;
+  expect(savedRelayEnv).toMatchObject({
+    [RELAY_CHECKIN_TOKEN_ENV]: "sys-access-token-987654321",
+    [RELAY_CHECKIN_USER_ENV]: "42",
+    [RELAY_CHECKIN_PATH_ENV]: "/api/user/checkin",
+  });
+
+  // 2. listAccountsViaPaseoClient masks the token and exposes relay check-in metadata (and false/null on non-relay).
+  host.config.get.mockResolvedValue({
+    config: {
+      providers: {
+        "my-relay": {
+          extends: "claude",
+          label: "My NewAPI Relay",
+          env: savedRelayEnv,
+        },
+        codex: {
+          env: {
+            [RELAY_CHECKIN_TOKEN_ENV]: "ignored-on-official",
+          },
+        },
+      },
+    },
+  });
+  host.projects.list.mockResolvedValue({ entries: [] });
+  host.workspaces.list.mockResolvedValue({ entries: [] });
+  const listed = await listAccountsViaPaseoClient("remote");
+  const relayAccount = listed.accounts.find((a) => a.id === "my-relay");
+  expect(relayAccount?.hasRelayCheckinConfig).toBe(true);
+  expect(relayAccount?.maskedRelayCheckinToken).toBe("sys-ac•••4321");
+  expect(relayAccount?.relayCheckinUser).toBe("42");
+  expect(relayAccount?.relayCheckinPath).toBe("/api/user/checkin");
+  const officialCodex = listed.accounts.find((a) => a.id === "codex");
+  expect(officialCodex?.hasRelayCheckinConfig).toBe(false);
+  expect(officialCodex?.maskedRelayCheckinToken).toBeNull();
+
+  // 3. Edit without passing relayCheckinToken preserves existing token and updates user/path.
+  host.config.patch.mockClear();
+  await saveAccountViaPaseoClient("remote", {
+    mode: "edit",
+    id: "my-relay",
+    kind: "claude-relay",
+    label: "My NewAPI Relay",
+    baseUrl: "https://relay.example.com",
+    relayCheckinUser: "99",
+    relayCheckinPath: "/api/user/sign_in",
+    models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", isDefault: true }],
+  });
+  const preservedEnv = host.config.patch.mock.lastCall?.[0].providers["my-relay"].env;
+  expect(preservedEnv[RELAY_CHECKIN_TOKEN_ENV]).toBe("sys-access-token-987654321");
+  expect(preservedEnv[RELAY_CHECKIN_USER_ENV]).toBe("99");
+  expect(preservedEnv[RELAY_CHECKIN_PATH_ENV]).toBe("/api/user/sign_in");
+
+  // 4. clearRelayCheckinToken removes the token and triggers clean replace.
+  host.config.patch.mockClear();
+  await saveAccountViaPaseoClient("remote", {
+    mode: "edit",
+    id: "my-relay",
+    kind: "claude-relay",
+    label: "My NewAPI Relay",
+    baseUrl: "https://relay.example.com",
+    clearRelayCheckinToken: true,
+    relayCheckinUser: "",
+    relayCheckinPath: "",
+    models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", isDefault: true }],
+  });
+  expect(host.config.patch).toHaveBeenCalledWith({ removeProviders: ["my-relay"] });
+  const clearedEnv = host.config.patch.mock.lastCall?.[0].providers["my-relay"].env;
+  expect(clearedEnv[RELAY_CHECKIN_TOKEN_ENV]).toBeUndefined();
+  expect(clearedEnv[RELAY_CHECKIN_USER_ENV]).toBeUndefined();
+  expect(clearedEnv[RELAY_CHECKIN_PATH_ENV]).toBeUndefined();
+
+  // 5. Invalid relayCheckinPath is rejected before patching.
+  host.config.patch.mockClear();
+  for (const badPath of ["https://evil.example/checkin", "//evil.example/checkin", "/api/../secret"]) {
+    await expect(
+      saveAccountViaPaseoClient("remote", {
+        mode: "edit",
+        id: "my-relay",
+        kind: "claude-relay",
+        label: "My NewAPI Relay",
+        baseUrl: "https://relay.example.com",
+        relayCheckinPath: badPath,
+        models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", isDefault: true }],
+      }),
+    ).rejects.toThrow(/Check-in path/);
+  }
+  expect(host.config.patch).not.toHaveBeenCalled();
+
+  // 6. Switching built-in claude from relay back to official cleans up relay check-in env keys.
+  host.config.get.mockResolvedValue({
+    config: {
+      providers: {
+        claude: {
+          env: {
+            ANTHROPIC_BASE_URL: "https://relay.example.com",
+            ANTHROPIC_AUTH_TOKEN: "sk-old",
+            [RELAY_CHECKIN_TOKEN_ENV]: "old-token",
+            [RELAY_CHECKIN_USER_ENV]: "42",
+            [RELAY_CHECKIN_PATH_ENV]: "/api/user/checkin",
+          },
+        },
+      },
+    },
+  });
+  host.config.patch.mockClear();
+  await saveAccountViaPaseoClient("remote", {
+    mode: "edit",
+    id: "claude",
+    isBuiltinEdit: true,
+    kind: "claude-official",
+    label: "Claude (built-in)",
+  });
+  const builtinOfficialEnv = host.config.patch.mock.lastCall?.[0].providers?.claude?.env ?? {};
+  expect(builtinOfficialEnv[RELAY_CHECKIN_TOKEN_ENV]).toBeUndefined();
+  expect(builtinOfficialEnv[RELAY_CHECKIN_USER_ENV]).toBeUndefined();
+  expect(builtinOfficialEnv[RELAY_CHECKIN_PATH_ENV]).toBeUndefined();
 });

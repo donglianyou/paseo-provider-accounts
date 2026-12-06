@@ -129,6 +129,152 @@ async function reclaimAbandonedLock(lock) {
   }
 }
 
+export const DEFAULT_CODEX_SOURCE_IDLE_TIMEOUT_MS = 30 * 60_000;
+
+export function resolveCodexSourceIdleTimeoutMs(raw = process.env.PASEO_CODEX_SOURCE_IDLE_TIMEOUT_MS) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return DEFAULT_CODEX_SOURCE_IDLE_TIMEOUT_MS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_CODEX_SOURCE_IDLE_TIMEOUT_MS;
+  return Math.floor(parsed);
+}
+
+export function createCodexSourceIdleTracker({
+  idleTimeoutMs = DEFAULT_CODEX_SOURCE_IDLE_TIMEOUT_MS,
+  now = Date.now,
+  canReclaim,
+  onIdle,
+} = {}) {
+  const pendingClientRequests = new Set();
+  const pendingTurnStartRequests = new Set();
+  const pendingServerRequests = new Set();
+  const activeTurns = new Set();
+  let lastActivityAt = now();
+  let timer = null;
+  let checking = false;
+  let stopped = false;
+
+  const isBusy = () =>
+    pendingClientRequests.size > 0 || pendingServerRequests.size > 0 || activeTurns.size > 0;
+
+  function clearTimer() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  function arm() {
+    clearTimer();
+    if (stopped || idleTimeoutMs <= 0 || checking || isBusy()) return;
+    const elapsed = now() - lastActivityAt;
+    const waitMs = Math.max(1, idleTimeoutMs - elapsed);
+    timer = setTimeout(() => {
+      timer = null;
+      void evaluate();
+    }, waitMs);
+    timer.unref?.();
+  }
+
+  async function evaluate() {
+    if (stopped || checking || isBusy()) return;
+    if (now() - lastActivityAt < idleTimeoutMs) {
+      arm();
+      return;
+    }
+    checking = true;
+    let allowed = true;
+    try {
+      if (canReclaim) {
+        allowed = (await canReclaim()) === true;
+      }
+    } catch {
+      allowed = false;
+    } finally {
+      checking = false;
+    }
+    if (stopped) return;
+    if (isBusy() || now() - lastActivityAt < idleTimeoutMs) {
+      arm();
+      return;
+    }
+    if (!allowed) {
+      lastActivityAt = now();
+      arm();
+      return;
+    }
+    stopped = true;
+    clearTimer();
+    await onIdle?.();
+  }
+
+  function touch() {
+    lastActivityAt = now();
+    arm();
+  }
+
+  function onClientMessage(message) {
+    if (message && typeof message === "object") {
+      if (typeof message.method === "string") {
+        if (message.id !== undefined) {
+          pendingClientRequests.add(message.id);
+          if (message.method === "turn/start") {
+            pendingTurnStartRequests.add(message.id);
+          }
+        }
+      } else if (message.id !== undefined) {
+        pendingServerRequests.delete(message.id);
+      }
+    }
+    touch();
+  }
+
+  function onServerMessage(message) {
+    if (message && typeof message === "object") {
+      if (typeof message.method === "string") {
+        if (message.id !== undefined) {
+          pendingServerRequests.add(message.id);
+        } else if (message.method === "turn/started") {
+          const turnId = message.params?.turn?.id ?? message.params?.turnId;
+          activeTurns.add(typeof turnId === "string" && turnId ? turnId : "__active__");
+        } else if (message.method === "turn/completed") {
+          const turnId = message.params?.turn?.id ?? message.params?.turnId;
+          if (typeof turnId === "string" && turnId) {
+            activeTurns.delete(turnId);
+            activeTurns.delete("__active__");
+          } else {
+            activeTurns.clear();
+          }
+        }
+      } else if (message.id !== undefined) {
+        pendingClientRequests.delete(message.id);
+        if (pendingTurnStartRequests.delete(message.id) && !message.error) {
+          const turnId = message.result?.turn?.id ?? message.result?.turnId;
+          if (typeof turnId === "string" && turnId) {
+            activeTurns.add(turnId);
+          }
+        }
+      }
+    }
+    touch();
+  }
+
+  function dispose() {
+    stopped = true;
+    clearTimer();
+  }
+
+  arm();
+
+  return {
+    onClientMessage,
+    onServerMessage,
+    isBusy,
+    dispose,
+  };
+}
+
 export async function runSourceSshCommand({ home, sshHost, versionKey }, run) {
   const state = path.join(home, "plugin-data", "provider-accounts", "codex-ssh-runtime");
   await mkdir(state, { mode: 0o700, recursive: true });

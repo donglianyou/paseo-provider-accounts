@@ -13,20 +13,30 @@ import {
   ANTIGRAVITY_DEFAULT_ACP_MODELS,
   DEFAULT_LAN_NO_PROXY,
   DOMESTIC_ACP_PRESETS,
+  domesticAccountDirectory,
   ISOLATED_DIR_ENV_KEYS,
+  LOAD_SSH_PROXY_LAUNCHER,
   MANAGED_BUILTIN_IDS,
   PROVIDER_ID_REGEX,
+  RELAY_CHECKIN_PATH_ENV,
+  RELAY_CHECKIN_TOKEN_ENV,
+  RELAY_CHECKIN_USER_ENV,
   classifyProviderMeta,
-  domesticAccountDirectory,
   miniMaxLoginCommand,
   usesCopiedMiniMaxLogin,
   deriveCodeBuddyRegion,
   enrichModelsWithThinkingOptions,
   formatCommandString,
+  formatDiscoveredModelLabel,
   isLegacyNpxQoderCommand,
   isQoderPreset,
+  isRelayAccountKind,
   normalizePortableAcpCommand,
+  normalizeRelayCheckinPath,
+  parseDiscoveredModelsPayload,
   resolveAcpEnvironment,
+  isManagedDomesticPreset,
+  domesticLaunchCommand,
   writeAcpEnvironment,
   inferModelThinkingOptions,
   isManagedBuiltinId,
@@ -70,9 +80,7 @@ export const RESERVED_BUILTIN_IDS = new Set([
   "muse",
 ]);
 
-// Single-line, double-quote-free ESM loader so Windows cmd.exe never truncates or misquotes `-e`.
-export const LOAD_SSH_PROXY_LAUNCHER =
-  "import { readFile } from 'node:fs/promises'; import { homedir } from 'node:os'; import { join } from 'node:path'; import { pathToFileURL } from 'node:url'; const home = process.env.PASEO_HOME || join(homedir(), '.paseo'); const { plugins, pluginsEnabled } = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')); const inst = plugins?.['provider-accounts']; if (pluginsEnabled === false || !inst?.path || inst.enabled === false) throw new Error('Enable the Provider Accounts plugin on the target host first.'); const launcher = join(inst.path, 'server', 'ssh-proxy-launcher.mjs'); process.argv.splice(1, 0, launcher); await import(pathToFileURL(launcher).href);";
+export { LOAD_SSH_PROXY_LAUNCHER, formatDiscoveredModelLabel, parseDiscoveredModelsPayload };
 
 export const CLAUDE_RELAY_MANAGED_ENV_KEYS = [
   "ANTHROPIC_BASE_URL",
@@ -1078,6 +1086,12 @@ export async function healMissingAccountDirs(paseo: PaseoApi): Promise<string[]>
     }
 
     const meta = classifyProviderMeta(id, nextCfg ?? cfg);
+    if (meta.domesticPreset && isManagedDomesticPreset(meta.domesticPreset) && cfg.command) {
+      const command = domesticLaunchCommand(cfg.command, meta.domesticPreset);
+      if (command !== cfg.command) {
+        nextCfg = { ...(nextCfg ?? cfg), command, env: { ...(nextCfg ?? cfg).env, PASEO_ACP_PRESET: meta.domesticPreset } };
+      }
+    }
     if (
       meta.kind === "domestic-acp" &&
       isQoderPreset(meta.domesticPreset) &&
@@ -1462,70 +1476,6 @@ export async function testProxyConnectivity(rawProxyUrl: string): Promise<ProxyT
   };
 }
 
-export function formatDiscoveredModelLabel(modelId: string, rawName?: string): string {
-  const trimmedName = rawName?.trim();
-  if (trimmedName && trimmedName !== modelId) return trimmedName;
-  return modelId;
-}
-
-export function parseDiscoveredModelsPayload(
-  payload: unknown,
-  kind: "claude-relay" | "codex-relay" | "antigravity-relay",
-): ModelEntry[] {
-  let rawItems: unknown[] = [];
-  if (Array.isArray(payload)) {
-    rawItems = payload;
-  } else if (payload && typeof payload === "object") {
-    const rec = payload as Record<string, unknown>;
-    if (Array.isArray(rec.data)) rawItems = rec.data;
-    else if (Array.isArray(rec.models)) rawItems = rec.models;
-  }
-
-  const seen = new Set<string>();
-  const models: ModelEntry[] = [];
-  for (const item of rawItems) {
-    let id = "";
-    let rawLabel: string | undefined;
-    if (typeof item === "string") {
-      id = item.trim();
-    } else if (item && typeof item === "object" && !Array.isArray(item)) {
-      const rec = item as Record<string, unknown>;
-      if (typeof rec.id === "string") id = rec.id.trim();
-      else if (typeof rec.name === "string") id = rec.name.trim();
-      if (typeof rec.display_name === "string") rawLabel = rec.display_name;
-      else if (typeof rec.label === "string") rawLabel = rec.label;
-    }
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    models.push({
-      id,
-      label: formatDiscoveredModelLabel(id, rawLabel),
-    });
-  }
-
-  const scoreModel = (id: string): number => {
-    const lower = id.toLowerCase();
-    if (kind === "antigravity-relay") {
-      if (lower.includes("gemini")) return 0;
-      if (lower.includes("claude")) return 1;
-      if (lower.includes("gpt")) return 2;
-      return 3;
-    }
-    if (kind === "claude-relay") {
-      if (lower.includes("claude")) return 0;
-      if (lower.includes("sonnet") || lower.includes("opus") || lower.includes("haiku")) return 1;
-      return 2;
-    }
-    if (lower.includes("codex")) return 0;
-    if (lower.startsWith("gpt-")) return 1;
-    if (/^o[1-9]/.test(lower)) return 2;
-    return 3;
-  };
-
-  models.sort((a, b) => scoreModel(a.id) - scoreModel(b.id) || a.id.localeCompare(b.id));
-  return enrichModelsWithThinkingOptions(models, kind);
-}
-
 async function fetchModelsJson(
   url: string,
   headers: Record<string, string>,
@@ -1855,7 +1805,7 @@ export function resolveDomesticDefaultCommand(preset: DomesticAcpPreset): string
     const found = findCliInPathAndCommonDirs(["traecli"], {
       extraCandidates:
         process.platform === "win32"
-          ? [path.join(home, ".trae", "bin", "traecli.exe")]
+          ? [path.join(process.env.LOCALAPPDATA ?? path.join(home, "AppData", "Local"), "Programs", "TraeCLI", "bin", "traecli.exe"), path.join(home, ".trae", "bin", "traecli.exe")]
           : [],
     });
     return [found ?? "traecli", "acp", "serve"];
@@ -1972,6 +1922,10 @@ export function resolveExecutableForProvider(
   cfg: RawProviderConfig | undefined,
 ): string {
   const env = asStringRecord(cfg?.env);
+  const preset = classifyProviderMeta(id, cfg ?? {}).domesticPreset;
+  if (preset && isManagedDomesticPreset(preset) && cfg?.command && normalizePortableAcpCommand(cfg.command, preset)[0] !== cfg.command[0]) {
+    return resolveDomesticDefaultCommand(preset)[0]!;
+  }
   if (isWrapperCommand(cfg?.command)) {
     const restored = parseSavedOriginalCommand(env);
     if (restored?.[0]) return restored[0];
@@ -2010,11 +1964,15 @@ function buildTerminalLoginCommand(
     return `${formatEnvPrefix("CODEBUDDY_CONFIG_DIR", isolatedDir)}${bin}`;
   }
   if (preset === "minimax-code") {
-    const launch = command?.at(-1) === "acp" ? command : resolveDomesticDefaultCommand(preset);
+    const normalized = command ? normalizePortableAcpCommand(command, preset) : undefined;
+    const launch =
+      normalized?.at(-1) === "acp" && normalized[0] !== "mcode"
+        ? normalized
+        : resolveDomesticDefaultCommand(preset);
     return miniMaxLoginCommand(launch.slice(0, -1), isolatedDir, isWin);
   }
   if (preset === "zcode") {
-    return `${formatEnvPrefix("ZCODE_HOME", isolatedDir)}npx -y zcode-acp-server@0.88.1 setup --provider bigmodel`;
+    return `${formatEnvPrefix("ZCODE_HOME", isolatedDir)}npx -y --package=zcode-acp-server@0.88.1 zcode-acp setup --provider bigmodel`;
   }
   if (isQoderPreset(preset)) {
     const isCn = preset === "qoder-cn";
@@ -2029,6 +1987,52 @@ function buildTerminalLoginCommand(
     return `${formatEnvPrefix("TRAE_HOME", isolatedDir)}${bin} login`;
   }
   return null;
+}
+
+function stripRelayCheckinEnv(env: Record<string, string>): void {
+  delete env[RELAY_CHECKIN_TOKEN_ENV];
+  delete env[RELAY_CHECKIN_USER_ENV];
+  delete env[RELAY_CHECKIN_PATH_ENV];
+}
+
+function applyRelayCheckinEnv(
+  nextEnv: Record<string, string>,
+  previousEnv: Record<string, string>,
+  input: Pick<
+    SaveAccountInput,
+    "relayCheckinToken" | "clearRelayCheckinToken" | "relayCheckinUser" | "relayCheckinPath"
+  >,
+): void {
+  stripRelayCheckinEnv(nextEnv);
+
+  const nextToken = input.clearRelayCheckinToken
+    ? ""
+    : input.relayCheckinToken?.trim() || previousEnv[RELAY_CHECKIN_TOKEN_ENV]?.trim() || "";
+  if (nextToken) {
+    nextEnv[RELAY_CHECKIN_TOKEN_ENV] = nextToken;
+  }
+
+  const nextUser =
+    input.relayCheckinUser !== undefined
+      ? input.relayCheckinUser.trim()
+      : previousEnv[RELAY_CHECKIN_USER_ENV]?.trim() || "";
+  if (nextUser) {
+    nextEnv[RELAY_CHECKIN_USER_ENV] = nextUser;
+  }
+
+  let nextPath: string | null = null;
+  if (input.relayCheckinPath !== undefined) {
+    nextPath = normalizeRelayCheckinPath(input.relayCheckinPath);
+  } else if (previousEnv[RELAY_CHECKIN_PATH_ENV]?.trim()) {
+    try {
+      nextPath = normalizeRelayCheckinPath(previousEnv[RELAY_CHECKIN_PATH_ENV]);
+    } catch {
+      nextPath = previousEnv[RELAY_CHECKIN_PATH_ENV].trim();
+    }
+  }
+  if (nextPath) {
+    nextEnv[RELAY_CHECKIN_PATH_ENV] = nextPath;
+  }
 }
 
 function applyCodeBuddyRegionEnv(
@@ -2088,13 +2092,16 @@ async function buildManagedAccount(
   const noProxy = env.NO_PROXY || env.no_proxy || null;
   const disableWebSearch =
     Array.isArray(cfg.disallowedTools) && cfg.disallowedTools.includes("WebSearch");
-  const restoredCommand = resolveRestoredCommand(cfg);
-  const commandPreview =
-    domesticPreset === "minimax-code" && usesCopiedMiniMaxLogin(restoredCommand)
-      ? formatCommandString(DOMESTIC_ACP_PRESETS[domesticPreset].defaultCommand)
-      : restoredCommand && restoredCommand.length > 0
-        ? formatCommandString(restoredCommand)
-        : null;
+  const restored = resolveRestoredCommand(cfg);
+  const restoredCommand =
+    restored && domesticPreset ? normalizePortableAcpCommand(restored, domesticPreset) : restored;
+  const copiedMiniMaxLogin =
+    domesticPreset === "minimax-code" && usesCopiedMiniMaxLogin(restoredCommand);
+  const commandPreview = copiedMiniMaxLogin
+    ? "mcode acp"
+    : restoredCommand && restoredCommand.length > 0
+      ? formatCommandString(restoredCommand)
+      : null;
 
   let providerStatus: ProviderHealth = "unavailable";
   if (!enabled) {
@@ -2315,7 +2322,7 @@ async function buildManagedAccount(
     canLogout = presetMeta.supportsLogout;
     terminalLoginCommand = buildTerminalLoginCommand(
       domesticPreset,
-      Array.isArray(cfg.command) ? cfg.command : undefined,
+      restoredCommand,
       rawDir ? isolatedDir : null,
     );
 
@@ -2406,6 +2413,11 @@ async function buildManagedAccount(
   // The quota handler uses the same credential and endpoint as this card. RPC output only carries the masked key.
   if (authState === "api_key" && rawKey) inspection.onApiKey?.(rawKey);
 
+  const isRelay = isRelayAccountKind({ kind, antigravityMode });
+  const rawRelayCheckinToken = isRelay ? env[RELAY_CHECKIN_TOKEN_ENV]?.trim() || "" : "";
+  const rawRelayCheckinUser = isRelay ? env[RELAY_CHECKIN_USER_ENV]?.trim() || "" : "";
+  const rawRelayCheckinPath = isRelay ? env[RELAY_CHECKIN_PATH_ENV]?.trim() || "" : "";
+
   return {
     id,
     label: cfg.label || defaultBuiltinLabels[id] || snapshotEntry?.label || id,
@@ -2435,7 +2447,16 @@ async function buildManagedAccount(
     isolatedDir,
     baseUrl,
     hasApiKey: Boolean(rawKey && rawKey.trim()),
+    hasPortableLogin: domesticPreset !== "minimax-code" && Boolean(env.PASEO_ACCOUNT_LOGIN),
     maskedApiKey: maskSecret(rawKey),
+    ...(isRelay
+      ? {
+          hasRelayCheckinConfig: Boolean(rawRelayCheckinToken),
+          maskedRelayCheckinToken: maskSecret(rawRelayCheckinToken || undefined),
+          relayCheckinUser: rawRelayCheckinUser || null,
+          relayCheckinPath: rawRelayCheckinPath || null,
+        }
+      : {}),
     proxyUrl,
     noProxy,
     disableWebSearch,
@@ -2624,6 +2645,7 @@ export async function saveAccount(
     const restoredCmd = resolveRestoredCommand(previous);
     const nextEnv: Record<string, string> = { ...previousEnv };
     stripSourceBindingEnv(nextEnv);
+    stripRelayCheckinEnv(nextEnv);
     delete nextEnv.OPENAI_BASE_URL;
     delete nextEnv.OPENAI_API_KEY;
 
@@ -2659,6 +2681,7 @@ export async function saveAccount(
       );
 
       applyProxyEnv(nextEnv, proxyUrl, input.noProxy, baseUrl);
+      applyRelayCheckinEnv(nextEnv, previousEnv, input);
       nextEntry = {
         ...(restoredCmd ? { command: restoredCmd } : {}),
         enabled,
@@ -2712,6 +2735,7 @@ export async function saveAccount(
     const restoredCmd = resolveRestoredCommand(previous);
     const nextEnv: Record<string, string> = { ...previousEnv };
     stripSourceBindingEnv(nextEnv);
+    stripRelayCheckinEnv(nextEnv);
     for (const key of CLAUDE_RELAY_MANAGED_ENV_KEYS) {
       delete nextEnv[key];
     }
@@ -2759,6 +2783,7 @@ export async function saveAccount(
       });
 
       applyProxyEnv(nextEnv, proxyUrl, input.noProxy, baseUrl);
+      applyRelayCheckinEnv(nextEnv, previousEnv, input);
       const hasDerivedOfficialClaude = Object.entries(rawProviders).some(
         ([pid, pcfg]) =>
           pid !== "claude" &&
@@ -2948,6 +2973,7 @@ export async function saveAccount(
         nextEnv.ANTHROPIC_MODEL = defaultModel;
       }
       applyProxyEnv(nextEnv, proxyUrl, input.noProxy, baseUrl);
+      applyRelayCheckinEnv(nextEnv, previousEnv, input);
       const disableWebSearch = input.disableWebSearch ?? true;
       nextEntry = {
         extends: "claude",
@@ -2962,6 +2988,9 @@ export async function saveAccount(
   } else if (input.kind === "domestic-acp") {
     const presetMeta = DOMESTIC_ACP_PRESETS[effectiveDomesticPreset];
     const customCmdTokens = input.customCommand ? tokenizeCommandString(input.customCommand) : [];
+    const defaultCommand = isManagedDomesticPreset(effectiveDomesticPreset)
+      ? [...presetMeta.defaultCommand]
+      : resolveDomesticDefaultCommand(effectiveDomesticPreset);
     const copiedMiniMaxLogin =
       effectiveDomesticPreset === "minimax-code" &&
       usesCopiedMiniMaxLogin(previous.command);
@@ -2974,7 +3003,7 @@ export async function saveAccount(
             !copiedMiniMaxLogin &&
             !(isQoderPreset(effectiveDomesticPreset) && isLegacyNpxQoderCommand(previous.command))
           ? previous.command
-          : resolveDomesticDefaultCommand(effectiveDomesticPreset);
+          : defaultCommand;
     const command =
       effectiveDomesticPreset === "minimax-code" &&
       (usesCopiedMiniMaxLogin(rawCommand) ||
@@ -3025,6 +3054,11 @@ export async function saveAccount(
     writeAcpEnvironment(nextEnv, effectiveDomesticPreset, names, resolvedDir, input.apiKey);
 
     if (effectiveDomesticPreset === "workbuddy" || effectiveDomesticPreset === "codebuddy") {
+      if (input.apiKey?.trim()) {
+        delete nextEnv.CODEBUDDY_AUTH_SNAPSHOT_PATH;
+        delete nextEnv.CODEBUDDY_CREDENTIALS_IN_MEMORY;
+        delete nextEnv.CODEBUDDY_AUTH_TOKEN;
+      }
       const region: CodeBuddyRegion =
         input.codebuddyRegion ?? deriveCodeBuddyRegion(previousEnv) ?? "internal";
       if (region === "self_hosted" && !(input.baseUrl?.trim() || previousEnv.CODEBUDDY_BASE_URL)) {
@@ -3046,17 +3080,22 @@ export async function saveAccount(
       }
     }
 
-    if (effectiveDomesticPreset === "trae" && nextEnv.TRAECLI_PERSONAL_ACCESS_TOKEN) {
-      const loginArgs = ["login", "--with-trae-pat"];
-      if (nextEnv.TRAECLI_HOST) {
-        loginArgs.push("--base-url", nextEnv.TRAECLI_HOST);
-      }
-      await execCommand(command[0] ?? "traecli", loginArgs, {
-        env: { ...process.env, ...nextEnv },
-        timeout: 15_000,
-      }).catch(() => undefined);
+    const launchCommand =
+      effectiveDomesticPreset === "minimax-code" && !nextEnv.MINIMAX_API_KEY
+        ? command
+        : domesticLaunchCommand(command, effectiveDomesticPreset, {
+            isWindows: process.platform === "win32",
+          });
+    if (
+      effectiveDomesticPreset === "trae" &&
+      launchCommand === command &&
+      command[0] !== "node" &&
+      nextEnv.TRAECLI_PERSONAL_ACCESS_TOKEN
+    ) {
+      await execCommand(command[0], ["login", "--with-trae-pat"], {
+        env: { ...process.env, ...nextEnv }, timeout: 30_000,
+      }).catch(() => { throw new Error("TRAE PAT sign-in failed on this host."); });
     }
-
     const models = input.models !== undefined ? input.models : asModels(previous.models);
     nextEntry = {
       extends: "acp",
@@ -3064,7 +3103,7 @@ export async function saveAccount(
       description:
         input.description ||
         `${presetMeta.title}${resolvedDir ? ` (${resolvedDir})` : " (shared default directory)"}`,
-      command,
+      command: launchCommand,
       ...(presetMeta.installUrl.startsWith("https://")
         ? { installLink: presetMeta.installUrl }
         : {}),
@@ -3162,6 +3201,7 @@ export async function saveAccount(
       nextEnv.ANTHROPIC_MODEL = defaultModel;
     }
     applyProxyEnv(nextEnv, proxyUrl, input.noProxy, baseUrl);
+    applyRelayCheckinEnv(nextEnv, previousEnv, input);
     const disableWebSearch = input.disableWebSearch ?? true;
     nextEntry = {
       extends: "claude",
@@ -3195,6 +3235,7 @@ export async function saveAccount(
       NO_PROXY: input.noProxy?.trim() || buildDefaultNoProxy(baseUrl),
     };
     applyProxyEnv(nextEnv, proxyUrl, input.noProxy, baseUrl);
+    applyRelayCheckinEnv(nextEnv, previousEnv, input);
     nextEntry = {
       extends: "codex",
       label: input.label,
@@ -3283,6 +3324,8 @@ export async function deleteAccount(
       ".trae",
       ".qoder",
       ".qoder-cn",
+      ".minimax",
+      ".minimax-code",
       ".workbuddy",
       ".codebuddy",
       ".zcode",

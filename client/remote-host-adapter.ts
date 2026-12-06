@@ -4,12 +4,20 @@ import {
   ANTIGRAVITY_DEFAULT_ACP_MODELS,
   DEFAULT_LAN_NO_PROXY,
   deploymentCommand,
+  isManagedDomesticPreset,
+  isMiniMaxPackageCommand,
+  normalizePortableAcpCommand,
   DOMESTIC_ACP_PRESETS,
+  domesticAccountDirectory,
   ISOLATED_DIR_ENV_KEYS,
   MANAGED_BUILTIN_IDS,
+  MINIMAX_ACP_PACKAGE_COMMAND,
   PROVIDER_ID_REGEX,
+  RELAY_CHECKIN_PATH_ENV,
+  RELAY_CHECKIN_TOKEN_ENV,
+  RELAY_CHECKIN_USER_ENV,
+  WORKBUDDY_AUTH_SNAPSHOT_FILENAME,
   classifyProviderMeta,
-  domesticAccountDirectory,
   miniMaxLoginCommand,
   usesCopiedMiniMaxLogin,
   deriveCodeBuddyRegion,
@@ -17,13 +25,17 @@ import {
   formatCommandString,
   isLegacyNpxQoderCommand,
   isQoderPreset,
+  isRelayAccountKind,
+  isWorkBuddyPreset,
   resolveAcpEnvironment,
+  domesticLaunchCommand,
   writeAcpEnvironment,
   isManagedBuiltinId,
   isSocksProxyUrl,
   maskSecret,
   mergeNoProxyValues,
   normalizeProxyAddress,
+  normalizeRelayCheckinPath,
   readCodexSourceBinding,
   readProxySourceBinding,
   slugifyProviderId,
@@ -43,6 +55,8 @@ import {
   type QoderExportedAuth,
   type QoderPreset,
   type SaveAccountInput,
+  type WorkBuddyExportedAuth,
+  type WorkBuddySyncedAuth,
 } from "../shared/contracts";
 import {
   base64ToUtf8,
@@ -237,6 +251,52 @@ function stripSourceBindingEnv(env: Record<string, string>): void {
   delete env.PASEO_PROXY_SOURCE_FIXED_URL;
   delete env.PASEO_PROXY_SOURCE_TARGET_CMD;
   delete env.PASEO_ORIGINAL_COMMAND;
+}
+
+function stripRelayCheckinEnv(env: Record<string, string>): void {
+  delete env[RELAY_CHECKIN_TOKEN_ENV];
+  delete env[RELAY_CHECKIN_USER_ENV];
+  delete env[RELAY_CHECKIN_PATH_ENV];
+}
+
+function applyRelayCheckinEnvRemote(
+  nextEnv: Record<string, string>,
+  previousEnv: Record<string, string>,
+  input: Pick<
+    SaveAccountInput,
+    "relayCheckinToken" | "clearRelayCheckinToken" | "relayCheckinUser" | "relayCheckinPath"
+  >,
+): void {
+  stripRelayCheckinEnv(nextEnv);
+
+  const nextToken = input.clearRelayCheckinToken
+    ? ""
+    : input.relayCheckinToken?.trim() || previousEnv[RELAY_CHECKIN_TOKEN_ENV]?.trim() || "";
+  if (nextToken) {
+    nextEnv[RELAY_CHECKIN_TOKEN_ENV] = nextToken;
+  }
+
+  const nextUser =
+    input.relayCheckinUser !== undefined
+      ? input.relayCheckinUser.trim()
+      : previousEnv[RELAY_CHECKIN_USER_ENV]?.trim() || "";
+  if (nextUser) {
+    nextEnv[RELAY_CHECKIN_USER_ENV] = nextUser;
+  }
+
+  let nextPath: string | null = null;
+  if (input.relayCheckinPath !== undefined) {
+    nextPath = normalizeRelayCheckinPath(input.relayCheckinPath);
+  } else if (previousEnv[RELAY_CHECKIN_PATH_ENV]?.trim()) {
+    try {
+      nextPath = normalizeRelayCheckinPath(previousEnv[RELAY_CHECKIN_PATH_ENV]);
+    } catch {
+      nextPath = previousEnv[RELAY_CHECKIN_PATH_ENV].trim();
+    }
+  }
+  if (nextPath) {
+    nextEnv[RELAY_CHECKIN_PATH_ENV] = nextPath;
+  }
 }
 
 function suggestNextId(existingIds: ReadonlySet<string
@@ -523,7 +583,9 @@ export async function listAccountsViaPaseoClient(serverId: string): Promise<List
     const commandPreview = copiedMiniMaxLogin
       ? "mcode acp"
       : restoredCmd && restoredCmd.length > 0
-        ? formatCommandString(restoredCmd)
+        ? formatCommandString(
+            domesticPreset ? normalizePortableAcpCommand(restoredCmd, domesticPreset) : restoredCmd,
+          )
         : null;
 
     let providerStatus: ProviderHealth = "unavailable";
@@ -669,6 +731,17 @@ export async function listAccountsViaPaseoClient(serverId: string): Promise<List
       authSummary = `${presetMeta.title} · No available models (0)`;
     }
 
+    const isRelayAccount = isRelayAccountKind({ kind, antigravityMode });
+    const rawRelayCheckinToken = isRelayAccount
+      ? env[RELAY_CHECKIN_TOKEN_ENV]?.trim() || undefined
+      : undefined;
+    const relayCheckinUser = isRelayAccount
+      ? env[RELAY_CHECKIN_USER_ENV]?.trim() || null
+      : null;
+    const relayCheckinPath = isRelayAccount
+      ? env[RELAY_CHECKIN_PATH_ENV]?.trim() || null
+      : null;
+
     return {
       id,
       label: cfg.label || defaultBuiltinLabels[id] || entry?.label || id,
@@ -692,6 +765,7 @@ export async function listAccountsViaPaseoClient(serverId: string): Promise<List
                 isWindowsPath(inferredHome ?? ""),
             )
           : null,
+
       extendsProvider: typeof cfg.extends === "string" ? cfg.extends : null,
       enabled,
       isBuiltin,
@@ -706,7 +780,12 @@ export async function listAccountsViaPaseoClient(serverId: string): Promise<List
       isolatedDir,
       baseUrl,
       hasApiKey: Boolean(rawKey && rawKey.trim()),
+      hasPortableLogin: domesticPreset !== "minimax-code" && Boolean(env.PASEO_ACCOUNT_LOGIN),
       maskedApiKey: maskSecret(rawKey),
+      hasRelayCheckinConfig: Boolean(rawRelayCheckinToken),
+      maskedRelayCheckinToken: maskSecret(rawRelayCheckinToken),
+      relayCheckinUser,
+      relayCheckinPath,
       proxyUrl,
       noProxy,
       disableWebSearch,
@@ -773,8 +852,16 @@ const LOAD_SSH_PROXY_LAUNCHER =
 export const QODER_AUTH_HYDRATE_SCRIPT =
   "import { randomBytes } from 'node:crypto'; import { mkdir, rename, rm, writeFile } from 'node:fs/promises'; import { homedir } from 'node:os'; import { join } from 'node:path'; const u = (process.env.PASEO_QODER_SYNC_USER || '').trim(); const m = (process.env.PASEO_QODER_SYNC_MACHINE_ID || '').trim(); if (!u || !m) process.exit(1); const dirEnv = process.env.PASEO_QODER_SYNC_DIR_ENV || ''; const rawDir = ((dirEnv && process.env[dirEnv]) || '').trim(); const home = homedir(); const baseDir = !rawDir ? join(home, process.env.PASEO_QODER_SYNC_DIR_NAME || '.qoder') : rawDir === '~' ? home : (rawDir.startsWith('~/') || rawDir.startsWith('~\\\\')) ? join(home, rawDir.slice(2)) : rawDir; const authDir = join(baseDir, '.auth'); await mkdir(authDir, { recursive: true, mode: 0o700 }); const writeAtomic = async (name, val) => { const dest = join(authDir, name); const tmp = dest + '.' + randomBytes(6).toString('hex') + '.tmp'; try { await writeFile(tmp, val, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); await rename(tmp, dest); } finally { await rm(tmp, { force: true }).catch(() => undefined); } }; await writeAtomic('machine_id', m); await writeAtomic('user', u); const nonce = process.env.PASEO_QODER_SYNC_NONCE || ''; if (nonce) console.error('PASEO_QODER_SYNC_OK:' + nonce);";
 
+// Single-line, double-quote-free ESM one-shot hydrator that writes WorkBuddy
+// `paseo-auth-snapshot.json` atomically on any remote host (POSIX or Windows),
+// even when `provider-accounts` is not installed on that target.
+export const WORKBUDDY_AUTH_HYDRATE_SCRIPT =
+  "import { randomBytes } from 'node:crypto'; import { mkdir, rename, rm, writeFile } from 'node:fs/promises'; import { homedir } from 'node:os'; import { join } from 'node:path'; const b64 = (process.env.PASEO_WORKBUDDY_SYNC_PAYLOAD_B64 || '').trim(); if (!b64) process.exit(1); const payload = Buffer.from(b64, 'base64').toString('utf8'); const parsed = JSON.parse(payload); if (!parsed || typeof parsed !== 'object' || (!parsed.session && !parsed.authToken)) process.exit(1); const rawDir = (process.env.CODEBUDDY_CONFIG_DIR || '').trim(); const home = homedir(); const baseDir = !rawDir ? join(home, '.workbuddy') : rawDir === '~' ? home : (rawDir.startsWith('~/') || rawDir.startsWith('~\\\\')) ? join(home, rawDir.slice(2)) : rawDir; await mkdir(baseDir, { recursive: true, mode: 0o700 }); const dest = join(baseDir, 'paseo-auth-snapshot.json'); const tmp = dest + '.' + randomBytes(6).toString('hex') + '.tmp'; try { await writeFile(tmp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); await rename(tmp, dest); } finally { await rm(tmp, { force: true }).catch(() => undefined); } const nonce = process.env.PASEO_WORKBUDDY_SYNC_NONCE || ''; if (nonce) console.error('PASEO_WORKBUDDY_SYNC_OK:' + nonce);";
+
 const MAX_QODER_USER_BYTES = 32_768;
 const MAX_QODER_MACHINE_ID_BYTES = 256;
+const MAX_WORKBUDDY_SESSION_BYTES = 65_536;
+const MAX_WORKBUDDY_TOKEN_BYTES = 16_384;
 
 function randomNonce(): string {
   return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`.replace(/[^a-z0-9]/gi, "");
@@ -1064,6 +1151,271 @@ async function hydrateRemoteQoderBrowserAuth(
   }
 }
 
+function buildWorkBuddySnapshotPayload(auth: WorkBuddySyncedAuth): string {
+  if (auth.kind === "session") {
+    return JSON.stringify({ session: JSON.parse(auth.sessionJson) });
+  }
+  return JSON.stringify({ authToken: auth.token });
+}
+
+async function tryHydrateRemoteWorkBuddyViaTerminal(
+  client: HostPaseoClient,
+  opts: {
+    configDir?: string;
+    auth: WorkBuddySyncedAuth;
+  },
+): Promise<boolean> {
+  if (!client.terminals?.create) return false;
+  const workspaceId = await pickRemoteWorkspaceId(client);
+  if (!workspaceId) return false;
+
+  const nonce = randomNonce();
+  const readyMarker = `WH_R_${nonce}`;
+  const okMarker = `WH_O_${nonce}`;
+  const errBegin = `WH_E_${nonce}`;
+  const errEnd = `WH_EE_${nonce}`;
+
+  const cmd =
+    `node -e "const fs=require('fs'),os=require('os'),p=require('path'),c=require('crypto'),n='${nonce}',s='ST_'+n,e='END_'+n;` +
+    `let b='';console.log('WH_'+'R_'+n);` +
+    `process.stdin.on('data',d=>{b+=d;const i=b.indexOf(e);if(i<0)return;const j=b.indexOf(s);if(j<0)return;` +
+    `try{const x=JSON.parse(Buffer.from(b.slice(j+s.length,i).replace(/[^A-Za-z0-9+/=]/g,''),'base64').toString('utf8')),` +
+    `h=os.homedir(),r=(x.d||'').trim(),bd=r?(r==='~'?h:r.startsWith('~/')||r.startsWith('~'+p.sep)?p.join(h,r.slice(2)):r):p.join(h,'.workbuddy');` +
+    `fs.mkdirSync(bd,{recursive:true,mode:0o700});` +
+    `const dst=p.join(bd,'paseo-auth-snapshot.json'),t=dst+'.'+c.randomBytes(6).toString('hex')+'.tmp';` +
+    `try{fs.writeFileSync(t,x.p,{encoding:'utf8',mode:0o600,flag:'wx'});fs.renameSync(t,dst)}finally{fs.rmSync(t,{force:true})}` +
+    `console.log('WH_'+'O_'+n)}` +
+    `catch(z){console.log('WH_'+'E_'+n);console.log(Buffer.from(String(z&&z.message||z),'utf8').toString('base64'));console.log('WH_'+'EE_'+n)}process.exit(0)})"`;
+
+  const term = await client.terminals.create({
+    workspaceId,
+    name: "workbuddy-auth-sync",
+  });
+  try {
+    term.write(`${cmd}\r`);
+    const deadline = Date.now() + 15_000;
+    let ready = false;
+    while (Date.now() < deadline) {
+      const cap = await term.capture({ start: 0, stripAnsi: true });
+      const joined = (cap.lines ?? []).join("\n");
+      if (joined.includes(readyMarker)) {
+        ready = true;
+        break;
+      }
+      await delay(150);
+    }
+    if (!ready) {
+      throw new Error("Timed out waiting for Node hydrator in target terminal.");
+    }
+
+    const payloadB64 = utf8ToBase64(
+      JSON.stringify({
+        d: opts.configDir ?? "",
+        p: buildWorkBuddySnapshotPayload(opts.auth),
+      }),
+    );
+    term.write(`ST_${nonce}\r`);
+    for (const chunk of chunkBase64Lines(payloadB64, 180)) {
+      term.write(`${chunk}\r`);
+    }
+    term.write(`END_${nonce}\r`);
+
+    while (Date.now() < deadline) {
+      const cap = await term.capture({ start: 0, stripAnsi: true });
+      const lines = cap.lines ?? [];
+      const joined = lines.join("\n");
+      if (joined.includes(okMarker)) {
+        return true;
+      }
+      const errB64 = extractLastFramedBase64(lines, errBegin, errEnd);
+      if (errB64 !== null) {
+        throw new Error(base64ToUtf8(errB64) || "Failed to write WorkBuddy credentials in target terminal.");
+      }
+      await delay(150);
+    }
+    throw new Error("Timed out writing WorkBuddy credentials in target terminal.");
+  } finally {
+    await term.kill().catch(() => undefined);
+  }
+}
+
+export async function exportWorkBuddyAuthViaPaseoClient(
+  serverId: string,
+  id: string,
+): Promise<WorkBuddyExportedAuth> {
+  const client: HostPaseoClient = getPaseoClient(serverId);
+  const { config } = await client.config.get();
+  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  const cfg = rawProviders[id];
+  const env = asStringRecord(cfg?.env);
+
+  const apiKey = env.CODEBUDDY_API_KEY?.trim();
+  if (apiKey) {
+    return { kind: "api-key", tokenEnv: "CODEBUDDY_API_KEY", token: apiKey };
+  }
+  const authToken = env.CODEBUDDY_AUTH_TOKEN?.trim();
+  if (authToken) {
+    return { kind: "auth-token", token: authToken };
+  }
+
+  if (!client.terminals?.create) {
+    throw new Error(
+      "Cannot read WorkBuddy sign-in from the remote source host (terminal API unavailable).",
+    );
+  }
+  const workspaceId = await pickRemoteWorkspaceId(client);
+  if (!workspaceId) {
+    throw new Error(
+      "The selected source host has no workspace available to read WorkBuddy sign-in. Open a workspace on that host, configure an SSH route, or enter a CODEBUDDY_API_KEY.",
+    );
+  }
+
+  const nonce = randomNonce();
+  const okBegin = `__WEXP_OK_${nonce}__`;
+  const okEnd = `__WEXP_OKE_${nonce}__`;
+  const errBegin = `__WEXP_ERR_${nonce}__`;
+  const errEnd = `__WEXP_ERRE_${nonce}__`;
+  const payloadB64 = utf8ToBase64(
+    JSON.stringify({
+      dir: env.CODEBUDDY_CONFIG_DIR?.trim() || "",
+      snap: env.CODEBUDDY_AUTH_SNAPSHOT_PATH?.trim() || "",
+    }),
+  );
+  const cmd =
+    `node -e "const fs=require('fs'),os=require('os'),p=require('path'),n='${nonce}';` +
+    `const emit=(t,s)=>{console.log('__WEXP_'+t+'_'+n+'__');for(let i=0;i<s.length;i+=120)console.log(s.slice(i,i+120));console.log('__WEXP_'+t+'E_'+n+'__')};` +
+    `try{const x=JSON.parse(Buffer.from('${payloadB64}','base64').toString('utf8')),h=os.homedir();` +
+    `const exp=(v)=>!v?'':v==='~'?h:(v.startsWith('~/')||v.startsWith('~'+p.sep))?p.join(h,v.slice(2)):v;` +
+    `const bd=exp(x.dir)||p.join(h,'.workbuddy'),ok=(s)=>Boolean(s&&typeof s==='object'&&!Array.isArray(s)&&s.auth&&typeof s.auth==='object'&&typeof s.auth.accessToken==='string'&&s.auth.accessToken.trim()&&s.account&&typeof s.account==='object');` +
+    `for(const sp of [exp(x.snap),p.join(bd,'paseo-auth-snapshot.json')].filter(Boolean)){try{const j=JSON.parse(fs.readFileSync(sp,'utf8'));if(ok(j?.session)){emit('OK',Buffer.from(JSON.stringify({kind:'session',sessionJson:JSON.stringify(j.session)}),'utf8').toString('base64'));process.exit(0)}if(typeof j?.authToken==='string'&&j.authToken.trim()){emit('OK',Buffer.from(JSON.stringify({kind:'auth-token',token:j.authToken.trim()}),'utf8').toString('base64'));process.exit(0)}}catch{}}` +
+    `const base=process.platform==='darwin'?p.join(h,'Library','Application Support','CodeBuddyExtension'):process.platform==='win32'?p.join(process.env.LOCALAPPDATA||p.join(h,'AppData','Local'),'CodeBuddyExtension'):p.join(h,'.local','share','CodeBuddyExtension');` +
+    `const ad=p.join(base,'Data','Public','auth');let enc=false;` +
+    `for(const f of ['Tencent-Cloud.coding-copilot.info','workbuddy-desktop.info']){try{const j=JSON.parse(fs.readFileSync(p.join(ad,f),'utf8'));if(ok(j)){emit('OK',Buffer.from(JSON.stringify({kind:'session',sessionJson:JSON.stringify(j)}),'utf8').toString('base64'));process.exit(0)}if(j?.auth?.accessToken&&typeof j.auth.accessToken==='object'&&j.auth.accessToken.$wbEncrypted)enc=true}catch{}}` +
+    `throw new Error(enc?'WorkBuddy Desktop local session is encrypted. Sign in once with standalone codebuddy CLI on the source host, or enter a CODEBUDDY_API_KEY.':'WorkBuddy sign-in credentials not found on source host.')}` +
+    `catch(e){emit('ERR',Buffer.from(String(e&&e.message||e),'utf8').toString('base64'))}"`;
+
+  const term = await client.terminals.create({
+    workspaceId,
+    name: "workbuddy-auth-export",
+  });
+  try {
+    term.write(`${cmd}\r`);
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const cap = await term.capture({ start: 0, stripAnsi: true });
+      const lines = cap.lines ?? [];
+      const parsed = extractLastFramedJson<{ kind?: unknown; sessionJson?: unknown; token?: unknown }>(
+        lines,
+        okBegin,
+        okEnd,
+      );
+      if (parsed) {
+        if (parsed.kind === "session" && typeof parsed.sessionJson === "string") {
+          const sessionJson = parsed.sessionJson.trim();
+          if (!sessionJson || sessionJson.includes("\0") || sessionJson.length > MAX_WORKBUDDY_SESSION_BYTES) {
+            throw new Error("WorkBuddy session credentials on the source host are invalid or exceed size limits.");
+          }
+          return { kind: "session", sessionJson };
+        }
+        if (parsed.kind === "auth-token" && typeof parsed.token === "string") {
+          const token = parsed.token.trim();
+          if (!token || token.includes("\0") || token.length > MAX_WORKBUDDY_TOKEN_BYTES) {
+            throw new Error("WorkBuddy auth token on the source host is invalid.");
+          }
+          return { kind: "auth-token", token };
+        }
+        throw new Error("WorkBuddy credentials on the source host are incomplete.");
+      }
+      const errB64 = extractLastFramedBase64(lines, errBegin, errEnd);
+      if (errB64 !== null) {
+        const errMsg = base64ToUtf8(errB64).trim();
+        throw new Error(errMsg || "Source host is not signed in to WorkBuddy.");
+      }
+      await delay(150);
+    }
+    throw new Error("Timed out reading WorkBuddy sign-in credentials from the source host.");
+  } finally {
+    await term.kill().catch(() => undefined);
+  }
+}
+
+async function hydrateRemoteWorkBuddyAuth(
+  client: HostPaseoClient,
+  opts: {
+    configDir?: string;
+    isWindowsTarget: boolean;
+    auth: WorkBuddySyncedAuth;
+  },
+): Promise<void> {
+  const nodeBin = opts.isWindowsTarget ? "node.exe" : "node";
+  const nonce = randomNonce();
+  const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const syncId = `workbuddy-auth-sync-${suffix}`;
+  const payloadB64 = utf8ToBase64(buildWorkBuddySnapshotPayload(opts.auth));
+
+  await client.config.patch({
+    providers: {
+      [syncId]: {
+        extends: "acp",
+        label: "WorkBuddy Auth Sync",
+        enabled: true,
+        command: [nodeBin, "--input-type=module", "-e", WORKBUDDY_AUTH_HYDRATE_SCRIPT],
+        env: {
+          ...(opts.configDir ? { CODEBUDDY_CONFIG_DIR: opts.configDir } : {}),
+          PASEO_WORKBUDDY_SYNC_PAYLOAD_B64: payloadB64,
+          PASEO_WORKBUDDY_SYNC_NONCE: nonce,
+        },
+      },
+    },
+  });
+  let acpHydrationFailure: string | null = null;
+  try {
+    try {
+      await client.providers.refresh({ providers: [syncId] });
+    } catch (err) {
+      acpHydrationFailure = err instanceof Error ? err.message : String(err);
+    }
+    const snap = await Promise.resolve()
+      .then(() => client.providers.snapshot())
+      .catch(() => null);
+    const syncEntry = snap?.entries?.find((entry) => entry.provider === syncId);
+    if (syncEntry) {
+      const errText = syncEntry.error ?? "";
+      const confirmedOk =
+        errText.includes(`PASEO_WORKBUDDY_SYNC_OK:${nonce}`) ||
+        (syncEntry.status === "error" && /\bexit code 0\b/i.test(errText));
+      if (confirmedOk) {
+        acpHydrationFailure = null;
+      } else {
+        acpHydrationFailure =
+          errText || `Temporary WorkBuddy auth sync provider reported status "${syncEntry.status}".`;
+      }
+    } else if (acpHydrationFailure && /\bexit code 0\b/i.test(acpHydrationFailure)) {
+      acpHydrationFailure = null;
+    }
+  } finally {
+    try {
+      await client.config.patch({ removeProviders: [syncId] });
+    } catch {
+      // Best-effort cleanup of temporary sync provider.
+    }
+  }
+
+  if (acpHydrationFailure) {
+    const terminalHydrated = await tryHydrateRemoteWorkBuddyViaTerminal(client, opts).catch(
+      (termErr) => {
+        const termMsg = termErr instanceof Error ? termErr.message : String(termErr);
+        throw new Error(
+          `Failed to sync WorkBuddy sign-in to target host (${acpHydrationFailure}; terminal fallback: ${termMsg}).`,
+        );
+      },
+    );
+    if (!terminalHydrated) {
+      throw new Error(`Failed to sync WorkBuddy sign-in to target host: ${acpHydrationFailure}`);
+    }
+  }
+}
+
 export async function saveCodexSourceViaPaseoClient(
   serverId: string,
   source: CodexSourceBinding,
@@ -1169,6 +1521,7 @@ export async function saveProxySourceViaPaseoClient(
 
   const nextEnv: Record<string, string> = { ...previousEnv };
   stripSourceBindingEnv(nextEnv);
+  stripRelayCheckinEnv(nextEnv);
   delete nextEnv.HTTP_PROXY;
   delete nextEnv.HTTPS_PROXY;
   delete nextEnv.ALL_PROXY;
@@ -1247,6 +1600,9 @@ export async function saveAccountViaPaseoClient(
     qoderBrowserAuth?: QoderBrowserAuth;
     hydrateQoderAuth?: (configDir?: string) => Promise<void
 >;
+    workbuddyAuth?: WorkBuddySyncedAuth;
+    hydrateWorkBuddyAuth?: (configDir?: string) => Promise<void
+>;
   } = {},
 ): Promise<{ id: string; label: string; warning?: string }> {
   const client: HostPaseoClient = getPaseoClient(serverId);
@@ -1258,7 +1614,8 @@ export async function saveAccountViaPaseoClient(
     input.kind === "antigravity" ? (input.antigravityMode ?? "google-oauth") : null;
   const effectiveDomesticPreset: DomesticAcpPreset = input.domesticPreset ?? "trae";
 
-  const pluginPath = config.plugins?.["provider-accounts"]?.path;
+  const targetPlugin = config.plugins?.["provider-accounts"];
+  const pluginPath = targetPlugin?.path;
   const pluginHintPaths =
     typeof pluginPath === "string" && pluginPath.trim() ? [pluginPath.trim()] : [];
   let inferredHome = inferRemoteHome(rawProviders, pluginHintPaths);
@@ -1268,9 +1625,11 @@ export async function saveAccountViaPaseoClient(
         input.kind === "claude-official" ||
         (input.kind === "domestic-acp" &&
           effectiveDomesticPreset !== "custom-acp" &&
-          (!input.reuseDesktopDir || isQoderPreset(effectiveDomesticPreset))))) ||
+          (!input.reuseDesktopDir ||
+            isQoderPreset(effectiveDomesticPreset) ||
+            isWorkBuddyPreset(effectiveDomesticPreset))))) ||
     (input.kind === "domestic-acp" &&
-      isQoderPreset(effectiveDomesticPreset) &&
+      (isQoderPreset(effectiveDomesticPreset) || isWorkBuddyPreset(effectiveDomesticPreset)) &&
       options.crossHostDeploy &&
       pluginHintPaths.length === 0);
   if (shouldCollectHints) {
@@ -1332,10 +1691,15 @@ export async function saveAccountViaPaseoClient(
   const enabled = input.enabled ?? previous.enabled ?? true;
   let nextEntry: RawProviderConfig;
   let hasDeployedAcpKey = Boolean(
-    input.apiKey?.trim() || options.deployModelKey || options.qoderBrowserAuth,
+    input.apiKey?.trim() ||
+      options.deployModelKey ||
+      options.qoderBrowserAuth ||
+      options.workbuddyAuth,
   );
   let qoderSyncTargetDir = "";
   let qoderSyncIsWindowsTarget = false;
+  let workbuddySyncTargetDir = "";
+  let workbuddySyncIsWindowsTarget = false;
 
   if (id === "codex" || id === "claude") {
     const restoredCmd = resolveRestoredCommand(previous);
@@ -1367,6 +1731,7 @@ export async function saveAccountViaPaseoClient(
       if (models.length === 0) throw new Error("Enter at least one model ID.");
       nextEnv.OPENAI_BASE_URL = baseUrl;
       nextEnv.OPENAI_API_KEY = apiKey;
+      applyRelayCheckinEnvRemote(nextEnv, previousEnv, input);
       applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy, baseUrl);
       nextEntry = {
         ...(restoredCmd ? { command: restoredCmd } : {}),
@@ -1405,6 +1770,7 @@ export async function saveAccountViaPaseoClient(
       nextEnv.CLAUDE_CODE_ATTRIBUTION_HEADER = "0";
       nextEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
       if (defaultModel) nextEnv.ANTHROPIC_MODEL = defaultModel;
+      applyRelayCheckinEnvRemote(nextEnv, previousEnv, input);
       applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy, baseUrl);
       const disableWebSearch = input.disableWebSearch ?? true;
       nextEntry = {
@@ -1416,6 +1782,7 @@ export async function saveAccountViaPaseoClient(
       };
     } else {
       // Built-in codex / claude official mode (with optional proxy or proxySource)
+      stripRelayCheckinEnv(nextEnv);
       delete nextEnv.OPENAI_BASE_URL;
       delete nextEnv.OPENAI_API_KEY;
       delete nextEnv.ANTHROPIC_BASE_URL;
@@ -1460,6 +1827,7 @@ export async function saveAccountViaPaseoClient(
       const restoredCmd = resolveRestoredCommand(previous);
       const nextEnv: Record<string, string> = { ...previousEnv };
       stripSourceBindingEnv(nextEnv);
+      stripRelayCheckinEnv(nextEnv);
       delete nextEnv.PASEO_ACCOUNT_KIND;
       if (effectiveAntigravityMode === "api-key") {
         const apiKey =
@@ -1533,6 +1901,7 @@ export async function saveAccountViaPaseoClient(
         NO_PROXY: input.noProxy?.trim() || buildDefaultNoProxy(baseUrl),
       };
       if (defaultModel) nextEnv.ANTHROPIC_MODEL = defaultModel;
+      applyRelayCheckinEnvRemote(nextEnv, previousEnv, input);
       applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy, baseUrl);
       const disableWebSearch = input.disableWebSearch ?? true;
       nextEntry = {
@@ -1608,16 +1977,13 @@ export async function saveAccountViaPaseoClient(
       // Provider commands may still point into the source host's home after an older deployment.
       inferredHome = inferRemoteHome({}, await collectRemoteHintPaths(client));
     }
-    const dir =
-      options.crossHostDeploy && validExistingDir
-        ? validExistingDir
-        : reuseDesktop || !dirEnv
-          ? effectiveDomesticPreset === "workbuddy" && inferredHome
-            ? joinRemoteHome(inferredHome, ".workbuddy")
-            : ""
-          : input.isolatedDir?.trim() ||
-            validExistingDir ||
-            (inferredHome ? joinRemoteHome(inferredHome, domesticAccountDirectory(id)) : "");
+    const dir = options.crossHostDeploy && validExistingDir ? validExistingDir : reuseDesktop || !dirEnv
+      ? effectiveDomesticPreset === "workbuddy" && inferredHome
+        ? joinRemoteHome(inferredHome, ".workbuddy")
+        : ""
+      : input.isolatedDir?.trim() ||
+        validExistingDir ||
+        (inferredHome ? joinRemoteHome(inferredHome, domesticAccountDirectory(id)) : "");
 
     if (dirEnv && !reuseDesktop && !dir) {
       throw new Error(
@@ -1630,10 +1996,35 @@ export async function saveAccountViaPaseoClient(
       PASEO_ACP_PRESET: effectiveDomesticPreset,
       NO_PROXY: input.noProxy?.trim() || previousEnv.NO_PROXY || buildDefaultNoProxy(input.baseUrl),
     };
+    stripRelayCheckinEnv(nextEnv);
     applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy ?? previousEnv.NO_PROXY, input.baseUrl);
     if (options.qoderBrowserAuth && !input.apiKey?.trim() && names.tokenEnv) {
       // Clear any stale PAT on the target so the freshly synced browser login takes effect cleanly.
       delete nextEnv[names.tokenEnv];
+    }
+    if (options.workbuddyAuth && !input.apiKey?.trim() && isWorkBuddyPreset(effectiveDomesticPreset)) {
+      // Clear any stale API key / token on the target so the freshly synced WorkBuddy login takes effect cleanly.
+      delete nextEnv.CODEBUDDY_API_KEY;
+      delete nextEnv.CODEBUDDY_AUTH_TOKEN;
+      if (dir) {
+        nextEnv.CODEBUDDY_AUTH_SNAPSHOT_PATH = joinRemoteHome(dir, WORKBUDDY_AUTH_SNAPSHOT_FILENAME);
+        nextEnv.CODEBUDDY_CREDENTIALS_IN_MEMORY = "1";
+      } else {
+        delete nextEnv.CODEBUDDY_AUTH_SNAPSHOT_PATH;
+        nextEnv.CODEBUDDY_CREDENTIALS_IN_MEMORY = "1";
+      }
+    } else if (isWorkBuddyPreset(effectiveDomesticPreset) && input.apiKey?.trim()) {
+      delete nextEnv.CODEBUDDY_AUTH_SNAPSHOT_PATH;
+      delete nextEnv.CODEBUDDY_CREDENTIALS_IN_MEMORY;
+      delete nextEnv.CODEBUDDY_AUTH_TOKEN;
+    } else if (
+      isWorkBuddyPreset(effectiveDomesticPreset) &&
+      options.crossHostDeploy &&
+      nextEnv.CODEBUDDY_AUTH_SNAPSHOT_PATH &&
+      !isCompatibleTargetDir(nextEnv.CODEBUDDY_AUTH_SNAPSHOT_PATH, isWindowsTargetForAcp, inferredHome)
+    ) {
+      delete nextEnv.CODEBUDDY_AUTH_SNAPSHOT_PATH;
+      delete nextEnv.CODEBUDDY_CREDENTIALS_IN_MEMORY;
     }
     if (copiedMiniMaxLogin) delete nextEnv.PASEO_ACCOUNT_LOGIN;
     writeAcpEnvironment(nextEnv, effectiveDomesticPreset, names, dir, input.apiKey);
@@ -1643,6 +2034,10 @@ export async function saveAccountViaPaseoClient(
     if (isQoderPreset(effectiveDomesticPreset)) {
       qoderSyncTargetDir = dir;
       qoderSyncIsWindowsTarget = isWindowsTargetForAcp || dir.includes("\\");
+    }
+    if (isWorkBuddyPreset(effectiveDomesticPreset)) {
+      workbuddySyncTargetDir = dir;
+      workbuddySyncIsWindowsTarget = isWindowsTargetForAcp || dir.includes("\\");
     }
 
     if (effectiveDomesticPreset === "workbuddy" || effectiveDomesticPreset === "codebuddy") {
@@ -1655,13 +2050,36 @@ export async function saveAccountViaPaseoClient(
       else delete nextEnv[presetMeta.hostEnv];
     }
 
+    let launchCommand =
+      effectiveDomesticPreset === "minimax-code" && copiedMiniMaxLogin && !hasDeployedAcpKey
+        ? command
+        : domesticLaunchCommand(command, effectiveDomesticPreset, {
+            isWindows: isWindowsTargetForAcp,
+          });
+    const portablePreset =
+      effectiveDomesticPreset === "minimax-code" || effectiveDomesticPreset === "zcode";
+    if (options.crossHostDeploy && portablePreset) {
+      const portableCommand = normalizePortableAcpCommand(launchCommand, effectiveDomesticPreset);
+      const usesManagedLauncher = portableCommand[0] !== launchCommand[0];
+      if (usesManagedLauncher && !hasDeployedAcpKey) {
+        // The target's CLI can use its own login even if Provider Accounts is older or absent there.
+        launchCommand = effectiveDomesticPreset === "minimax-code"
+          ? previous.command && isMiniMaxPackageCommand(previous.command)
+            ? previous.command
+            : [...MINIMAX_ACP_PACKAGE_COMMAND]
+          : portableCommand;
+      } else if (usesManagedLauncher && (!config.pluginsEnabled || !targetPlugin?.path || targetPlugin.enabled === false)) {
+        throw new Error("Install and enable the current Provider Accounts plugin on the target host to send this API key.");
+      }
+    }
+
     const models = input.models !== undefined ? input.models : asModels(previous.models);
     nextEntry = {
       extends: "acp",
       label: input.label,
       description:
         input.description || `${presetMeta.title}${dir ? ` (${dir})` : " (shared default directory)"}`,
-      command,
+      command: launchCommand,
       ...(presetMeta.installUrl.startsWith("https://")
         ? { installLink: presetMeta.installUrl }
         : {}),
@@ -1744,6 +2162,7 @@ export async function saveAccountViaPaseoClient(
       NO_PROXY: input.noProxy?.trim() || buildDefaultNoProxy(baseUrl),
     };
     if (defaultModel) nextEnv.ANTHROPIC_MODEL = defaultModel;
+    applyRelayCheckinEnvRemote(nextEnv, previousEnv, input);
     applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy, baseUrl);
     const disableWebSearch = input.disableWebSearch ?? true;
     nextEntry = {
@@ -1772,6 +2191,7 @@ export async function saveAccountViaPaseoClient(
       OPENAI_API_KEY: apiKey,
       NO_PROXY: input.noProxy?.trim() || buildDefaultNoProxy(baseUrl),
     };
+    applyRelayCheckinEnvRemote(nextEnv, previousEnv, input);
     applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy, baseUrl);
     nextEntry = {
       extends: "codex",
@@ -1801,6 +2221,22 @@ export async function saveAccountViaPaseoClient(
     }
   }
 
+  if (
+    options.workbuddyAuth &&
+    input.kind === "domestic-acp" &&
+    isWorkBuddyPreset(effectiveDomesticPreset)
+  ) {
+    if (options.hydrateWorkBuddyAuth) {
+      await options.hydrateWorkBuddyAuth(workbuddySyncTargetDir || undefined);
+    } else {
+      await hydrateRemoteWorkBuddyAuth(client, {
+        configDir: workbuddySyncTargetDir || undefined,
+        isWindowsTarget: workbuddySyncIsWindowsTarget,
+        auth: options.workbuddyAuth,
+      });
+    }
+  }
+
   const needsCleanReplace =
     id in rawProviders &&
     (Object.keys(previousEnv).some((key) => !(key in (nextEntry.env ?? {}))) ||
@@ -1814,7 +2250,10 @@ export async function saveAccountViaPaseoClient(
   if (Object.keys(nextEntry).length > 0) {
     await client.config.patch({ providers: { [id]: nextEntry } });
   }
-  if (options.deployModelKey) await options.deployModelKey(id);
+  if (options.deployModelKey) {
+    await options.deployModelKey(id);
+    hasDeployedAcpKey = true;
+  }
   let deployWarning: string | undefined;
   if (options.crossHostDeploy && input.kind === "domestic-acp" && enabled) {
     await client.providers.refresh({ providers: [id] });
@@ -1826,7 +2265,7 @@ export async function saveAccountViaPaseoClient(
         entry.error ?? "",
       );
     if (entry?.status !== "ready") {
-      if (!hasDeployedAcpKey && isAuthPending) {
+      if (!isManagedDomesticPreset(effectiveDomesticPreset) && !hasDeployedAcpKey && isAuthPending) {
         deployWarning = "Sign in on the target host, or enter a PAT and send the account again.";
       } else {
         throw new Error(
@@ -1836,7 +2275,7 @@ export async function saveAccountViaPaseoClient(
     } else {
       const configuredStaticModels = Array.isArray(nextEntry.models) ? nextEntry.models : [];
       if (
-        isQoderPreset(effectiveDomesticPreset) &&
+        (isQoderPreset(effectiveDomesticPreset) || isManagedDomesticPreset(effectiveDomesticPreset)) &&
         configuredStaticModels.length === 0 &&
         (entry.models ?? []).length === 0
       ) {

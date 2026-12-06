@@ -1,5 +1,5 @@
 import { codexPoolMembers, readCodexQuota, summarizeCodexQuota } from "./codex-quota";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
@@ -104,6 +104,31 @@ test("discovers Windows launchers from the app directory, a sibling of PASEO_HOM
 });
 
 describe("ACP account deployment", () => {
+  test("copies a ZCode model key from a registered source to the plugin's own host", async () => {
+    const { deployAcpKey } = await import("./deploy-acp-key");
+    const command = ["npx", "-y", "zcode-acp-server@0.88.1", "server"];
+    const provider = { extends: "acp", command };
+    const source = {
+      config: { get: async () => ({ config: { providers: {
+        zcode: { ...provider, env: { ZCODE_CODING_PLAN_API_KEY: "test-model-key", OTHER_TOKEN: "unrelated" } },
+      } } }) },
+      dispose: vi.fn(),
+    };
+    const target = {
+      config: {
+        get: async () => ({ config: { providers: { zcode: provider } } }),
+        patch: vi.fn(async () => undefined),
+      },
+      hosts: { client: vi.fn(async () => source) },
+    };
+    await deployAcpKey(target as unknown as PluginHandlerContext["paseo"], "zcode", null, "source");
+    expect(target.hosts.client).toHaveBeenCalledExactlyOnceWith("source");
+    expect(source.dispose).toHaveBeenCalledOnce();
+    expect(target.config.patch).toHaveBeenCalledExactlyOnceWith({
+      providers: { zcode: { env: { ZCODE_CODING_PLAN_API_KEY: "test-model-key" } } },
+    });
+  });
+
   test("sends only the selected model key through the registered target", async () => {
     const { deployAcpKey } = await import("./deploy-acp-key");
     const home = await mkdtemp(path.join(os.tmpdir(), "paseo-dsh-test-"));
@@ -903,7 +928,7 @@ describe("SSH routes persistence and SSH proxy launcher", () => {
             ["-e", bridgeCode, "--", "/tmp/unused.sock", paseoHome, "srv_test", "codex"],
             { env: { ...process.env, HOME: root } },
           ),
-        ).rejects.toMatchObject({ stderr: expect.stringContaining("relay openai_base_url") });
+        ).rejects.toThrow(/relay openai_base_url/);
 
         // 2. Clean official config.toml on built-in codex launches configured paseo-codex with ~/.codex
         await writeFile(path.join(codexHome, "config.toml"), "[tui]\nscreen_reader_detection_done = true\n");
@@ -925,7 +950,87 @@ describe("SSH routes persistence and SSH proxy launcher", () => {
         await expect(execFileAsync(
           "node", ["-e", bridgeCode, "--", "quota", paseoHome, "srv_test", "codex", "app-server"],
           { env: { ...process.env, HOME: root } },
-        )).rejects.toMatchObject({ stderr: expect.stringContaining("different model provider") });
+        )).rejects.toThrow(/different model provider/);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "codex-source-bridge keeps child stdout blocking and flushes large payloads without EAGAIN",
+    async () => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "paseo-bridge-nonblock-test-"));
+      const paseoHome = path.join(root, ".paseo");
+      const codexHome = path.join(root, ".codex");
+      const fakeCodex = path.join(root, "fake-codex.cjs");
+      const bridgeCode = await readFile(
+        path.resolve(process.cwd(), "server", "codex-source-bridge.cjs"),
+        "utf8",
+      );
+      const payloadBytes = 512 * 1024;
+      try {
+        await mkdir(paseoHome, { recursive: true });
+        await mkdir(codexHome, { recursive: true });
+        await writeFile(path.join(paseoHome, "server-id"), "srv_test\n");
+        await writeFile(
+          fakeCodex,
+          `
+const fs = require("node:fs");
+const payload = Buffer.from(JSON.stringify({ ok: true, blob: "x".repeat(${payloadBytes}) }) + "\\n");
+let offset = 0;
+while (offset < payload.length) {
+  // Throws EAGAIN immediately if FD 1 inherited O_NONBLOCK from the parent Node bridge.
+  offset += fs.writeSync(1, payload, offset, payload.length - offset);
+}
+process.exit(0);
+`,
+          { mode: 0o700 },
+        );
+        await writeFile(
+          path.join(paseoHome, "config.json"),
+          JSON.stringify({
+            agents: {
+              providers: {
+                codex: { enabled: true, command: [process.execPath, fakeCodex] },
+              },
+            },
+          }),
+        );
+
+        const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+          (resolve, reject) => {
+            const proc = spawn(
+              process.execPath,
+              ["-e", bridgeCode, "--", "/tmp/unused.sock", paseoHome, "srv_test", "codex", "app-server"],
+              { env: { ...process.env, HOME: root }, stdio: ["pipe", "pipe", "pipe"] },
+            );
+            const stdoutChunks: Buffer[] = [];
+            const stderrChunks: Buffer[] = [];
+            // Pause briefly so the child fills the OS pipe buffer before draining,
+            // guaranteeing EAGAIN would trigger if child FD 1 had O_NONBLOCK.
+            proc.stdout.pause();
+            setTimeout(() => proc.stdout.resume(), 80);
+            proc.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+            proc.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+            proc.on("error", reject);
+            proc.on("close", (code) => {
+              resolve({
+                code,
+                stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+                stderr: Buffer.concat(stderrChunks).toString("utf8"),
+              });
+            });
+          },
+        );
+
+        expect(result.stderr).toBe("");
+        expect(result.code).toBe(0);
+        const lines = result.stdout.trim().split("\n");
+        expect(lines[0]).toMatch(/^paseo-exec-port:\d+$/);
+        const parsed = JSON.parse(lines[1] ?? "{}");
+        expect(parsed.ok).toBe(true);
+        expect(parsed.blob.length).toBe(payloadBytes);
       } finally {
         await rm(root, { recursive: true, force: true });
       }
@@ -1693,5 +1798,85 @@ describe("SSH routes persistence and SSH proxy launcher", () => {
     } finally {
       await rm(qoderCnDir, { recursive: true, force: true });
     }
+  });
+
+  test("saves, masks, preserves, clears, and validates relay check-in credentials", async () => {
+    const providers: Record<string, RawProviderConfig> = {};
+    const fakePaseo = {
+      config: {
+        get: async () => ({ config: { providers: structuredClone(providers) } }),
+        patch: async (patch: { providers?: Record<string, RawProviderConfig>; removeProviders?: string[] }) => {
+          for (const removed of patch.removeProviders ?? []) delete providers[removed];
+          for (const [id, cfg] of Object.entries(patch.providers ?? {})) {
+            providers[id] = { ...(providers[id] ?? {}), ...cfg };
+          }
+        },
+      },
+      providers: {
+        snapshot: async () => ({ entries: [] }),
+        refresh: async () => {},
+      },
+    } as unknown as PluginHandlerContext["paseo"];
+
+    const created = await saveAccount(fakePaseo, {
+      mode: "create",
+      id: "relay-checkin-test",
+      kind: "claude-relay",
+      label: "Relay Checkin Test",
+      baseUrl: "https://relay.example.com",
+      apiKey: "sk-relay-api-key-1234",
+      relayCheckinToken: "sys-access-token-secret-9876",
+      relayCheckinUser: "42",
+      relayCheckinPath: "api/user/checkin",
+      models: [{ id: "claude-sonnet-4", label: "Claude Sonnet 4" }],
+    });
+
+    expect(created.account.hasRelayCheckinConfig).toBe(true);
+    expect(created.account.maskedRelayCheckinToken).not.toContain("secret-9876");
+    expect(created.account.relayCheckinUser).toBe("42");
+    expect(created.account.relayCheckinPath).toBe("/api/user/checkin");
+
+    // Re-saving without relayCheckinToken preserves existing token
+    const kept = await saveAccount(fakePaseo, {
+      mode: "edit",
+      id: "relay-checkin-test",
+      kind: "claude-relay",
+      label: "Relay Checkin Renamed",
+      baseUrl: "https://relay.example.com",
+      models: [{ id: "claude-sonnet-4", label: "Claude Sonnet 4" }],
+    });
+    expect(kept.account.hasRelayCheckinConfig).toBe(true);
+    expect(kept.account.relayCheckinUser).toBe("42");
+    expect(kept.account.relayCheckinPath).toBe("/api/user/checkin");
+
+    // Clearing removes the saved token
+    const cleared = await saveAccount(fakePaseo, {
+      mode: "edit",
+      id: "relay-checkin-test",
+      kind: "claude-relay",
+      label: "Relay Checkin Cleared",
+      baseUrl: "https://relay.example.com",
+      clearRelayCheckinToken: true,
+      relayCheckinUser: "",
+      relayCheckinPath: "",
+      models: [{ id: "claude-sonnet-4", label: "Claude Sonnet 4" }],
+    });
+    expect(cleared.account.hasRelayCheckinConfig).toBe(false);
+    expect(cleared.account.maskedRelayCheckinToken).toBeNull();
+    expect(cleared.account.relayCheckinUser).toBeNull();
+    expect(cleared.account.relayCheckinPath).toBeNull();
+
+    // Rejects traversal or full URL in check-in path
+    await expect(
+      saveAccount(fakePaseo, {
+        mode: "edit",
+        id: "relay-checkin-test",
+        kind: "claude-relay",
+        label: "Bad Path",
+        baseUrl: "https://relay.example.com",
+        relayCheckinPath: "https://evil.example/checkin",
+        models: [{ id: "claude-sonnet-4", label: "Claude Sonnet 4" }],
+      }),
+    ).rejects.toThrow(/relative path/i);
   });
 });

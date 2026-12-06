@@ -4,6 +4,7 @@ export interface HttpToSocksBridgeOptions {
   connectTimeoutMs?: number;
   retryDelayMs?: number;
   fallbackCooldownMs?: number;
+  fallbackIdleTimeoutMs?: number;
   fallbackSshHost?: string;
   findSharedFallbackTunnel?: () => Promise<string | null>;
   startFallbackTunnel?: (

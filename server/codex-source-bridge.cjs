@@ -79,31 +79,152 @@ const command =
       ? providers.codex.command
       : ["codex"];
 
+const activeSockets = new Set();
+let child = null;
+let shuttingDown = false;
+let requestedExitCode = null;
+let finished = false;
+
+function closeBridgeSockets() {
+  try {
+    server.close();
+  } catch {
+    // Ignore close errors.
+  }
+  for (const sock of activeSockets) {
+    try {
+      sock.destroy();
+    } catch {
+      // Ignore destroy errors.
+    }
+  }
+  activeSockets.clear();
+}
+
+function exitAfterFlush(code) {
+  if (finished) return;
+  finished = true;
+  shuttingDown = true;
+  closeBridgeSockets();
+  const finalCode = requestedExitCode !== null ? requestedExitCode : (code ?? 1);
+  let pending = 2;
+  let exited = false;
+  const done = () => {
+    if (exited) return;
+    pending -= 1;
+    if (pending <= 0) {
+      exited = true;
+      process.exit(finalCode);
+    }
+  };
+  const flushTimer = setTimeout(() => {
+    if (!exited) {
+      exited = true;
+      process.exit(finalCode);
+    }
+  }, 1_000);
+  flushTimer.unref?.();
+  for (const stream of [process.stdout, process.stderr]) {
+    try {
+      if (stream.destroyed || !stream.writable) done();
+      else stream.write("", done);
+    } catch {
+      done();
+    }
+  }
+}
+
+function shutdown(exitCode) {
+  if (requestedExitCode === null && exitCode !== undefined) {
+    requestedExitCode = exitCode;
+  }
+  if (shuttingDown) return;
+  shuttingDown = true;
+  closeBridgeSockets();
+  if (child && child.exitCode === null && child.signalCode === null) {
+    try {
+      child.stdin?.end();
+    } catch {
+      // Ignore end errors.
+    }
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Ignore kill errors.
+    }
+    const forceKill = setTimeout(() => {
+      try {
+        if (child && child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      } catch {
+        // Ignore kill errors.
+      }
+      exitAfterFlush(exitCode ?? 0);
+    }, 3_000);
+    forceKill.unref?.();
+    return;
+  }
+  if (exitCode !== undefined) {
+    exitAfterFlush(exitCode);
+  }
+}
+
 const server = createServer((incoming) => {
   const executor = createConnection(socket);
+  activeSockets.add(incoming);
+  activeSockets.add(executor);
   incoming.on("error", () => executor.destroy());
   executor.on("error", (error) => {
     process.stderr.write(`Target host execution link error: ${error.code ?? "connection failed"}\n`);
     incoming.destroy();
   });
-  incoming.on("close", () => executor.destroy());
-  executor.on("close", () => incoming.destroy());
+  incoming.on("close", () => {
+    activeSockets.delete(incoming);
+    executor.destroy();
+  });
+  executor.on("close", () => {
+    activeSockets.delete(executor);
+    incoming.destroy();
+  });
   incoming.pipe(executor).pipe(incoming);
 });
 
 function startCodex() {
-  const child = spawn(command[0], [...command.slice(1), ...args], {
-    stdio: ["pipe", "inherit", "inherit"],
+  // Emit the bridge port line before piping child output, and isolate child stdio
+  // through dedicated pipes so Node's O_NONBLOCK flag on process.stdout/stderr is
+  // never inherited by codex app-server (which expects blocking pipes and drops its
+  // stdout writer on EAGAIN / os error 11 when writing large JSON-RPC responses).
+  if (server.listening) process.stdout.write(`paseo-exec-port:${server.address().port}\n`);
+  child = spawn(command[0], [...command.slice(1), ...args], {
+    stdio: ["pipe", "pipe", "pipe"],
     env,
   });
-  if (server.listening) process.stdout.write(`paseo-exec-port:${server.address().port}\n`);
+  child.stdout.pipe(process.stdout, { end: false });
+  child.stderr.pipe(process.stderr, { end: false });
+  child.stdout.on("end", () => {
+    if (shuttingDown || !child || child.exitCode !== null || child.signalCode !== null) return;
+    // If codex closes stdout without exiting, reclaim the process instead of leaking a slot.
+    const orphanTimer = setTimeout(() => {
+      if (!shuttingDown && child && child.exitCode === null && child.signalCode === null) {
+        shutdown(1);
+      }
+    }, 2_000);
+    orphanTimer.unref?.();
+  });
+  process.stdout.on("error", () => shutdown(1));
+  process.stderr.on("error", () => shutdown(1));
   process.stdin.pipe(child.stdin);
-  process.stdin.on("end", () => child.kill());
-  child.stdin.on("error", () => child.kill());
-  process.on("SIGINT", () => child.kill());
-  process.on("SIGTERM", () => child.kill());
-  child.on("error", () => process.exit(1));
-  child.on("exit", (code) => process.exit(code ?? 1));
+  process.stdin.on("end", () => shutdown(0));
+  process.stdin.on("close", () => shutdown(0));
+  process.stdin.on("error", () => shutdown(1));
+  child.stdin.on("error", () => shutdown(1));
+  process.on("SIGINT", () => shutdown(0));
+  process.on("SIGTERM", () => shutdown(0));
+  child.on("error", () => shutdown(1));
+  child.on("close", (code) => {
+    exitAfterFlush(code);
+  });
 }
 
 if (socket === "quota") startCodex();

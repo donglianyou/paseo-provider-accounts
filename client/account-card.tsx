@@ -6,7 +6,16 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
-import { DOMESTIC_ACP_PRESETS, isAccountQuotaEligible, type AccountQuotaResult, type LoginMethod, type ManagedAccount } from "../shared/contracts";
+import {
+  DOMESTIC_ACP_PRESETS,
+  getAccountCheckinCapability,
+  isAccountQuotaEligible,
+  type AccountCheckinRecord,
+  type AccountQuotaResult,
+  type CheckinStateOutput,
+  type LoginMethod,
+  type ManagedAccount,
+} from "../shared/contracts";
 import { quotaLines, safeUsageUrl } from "./quota-display";
 import {
   ActionButton,
@@ -106,7 +115,104 @@ const cardStyles = StyleSheet.create({
     alignItems: "center",
     gap: 8,
   },
+  checkinRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+  },
+  checkinDetail: {
+    fontSize: 12,
+    lineHeight: 16,
+    flexShrink: 1,
+  },
+  checkinSwitchWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  checkinSwitchLabel: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
 });
+
+function formatCheckinReward(record: AccountCheckinRecord, locale: string): string | null {
+  if (record.rewardAmount === undefined) return null;
+  const formatted = new Intl.NumberFormat(locale, { maximumFractionDigits: 4 }).format(
+    record.rewardAmount,
+  );
+  return `+${formatted}${record.rewardUnit ? ` ${record.rewardUnit}` : ""}`;
+}
+
+function resolveCheckinVisual(
+  record: AccountCheckinRecord | null,
+  autoPaused: boolean,
+  locale: string,
+  t: Translate,
+): { label: string; tone: PillTone; detail: string | null } {
+  if (!record) {
+    return autoPaused
+      ? { label: t("checkin.statusAutoPaused"), tone: "muted", detail: null }
+      : { label: t("checkin.statusNotCheckedToday"), tone: "muted", detail: null };
+  }
+  const reward = formatCheckinReward(record, locale);
+  const streak =
+    record.streakDays !== undefined && record.streakDays > 0
+      ? t("checkin.streakDays", { days: record.streakDays })
+      : null;
+
+  switch (record.status) {
+    case "claimed":
+      return {
+        label: reward ? t("checkin.statusClaimedReward", { reward }) : t("checkin.statusClaimed"),
+        tone: "success",
+        detail: streak,
+      };
+    case "already_checked_in": {
+      const extras = [reward, streak].filter(Boolean).join(" · ");
+      return {
+        label: t("checkin.statusAlreadyCheckedIn"),
+        tone: "success",
+        detail: extras || null,
+      };
+    }
+    case "no_campaign":
+      return {
+        label: t("checkin.statusNoCampaign"),
+        tone: "muted",
+        detail: null,
+      };
+    case "auth_expired":
+      return {
+        label: t("checkin.statusAuthExpired"),
+        tone: "warning",
+        detail: record.message?.trim() || null,
+      };
+    case "blocked":
+      return {
+        label: t("checkin.statusBlocked"),
+        tone: "danger",
+        detail: record.message?.trim() || null,
+      };
+    case "unsupported":
+      return {
+        label: t("checkin.statusUnsupported"),
+        tone: "muted",
+        detail: record.message?.trim() || null,
+      };
+    default:
+      return {
+        label: t("checkin.statusError"),
+        tone: "danger",
+        detail: record.message?.trim() || null,
+      };
+  }
+}
 
 function kindVisual(account: ManagedAccount, t: Translate): { icon: string; badge: string } {
   const prefix = account.isBuiltin ? t("account.builtInPrefix") : "";
@@ -232,6 +338,11 @@ export interface AccountCardProps {
   canDeployToOtherHosts?: boolean;
   busy: boolean;
   theme: PluginTheme;
+  checkinState?: CheckinStateOutput | null;
+  checkinSupportedHost?: boolean;
+  checkinBusy?: boolean;
+  onToggleCheckin?: (account: ManagedAccount, enabled: boolean) => void;
+  onRunCheckin?: (account: ManagedAccount) => void;
   onToggle: (account: ManagedAccount, enabled: boolean) => void;
   onEdit: (account: ManagedAccount) => void;
   onDeploy?: (account: ManagedAccount) => void;
@@ -253,6 +364,11 @@ export function AccountCard({
   canDeployToOtherHosts = false,
   busy,
   theme,
+  checkinState,
+  checkinSupportedHost = false,
+  checkinBusy = false,
+  onToggleCheckin,
+  onRunCheckin,
   onToggle,
   onEdit,
   onDeploy,
@@ -307,6 +423,24 @@ export function AccountCard({
   }, [usageUrl, toast, t]);
   const visual = kindVisual(account, t);
   const pill = resolveStatusPill(account, t);
+  const checkinCapability = getAccountCheckinCapability(account);
+  const autoCheckinEnabled = checkinState
+    ? !checkinState.disabledAccountIds.includes(account.id)
+    : true;
+  const rawCheckinRecord = checkinState?.records[account.id];
+  const todayCheckinRecord =
+    rawCheckinRecord && checkinState && rawCheckinRecord.dayKey === checkinState.todayKey
+      ? rawCheckinRecord
+      : null;
+  const checkinVisual =
+    checkinCapability.supported && checkinState
+      ? resolveCheckinVisual(
+          todayCheckinRecord,
+          !checkinState.enabled || !autoCheckinEnabled,
+          locale,
+          t,
+        )
+      : null;
   const isOfficialCodex = account.kind === "codex-official";
   const isOfficialClaude = account.kind === "claude-official";
   const isAntigravity = account.kind === "antigravity";
@@ -440,6 +574,30 @@ export function AccountCard({
             />
           ) : null}
         </View>
+        {checkinVisual ? (
+          <View style={cardStyles.checkinRow}>
+            <StatusPill label={checkinVisual.label} tone={checkinVisual.tone} theme={theme} />
+            {checkinVisual.detail ? (
+              <Text
+                accessibilityLanguage={locale}
+                numberOfLines={2}
+                style={[
+                  cardStyles.checkinDetail,
+                  {
+                    color:
+                      checkinVisual.tone === "danger"
+                        ? theme.colors.statusDanger
+                        : checkinVisual.tone === "warning"
+                          ? theme.colors.statusWarning
+                          : theme.colors.foregroundMuted,
+                  },
+                ]}
+              >
+                {checkinVisual.detail}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
         {eligible && quota ? (
           <Text accessibilityLiveRegion="polite" style={[cardStyles.subtitle, { color: theme.colors.foreground }]}>
             {quotaLines(quota, locale, t).join("\n")}
@@ -468,6 +626,49 @@ export function AccountCard({
               theme={theme}
               onPress={openUsagePage}
             />
+          ) : null}
+          {checkinCapability.supported && checkinSupportedHost ? (
+            <>
+              {onRunCheckin ? (
+                <ActionButton
+                  label={t("checkin.checkInNow")}
+                  icon="CalendarCheck"
+                  variant="outline"
+                  loading={checkinBusy}
+                  disabled={busy}
+                  theme={theme}
+                  onPress={() => onRunCheckin(account)}
+                />
+              ) : null}
+              {checkinState && onToggleCheckin ? (
+                <View
+                  style={[
+                    cardStyles.checkinSwitchWrap,
+                    {
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    accessibilityLanguage={locale}
+                    style={[
+                      cardStyles.checkinSwitchLabel,
+                      { color: theme.colors.foregroundMuted },
+                    ]}
+                  >
+                    {t("checkin.autoCheckin")}
+                  </Text>
+                  <Switch
+                    value={autoCheckinEnabled}
+                    disabled={busy || checkinBusy}
+                    trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
+                    thumbColor="#ffffff"
+                    onValueChange={(next) => onToggleCheckin(account, next)}
+                  />
+                </View>
+              ) : null}
+            </>
           ) : null}
           {isOfficialCodex && !account.codexSource ? (
             !account.canLogin ? (

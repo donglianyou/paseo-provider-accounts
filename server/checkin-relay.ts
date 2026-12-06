@@ -1,0 +1,245 @@
+import {
+  RELAY_CHECKIN_PATH_ENV,
+  RELAY_CHECKIN_TOKEN_ENV,
+  RELAY_CHECKIN_USER_ENV,
+  normalizeRelayCheckinPath,
+  type AccountCheckinRecord,
+} from "../shared/contracts";
+import { asStringRecord } from "./accounts";
+import {
+  accountHttpRoute,
+  asNonNegativeInt,
+  asNumber,
+  asRow,
+  asString,
+  makeRecord,
+  resolveHttpRequest,
+  reuseDedupRecord,
+  sanitizeMessage,
+  sha256Short,
+  type CheckinExecutionContext,
+  type Row,
+} from "./checkin-utils";
+
+const DEFAULT_RELAY_CHECKIN_PATHS = [
+  "/api/user/checkin",
+  "/api/user/sign_in",
+  "/api/user/self/checkin",
+] as const;
+
+const ALREADY_CHECKED_IN_PATTERN =
+  /already\s*(?:checked|signed|check[\s-]?in|claimed)|checked\s*in\s*today|已签到|已经签到|重复签到|今日已签|今天已签/i;
+
+const AUTH_EXPIRED_PATTERN =
+  /unauthorized|invalid\s*(?:token|session|cookie)|token\s*expired|not\s*logged\s*in|未登录|登录已过期|无权访问|无效的?\s*(?:令牌|token)/i;
+
+function buildRelayAuthHeader(rawToken: string): Record<string, string> {
+  const trimmed = rawToken.trim();
+  if (/^bearer\s+/i.test(trimmed)) {
+    return { Authorization: `Bearer ${trimmed.replace(/^bearer\s+/i, "").trim()}` };
+  }
+  if (/^cookie\s*:/i.test(trimmed)) {
+    return { Cookie: trimmed.replace(/^cookie\s*:/i, "").trim() };
+  }
+  if (trimmed.includes(";") && /(?:^|;\s*)[a-zA-Z0-9_.-]+=[^;]/.test(trimmed)) {
+    return { Cookie: trimmed };
+  }
+  const eqIdx = trimmed.indexOf("=");
+  if (
+    eqIdx > 0 &&
+    eqIdx < trimmed.length - 1 &&
+    !/^sk-/i.test(trimmed) &&
+    /^[a-zA-Z_][a-zA-Z0-9_.-]*$/.test(trimmed.slice(0, eqIdx)) &&
+    !/^=+$/.test(trimmed.slice(eqIdx))
+  ) {
+    return { Cookie: trimmed };
+  }
+  return { Authorization: `Bearer ${trimmed}` };
+}
+
+function extractRelayReward(body: Row, data: Row): { amount: number; unit: string } | undefined {
+  const quotaVal = asNumber(
+    data.quota_awarded ?? data.quota ?? body.quota_awarded ?? body.quota,
+  );
+  if (quotaVal !== undefined) {
+    return { amount: quotaVal, unit: "quota" };
+  }
+  const creditVal = asNumber(
+    data.reward ?? data.points ?? data.amount ?? body.reward ?? body.points ?? body.amount,
+  );
+  if (creditVal !== undefined) {
+    return { amount: creditVal, unit: "credits" };
+  }
+  return undefined;
+}
+
+export async function executeRelayCheckin(
+  ctx: CheckinExecutionContext,
+): Promise<AccountCheckinRecord> {
+  const env = asStringRecord(ctx.config.env);
+  const rawBaseUrl = asString(ctx.account.baseUrl);
+  const token = asString(env[RELAY_CHECKIN_TOKEN_ENV]);
+
+  if (!rawBaseUrl || !token) {
+    return makeRecord(ctx, "relay", "unsupported", {
+      message: "Relay check-in requires both a base URL and check-in token or cookie.",
+    });
+  }
+
+  let origin: string;
+  let allowHttp: boolean;
+  try {
+    const parsed = new URL(rawBaseUrl);
+    if (
+      (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return makeRecord(ctx, "relay", "unsupported", {
+        message: "Relay base URL is not a valid HTTP(S) origin.",
+      });
+    }
+    origin = parsed.origin;
+    allowHttp = parsed.protocol === "http:";
+  } catch {
+    return makeRecord(ctx, "relay", "unsupported", {
+      message: "Relay base URL is invalid.",
+    });
+  }
+
+  let customPath: string | null = null;
+  try {
+    customPath = normalizeRelayCheckinPath(
+      env[RELAY_CHECKIN_PATH_ENV] ?? ctx.account.relayCheckinPath,
+    );
+  } catch (err) {
+    return makeRecord(ctx, "relay", "error", {
+      message: err instanceof Error ? err.message : "Invalid relay check-in path.",
+    });
+  }
+
+  const userId = asString(env[RELAY_CHECKIN_USER_ENV]) || asString(ctx.account.relayCheckinUser);
+  const dedupKey = `relay:${origin}:${userId || sha256Short(token)}`;
+
+  const reused = reuseDedupRecord(ctx, "relay", dedupKey);
+  if (reused) return reused;
+
+  const headers: Record<string, string> = {
+    ...buildRelayAuthHeader(token),
+  };
+  if (userId) {
+    headers["New-Api-User"] = userId;
+    headers["Rix-Api-User"] = userId;
+    headers["Veloera-User"] = userId;
+  }
+
+  const candidatePaths = customPath ? [customPath] : [...DEFAULT_RELAY_CHECKIN_PATHS];
+  const httpRequest = resolveHttpRequest(ctx.deps);
+  const route = accountHttpRoute(ctx.account);
+
+  try {
+    let sawNotFound = false;
+
+    for (const candidatePath of candidatePaths) {
+      const res = await httpRequest({
+        url: `${origin}${candidatePath}`,
+        method: "POST",
+        headers,
+        body: {},
+        allowHttp,
+        route,
+      });
+
+      if (res.isChallenge) {
+        return makeRecord(ctx, "relay", "blocked", {
+          dedupKey,
+          message: "Relay check-in blocked by Cloudflare/CAPTCHA challenge.",
+        });
+      }
+
+      if (res.status === 404 || res.status === 405) {
+        sawNotFound = true;
+        continue;
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        return makeRecord(ctx, "relay", "auth_expired", {
+          dedupKey,
+          message: "Relay check-in credentials expired or unauthorized.",
+        });
+      }
+
+      const body = asRow(res.body);
+      const data = asRow(body.data);
+      const msg =
+        asString(body.message) ||
+        asString(body.msg) ||
+        asString(data.message) ||
+        asString(data.msg) ||
+        asString(res.rawText);
+
+      const reward = extractRelayReward(body, data);
+      const streakDays = asNonNegativeInt(
+        data.streak_days ??
+          data.streakDays ??
+          data.continuous_days ??
+          body.streak_days ??
+          body.streakDays,
+      );
+
+      if (msg && ALREADY_CHECKED_IN_PATTERN.test(msg)) {
+        return makeRecord(ctx, "relay", "already_checked_in", {
+          dedupKey,
+          ...(reward ? { rewardAmount: reward.amount, rewardUnit: reward.unit } : {}),
+          ...(streakDays !== undefined ? { streakDays } : {}),
+          message: msg,
+        });
+      }
+
+      if (msg && AUTH_EXPIRED_PATTERN.test(msg) && body.success === false) {
+        return makeRecord(ctx, "relay", "auth_expired", {
+          dedupKey,
+          message: msg,
+        });
+      }
+
+      const code = asNumber(body.code);
+      const isOk =
+        res.status >= 200 &&
+        res.status < 300 &&
+        body.success !== false &&
+        (code === undefined || code === 0 || code === 200);
+
+      if (isOk) {
+        return makeRecord(ctx, "relay", "claimed", {
+          dedupKey,
+          ...(reward ? { rewardAmount: reward.amount, rewardUnit: reward.unit } : {}),
+          ...(streakDays !== undefined ? { streakDays } : {}),
+          message: sanitizeMessage(msg) ?? "Daily check-in claimed.",
+        });
+      }
+
+      return makeRecord(ctx, "relay", "error", {
+        dedupKey,
+        message: sanitizeMessage(msg) ?? `Relay check-in failed (HTTP ${res.status}).`,
+      });
+    }
+
+    if (sawNotFound) {
+      return makeRecord(ctx, "relay", "unsupported", {
+        dedupKey,
+        message: "Relay does not expose a supported check-in endpoint.",
+      });
+    }
+
+    return makeRecord(ctx, "relay", "error", {
+      dedupKey,
+      message: "Relay check-in failed.",
+    });
+  } catch (err) {
+    return makeRecord(ctx, "relay", "error", {
+      dedupKey,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}

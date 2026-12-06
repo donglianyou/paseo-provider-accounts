@@ -6,6 +6,8 @@
 
 在已登录或已配置 API 密钥的账号卡片上选择 **查询额度**。订阅账号按服务商返回的内容显示剩余比例、点数或恢复时间。支持余额接口的 API 账号按币种显示剩余金额，例如 DeepSeek 可分别返回人民币和美元。需要到服务商控制台查询时，可从结果打开用量页面。查询由所选主机使用该账号的凭证执行。
 
+守护进程支持为兼容账号执行每日自动签到，覆盖 WorkBuddy 与 CodeBuddy 国内版个人 OAuth 账号、MiniMax Code OAuth 账号、Qoder 与 Qoder CN、TRAE CN 桌面端登录态，以及配置了签到令牌或会话 Cookie 的 New API / One API 类中转站。可在账号管理页面设置每日签到时间、按全局或单账号开关自动签到，或手动立即签到。签到记录保存在 `$PASEO_HOME/plugin-data/provider-accounts/checkin-state.json`，同日自动按账号身份去重并在休眠唤醒后补签，遇到人机验证或风控拦截时停止并报告状态。
+
 ## 使用条件
 
 - 使用 Paseo 0.15.0 或更高版本，并在运行助手的主机上安装相应 CLI。支持 Codex、Claude Code、Antigravity、TRAE、Qoder 国际版、Qoder 国内版、WorkBuddy、CodeBuddy、ZCode、Kimi Code、Qwen Code 和自定义 ACP 助手。各 CLI 支持的操作系统和登录方式有所不同。

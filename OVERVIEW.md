@@ -6,6 +6,8 @@ The plugin reads the selected host's provider configuration and login status. It
 
 On a signed-in or API-key account card, choose **Check quota**. Subscriptions can report a remaining percentage, credits, or a reset time. Supported billing APIs show the available balance in each currency. For example, DeepSeek can return both CNY and USD. When a provider requires its billing console, open the usage page from the result. The selected host runs the query using that account’s credentials.
 
+Daily auto check-in runs on the daemon for supported accounts, including WorkBuddy and CodeBuddy China personal OAuth accounts, MiniMax Code OAuth accounts, Qoder and Qoder CN, TRAE CN desktop sessions, and compatible New API or One API relays with a configured check-in token or session cookie. You can set the daily check-in time, pause auto check-in globally or per account, and trigger an immediate check-in from the Accounts screen. The daemon stores check-in state under `$PASEO_HOME/plugin-data/provider-accounts/checkin-state.json`, deduplicates shared accounts within the same day, catches up after sleep or wake, and stops without bypassing CAPTCHA or risk challenges.
+
 ## Setup
 
 - Use Paseo 0.15.0 or later. Install the relevant CLI on each host that runs it. The manager supports Codex, Claude Code, Antigravity, TRAE, Qoder International, Qoder CN, WorkBuddy, CodeBuddy, ZCode, Kimi Code, Qwen Code, and custom ACP agents. CLI availability and login methods vary by operating system.

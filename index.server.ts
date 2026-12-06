@@ -9,12 +9,17 @@ import {
   deleteSshRouteRpc,
   discoverModelsRpc,
   exportQoderAuthRpc,
+  exportWorkBuddyAuthRpc,
+  getCheckinStateRpc,
+  getRuntimeBundleRpc,
   importQoderAuthRpc,
+  importWorkBuddyAuthRpc,
   listAccountsRpc,
   listSshRoutesRpc,
   logoutAccountRpc,
   pollLoginRpc,
   readProxySourceBinding,
+  runCheckinRpc,
   saveAccountRpc,
   saveSshRouteRpc,
   startLoginRpc,
@@ -22,6 +27,7 @@ import {
   testProxyRpc,
   testSshRouteRpc,
   toggleAccountRpc,
+  updateCheckinSettingsRpc,
 } from "./shared/contracts";
 import {
   asStringRecord,
@@ -41,19 +47,24 @@ import {
   type RawProviderConfig,
 } from "./server/accounts";
 import { readAccountQuota } from "./server/account-quota";
+import { CheckinManager } from "./server/checkin-manager";
 import { codexPoolMembers, readCodexQuota } from "./server/codex-quota";
 import { deployAcpKey } from "./server/deploy-acp-key";
 import { exportQoderAuth, importQoderAuth } from "./server/qoder-auth-sync";
+import { exportWorkBuddyAuth, importWorkBuddyAuth } from "./server/workbuddy-auth-sync";
 import { LoginManager } from "./server/login-manager";
+import { buildRuntimeBundle } from "./server/runtime-bundle";
 import { deleteSshRoute, listSshRoutes, saveSshRoute, testSshRoute } from "./server/ssh-routes";
 import { SshTunnelManager } from "./server/ssh-tunnel-manager";
 
 export default function contribute(server: PluginServerContext) {
   const loginManager = new LoginManager();
   const tunnelManager = new SshTunnelManager();
+  const checkinManager = new CheckinManager();
   let reconciledOnce = false;
 
   const ensureReconciledOnce = (paseo: PluginHandlerContext["paseo"]) => {
+    checkinManager.attachPaseo(paseo);
     if (reconciledOnce) return;
     reconciledOnce = true;
     void healMissingAccountDirs(paseo).catch(() => {
@@ -71,6 +82,7 @@ export default function contribute(server: PluginServerContext) {
   if (startupPaseo) {
     ensureReconciledOnce(startupPaseo);
   }
+  checkinManager.start(startupPaseo);
 
   // Guard sessions against unsupported client-remembered `service_tier: "flex"` on ChatGPT OAuth Codex
   // and unsupported `thinkingOptionId` (e.g. `xhigh` remembered from Gemini 4 Neon when opening Carbon).
@@ -167,12 +179,31 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(listAccountsRpc, async (_input, { paseo }) => {
+    checkinManager.attachPaseo(paseo);
     reconciledOnce = true;
     return listAccounts(paseo);
   });
 
-  server.handle(deployAcpKeyRpc, async ({ id, targetId }, { paseo }) => {
-    await deployAcpKey(paseo, id, targetId);
+  server.handle(getCheckinStateRpc, async (_input, { paseo }) => {
+    checkinManager.attachPaseo(paseo);
+    return checkinManager.getState();
+  });
+
+  server.handle(updateCheckinSettingsRpc, async (input, { paseo }) => {
+    checkinManager.attachPaseo(paseo);
+    return checkinManager.updateSettings(input);
+  });
+
+  server.handle(runCheckinRpc, async (input, { paseo }) => {
+    return checkinManager.runCheckin(paseo, input);
+  });
+
+  server.handle(getRuntimeBundleRpc, async (_input, { paseo }) => {
+    return buildRuntimeBundle(paseo);
+  });
+
+  server.handle(deployAcpKeyRpc, async ({ id, targetId, sourceServerId }, { paseo }) => {
+    await deployAcpKey(paseo, id, targetId, sourceServerId);
     return {};
   });
 
@@ -182,6 +213,14 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(importQoderAuthRpc, async (input, { paseo }) => {
     return importQoderAuth(paseo, input);
+  });
+
+  server.handle(exportWorkBuddyAuthRpc, async (input, { paseo }) => {
+    return exportWorkBuddyAuth(paseo, input);
+  });
+
+  server.handle(importWorkBuddyAuthRpc, async (input, { paseo }) => {
+    return importWorkBuddyAuth(paseo, input);
   });
 
   server.handle(saveAccountRpc, async (input, { paseo }) => {
@@ -263,6 +302,10 @@ export default function contribute(server: PluginServerContext) {
   return async () => {
     removeCreateHook();
     removeOpenHook();
-    await Promise.all([loginManager.disposeAll(), tunnelManager.disposeAll()]);
+    await Promise.all([
+      loginManager.disposeAll(),
+      tunnelManager.disposeAll(),
+      checkinManager.dispose(),
+    ]);
   };
 }

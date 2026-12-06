@@ -1,0 +1,223 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type {
+  AccountCheckinRecord,
+  CheckinProviderKind,
+  CheckinStatus,
+  ManagedAccount,
+} from "../shared/contracts";
+import type { RawProviderConfig } from "./accounts";
+import {
+  checkinHttpRequest,
+  type CheckinHttpRequest,
+  type CheckinHttpResponse,
+} from "./checkin-http";
+import type { AccountQuotaRoute } from "./quota-http";
+
+export type Row = Record<string, unknown>;
+
+export interface CheckinProviderDeps {
+  httpRequest?: (req: CheckinHttpRequest) => Promise<CheckinHttpResponse>;
+  homedir?: () => string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  now?: () => Date;
+}
+
+export interface CheckinExecutionContext {
+  account: ManagedAccount;
+  config: RawProviderConfig;
+  dayKey: string;
+  timezone: string;
+  completedByDedupKey?: ReadonlyMap<string, AccountCheckinRecord>;
+  deps?: CheckinProviderDeps;
+}
+
+export function asRow(value: unknown): Row {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Row)
+    : {};
+}
+
+export function asNumber(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+export function asNonNegativeInt(value: unknown): number | undefined {
+  const num = asNumber(value);
+  if (num === undefined || num < 0) return undefined;
+  return Math.trunc(num);
+}
+
+export function asString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function sha256Short(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 16);
+}
+
+export function sanitizeMessage(value: unknown, maxLen = 200): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\b(?:Bearer|Cloud-IDE-JWT)\s+[A-Za-z0-9._~+/=-]+/gi, "[redacted]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
+export function expandHomeWithBase(raw: string, homeDir: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "~") return homeDir;
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(homeDir, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+export async function readJsonFile(filePath: string): Promise<Row | null> {
+  try {
+    const raw = await readFile(filePath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Row;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function decodePortableLoginPayload(raw: string | undefined): Row | null {
+  const trimmed = asString(raw);
+  if (!trimmed) return null;
+  const tryParse = (text: string): Row | null => {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Row)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  const direct = tryParse(trimmed);
+  if (direct) return direct;
+  try {
+    const decoded = Buffer.from(trimmed, "base64").toString("utf8");
+    return tryParse(decoded);
+  } catch {
+    return null;
+  }
+}
+
+export function parseTimestampMs(value: unknown): number | undefined {
+  const num = asNumber(value);
+  if (num !== undefined && num > 0) {
+    // Treat unix seconds (< 1e12) vs milliseconds (>= 1e12)
+    return num < 1e12 ? num * 1000 : num;
+  }
+  const str = asString(value);
+  if (!str) return undefined;
+  const ms = Date.parse(str);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+export function resolveHomeDir(deps?: CheckinProviderDeps): string {
+  return deps?.homedir?.() ?? os.homedir();
+}
+
+export function resolvePlatform(deps?: CheckinProviderDeps): NodeJS.Platform {
+  return deps?.platform ?? process.platform;
+}
+
+export function resolveProcessEnv(deps?: CheckinProviderDeps): NodeJS.ProcessEnv {
+  return deps?.env ?? process.env;
+}
+
+export function resolveNow(deps?: CheckinProviderDeps): Date {
+  return deps?.now?.() ?? new Date();
+}
+
+export function resolveHttpRequest(
+  deps?: CheckinProviderDeps,
+): (req: CheckinHttpRequest) => Promise<CheckinHttpResponse> {
+  return deps?.httpRequest ?? checkinHttpRequest;
+}
+
+export function accountHttpRoute(account: ManagedAccount): AccountQuotaRoute {
+  return {
+    proxyUrl: account.proxyUrl,
+    proxySource: account.proxySource,
+  };
+}
+
+export function makeRecord(
+  ctx: CheckinExecutionContext,
+  providerKind: CheckinProviderKind | null,
+  status: CheckinStatus,
+  fields?: Partial<
+    Omit<AccountCheckinRecord, "providerId" | "providerKind" | "status" | "checkedAt" | "dayKey">
+  >,
+): AccountCheckinRecord {
+  const record: AccountCheckinRecord = {
+    providerId: ctx.account.id,
+    providerKind,
+    status,
+    checkedAt: resolveNow(ctx.deps).toISOString(),
+    dayKey: ctx.dayKey,
+  };
+  if (fields?.rewardAmount !== undefined && Number.isFinite(fields.rewardAmount)) {
+    record.rewardAmount = fields.rewardAmount;
+  }
+  if (fields?.rewardUnit) {
+    record.rewardUnit = fields.rewardUnit;
+  }
+  if (fields?.streakDays !== undefined && Number.isInteger(fields.streakDays) && fields.streakDays >= 0) {
+    record.streakDays = fields.streakDays;
+  }
+  const msg = sanitizeMessage(fields?.message);
+  if (msg) {
+    record.message = msg;
+  }
+  if (fields?.dedupKey) {
+    record.dedupKey = fields.dedupKey;
+  }
+  return record;
+}
+
+export function reuseDedupRecord(
+  ctx: CheckinExecutionContext,
+  providerKind: CheckinProviderKind,
+  dedupKey: string,
+): AccountCheckinRecord | null {
+  const existing = ctx.completedByDedupKey?.get(dedupKey);
+  if (!existing) return null;
+  if (existing.dayKey !== ctx.dayKey) return null;
+  if (existing.status !== "claimed" && existing.status !== "already_checked_in") {
+    return null;
+  }
+  return makeRecord(ctx, providerKind, "already_checked_in", {
+    rewardAmount: existing.rewardAmount,
+    rewardUnit: existing.rewardUnit,
+    streakDays: existing.streakDays,
+    dedupKey,
+    message: existing.message ?? "Already checked in today via shared account.",
+  });
+}

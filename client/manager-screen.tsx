@@ -1,3 +1,5 @@
+import { getPaseoClient } from "@getpaseo/plugin/client";
+import { portableLoginEntry } from "../shared/portable-login.mjs";
 import { detectRemoteBrowserAccess, openBrowserHostAccounts } from "./web";
 import { translateDiagnostic } from "./diagnostics";
 import { messages, type Translate } from "./messages";
@@ -16,13 +18,21 @@ import {
   deleteSshRouteRpc,
   discoverModelsRpc,
   exportQoderAuthRpc,
+  exportWorkBuddyAuthRpc,
+  getAccountCheckinCapability,
+  getCheckinStateRpc,
   importQoderAuthRpc,
+  importWorkBuddyAuthRpc,
   isQoderPreset,
+  isRelayAccountKind,
+  isWorkBuddyPreset,
+  isManagedDomesticPreset,
   lanProxySettings,
   listAccountsRpc,
   listSshRoutesRpc,
   logoutAccountRpc,
   pollLoginRpc,
+  runCheckinRpc,
   saveAccountRpc,
   saveSshRouteRpc,
   startLoginRpc,
@@ -31,7 +41,10 @@ import {
   testSshRouteRpc,
   toLoopbackProxyUrl,
   toggleAccountRpc,
+  updateCheckinSettingsRpc,
+  type AccountCheckinRecord,
   type AntigravitySubmode,
+  type CheckinStateOutput,
   type DomesticAcpPreset,
   type EditableAccountKind,
   type LanProxyProfile,
@@ -42,8 +55,11 @@ import {
   type QoderBrowserAuth,
   type QoderExportedAuth,
   type SaveAccountInput,
+  type WorkBuddyExportedAuth,
+  type WorkBuddySyncedAuth,
 } from "../shared/contracts";
 import { AccountCard } from "./account-card";
+import { CheckinPanel } from "./checkin-panel";
 import { EditAccountModal, type SaveAccountSubmitOptions } from "./edit-account-modal";
 import { LanProxyModal, type LanProxyApplyRequest } from "./lan-proxy-modal";
 import { LoginModal } from "./login-modal";
@@ -51,6 +67,7 @@ import {
   applyLanProxyToHost,
   deleteAccountViaPaseoClient,
   exportQoderAuthViaPaseoClient,
+  exportWorkBuddyAuthViaPaseoClient,
   listAccountsViaPaseoClient,
   saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
@@ -280,16 +297,21 @@ export function AccountsManagerView({
   initialQuotaProvider,
   embeddedInSettings = false,
 }: PluginSurfaceProps & { initialServerId: string; initialQuotaProvider?: string; embeddedInSettings?: boolean }) {
-  const { t } = useTranslation(messages);
+  const { t, locale } = useTranslation(messages);
   const toast = useToast();
   const allHosts = useHosts();
   const lanProxySettingsState = useSettings(lanProxySettings);
   const listAccounts = useRpc(listAccountsRpc);
+  const getCheckinState = useRpc(getCheckinStateRpc);
+  const updateCheckinSettings = useRpc(updateCheckinSettingsRpc);
+  const runCheckin = useRpc(runCheckinRpc);
   const readQuota = useRpc(accountQuotaRpc);
   const saveAccount = useRpc(saveAccountRpc);
   const deployKey = useRpc(deployAcpKeyRpc);
   const exportQoderAuth = useRpc(exportQoderAuthRpc);
   const importQoderAuth = useRpc(importQoderAuthRpc);
+  const exportWorkBuddyAuth = useRpc(exportWorkBuddyAuthRpc);
+  const importWorkBuddyAuth = useRpc(importWorkBuddyAuthRpc);
   const toggleAccount = useRpc(toggleAccountRpc);
   const deleteAccount = useRpc(deleteAccountRpc);
   const logoutAccount = useRpc(logoutAccountRpc);
@@ -318,6 +340,12 @@ export function AccountsManagerView({
   const [loadError, setLoadError] = useState<null | string>(null);
   const [filter, setFilter] = useState<FilterTab>("all");
   const [busyId, setBusyId] = useState<null | string>(null);
+
+  const [checkinState, setCheckinState] = useState<CheckinStateOutput | null>(null);
+  const [checkinLoading, setCheckinLoading] = useState(false);
+  const [savingCheckinSettings, setSavingCheckinSettings] = useState(false);
+  const [runningAllCheckin, setRunningAllCheckin] = useState(false);
+  const [runningCheckinIds, setRunningCheckinIds] = useState<Record<string, boolean>>({});
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<ManagedAccount | null>(null);
@@ -398,6 +426,8 @@ export function AccountsManagerView({
       const generation = ++loadGeneration.current;
       if (!isTargetOnline) {
         setLoadedAccounts(null);
+        setCheckinState(null);
+        setCheckinLoading(false);
         setLoading(false);
         setRefreshing(false);
         setLoadError(t("manager.isOfflineWaitForItToReconnect", { label: activeHost.label }));
@@ -405,13 +435,28 @@ export function AccountsManagerView({
       }
       if (silent) setRefreshing(true);
       else setLoading(true);
+      if (isLocalPluginHost) {
+        if (!silent) setCheckinLoading(true);
+      } else {
+        setCheckinState(null);
+        setCheckinLoading(false);
+      }
       setLoadError(null);
       try {
-        const result = isLocalPluginHost
-          ? await listAccounts({})
-          : await listAccountsViaPaseoClient(activeHost.serverId);
-        if (generation === loadGeneration.current) {
-          setLoadedAccounts({ serverId: activeHost.serverId, generation, data: result });
+        if (isLocalPluginHost) {
+          const [result, nextCheckin] = await Promise.all([
+            listAccounts({}),
+            getCheckinState({}).catch(() => null),
+          ]);
+          if (generation === loadGeneration.current) {
+            setLoadedAccounts({ serverId: activeHost.serverId, generation, data: result });
+            setCheckinState(nextCheckin);
+          }
+        } else {
+          const result = await listAccountsViaPaseoClient(activeHost.serverId);
+          if (generation === loadGeneration.current) {
+            setLoadedAccounts({ serverId: activeHost.serverId, generation, data: result });
+          }
         }
       } catch (err) {
         if (generation === loadGeneration.current) {
@@ -421,10 +466,18 @@ export function AccountsManagerView({
         if (generation === loadGeneration.current) {
           setLoading(false);
           setRefreshing(false);
+          setCheckinLoading(false);
         }
       }
     },
-    [isTargetOnline, isLocalPluginHost, activeHost.label, activeHost.serverId, listAccounts],
+    [
+      isTargetOnline,
+      isLocalPluginHost,
+      activeHost.label,
+      activeHost.serverId,
+      listAccounts,
+      getCheckinState,
+    ],
   );
 
   useEffect(() => {
@@ -471,6 +524,14 @@ export function AccountsManagerView({
 
   const accounts = data?.accounts ?? [];
   const existingAccountIds = useMemo(() => new Set(accounts.map((a) => a.id)), [accounts]);
+  const showCheckinPanel = useMemo(
+    () =>
+      data !== null &&
+      accounts.some(
+        (account) => getAccountCheckinCapability(account).supported || isRelayAccountKind(account),
+      ),
+    [data, accounts],
+  );
 
   const counts = useMemo(() => {
     let builtin = 0;
@@ -636,12 +697,51 @@ export function AccountsManagerView({
       const deployOriginLabel = activeHost.label;
       const deployTargets = targets.filter((target) => target !== deployOriginId);
 
+      if (deployMode && options.deployModelKey && editing?.hasPortableLogin && input.id &&
+          input.kind === "domestic-acp" && deployTargets.length && !input.apiKey?.trim()) {
+        const id = input.id;
+        const source = getPaseoClient(deployOriginId);
+        const saved = (await source.config.get()).config.providers?.[id];
+        const login = (saved?.env as Record<string, unknown> | undefined)?.PASEO_ACCOUNT_LOGIN;
+        if (typeof login !== "string" || !login) throw new Error("The source sign-in has changed. Reopen the account and retry.");
+        const entry = portableLoginEntry(id, input.label, login);
+        const results = await Promise.allSettled(deployTargets.map(async targetId => {
+          const targetLabel = hostEntries.find(h => h.serverId === targetId)?.label ?? targetId;
+          try {
+            const target = getPaseoClient(targetId);
+            await target.config.patch({providers:{[id]:entry}});
+            await target.providers.refresh({providers:[id]});
+            const live = (await target.providers.snapshot()).entries.find(p => p.provider === id);
+            if (live?.status !== "ready" || !live.models?.length)
+              throw new Error(live?.error || "No available models");
+          } catch (error) {
+            throw new Error(targetLabel + ": " + (error instanceof Error ? error.message : String(error)));
+          }
+        }));
+        const failures = results.flatMap(r => r.status === "rejected" ? [String(r.reason)] : []);
+        if (failures.length) throw new Error(failures.join("\n"));
+        setModalOpen(false);
+        toast.show(t("manager.saved", {label: input.label}), {variant:"success"});
+        await load(true);
+        return;
+      }
+
       const isQoderDeploy =
         input.kind === "domestic-acp" &&
         isQoderPreset(input.domesticPreset) &&
         deployTargets.length > 0;
+      const isWorkBuddyDeploy =
+        input.kind === "domestic-acp" &&
+        isWorkBuddyPreset(input.domesticPreset) &&
+        deployTargets.length > 0;
 
-      if (options.deployModelKey && !isQoderDeploy && deployOriginId !== host.id) {
+      if (
+        options.deployModelKey &&
+        !isQoderDeploy &&
+        !isWorkBuddyDeploy &&
+        !isManagedDomesticPreset(input.domesticPreset) &&
+        deployOriginId !== host.id
+      ) {
         throw new Error(t("manager.openTheManagerOnTheSourceHost"));
       }
 
@@ -688,10 +788,54 @@ export function AccountsManagerView({
       const syncedQoderPat =
         exportedQoderAuth?.kind === "pat" ? exportedQoderAuth.token : undefined;
 
+      let exportedWorkBuddyAuth: WorkBuddyExportedAuth | null = null;
+      if (
+        options.deployModelKey &&
+        isWorkBuddyDeploy &&
+        input.id &&
+        isWorkBuddyPreset(input.domesticPreset) &&
+        !input.apiKey?.trim()
+      ) {
+        if (deployOriginId === host.id) {
+          exportedWorkBuddyAuth = await exportWorkBuddyAuth({
+            id: input.id,
+            sourceServerId: deployOriginId,
+          });
+        } else {
+          try {
+            exportedWorkBuddyAuth = await exportWorkBuddyAuthViaPaseoClient(
+              deployOriginId,
+              input.id,
+            );
+          } catch (directErr) {
+            try {
+              exportedWorkBuddyAuth = await exportWorkBuddyAuth({
+                id: input.id,
+                sourceServerId: deployOriginId,
+              });
+            } catch {
+              throw directErr;
+            }
+          }
+        }
+      }
+      const workbuddyAuth: WorkBuddySyncedAuth | undefined =
+        exportedWorkBuddyAuth?.kind === "session"
+          ? { kind: "session", sessionJson: exportedWorkBuddyAuth.sessionJson }
+          : exportedWorkBuddyAuth?.kind === "auth-token"
+            ? { kind: "auth-token", token: exportedWorkBuddyAuth.token }
+            : undefined;
+      const syncedWorkBuddyApiKey =
+        exportedWorkBuddyAuth?.kind === "api-key" ? exportedWorkBuddyAuth.token : undefined;
+
       const deployKeyTo = (targetId: string) =>
-        options.deployModelKey && !isQoderDeploy && targetId !== deployOriginId
+        options.deployModelKey && !isQoderDeploy && !isWorkBuddyDeploy && targetId !== deployOriginId
           ? async (id: string) => {
-              await deployKey({ id, targetId });
+              await deployKey({
+                id,
+                targetId: targetId === host.id ? null : targetId,
+                ...(deployOriginId !== host.id ? { sourceServerId: deployOriginId } : {}),
+              });
             }
           : undefined;
 
@@ -704,6 +848,17 @@ export function AccountsManagerView({
                 ...(configDir ? { configDir } : {}),
                 user: qoderBrowserAuth.user,
                 machineId: qoderBrowserAuth.machineId,
+              });
+            }
+          : undefined;
+
+      const hydrateWorkBuddyFor = (targetId: string) =>
+        workbuddyAuth && targetId === host.id && input.id
+          ? async (configDir?: string) => {
+              await importWorkBuddyAuth({
+                id: input.id!,
+                ...(configDir ? { configDir } : {}),
+                auth: workbuddyAuth,
               });
             }
           : undefined;
@@ -782,9 +937,10 @@ export function AccountsManagerView({
           input.kind === "claude-official" ||
           input.kind === "domestic-acp"
         ) {
+          const syncedApiKey = syncedQoderPat ?? syncedWorkBuddyApiKey;
           return {
             ...input,
-            ...(syncedQoderPat && !input.apiKey?.trim() ? { apiKey: syncedQoderPat } : {}),
+            ...(syncedApiKey && !input.apiKey?.trim() ? { apiKey: syncedApiKey } : {}),
             isolatedDir: undefined,
             customCommand:
               input.kind === "domestic-acp" ? input.customCommand : undefined,
@@ -830,6 +986,12 @@ export function AccountsManagerView({
                             hydrateQoderAuth: hydrateQoderFor(onlyTarget),
                           }
                         : {}),
+                      ...(isDeployToAnotherHost && workbuddyAuth
+                        ? {
+                            workbuddyAuth,
+                            hydrateWorkBuddyAuth: hydrateWorkBuddyFor(onlyTarget),
+                          }
+                        : {}),
                     },
                   );
           setModalOpen(false);
@@ -839,7 +1001,7 @@ export function AccountsManagerView({
           } else if (isDeployToAnotherHost && pushProxySource) {
             const proxyOriginLabel = options.deployProxySource?.hostLabel ?? deployOriginLabel;
             message = t("manager.sentToUsingTheSshRouteVia", { targetLabel, label: saved.label, proxyOriginLabel });
-          } else if (isDeployToAnotherHost && (qoderBrowserAuth || syncedQoderPat)) {
+          } else if (isDeployToAnotherHost && (qoderBrowserAuth || syncedQoderPat || workbuddyAuth || syncedWorkBuddyApiKey)) {
             message = t("manager.sentToAndSyncedSignInFrom", { targetLabel, label: saved.label, deployOriginLabel });
           } else if (isDeployToAnotherHost && "warning" in saved && typeof saved.warning === "string" && saved.warning) {
             message = t("manager.sentTo", { targetLabel, label: saved.label, warning: translateDiagnostic(t, saved.warning) });
@@ -890,6 +1052,12 @@ export function AccountsManagerView({
                   hydrateQoderAuth: hydrateQoderFor(serverId),
                 }
               : {}),
+            ...(isDeployTarget && workbuddyAuth
+              ? {
+                  workbuddyAuth,
+                  hydrateWorkBuddyAuth: hydrateWorkBuddyFor(serverId),
+                }
+              : {}),
           });
           return { label: targetLabel, ...(savedRemote.warning ? { warning: translateDiagnostic(t, savedRemote.warning) } : {}) };
         }),
@@ -920,7 +1088,7 @@ export function AccountsManagerView({
               ? t("manager.hostsUpdatedProviderTrafficUsesTheSsh", { succeeded, proxyOriginLabel })
               : warnedHosts.length > 0
                 ? t("manager.hostsUpdatedSignInRequiredOnEnter", { succeeded, value: warnedHosts.join("、") })
-                : qoderBrowserAuth || syncedQoderPat
+                : qoderBrowserAuth || syncedQoderPat || workbuddyAuth || syncedWorkBuddyApiKey
                   ? t("manager.hostsUpdatedSignInSyncedFrom", { succeeded, deployOriginLabel })
                   : t("manager.syncedToAllSelectedHosts", { succeeded }),
           { variant: "success" },
@@ -1086,6 +1254,152 @@ export function AccountsManagerView({
     currentLogin.current = null;
     setLoginJob(null);
   };
+
+  const formatRecordDetail = useCallback(
+    (record: AccountCheckinRecord | undefined): string => {
+      if (!record) return "";
+      if (record.rewardAmount !== undefined) {
+        const formatted = new Intl.NumberFormat(locale, { maximumFractionDigits: 4 }).format(
+          record.rewardAmount,
+        );
+        return ` (+${formatted}${record.rewardUnit ? ` ${record.rewardUnit}` : ""})`;
+      }
+      return "";
+    },
+    [locale],
+  );
+
+  const handleUpdateCheckinSettings = useCallback(
+    async (patch: {
+      enabled?: boolean;
+      scheduleTime?: string;
+      accountId?: string;
+      accountEnabled?: boolean;
+      accountLabel?: string;
+    }) => {
+      if (!isLocalPluginHost) return;
+      setSavingCheckinSettings(true);
+      try {
+        const next = await updateCheckinSettings({
+          ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+          ...(patch.scheduleTime !== undefined ? { scheduleTime: patch.scheduleTime } : {}),
+          ...(patch.accountId !== undefined ? { accountId: patch.accountId } : {}),
+          ...(patch.accountEnabled !== undefined ? { accountEnabled: patch.accountEnabled } : {}),
+        });
+        setCheckinState(next);
+        if (patch.scheduleTime !== undefined) {
+          toast.show(t("checkin.toastScheduleSaved", { time: next.scheduleTime }), {
+            variant: "success",
+          });
+        } else if (patch.enabled !== undefined) {
+          toast.show(
+            patch.enabled ? t("checkin.toastGlobalEnabled") : t("checkin.toastGlobalPaused"),
+            { variant: "info" },
+          );
+        } else if (patch.accountId !== undefined && patch.accountEnabled !== undefined) {
+          const label = patch.accountLabel ?? patch.accountId;
+          toast.show(
+            patch.accountEnabled
+              ? t("checkin.toastAccountEnabled", { label })
+              : t("checkin.toastAccountPaused", { label }),
+            { variant: "info" },
+          );
+        }
+      } catch (err) {
+        toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
+      } finally {
+        setSavingCheckinSettings(false);
+      }
+    },
+    [isLocalPluginHost, updateCheckinSettings, toast, t],
+  );
+
+  const handleRunAllCheckin = useCallback(async () => {
+    if (!isLocalPluginHost) return;
+    setRunningAllCheckin(true);
+    try {
+      const res = await runCheckin({ force: false });
+      setCheckinState(res.state);
+      if (res.results.length === 0) {
+        toast.show(t("checkin.toastNothingToRun"), { variant: "info" });
+        return;
+      }
+      const claimed = res.results.filter((r) => r.status === "claimed").length;
+      const already = res.results.filter((r) => r.status === "already_checked_in").length;
+      const failed = res.results.filter(
+        (r) => r.status === "error" || r.status === "auth_expired" || r.status === "blocked",
+      ).length;
+      toast.show(t("checkin.toastSweepSummary", { claimed, already, failed }), {
+        variant: failed > 0 ? "warning" : "success",
+      });
+    } catch (err) {
+      toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
+    } finally {
+      setRunningAllCheckin(false);
+    }
+  }, [isLocalPluginHost, runCheckin, toast, t]);
+
+  const handleRunAccountCheckin = useCallback(
+    async (account: ManagedAccount) => {
+      if (!isLocalPluginHost) return;
+      setRunningCheckinIds((prev) => ({ ...prev, [account.id]: true }));
+      try {
+        const res = await runCheckin({ provider: account.id, force: true });
+        setCheckinState(res.state);
+        const rec = res.results.find((r) => r.providerId === account.id) ?? res.results[0];
+        if (!rec) {
+          toast.show(t("checkin.toastNothingToRun"), { variant: "info" });
+          return;
+        }
+        const detail = formatRecordDetail(rec);
+        const msg = rec.message?.trim() ?? "";
+        switch (rec.status) {
+          case "claimed":
+            toast.show(t("checkin.toastAccountClaimed", { label: account.label, detail }), {
+              variant: "success",
+            });
+            break;
+          case "already_checked_in":
+            toast.show(t("checkin.toastAccountAlready", { label: account.label, detail }), {
+              variant: "info",
+            });
+            break;
+          case "no_campaign":
+            toast.show(t("checkin.toastAccountNoCampaign", { label: account.label }), {
+              variant: "info",
+            });
+            break;
+          case "auth_expired":
+            toast.show(t("checkin.toastAccountAuthExpired", { label: account.label, detail: msg }), {
+              variant: "warning",
+            });
+            break;
+          case "blocked":
+            toast.show(t("checkin.toastAccountBlocked", { label: account.label, detail: msg }), {
+              variant: "warning",
+            });
+            break;
+          case "unsupported":
+            toast.show(t("checkin.toastAccountUnsupported", { label: account.label, detail: msg }), {
+              variant: "info",
+            });
+            break;
+          default:
+            toast.error(t("checkin.toastAccountError", { label: account.label, detail: msg }));
+            break;
+        }
+      } catch (err) {
+        toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
+      } finally {
+        setRunningCheckinIds((prev) => {
+          const next = { ...prev };
+          delete next[account.id];
+          return next;
+        });
+      }
+    },
+    [isLocalPluginHost, runCheckin, formatRecordDetail, toast, t],
+  );
 
   const defaultCreateKindForFilter: EditableAccountKind =
     filter === "claude"
@@ -1431,6 +1745,23 @@ export function AccountsManagerView({
         </View>
       ) : null}
 
+      {showCheckinPanel ? (
+        <CheckinPanel
+          accounts={accounts}
+          state={isLocalPluginHost ? checkinState : null}
+          supportedHost={isLocalPluginHost}
+          targetHostLabel={activeHost.label}
+          loading={checkinLoading}
+          savingSettings={savingCheckinSettings}
+          runningAll={runningAllCheckin}
+          compact={layout.compact}
+          theme={theme}
+          onToggleGlobal={(enabled) => void handleUpdateCheckinSettings({ enabled })}
+          onSaveScheduleTime={(scheduleTime) => void handleUpdateCheckinSettings({ scheduleTime })}
+          onRunAll={() => void handleRunAllCheckin()}
+        />
+      ) : null}
+
       <FilterTabs
         value={filter}
         onChange={setFilter}
@@ -1509,6 +1840,17 @@ export function AccountsManagerView({
               canDeployToOtherHosts={canDeployToOtherHosts}
               busy={busyId === account.id}
               theme={theme}
+              checkinState={isLocalPluginHost ? checkinState : null}
+              checkinSupportedHost={isLocalPluginHost}
+              checkinBusy={Boolean(runningCheckinIds[account.id]) || runningAllCheckin}
+              onToggleCheckin={(acc, enabled) =>
+                void handleUpdateCheckinSettings({
+                  accountId: acc.id,
+                  accountEnabled: enabled,
+                  accountLabel: acc.label,
+                })
+              }
+              onRunCheckin={(acc) => void handleRunAccountCheckin(acc)}
               onToggle={(acc, enabled) => void handleToggle(acc, enabled)}
               onEdit={openEdit}
               onDeploy={openDeploy}

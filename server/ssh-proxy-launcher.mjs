@@ -274,6 +274,16 @@ export async function startHttpToSocksBridge(primary, options = {}) {
   const retryDelayMs =
     Number(options.retryDelayMs ?? process.env.PASEO_PROXY_RETRY_DELAY_MS) || 250;
   const fallbackCooldownMs = Number(options.fallbackCooldownMs) || 60_000;
+  const rawFallbackIdle =
+    options.fallbackIdleTimeoutMs ?? process.env.PASEO_PROXY_FALLBACK_IDLE_TIMEOUT_MS;
+  const parsedFallbackIdle =
+    rawFallbackIdle === undefined || rawFallbackIdle === null || String(rawFallbackIdle).trim() === ""
+      ? 5 * 60_000
+      : Number(rawFallbackIdle);
+  const fallbackIdleTimeoutMs =
+    Number.isFinite(parsedFallbackIdle) && parsedFallbackIdle >= 0
+      ? Math.floor(parsedFallbackIdle)
+      : 5 * 60_000;
   const findSharedFallbackTunnel =
     typeof options.findSharedFallbackTunnel === "function"
       ? options.findSharedFallbackTunnel
@@ -292,8 +302,17 @@ export async function startHttpToSocksBridge(primary, options = {}) {
   let fallbackStartPromise = null;
   let preferFallbackUntil = 0;
 
+  const clearFallbackIdleTimer = (target) => {
+    if (target?.idleTimer) {
+      clearTimeout(target.idleTimer);
+      target.idleTimer = null;
+    }
+  };
+
   const disposeFallback = (target) => {
-    if (!target) return;
+    if (!target || target.disposed) return;
+    target.disposed = true;
+    clearFallbackIdleTimer(target);
     if (fallbackTunnel === target) {
       fallbackTunnel = null;
       preferFallbackUntil = 0;
@@ -303,6 +322,43 @@ export async function startHttpToSocksBridge(primary, options = {}) {
     } catch {
       // Ignore fallback cleanup errors.
     }
+  };
+
+  const scheduleFallbackIdleDispose = (target) => {
+    if (!target || target.disposed || stopped || fallbackTunnel !== target) return;
+    clearFallbackIdleTimer(target);
+    if (target.activeConnections > 0) return;
+    if (target.primaryRecovered) {
+      disposeFallback(target);
+      return;
+    }
+    if (fallbackIdleTimeoutMs <= 0) return;
+    target.idleTimer = setTimeout(() => {
+      target.idleTimer = null;
+      if (!stopped && fallbackTunnel === target && target.activeConnections === 0) {
+        disposeFallback(target);
+      }
+    }, fallbackIdleTimeoutMs);
+    target.idleTimer.unref?.();
+  };
+
+  const trackFallbackConnection = (target, result) => {
+    if (!target || !result?.sock) return result;
+    clearFallbackIdleTimer(target);
+    target.activeConnections += 1;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      target.activeConnections = Math.max(0, target.activeConnections - 1);
+      if (target.activeConnections === 0) {
+        scheduleFallbackIdleDispose(target);
+      }
+    };
+    result.sock.once("close", release);
+    result.sock.once("error", release);
+    if (result.sock.destroyed || result.sock.closed) release();
+    return result;
   };
 
   const acquireFallback = async () => {
@@ -320,7 +376,15 @@ export async function startHttpToSocksBridge(primary, options = {}) {
             !(sharedParsed.host === primary?.host && sharedParsed.port === primary?.port) &&
             !stopped
           ) {
-            fallbackTunnel = { host: sharedParsed.host, port: sharedParsed.port, stop: () => {} };
+            fallbackTunnel = {
+              host: sharedParsed.host,
+              port: sharedParsed.port,
+              stop: () => {},
+              activeConnections: 0,
+              idleTimer: null,
+              primaryRecovered: false,
+              disposed: false,
+            };
             return fallbackTunnel;
           }
         }
@@ -335,7 +399,16 @@ export async function startHttpToSocksBridge(primary, options = {}) {
           }
           return null;
         }
-        fallbackTunnel = { host: parsed.host, port: parsed.port, stop: started.stop };
+        fallbackTunnel = {
+          host: parsed.host,
+          port: parsed.port,
+          stop: started.stop,
+          activeConnections: 0,
+          idleTimer: null,
+          primaryRecovered: false,
+          disposed: false,
+        };
+        scheduleFallbackIdleDispose(fallbackTunnel);
         return fallbackTunnel;
       } catch (err) {
         onDiagnostic(
@@ -364,13 +437,14 @@ export async function startHttpToSocksBridge(primary, options = {}) {
     if (fallbackTunnel && Date.now() < preferFallbackUntil) {
       const currentFallback = fallbackTunnel;
       try {
-        return await connectViaSocks5(
+        const result = await connectViaSocks5(
           currentFallback.host,
           currentFallback.port,
           targetHost,
           targetPort,
           connectTimeoutMs,
         );
+        return trackFallbackConnection(currentFallback, result);
       } catch {
         disposeFallback(currentFallback);
       }
@@ -379,13 +453,20 @@ export async function startHttpToSocksBridge(primary, options = {}) {
     let lastError;
     if (primary) {
       try {
-        return await connectViaSocks5(
+        const primaryResult = await connectViaSocks5(
           primary.host,
           primary.port,
           targetHost,
           targetPort,
           connectTimeoutMs,
         );
+        if (fallbackTunnel) {
+          fallbackTunnel.primaryRecovered = true;
+          if (fallbackTunnel.activeConnections === 0) {
+            disposeFallback(fallbackTunnel);
+          }
+        }
+        return primaryResult;
       } catch (error) {
         lastError = error;
       }
@@ -407,8 +488,9 @@ export async function startHttpToSocksBridge(primary, options = {}) {
             targetPort,
             connectTimeoutMs,
           );
+          fallback.primaryRecovered = false;
           preferFallbackUntil = Date.now() + fallbackCooldownMs;
-          return result;
+          return trackFallbackConnection(fallback, result);
         } catch (fallbackErr) {
           lastError = fallbackErr;
           disposeFallback(fallback);
@@ -901,7 +983,12 @@ async function main() {
   });
 
   let cleaned = false;
+  let forceKillTimer = null;
   const cleanup = () => {
+    if (forceKillTimer) {
+      clearTimeout(forceKillTimer);
+      forceKillTimer = null;
+    }
     if (cleaned) return;
     cleaned = true;
     stopHttpBridge();
@@ -915,6 +1002,19 @@ async function main() {
         // Ignore signal forwarding error.
       }
       cleanup();
+      if (child.exitCode === null && child.signalCode === null) {
+        forceKillTimer = setTimeout(() => {
+          try {
+            if (child.exitCode === null && child.signalCode === null) {
+              child.kill("SIGKILL");
+            }
+          } catch {
+            // Ignore force-kill error.
+          }
+          process.exit(0);
+        }, 5_000);
+        forceKillTimer.unref?.();
+      }
     });
   }
 

@@ -564,7 +564,10 @@ export async function readDomesticQuota(
   config: RawProviderConfig,
 ): Promise<AccountQuotaResult> {
   const preset = account.domesticPreset;
-  if (preset === "minimax-code" || (preset === "custom-acp" && account.id === "minimax-code"))
+  if (
+    String(preset) === "minimax-code" ||
+    (preset === "custom-acp" && account.id === "minimax-code")
+  )
     return readMiniMaxQuota(account, config);
   if (!preset || preset === "custom-acp") return empty("unsupported");
   const portals: Partial<Record<string, string>> = {

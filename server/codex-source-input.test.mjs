@@ -8,6 +8,9 @@ import { expect, test } from "vitest";
 import {
   prepareCodexSourceRequest,
   CREATE_SOURCE_DIRECTORY,
+  DEFAULT_CODEX_SOURCE_IDLE_TIMEOUT_MS,
+  createCodexSourceIdleTracker,
+  resolveCodexSourceIdleTimeoutMs,
   withSourceDirectoryCleanup,
   runSourceSshCommand,
 } from "./codex-source-input.mjs";
@@ -190,5 +193,63 @@ test.skipIf(process.platform === "win32").each([
     expect(attempts).toBe(expectedAttempts);
   } finally {
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("resolveCodexSourceIdleTimeoutMs parses overrides and defaults safely", () => {
+  expect(resolveCodexSourceIdleTimeoutMs(undefined)).toBe(DEFAULT_CODEX_SOURCE_IDLE_TIMEOUT_MS);
+  expect(resolveCodexSourceIdleTimeoutMs("")).toBe(DEFAULT_CODEX_SOURCE_IDLE_TIMEOUT_MS);
+  expect(resolveCodexSourceIdleTimeoutMs("0")).toBe(0);
+  expect(resolveCodexSourceIdleTimeoutMs("60000")).toBe(60_000);
+  expect(resolveCodexSourceIdleTimeoutMs("-5")).toBe(DEFAULT_CODEX_SOURCE_IDLE_TIMEOUT_MS);
+  expect(resolveCodexSourceIdleTimeoutMs("nope")).toBe(DEFAULT_CODEX_SOURCE_IDLE_TIMEOUT_MS);
+});
+
+test("createCodexSourceIdleTracker waits for turns, pending requests, and canReclaim before firing", async () => {
+  let idleCalls = 0;
+  let allowReclaim = false;
+  let probeCalls = 0;
+  const tracker = createCodexSourceIdleTracker({
+    idleTimeoutMs: 40,
+    canReclaim: async () => {
+      probeCalls += 1;
+      return allowReclaim;
+    },
+    onIdle: () => {
+      idleCalls += 1;
+    },
+  });
+
+  try {
+    // Active turn blocks idle reclamation even past the timeout.
+    tracker.onClientMessage({ id: 1, method: "turn/start", params: {} });
+    tracker.onServerMessage({ id: 1, result: { turn: { id: "turn-1" } } });
+    tracker.onServerMessage({ method: "turn/started", params: { turn: { id: "turn-1" } } });
+    expect(tracker.isBusy()).toBe(true);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(idleCalls).toBe(0);
+    expect(probeCalls).toBe(0);
+
+    // Server-initiated approval request also blocks idle reclamation after turn completes.
+    tracker.onServerMessage({ id: "srv-1", method: "approval/request", params: {} });
+    tracker.onServerMessage({ method: "turn/completed", params: { turn: { id: "turn-1" } } });
+    expect(tracker.isBusy()).toBe(true);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(idleCalls).toBe(0);
+    expect(probeCalls).toBe(0);
+
+    // Once approval is answered, canReclaim=false still defers reclamation.
+    tracker.onClientMessage({ id: "srv-1", result: { approved: true } });
+    expect(tracker.isBusy()).toBe(false);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(probeCalls).toBeGreaterThanOrEqual(1);
+    expect(idleCalls).toBe(0);
+
+    // Once canReclaim=true, the next idle interval triggers onIdle exactly once.
+    allowReclaim = true;
+    await new Promise((r) => setTimeout(r, 120));
+    expect(idleCalls).toBe(1);
+  } finally {
+    tracker.dispose();
   }
 });

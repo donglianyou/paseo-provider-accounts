@@ -1,0 +1,288 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import type { AccountCheckinRecord, ListAccountsOutput, ManagedAccount } from "../shared/contracts";
+import { CheckinManager, computeNextRunAt, formatDayKey } from "./checkin-manager";
+import type { CheckinExecutionContext } from "./checkin-providers";
+
+type PaseoApi = PluginHandlerContext["paseo"];
+const tempDirs: string[] = [];
+
+async function makeTempHome(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "paseo-checkin-mgr-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+function makeAccount(id: string, overrides: Partial<ManagedAccount> = {}): ManagedAccount {
+  return {
+    id,
+    label: id,
+    description: "",
+    kind: "domestic-acp",
+    codexSource: null,
+    proxySource: null,
+    builtinRelaySource: null,
+    oauthTokenConfigured: false,
+    antigravityMode: null,
+    domesticPreset: "workbuddy",
+    codebuddyRegion: "internal",
+    extendsProvider: "acp",
+    enabled: true,
+    isBuiltin: false,
+    canDelete: true,
+    canLogin: false,
+    supportsDeviceLogin: false,
+    authState: "logged_in",
+    authSummary: "Ready",
+    accountEmail: null,
+    planType: null,
+    isolatedDir: null,
+    baseUrl: null,
+    hasApiKey: false,
+    maskedApiKey: null,
+    proxyUrl: null,
+    noProxy: null,
+    disableWebSearch: false,
+    models: [],
+    providerStatus: "ready",
+    providerError: null,
+    ...overrides,
+  };
+}
+
+function makeFakePaseo(providers: Record<string, Record<string, unknown>> = {}): PaseoApi {
+  return {
+    config: {
+      get: async () => ({ config: { providers } }),
+    },
+  } as unknown as PaseoApi;
+}
+
+function makeListed(accounts: ManagedAccount[]): ListAccountsOutput {
+  return {
+    hostHome: "/tmp",
+    platform: "darwin",
+    detectedProxy: null,
+    suggestedNextCodexId: "codex-2",
+    suggestedNextClaudeId: "claude-2",
+    accounts,
+  };
+}
+
+describe("CheckinManager", () => {
+  test("computes timezone dayKey and nextRunAt before/after schedule time", () => {
+    // 2026-12-06 09:30 Asia/Shanghai == 2026-12-06T01:30:00Z
+    const morning = new Date("2026-12-06T01:30:00.000Z");
+    expect(formatDayKey(morning, "Asia/Shanghai")).toBe("2026-12-06");
+    expect(computeNextRunAt(morning, true, "10:05", "Asia/Shanghai", false)).toBe(
+      "2026-12-06T02:05:00.000Z",
+    );
+
+    // 2026-12-06 11:00 Asia/Shanghai == 2026-12-06T03:00:00Z -> next day 10:05 CST
+    const lateMorning = new Date("2026-12-06T03:00:00.000Z");
+    expect(computeNextRunAt(lateMorning, true, "10:05", "Asia/Shanghai", false)).toBe(
+      "2026-12-07T02:05:00.000Z",
+    );
+
+    expect(computeNextRunAt(morning, false, "10:05", "Asia/Shanghai", false)).toBeNull();
+  });
+
+  test("persists settings and per-account disable flags across restarts", async () => {
+    const home = await makeTempHome();
+    const now = () => new Date("2026-12-06T01:00:00.000Z");
+    const mgr1 = new CheckinManager({ paseoHome: () => home, now });
+    const updated = await mgr1.updateSettings({
+      enabled: true,
+      scheduleTime: "09:30",
+      accountId: "workbuddy",
+      accountEnabled: false,
+    });
+    expect(updated.scheduleTime).toBe("09:30");
+    expect(updated.disabledAccountIds).toEqual(["workbuddy"]);
+    await mgr1.dispose();
+
+    const mgr2 = new CheckinManager({ paseoHome: () => home, now });
+    const reloaded = await mgr2.getState();
+    expect(reloaded.scheduleTime).toBe("09:30");
+    expect(reloaded.disabledAccountIds).toEqual(["workbuddy"]);
+    await mgr2.dispose();
+  });
+
+  test("catches up on scheduled tick after wake, respects disabledAccountIds, and shares dedupKey", async () => {
+    const home = await makeTempHome();
+    let currentNow = new Date("2026-12-06T01:00:00.000Z"); // 09:00 CST (before 10:05)
+    const accounts = [
+      makeAccount("workbuddy", { domesticPreset: "workbuddy" }),
+      makeAccount("codebuddy-code", { domesticPreset: "codebuddy" }),
+      makeAccount("minimax-code", { domesticPreset: "minimax-code", codebuddyRegion: null }),
+    ];
+
+    const executed: string[] = [];
+    const executeCheckin = vi.fn(async (ctx: CheckinExecutionContext): Promise<AccountCheckinRecord> => {
+      executed.push(ctx.account.id);
+      if (ctx.account.id === "workbuddy") {
+        return {
+          providerId: "workbuddy",
+          providerKind: "codebuddy",
+          status: "claimed",
+          checkedAt: currentNow.toISOString(),
+          dayKey: ctx.dayKey,
+          rewardAmount: 100,
+          rewardUnit: "credits",
+          dedupKey: "codebuddy:shared-uid",
+        };
+      }
+      if (ctx.account.id === "codebuddy-code") {
+        const reused = ctx.completedByDedupKey?.get("codebuddy:shared-uid");
+        expect(reused?.status).toBe("claimed");
+        return {
+          providerId: "codebuddy-code",
+          providerKind: "codebuddy",
+          status: "already_checked_in",
+          checkedAt: currentNow.toISOString(),
+          dayKey: ctx.dayKey,
+          rewardAmount: reused?.rewardAmount,
+          rewardUnit: reused?.rewardUnit,
+          dedupKey: "codebuddy:shared-uid",
+        };
+      }
+      return {
+        providerId: ctx.account.id,
+        providerKind: "minimax",
+        status: "claimed",
+        checkedAt: currentNow.toISOString(),
+        dayKey: ctx.dayKey,
+      };
+    });
+
+    const mgr = new CheckinManager({
+      paseoHome: () => home,
+      now: () => currentNow,
+      listAccounts: async () => makeListed(accounts),
+      executeCheckin,
+      staggerMaxMs: 0,
+      pollIntervalMs: 999_999,
+      startupDelayMs: 999_999,
+    });
+
+    await mgr.updateSettings({ accountId: "minimax-code", accountEnabled: false });
+    mgr.attachPaseo(makeFakePaseo());
+
+    // Before 10:05 CST -> does not run
+    expect(await mgr.runScheduledTick()).toEqual([]);
+    expect(executed).toEqual([]);
+
+    // Wake up at 11:30 CST (03:30Z) -> catches up on workbuddy & codebuddy-code, skips disabled minimax-code
+    currentNow = new Date("2026-12-06T03:30:00.000Z");
+    const results = await mgr.runScheduledTick();
+    expect(executed).toEqual(["workbuddy", "codebuddy-code"]);
+    expect(results.map((r) => `${r.providerId}:${r.status}`)).toEqual([
+      "workbuddy:claimed",
+      "codebuddy-code:already_checked_in",
+    ]);
+
+    // Subsequent tick on the same day skips already-done accounts
+    expect(await mgr.runScheduledTick()).toEqual([]);
+
+    // Manual forced single-account run still executes immediately
+    const forced = await mgr.runCheckin(makeFakePaseo(), { provider: "workbuddy", force: true });
+    expect(forced.results).toHaveLength(1);
+    expect(executed).toEqual(["workbuddy", "codebuddy-code", "workbuddy"]);
+
+    await mgr.dispose();
+  });
+
+  test("coalesces concurrent batch sweeps with single-flight protection", async () => {
+    const home = await makeTempHome();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const executeCheckin = vi.fn(async (ctx: CheckinExecutionContext): Promise<AccountCheckinRecord> => {
+      await gate;
+      return {
+        providerId: ctx.account.id,
+        providerKind: "minimax",
+        status: "claimed",
+        checkedAt: "2026-12-06T03:00:00.000Z",
+        dayKey: ctx.dayKey,
+      };
+    });
+
+    const mgr = new CheckinManager({
+      paseoHome: () => home,
+      now: () => new Date("2026-12-06T03:00:00.000Z"),
+      listAccounts: async () =>
+        makeListed([makeAccount("minimax-code", { domesticPreset: "minimax-code", codebuddyRegion: null })]),
+      executeCheckin,
+      staggerMaxMs: 0,
+      pollIntervalMs: 999_999,
+      startupDelayMs: 999_999,
+    });
+
+    const fakePaseo = makeFakePaseo();
+    const p1 = mgr.runCheckin(fakePaseo, { force: false });
+    const p2 = mgr.runCheckin(fakePaseo, { force: false });
+    release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(executeCheckin).toHaveBeenCalledTimes(1);
+    expect(r1.results).toHaveLength(1);
+    expect(r2.results).toHaveLength(1);
+    await mgr.dispose();
+  });
+
+  test("runs unattended scheduled ticks from disk config.json before any Paseo RPC attaches", async () => {
+    const home = await makeTempHome();
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(
+      path.join(home, "config.json"),
+      JSON.stringify({
+        agents: {
+          providers: {
+            "minimax-code": {
+              extends: "acp",
+              label: "MiniMax Code",
+              command: ["mcode", "acp"],
+              env: { PASEO_ACP_PRESET: "minimax-code" },
+            },
+          },
+        },
+      }),
+    );
+
+    const executeCheckin = vi.fn(async (ctx: CheckinExecutionContext): Promise<AccountCheckinRecord> => ({
+      providerId: ctx.account.id,
+      providerKind: "minimax",
+      status: "claimed",
+      checkedAt: "2026-12-06T03:00:00.000Z",
+      dayKey: ctx.dayKey,
+      rewardAmount: 400,
+      rewardUnit: "credits",
+    }));
+
+    const mgr = new CheckinManager({
+      paseoHome: () => home,
+      now: () => new Date("2026-12-06T03:00:00.000Z"),
+      executeCheckin,
+      staggerMaxMs: 0,
+      pollIntervalMs: 999_999,
+      startupDelayMs: 999_999,
+    });
+    mgr.start(); // No PaseoApi passed!
+    const results = await mgr.runScheduledTick();
+    expect(results).toHaveLength(1);
+    expect(results[0]?.providerId).toBe("minimax-code");
+    expect(results[0]?.status).toBe("claimed");
+    await mgr.dispose();
+  });
+});

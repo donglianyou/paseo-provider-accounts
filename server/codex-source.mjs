@@ -9,8 +9,10 @@ import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import {
   CREATE_SOURCE_DIRECTORY,
+  createCodexSourceIdleTracker,
   prepareCodexSourceRequest,
   removeSourceDirectory,
+  resolveCodexSourceIdleTimeoutMs,
   runSourceSshCommand,
   shell,
   withSourceDirectoryCleanup,
@@ -69,7 +71,6 @@ function resolveLocalCodexBinary(configuredExecutor) {
 // that is bound to a remote Codex source, detect relay or custom isolated CODEX_HOME and pass
 // straight through to the local codex binary without touching the remote source.
 function shouldPassthroughToLocalCodex() {
-  if (process.env.PASEO_CODEX_SOURCE_QUOTA_PROBE === "1") return false;
   if (process.env.PASEO_CODEX_SOURCE_BYPASS === "1") return true;
   if (process.env.OPENAI_BASE_URL || process.env.OPENAI_API_KEY) return true;
   if (process.env.PASEO_CODEX_SOURCE_FOR_BUILTIN === "1" && process.env.CODEX_HOME) {
@@ -136,6 +137,7 @@ if (shouldPassthroughToLocalCodex()) {
   let app;
   let creatingExecutorHome;
   let creatingSourceDirectory;
+  let idleTracker;
   let stopping;
 
   function waitForLine(lines, childProc, prefix) {
@@ -246,6 +248,7 @@ if (shouldPassthroughToLocalCodex()) {
   }
 
   async function cleanup() {
+    idleTracker?.dispose();
     executor?.kill();
     app?.stdin.end();
     app?.kill();
@@ -474,13 +477,72 @@ if (shouldPassthroughToLocalCodex()) {
         });
         await write(app.stdin, JSON.stringify({ id, method, params }));
         const result = await reply;
-        if (result.error) throw new Error(result.error.message ?? `${method} failed on the source host.`);
+        if (result.error) {
+          const rpcError = new Error(result.error.message ?? `${method} failed on the source host.`);
+          rpcError.rpcCode = result.error.code;
+          throw rpcError;
+        }
         return result.result;
       } finally {
         clearTimeout(timer);
         requests.delete(id);
       }
     }
+
+    let initializedComplete = false;
+    let resolveIdleClose;
+    const idleClosed = new Promise((resolve) => {
+      resolveIdleClose = resolve;
+    });
+
+    async function canReclaimIdle() {
+      if (!initializedComplete) return true;
+      let loaded;
+      try {
+        loaded = await rpc("thread/loaded/list", {});
+      } catch (error) {
+        if (
+          error?.rpcCode === -32601 ||
+          /method not found|unknown method/i.test(String(error?.message ?? ""))
+        ) {
+          return true;
+        }
+        return false;
+      }
+      const loadedIds = Array.isArray(loaded?.data)
+        ? loaded.data.filter((id) => typeof id === "string" && id)
+        : [];
+      const threadIds = new Set([...threads.keys(), ...loadedIds]);
+      for (const threadId of threadIds) {
+        try {
+          const response = await rpc("thread/backgroundTerminals/list", { threadId });
+          if (
+            (Array.isArray(response?.data) && response.data.length > 0) ||
+            (response?.nextCursor !== undefined && response?.nextCursor !== null)
+          ) {
+            return false;
+          }
+        } catch (error) {
+          if (
+            error?.rpcCode === -32601 ||
+            /method not found|unknown method/i.test(String(error?.message ?? ""))
+          ) {
+            return true;
+          }
+          return false;
+        }
+      }
+      return true;
+    }
+
+    idleTracker = createCodexSourceIdleTracker({
+      idleTimeoutMs: resolveCodexSourceIdleTimeoutMs(),
+      canReclaim: canReclaimIdle,
+      onIdle: async () => {
+        await stop();
+        resolveIdleClose?.();
+      },
+    });
 
     const belongsToExecutionHost = (thread) =>
       thread?.environments?.some((item) => item.environmentId === environmentId);
@@ -493,6 +555,7 @@ if (shouldPassthroughToLocalCodex()) {
           resolve(parsed);
           continue;
         }
+        idleTracker.onServerMessage(parsed);
         if (modelListRequests.delete(parsed.id) && Array.isArray(parsed.result?.data)) {
           for (const entry of parsed.result.data) {
             if (!entry || typeof entry !== "object") continue;
@@ -580,10 +643,9 @@ if (shouldPassthroughToLocalCodex()) {
     }
 
     async function replyWithRequestError(id, error) {
-      await write(
-        process.stdout,
-        JSON.stringify({ id, error: { code: -32000, message: error.message } }),
-      );
+      const payload = { id, error: { code: -32000, message: error.message } };
+      idleTracker?.onServerMessage(payload);
+      await write(process.stdout, JSON.stringify(payload));
     }
 
     async function forwardRequest(message, originalLine) {
@@ -606,6 +668,7 @@ if (shouldPassthroughToLocalCodex()) {
       const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
       for await (const line of input) {
         const message = JSON.parse(line);
+        idleTracker.onClientMessage(message);
         if (message.method === "initialize") {
           const params = message.params ?? {};
           message.params = {
@@ -625,6 +688,7 @@ if (shouldPassthroughToLocalCodex()) {
             execServerUrl: `ws://127.0.0.1:${bridgePort}`,
             authBearerToken: authToken,
           });
+          initializedComplete = true;
           continue;
         }
         if (
@@ -677,6 +741,7 @@ if (shouldPassthroughToLocalCodex()) {
     app.stdin.on("error", () => {});
     executor.stdin.on("error", () => {});
     await Promise.race([
+      idleClosed,
       startupAndReplies(),
       sendRequests(),
       once(executor, "exit").then(() => {

@@ -375,6 +375,96 @@ describe("startHttpToSocksBridge", () => {
     expect(res).toContain("shared-ok:PING");
     expect(ephemeralStarts).toBe(0);
   });
+
+  it("reclaims an idle fallback SSH tunnel after fallbackIdleTimeoutMs and re-acquires on demand", async () => {
+    const stalledPrimary = await startFakeSocks5Server(() => {});
+    const healthyFallback = await startFakeSocks5Server((sock) => {
+      acceptSocks5AndEcho(sock, "fallback-idle");
+    });
+
+    let fallbackStarts = 0;
+    let fallbackStops = 0;
+    const bridge = await startHttpToSocksBridge(
+      { host: "127.0.0.1", port: stalledPrimary.port },
+      {
+        connectTimeoutMs: 60,
+        retryDelayMs: 10,
+        fallbackCooldownMs: 5_000,
+        fallbackIdleTimeoutMs: 60,
+        fallbackSshHost: "coolify-us",
+        startFallbackTunnel: async () => {
+          fallbackStarts += 1;
+          return {
+            proxyUrl: `socks5://127.0.0.1:${healthyFallback.port}`,
+            stop: () => {
+              fallbackStops += 1;
+            },
+          };
+        },
+        onDiagnostic: () => undefined,
+      },
+    );
+    cleanups.push(() => bridge.stop());
+
+    const first = await sendConnect(bridge.httpProxyUrl, "model.test:443", "A");
+    expect(first).toContain("fallback-idle:A");
+    expect(fallbackStarts).toBe(1);
+    expect(fallbackStops).toBe(0);
+
+    // After idle timeout with zero open fallback sockets, the ephemeral tunnel is disposed.
+    await new Promise((r) => setTimeout(r, 140));
+    expect(fallbackStops).toBe(1);
+
+    // Subsequent traffic transparently starts a new fallback tunnel.
+    const second = await sendConnect(bridge.httpProxyUrl, "model.test:443", "B");
+    expect(second).toContain("fallback-idle:B");
+    expect(fallbackStarts).toBe(2);
+  });
+
+  it("disposes the fallback SSH tunnel once the primary SOCKS5 proxy recovers", async () => {
+    let primaryHealthy = false;
+    const primary = await startFakeSocks5Server((sock) => {
+      if (!primaryHealthy) {
+        sock.destroy();
+        return;
+      }
+      acceptSocks5AndEcho(sock, "primary-back");
+    });
+    const healthyFallback = await startFakeSocks5Server((sock) => {
+      acceptSocks5AndEcho(sock, "fallback-temp");
+    });
+
+    let fallbackStops = 0;
+    const bridge = await startHttpToSocksBridge(
+      { host: "127.0.0.1", port: primary.port },
+      {
+        connectTimeoutMs: 100,
+        retryDelayMs: 10,
+        fallbackCooldownMs: 40,
+        fallbackIdleTimeoutMs: 60_000,
+        fallbackSshHost: "coolify-us",
+        startFallbackTunnel: async () => ({
+          proxyUrl: `socks5://127.0.0.1:${healthyFallback.port}`,
+          stop: () => {
+            fallbackStops += 1;
+          },
+        }),
+        onDiagnostic: () => undefined,
+      },
+    );
+    cleanups.push(() => bridge.stop());
+
+    const first = await sendConnect(bridge.httpProxyUrl, "model.test:443", "X");
+    expect(first).toContain("fallback-temp:X");
+    expect(fallbackStops).toBe(0);
+
+    primaryHealthy = true;
+    await new Promise((r) => setTimeout(r, 60));
+
+    const second = await sendConnect(bridge.httpProxyUrl, "model.test:443", "Y");
+    expect(second).toContain("primary-back:Y");
+    expect(fallbackStops).toBe(1);
+  });
 });
 
 describe("resolveTargetCommand and readSharedTunnelProxy", () => {

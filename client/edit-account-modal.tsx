@@ -12,6 +12,9 @@ import {
   enrichModelsWithThinkingOptions,
   inferModelThinkingOptions,
   isQoderPreset,
+  isRelayAccountKind,
+  isWorkBuddyPreset,
+  normalizeRelayCheckinPath,
   resolveAcpEnvironment,
   tokenizeCommandString,
   summarizeThinkingOptions,
@@ -222,10 +225,10 @@ const DOMESTIC_PRESET_ORDER: readonly DomesticAcpPreset[] = [
   "trae",
   "qoder",
   "qoder-cn",
+  "minimax-code",
   "workbuddy",
   "codebuddy",
   "zcode",
-  "minimax-code",
   "kimi",
   "qwen-code",
   "custom-acp",
@@ -437,6 +440,11 @@ export function EditAccountModal({
   const [noProxy, setNoProxy] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
+  const [relayCheckinToken, setRelayCheckinToken] = useState("");
+  const [clearRelayCheckinToken, setClearRelayCheckinToken] = useState(false);
+  const [relayCheckinUser, setRelayCheckinUser] = useState("");
+  const [relayCheckinPath, setRelayCheckinPath] = useState("");
+  const [showRelayCheckin, setShowRelayCheckin] = useState(false);
   const [claudeOauthToken, setClaudeOauthToken] = useState("");
   const [selectedModels, setSelectedModels] = useState<ModelEntry[]>([]);
   const [discoveredModels, setDiscoveredModels] = useState<ModelEntry[]>([]);
@@ -542,7 +550,7 @@ export function EditAccountModal({
     setShareModelKey(
       Boolean(
         editing?.kind === "domestic-acp" &&
-          (editing.hasApiKey || sourceHasQoderSession || sourceUsesDsh),
+          (editing.hasApiKey || editing.hasPortableLogin || sourceHasQoderSession || sourceUsesDsh),
       ),
     );
 
@@ -574,6 +582,15 @@ export function EditAccountModal({
       setNoProxy(editing.noProxy ?? "");
       setBaseUrl(editing.baseUrl ?? "");
       setApiKey("");
+      setRelayCheckinToken("");
+      setClearRelayCheckinToken(false);
+      setRelayCheckinUser(editing.relayCheckinUser ?? "");
+      setRelayCheckinPath(editing.relayCheckinPath ?? "");
+      setShowRelayCheckin(
+        Boolean(
+          editing.hasRelayCheckinConfig || editing.relayCheckinUser || editing.relayCheckinPath,
+        ),
+      );
       const shouldLoadConfiguredModels =
         editing.hasConfiguredModels ??
         (editKind === "claude-relay" ||
@@ -628,7 +645,7 @@ export function EditAccountModal({
       const presetMeta = DOMESTIC_ACP_PRESETS[initialDomesticPreset];
       const nextDomId = suggestDomesticNextId(existingIds, presetMeta.idPrefix);
       const isFirstWorkbuddyOrZcode =
-        (initialDomesticPreset === "workbuddy" || initialDomesticPreset === "zcode") &&
+        (["minimax-code", "trae", "workbuddy", "zcode"].includes(initialDomesticPreset)) &&
         nextDomId === presetMeta.idPrefix;
       setReuseDesktopDir(isFirstWorkbuddyOrZcode || initialDomesticPreset === "custom-acp");
       setCustomTokenEnv("");
@@ -672,6 +689,11 @@ export function EditAccountModal({
       setNoProxy("");
       setBaseUrl("");
       setApiKey("");
+      setRelayCheckinToken("");
+      setClearRelayCheckinToken(false);
+      setRelayCheckinUser("");
+      setRelayCheckinPath("");
+      setShowRelayCheckin(false);
       setSelectedModels(
         initialKind === "claude-relay"
           ? [...DEFAULT_CLAUDE_RELAY_MODELS]
@@ -721,6 +743,11 @@ export function EditAccountModal({
     setDiscoverNote(null);
     setDiscoverError(null);
     setModelSearch("");
+    setRelayCheckinToken("");
+    setClearRelayCheckinToken(false);
+    setRelayCheckinUser("");
+    setRelayCheckinPath("");
+    setShowRelayCheckin(false);
 
     const nextAgyMode: AntigravitySubmode =
       nextKind === "antigravity" && existingIds.has("antigravity") ? "api-key" : "google-oauth";
@@ -885,9 +912,7 @@ export function EditAccountModal({
       ),
     );
     setReuseDesktopDir(
-      nextPreset === "custom-acp" ||
-        ((nextPreset === "workbuddy" || nextPreset === "zcode" || nextPreset === "minimax-code") &&
-          nextId === meta.idPrefix),
+      nextPreset === "custom-acp" || ((["minimax-code", "trae", "workbuddy", "zcode"].includes(nextPreset)) && nextId === meta.idPrefix),
     );
     setCustomTokenEnv("");
     setCustomDirEnv("");
@@ -949,14 +974,14 @@ export function EditAccountModal({
     isAntigravity && antigravityMode !== "relay" && (isEditingBuiltin || antigravityMode === "google-oauth");
   const isAntigravityRelay = isAntigravity && antigravityMode === "relay";
   const isAntigravityApiKey = isAntigravity && antigravityMode === "api-key";
-  const isRelay = kind === "claude-relay" || kind === "codex-relay" || isAntigravityRelay;
+  const isRelay = isRelayAccountKind({ kind, antigravityMode });
   const isOfficial = kind === "codex-official" || kind === "claude-official";
   const isDomestic = kind === "domestic-acp";
   const sourceCanShareModelKey = useMemo(() => {
     if (!editing || editing.kind !== "domestic-acp") return false;
-    if (editing.hasApiKey) return true;
+    if (editing.hasApiKey || editing.hasPortableLogin) return true;
     if (
-      isQoderPreset(editing.domesticPreset) &&
+      (isQoderPreset(editing.domesticPreset) || isWorkBuddyPreset(editing.domesticPreset)) &&
       (editing.authState === "logged_in" || editing.providerStatus === "ready")
     ) {
       return true;
@@ -968,6 +993,8 @@ export function EditAccountModal({
     );
   }, [editing]);
   const isQoderForm = isDomestic && isQoderPreset(domesticPreset);
+  const isWorkBuddyForm = isDomestic && isWorkBuddyPreset(domesticPreset);
+  const isSessionSyncForm = isQoderForm || isWorkBuddyForm;
   const qoderPatGuideUrl =
     domesticPreset === "qoder-cn"
       ? "https://qoder.cn/account/integrations"
@@ -1054,6 +1081,16 @@ export function EditAccountModal({
       return;
     }
 
+    let normalizedCheckinPath: string | undefined;
+    if (isRelay && !deployMode) {
+      try {
+        normalizedCheckinPath = normalizeRelayCheckinPath(relayCheckinPath) ?? "";
+      } catch (err) {
+        setError(err instanceof Error ? err.message : t("editor.relayCheckinInvalidPath"));
+        return;
+      }
+    }
+
     let resolvedLocalProxySource: ProxySourceBinding | null = null;
     if (useLocalProxySource) {
       const pickedHost = hosts.find((h) => h.serverId === localProxySourceServerId);
@@ -1103,6 +1140,13 @@ export function EditAccountModal({
           ? baseUrl.trim()
           : undefined,
       apiKey: apiKey.trim() || undefined,
+      relayCheckinToken:
+        isRelay && !deployMode && !clearRelayCheckinToken && relayCheckinToken.trim()
+          ? relayCheckinToken.trim()
+          : undefined,
+      clearRelayCheckinToken: isRelay && !deployMode && clearRelayCheckinToken ? true : undefined,
+      relayCheckinUser: isRelay && !deployMode ? relayCheckinUser.trim() : undefined,
+      relayCheckinPath: isRelay && !deployMode ? normalizedCheckinPath : undefined,
       claudeOauthToken:
         kind === "claude-official" && claudeOauthToken.trim()
           ? claudeOauthToken.trim()
@@ -2386,6 +2430,144 @@ export function EditAccountModal({
                   />
                 </View>
               ) : null}
+
+              {!deployMode ? (
+                <View style={modalStyles.field}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setShowRelayCheckin((prev) => !prev)}
+                    style={modalStyles.advancedToggle}
+                  >
+                    <Icon
+                      name={showRelayCheckin ? "ChevronDown" : "ChevronRight"}
+                      size={15}
+                      color={theme.colors.foregroundMuted}
+                    />
+                    <Icon name="CalendarCheck" size={14} color={theme.colors.accent} />
+                    <Text style={[modalStyles.fieldLabel, { color: theme.colors.foreground }]}>
+                      {t("editor.relayCheckinTitle")}
+                    </Text>
+                    {isEdit && editing?.hasRelayCheckinConfig && !clearRelayCheckinToken ? (
+                      <Text style={{ fontSize: 11, color: theme.colors.statusSuccess }}>
+                        · {t("editor.relayCheckinConfiguredBadge")}
+                      </Text>
+                    ) : null}
+                  </Pressable>
+                  {showRelayCheckin ? (
+                    <View
+                      style={[
+                        modalStyles.advancedBox,
+                        {
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}>
+                        {t("editor.relayCheckinHint")}
+                      </Text>
+
+                      <View style={modalStyles.field}>
+                        <Text style={[modalStyles.fieldLabel, { color: theme.colors.foreground }]}>
+                          {t("editor.relayCheckinTokenLabel")}
+                        </Text>
+                        <TextInput
+                          value={relayCheckinToken}
+                          onChangeText={(next) => {
+                            setRelayCheckinToken(next);
+                            if (next.trim()) setClearRelayCheckinToken(false);
+                          }}
+                          placeholder={
+                            isEdit && editing?.maskedRelayCheckinToken && !clearRelayCheckinToken
+                              ? t("editor.relayCheckinTokenKeepPlaceholder", {
+                                  maskedToken: editing.maskedRelayCheckinToken,
+                                })
+                              : t("editor.relayCheckinTokenPlaceholder")
+                          }
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          secureTextEntry
+                          style={inputStyle}
+                          editable={!saving}
+                        />
+                      </View>
+
+                      {isEdit && editing?.hasRelayCheckinConfig ? (
+                        <Pressable
+                          accessibilityRole="checkbox"
+                          disabled={saving}
+                          onPress={() => {
+                            setClearRelayCheckinToken((prev) => {
+                              const next = !prev;
+                              if (next) setRelayCheckinToken("");
+                              return next;
+                            });
+                          }}
+                          style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+                        >
+                          <Icon
+                            name={clearRelayCheckinToken ? "CheckSquare" : "Square"}
+                            size={16}
+                            color={
+                              clearRelayCheckinToken
+                                ? theme.colors.statusDanger
+                                : theme.colors.foregroundMuted
+                            }
+                          />
+                          <Text
+                            style={{
+                              fontSize: 12,
+                              color: clearRelayCheckinToken
+                                ? theme.colors.statusDanger
+                                : theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {t("editor.clearRelayCheckinToken")}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+
+                      <View style={modalStyles.field}>
+                        <Text style={[modalStyles.fieldLabel, { color: theme.colors.foreground }]}>
+                          {t("editor.relayCheckinUserLabel")}
+                        </Text>
+                        <TextInput
+                          value={relayCheckinUser}
+                          onChangeText={setRelayCheckinUser}
+                          placeholder={t("editor.relayCheckinUserPlaceholder")}
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          style={inputStyle}
+                          editable={!saving}
+                        />
+                      </View>
+
+                      <View style={modalStyles.field}>
+                        <Text style={[modalStyles.fieldLabel, { color: theme.colors.foreground }]}>
+                          {t("editor.relayCheckinPathLabel")}
+                        </Text>
+                        <TextInput
+                          value={relayCheckinPath}
+                          onChangeText={setRelayCheckinPath}
+                          placeholder="/api/user/checkin"
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          style={inputStyle}
+                          editable={!saving}
+                        />
+                        <Text
+                          style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}
+                        >
+                          {t("editor.relayCheckinPathHint")}
+                        </Text>
+                      </View>
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
             </>
           ) : null}
 
@@ -2551,12 +2733,12 @@ export function EditAccountModal({
                 <View style={modalStyles.switchRow}>
                   <View style={{ flex: 1, gap: 2 }}>
                     <Text style={{ color: theme.colors.foreground }}>
-                      {isQoderForm
+                      {isSessionSyncForm
                         ? t("editor.alsoSyncTheSourceHostSSign")
                         : t("editor.alsoSendTheSourceAccountSApi")}
                     </Text>
                     <Text style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}>
-                      {isQoderForm
+                      {isSessionSyncForm
                         ? t("editor.whenEnabledSyncsTheSourceHostS", { defaultLabel: activeDomesticMeta.defaultLabel })
                         : t("editor.theSelectedTargetsStoreTheAccountS", { value: activeDomesticMeta.tokenEnv ?? "API Key" })}
                     </Text>
@@ -2574,11 +2756,11 @@ export function EditAccountModal({
                 >
                   {!sourceCanShareModelKey && !apiKey.trim() ? (
                     <Text style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}>
-                      {isQoderForm
+                      {isSessionSyncForm
                         ? t("editor.theSourceHostIsSignedOutSign", { value: qoderPatGuideUrl ? t("editor.createOneAt", { qoderPatGuideUrl }) : "" })
                         : t("editor.thisSourceHostSBrowserSessionCannot", { value: qoderPatGuideUrl ? t("editor.createOneAt", { qoderPatGuideUrl }) : "" })}
                     </Text>
-                  ) : isQoderForm && sourceCanShareModelKey && !apiKey.trim() ? (
+                  ) : isSessionSyncForm && sourceCanShareModelKey && !apiKey.trim() ? (
                     <Text style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}>
                       {t("editor.leaveBlankToSyncTheAccountSigned", { value: qoderPatGuideUrl ? `（${qoderPatGuideUrl}）` : "" })}
                     </Text>
