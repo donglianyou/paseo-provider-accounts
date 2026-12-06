@@ -70,10 +70,11 @@ function compareSemverDesc(a, b) {
 }
 
 function findCachedMiniMaxCli({ minMajor = 0, minMinor = 8 } = {}) {
+  const abi = String(process.versions.modules || "");
   const root = path.join(home, ".paseo-provider-accounts", "minimax-code");
   const exactCli = path.join(
     root,
-    `runtime-${MINIMAX_RUNTIME_VERSION}`,
+    `runtime-${MINIMAX_RUNTIME_VERSION}${abi ? `-abi${abi}` : ""}`,
     "node_modules",
     "@minimax-ai",
     "code",
@@ -82,9 +83,12 @@ function findCachedMiniMaxCli({ minMajor = 0, minMinor = 8 } = {}) {
   if (existsSync(exactCli)) return exactCli;
 
   const candidates = [];
-  const collectDir = (baseDir) => {
+  const collectDir = (baseDir, requireAbiMatch) => {
     try {
       for (const entry of readdirSync(baseDir)) {
+        const abiMatch = /-abi(\d+)(?:$|-)/i.exec(entry);
+        if (abiMatch && abi && abiMatch[1] !== abi) continue;
+        if (requireAbiMatch && abi && !abiMatch) continue;
         const cliPath = path.join(baseDir, entry, "node_modules", "@minimax-ai", "code", "cli.js");
         if (!existsSync(cliPath)) continue;
         const ver = parseSemverTuple(entry) ?? [0, 0, 0];
@@ -97,8 +101,8 @@ function findCachedMiniMaxCli({ minMajor = 0, minMinor = 8 } = {}) {
     }
   };
 
-  collectDir(path.join(home, ".minimax-code", "acp-releases"));
-  collectDir(root);
+  collectDir(path.join(home, ".minimax-code", "acp-releases"), false);
+  collectDir(root, minMinor > 0);
   candidates.sort((a, b) => compareSemverDesc(a.ver, b.ver));
   return candidates[0]?.cliPath ?? null;
 }
@@ -107,10 +111,12 @@ async function ensureManagedMiniMaxCli() {
   const existing = findCachedMiniMaxCli({ minMajor: 0, minMinor: 8 });
   if (existing) return existing;
 
+  const abi = String(process.versions.modules || "");
+  const runtimeTag = `runtime-${MINIMAX_RUNTIME_VERSION}${abi ? `-abi${abi}` : ""}`;
   const root = path.join(home, ".paseo-provider-accounts", "minimax-code");
-  const targetDir = path.join(root, `runtime-${MINIMAX_RUNTIME_VERSION}`);
+  const targetDir = path.join(root, runtimeTag);
   const cliPath = path.join(targetDir, "node_modules", "@minimax-ai", "code", "cli.js");
-  const lockPath = path.join(root, `runtime-${MINIMAX_RUNTIME_VERSION}.lock`);
+  const lockPath = path.join(root, `${runtimeTag}.lock`);
   mkdirSync(root, { recursive: true, mode: 0o700 });
 
   const deadline = Date.now() + 300_000;

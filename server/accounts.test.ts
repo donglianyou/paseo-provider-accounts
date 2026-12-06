@@ -1902,15 +1902,31 @@ process.exit(0);
     );
     expect(extractDeviceCode(sampleLoginOutput)).toBe("VV3P-FEEJ");
 
-    // End-to-end execution of inline fallback resolving acp-releases cli.js without plugin or PATH mcode.
+    // End-to-end execution of inline fallback resolving ABI-matching acp-releases cli.js (skipping wrong ABI!).
     const tmpHome = await mkdtemp(path.join(os.tmpdir(), "paseo-mm-boot-"));
     const execFileAsync = promisify(execFile);
     try {
+      const wrongAbiDir = path.join(
+        tmpHome,
+        ".minimax-code",
+        "acp-releases",
+        "minimax-ai__code@0.9.9-abi999",
+        "node_modules",
+        "@minimax-ai",
+        "code",
+      );
+      await mkdir(wrongAbiDir, { recursive: true });
+      await writeFile(
+        path.join(wrongAbiDir, "cli.js"),
+        "throw new Error('WRONG_ABI_SELECTED');\n",
+        "utf8",
+      );
+
       const fakeCliDir = path.join(
         tmpHome,
         ".minimax-code",
         "acp-releases",
-        "minimax-ai__code@0.8.0-abi137",
+        `minimax-ai__code@0.8.0-abi${process.versions.modules}`,
         "node_modules",
         "@minimax-ai",
         "code",
