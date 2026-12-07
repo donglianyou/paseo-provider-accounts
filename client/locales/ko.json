@@ -237,6 +237,7 @@
     "offCreatesASeparateRelayProviderOn": "오프는 별도의 리레이 제공자를 생성합니다. 리레이 설정과 함께 목표의 내장된 {{id}}를 업데이트합니다.",
     "routeTargetHostTrafficThroughOverSsh": "{{value}}를 통해 SSH를 통해 목표 호스트 트래픽을 노선",
     "theTargetSBuiltInUsesThe": "타겟의 내장된 {{value}}는 SSH SOCKS5 경로를 {{value2}}를 통해 시작하거나 로그인할 때 사용합니다.",
+    "theTargetSIsolatedUsesThe": "대상 호스트에 독립 계정 {{value}}을(를) 생성하거나 업데이트하며, 내장 Antigravity에 영향을 주지 않고 {{value2}}의 SSH SOCKS5 경로를 사용합니다.",
     "existingLocalTunnelOnTheTargetOptional": "목표에 있는 현존하는 지역 터널 (선택, 수요상 ssh -D 터널의 기본 설정)",
     "exampleSocks5127001178912": "예제: socks5://127.0.0.1:17891. 목표 호스트의 SSH 경로를 사용하려면 빈 공간을 남겨두십시오.",
     "signInAfterSavingTo": "저장 후 {{targetHostLabel}}에 로그인",

@@ -237,6 +237,7 @@
     "offCreatesASeparateRelayProviderOn": "O Off cria um provedor de relevo separado, atualizando o {{id}} do alvo com as configurações do relevo.",
     "routeTargetHostTrafficThroughOverSsh": "Tráfego de destino de destino através de {{value}} sobre SSH",
     "theTargetSBuiltInUsesThe": "O {{value}} incorporado do alvo usa a rota SSH SOCKS5 através de {{value2}} quando inicia ou inicia.",
+    "theTargetSIsolatedUsesThe": "Cria ou atualiza a conta isolada {{value}} no host de destino e roteia o tráfego por SSH SOCKS5 através de {{value2}} sem alterar o Antigravity integrado.",
     "existingLocalTunnelOnTheTargetOptional": "Túnel local existente no alvo (facultativo, padrões para um túnel ssh -D sob demanda)",
     "exampleSocks5127001178912": "Exemplo: socks5://127.0.0.1:17891. Deixar em branco para usar a rota SSH do host alvo.",
     "signInAfterSavingTo": "Inscrever-se depois de salvar para {{targetHostLabel}}",

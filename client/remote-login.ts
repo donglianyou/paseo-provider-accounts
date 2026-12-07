@@ -1,5 +1,7 @@
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import {
+  ACCOUNT_EMAIL_ENV,
+  ACCOUNT_PLAN_ENV,
   DOMESTIC_ACP_PRESETS,
   ISOLATED_DIR_ENV_KEYS,
   LOAD_SSH_PROXY_LAUNCHER,
@@ -579,14 +581,19 @@ export async function logoutAccountViaPaseoClient(
     },
     timeoutMs: 20_000,
   });
-  if (
+  const shouldCleanMiniMaxSource =
     meta.kind === "domestic-acp" &&
     meta.domesticPreset === "minimax-code" &&
-    (env[MINIMAX_AUTH_SOURCE_SERVER_ENV] || env[MINIMAX_AUTH_SOURCE_DIR_ENV])
-  ) {
+    Boolean(env[MINIMAX_AUTH_SOURCE_SERVER_ENV] || env[MINIMAX_AUTH_SOURCE_DIR_ENV]);
+  const hasSyncedMeta = Boolean(env[ACCOUNT_EMAIL_ENV] || env[ACCOUNT_PLAN_ENV]);
+  if (shouldCleanMiniMaxSource || hasSyncedMeta) {
     const cleanedEnv = { ...env };
-    delete cleanedEnv[MINIMAX_AUTH_SOURCE_SERVER_ENV];
-    delete cleanedEnv[MINIMAX_AUTH_SOURCE_DIR_ENV];
+    if (shouldCleanMiniMaxSource) {
+      delete cleanedEnv[MINIMAX_AUTH_SOURCE_SERVER_ENV];
+      delete cleanedEnv[MINIMAX_AUTH_SOURCE_DIR_ENV];
+    }
+    delete cleanedEnv[ACCOUNT_EMAIL_ENV];
+    delete cleanedEnv[ACCOUNT_PLAN_ENV];
     await client.config.patch({ removeProviders: [providerId] }).catch(() => undefined);
     await client.config
       .patch({ providers: { [providerId]: { ...cfg, env: cleanedEnv } } })

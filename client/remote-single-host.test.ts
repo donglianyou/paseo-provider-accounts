@@ -631,4 +631,155 @@ describe("single-host remote pluginless operations", () => {
     expect(entry?.env?.HOME).toBeUndefined();
     expect(entry?.command?.slice(-3)).toEqual(["--paseo-agent=antigravity", "acp", "--disable-telemetry"]);
   });
+
+  test("deploys isolated antigravity-official cross-host to Windows with proxySource without overwriting built-in antigravity or leaking macOS path", async () => {
+    mockClient.config.get.mockResolvedValueOnce({
+      config: {
+        providers: {
+          antigravity: { enabled: true },
+          "minimax-code-2": {
+            extends: "acp",
+            env: { MINIMAX_DATA_DIR: "C:\\Users\\11586\\.minimax-code-2" },
+          },
+        },
+      },
+    });
+    mockClient.providers.snapshot.mockResolvedValueOnce({
+      entries: [{ provider: "antigravity-official", status: "ready", enabled: true, models: [] }],
+    });
+
+    const ensureRuntime = vi.fn().mockResolvedValue(undefined);
+    const hydrateAntigravityAuth = vi.fn().mockResolvedValue(undefined);
+    const ensureRoute = vi.fn().mockResolvedValue({ status: "configured" as const });
+
+    const saved = await saveAccountViaPaseoClient(
+      "srv_win",
+      {
+        mode: "edit",
+        id: "antigravity-official",
+        kind: "antigravity",
+        antigravityMode: "google-oauth",
+        label: "Antigravity (官方独立号)",
+        isolatedDir: "/Users/dong/.antigravity-official",
+        proxySource: { serverId: "srv_mac", hostLabel: "Mac的Mac Mini" },
+        enabled: true,
+      },
+      {
+        allowUpsert: true,
+        crossHostDeploy: true,
+        ensureRuntime,
+        ensureRoute,
+        antigravityAuth: {
+          tokenJson: JSON.stringify({ token: { refresh_token: "1//iso-tok" } }),
+          email: "iso@example.com",
+          authMethod: "consumer",
+        },
+        hydrateAntigravityAuth,
+      },
+    );
+
+    expect(saved.id).toBe("antigravity-official");
+    expect(saved.warning).toBeUndefined();
+    expect(ensureRuntime).toHaveBeenCalledTimes(1);
+    expect(ensureRoute).toHaveBeenCalledTimes(1);
+    expect(hydrateAntigravityAuth).toHaveBeenCalledWith("C:\\Users\\11586\\.antigravity-official");
+
+    const patched = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
+      providers: Record<
+        string,
+        { extends?: string; label?: string; command?: string[]; env?: Record<string, string> }
+      >;
+    };
+    expect(patched.providers.antigravity).toBeUndefined();
+    const entry = patched.providers["antigravity-official"];
+    expect(entry?.extends).toBe("acp");
+    expect(entry?.label).toBe("Antigravity (官方独立号)");
+    expect(entry?.command?.[0]).toBe("node.exe");
+    expect(entry?.env?.ANTIGRAVITY_HOME).toBe("C:\\Users\\11586\\.antigravity-official");
+    expect(entry?.env?.PASEO_ACCOUNT_KIND).toBe("antigravity-oauth");
+    expect(entry?.env?.PASEO_ACCOUNT_EMAIL).toBe("iso@example.com");
+    expect(entry?.env?.PASEO_ACCOUNT_PLAN).toBe("Google personal");
+    expect(entry?.env?.PASEO_PROXY_SOURCE_SERVER).toBe("srv_mac");
+    expect(entry?.env?.PASEO_PROXY_SOURCE_LABEL).toBe("Mac的Mac Mini");
+    expect(entry?.env?.PASEO_PROXY_SOURCE_AGENT).toBe("antigravity");
+
+    // Verify listAccountsViaPaseoClient surfaces synced email and planType on the remote host.
+    mockClient.config.get.mockResolvedValueOnce({
+      config: {
+        providers: {
+          "antigravity-official": entry,
+        },
+      },
+    });
+    mockClient.providers.snapshot.mockResolvedValueOnce({
+      entries: [{ provider: "antigravity-official", status: "ready", enabled: true, models: [] }],
+    });
+    const listed = await listAccountsViaPaseoClient("srv_win");
+    const remoteAgy = listed.accounts.find((a) => a.id === "antigravity-official");
+    expect(remoteAgy?.accountEmail).toBe("iso@example.com");
+    expect(remoteAgy?.planType).toBe("Google personal");
+    expect(remoteAgy?.authSummary).toContain("iso@example.com");
+  });
+
+  test("deploys isolated antigravity-official in direct mode when target can reach upstream directly, and warns when SSH route is missing", async () => {
+    mockClient.config.get.mockResolvedValueOnce({
+      config: { providers: { antigravity: { enabled: true } } },
+    });
+    mockClient.providers.snapshot.mockResolvedValueOnce({
+      entries: [{ provider: "antigravity-official", status: "ready", enabled: true, models: [] }],
+    });
+
+    const directSaved = await saveAccountViaPaseoClient(
+      "srv_us",
+      {
+        mode: "edit",
+        id: "antigravity-official",
+        kind: "antigravity",
+        antigravityMode: "google-oauth",
+        label: "Antigravity (官方独立号)",
+        proxySource: { serverId: "srv_mac", hostLabel: "Mac的Mac Mini" },
+        enabled: true,
+      },
+      {
+        allowUpsert: true,
+        crossHostDeploy: true,
+        ensureRuntime: vi.fn().mockResolvedValue(undefined),
+        ensureRoute: vi.fn().mockResolvedValue({ status: "direct" as const }),
+      },
+    );
+    expect(directSaved.id).toBe("antigravity-official");
+    expect(directSaved.warning).toBeUndefined();
+    const directPatch = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
+      providers: Record<string, { env?: Record<string, string> }>;
+    };
+    expect(directPatch.providers["antigravity-official"]?.env?.PASEO_PROXY_SOURCE_SERVER).toBeUndefined();
+
+    mockClient.config.get.mockResolvedValueOnce({
+      config: { providers: { antigravity: { enabled: true } } },
+    });
+    const missingSaved = await saveAccountViaPaseoClient(
+      "srv_cn",
+      {
+        mode: "edit",
+        id: "antigravity-official",
+        kind: "antigravity",
+        antigravityMode: "google-oauth",
+        label: "Antigravity (官方独立号)",
+        proxySource: { serverId: "srv_mac", hostLabel: "Mac的Mac Mini" },
+        enabled: true,
+      },
+      {
+        allowUpsert: true,
+        crossHostDeploy: true,
+        ensureRuntime: vi.fn().mockResolvedValue(undefined),
+        ensureRoute: vi.fn().mockResolvedValue({ status: "missing" as const }),
+      },
+    );
+    expect(missingSaved.id).toBe("antigravity-official");
+    expect(missingSaved.warning).toContain("no SSH route configured");
+    const missingPatch = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
+      providers: Record<string, { env?: Record<string, string> }>;
+    };
+    expect(missingPatch.providers["antigravity-official"]?.env?.PASEO_PROXY_SOURCE_SERVER).toBe("srv_mac");
+  });
 });

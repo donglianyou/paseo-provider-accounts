@@ -237,6 +237,7 @@
     "offCreatesASeparateRelayProviderOn": "عند إيقاف الخيار، يُنشأ مزود ترحيل منفصل. عند تشغيله، تُطبّق إعدادات الترحيل على المزود المدمج {{id}} في المضيف الهدف.",
     "routeTargetHostTrafficThroughOverSsh": "مسار حركة المرور المستهدفة عبر {{value}} عبر SSH",
     "theTargetSBuiltInUsesThe": "يستخدم جهاز {{value}} المدمج في الهدف طريق SSH SOCKS5 عبر {{value2}} عندما يبدأ أو يدخل.",
+    "theTargetSIsolatedUsesThe": "ينشئ أو يحدّث الحساب المعزول {{value}} على المضيف الهدف ويوجه حركته عبر SSH SOCKS5 من خلال {{value2}} دون المساس بـ Antigravity المدمج.",
     "existingLocalTunnelOnTheTargetOptional": "النفق المحلي القائم على الهدف (اختياري، افتراضية إلى النفق على الطلب ssh -D)",
     "exampleSocks5127001178912": "مثال: socks5://127.0.0.1:17891. ترك الفراغ لاستخدام مسار SSH للمضيف المستهدف.",
     "signInAfterSavingTo": "تسجيل الدخول بعد حفظ {{targetHostLabel}}",

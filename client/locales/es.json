@@ -237,6 +237,7 @@
     "offCreatesASeparateRelayProviderOn": "Desactivado crea un proveedor de retransmisión independiente. Activado aplica los ajustes de retransmisión al proveedor {{id}} integrado en el host de destino.",
     "routeTargetHostTrafficThroughOverSsh": "Ruta del tráfico de anfitrión objetivo a través de {{value}} sobre SSH",
     "theTargetSBuiltInUsesThe": "El {{value}} incorporado del objetivo utiliza la ruta SSH SOCKS5 a través de {{value2}} cuando comienza o se registra.",
+    "theTargetSIsolatedUsesThe": "Crea o actualiza la cuenta aislada {{value}} en el host destino y enruta su tráfico mediante SSH SOCKS5 a través de {{value2}} sin afectar al Antigravity integrado.",
     "existingLocalTunnelOnTheTargetOptional": "Túnel local existente en el objetivo (opcional, por defecto en un túnel ssh-D a pedido)",
     "exampleSocks5127001178912": "Ejemplo: socks5://127.0.0.1:17891. Deja en blanco para usar la ruta SSH del host objetivo.",
     "signInAfterSavingTo": "Ingrese después de guardar en {{targetHostLabel}}",

@@ -9,6 +9,8 @@ import { pathToFileURL } from "node:url";
 import { execCommand, spawnProcess, type PluginHandlerContext } from "@getpaseo/plugin/server";
 type PaseoApi = PluginHandlerContext["paseo"];
 import {
+  ACCOUNT_EMAIL_ENV,
+  ACCOUNT_PLAN_ENV,
   ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES,
   ANTIGRAVITY_DEFAULT_ACP_MODELS,
   DEFAULT_LAN_NO_PROXY,
@@ -2469,6 +2471,17 @@ async function buildManagedAccount(
   const rawRelayCheckinUser = isRelay ? env[RELAY_CHECKIN_USER_ENV]?.trim() || "" : "";
   const rawRelayCheckinPath = isRelay ? env[RELAY_CHECKIN_PATH_ENV]?.trim() || "" : "";
 
+  const syncedEmailFallback =
+    authState === "logged_in" || Boolean(codexSource) || Boolean(proxySource)
+      ? env[ACCOUNT_EMAIL_ENV]?.trim() || null
+      : null;
+  const syncedPlanFallback =
+    authState === "logged_in" || Boolean(codexSource) || Boolean(proxySource)
+      ? env[ACCOUNT_PLAN_ENV]?.trim() || null
+      : null;
+  const finalAccountEmail = accountEmail ?? syncedEmailFallback;
+  const finalPlanType = planType ?? syncedPlanFallback;
+
   return {
     id,
     label: cfg.label || defaultBuiltinLabels[id] || snapshotEntry?.label || id,
@@ -2493,8 +2506,8 @@ async function buildManagedAccount(
     canLogout,
     authState,
     authSummary,
-    accountEmail,
-    planType,
+    accountEmail: finalAccountEmail,
+    planType: finalPlanType,
     isolatedDir,
     baseUrl,
     hasApiKey: Boolean(rawKey && rawKey.trim()),
@@ -3489,6 +3502,17 @@ export async function logoutAccount(
     throw new Error("Manage sign-in on the selected Codex source host, or open Edit to unlink it.");
   }
 
+  const clearSyncedMetaEnv = async (extraKeysToRemove: readonly string[] = []) => {
+    const keysToRemove = [ACCOUNT_EMAIL_ENV, ACCOUNT_PLAN_ENV, ...extraKeysToRemove];
+    if (!keysToRemove.some((k) => k in env)) return;
+    const cleanedEnv = { ...env };
+    for (const key of keysToRemove) delete cleanedEnv[key];
+    await paseo.config.patch({ removeProviders: [id] }).catch(() => undefined);
+    await paseo.config
+      .patch({ providers: { [id]: { ...cfg, env: cleanedEnv } } })
+      .catch(() => undefined);
+  };
+
   if (meta.kind === "codex-official" || id === "codex") {
     await ensureProviderIsolatedDirsOnDisk(id, cfg);
     const binary = resolveExecutableForProvider(id, cfg);
@@ -3504,6 +3528,7 @@ export async function logoutAccount(
       // Fall back to removing auth.json directly.
     }
     await rm(path.join(codexHome, "auth.json"), { force: true }).catch(() => undefined);
+    await clearSyncedMetaEnv();
     await paseo.providers.refresh({ providers: [id] }).catch(() => undefined);
     void refreshLocalUsageCache();
     return {
@@ -3523,6 +3548,7 @@ export async function logoutAccount(
     }).catch(() => undefined);
     await rm(path.join(claudeDir, ".credentials.json"), { force: true }).catch(() => undefined);
     await patchClaudeSettingsEnv(claudeDir, { CLAUDE_CODE_OAUTH_TOKEN: null }).catch(() => undefined);
+    await clearSyncedMetaEnv();
     await paseo.providers.refresh({ providers: [id] }).catch(() => undefined);
     void refreshLocalUsageCache();
     return {
@@ -3556,6 +3582,7 @@ export async function logoutAccount(
         await rm(tokenPath, { force: true }).catch(() => undefined);
       }
     }
+    await clearSyncedMetaEnv();
     await paseo.providers.refresh({ providers: [id] }).catch(() => undefined);
     void refreshLocalUsageCache();
     return {
@@ -3579,6 +3606,7 @@ export async function logoutAccount(
     await execCommand(binary, ["logout"], { env: childEnv, timeout: 15_000 }).catch(
       () => undefined,
     );
+    await clearSyncedMetaEnv();
     await paseo.providers.refresh({ providers: [id] }).catch(() => undefined);
     return { ok: true, message: "Signed out of the TRAE account." };
   }
@@ -3597,6 +3625,7 @@ export async function logoutAccount(
       rm(path.join(qoderDir, ".auth", "user"), { force: true }).catch(() => undefined),
       rm(path.join(qoderDir, ".auth", "user.json"), { force: true }).catch(() => undefined),
     ]);
+    await clearSyncedMetaEnv();
     await paseo.providers.refresh({ providers: [id] }).catch(() => undefined);
     return {
       ok: true,
@@ -3611,15 +3640,7 @@ export async function logoutAccount(
       ? expandUserPath(env.MINIMAX_DATA_DIR)
       : path.join(os.homedir(), ".minimax");
     await rm(path.join(dataDir, "auth"), { recursive: true, force: true }).catch(() => undefined);
-    if (env[MINIMAX_AUTH_SOURCE_SERVER_ENV] || env[MINIMAX_AUTH_SOURCE_DIR_ENV]) {
-      const cleanedEnv = { ...env };
-      delete cleanedEnv[MINIMAX_AUTH_SOURCE_SERVER_ENV];
-      delete cleanedEnv[MINIMAX_AUTH_SOURCE_DIR_ENV];
-      await paseo.config.patch({ removeProviders: [id] }).catch(() => undefined);
-      await paseo.config
-        .patch({ providers: { [id]: { ...cfg, env: cleanedEnv } } })
-        .catch(() => undefined);
-    }
+    await clearSyncedMetaEnv([MINIMAX_AUTH_SOURCE_SERVER_ENV, MINIMAX_AUTH_SOURCE_DIR_ENV]);
     await paseo.providers.refresh({ providers: [id] }).catch(() => undefined);
     return {
       ok: true,

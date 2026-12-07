@@ -1,8 +1,11 @@
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import {
+  ACCOUNT_EMAIL_ENV,
+  ACCOUNT_PLAN_ENV,
   ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES,
   ANTIGRAVITY_DEFAULT_ACP_MODELS,
   DEFAULT_LAN_NO_PROXY,
+  formatAntigravityPlanType,
   deploymentCommand,
   isDomesticBootstrapCommand,
   isManagedDomesticPreset,
@@ -278,6 +281,49 @@ function stripRelayCheckinEnv(env: Record<string, string>): void {
   delete env[RELAY_CHECKIN_TOKEN_ENV];
   delete env[RELAY_CHECKIN_USER_ENV];
   delete env[RELAY_CHECKIN_PATH_ENV];
+}
+
+export interface SyncedAccountMetadata {
+  email?: string | null;
+  planType?: string | null;
+}
+
+function stripSyncedAccountMetaEnv(env: Record<string, string>): void {
+  delete env[ACCOUNT_EMAIL_ENV];
+  delete env[ACCOUNT_PLAN_ENV];
+}
+
+function applySyncedAccountMetaEnv(
+  env: Record<string, string>,
+  meta?: SyncedAccountMetadata | null,
+): void {
+  if (!meta) return;
+  const email = meta.email?.trim() ?? "";
+  const planType = meta.planType?.trim() ?? "";
+  if (email) {
+    env[ACCOUNT_EMAIL_ENV] = email;
+  } else if (meta.email === null) {
+    delete env[ACCOUNT_EMAIL_ENV];
+  }
+  if (planType) {
+    env[ACCOUNT_PLAN_ENV] = planType;
+  } else if (meta.planType === null) {
+    delete env[ACCOUNT_PLAN_ENV];
+  }
+}
+
+function resolveAntigravitySyncedMeta(
+  explicit?: SyncedAccountMetadata | null,
+  auth?: AntigravityExportedAuth | null,
+): SyncedAccountMetadata | null {
+  const email = explicit?.email?.trim() || auth?.email?.trim() || "";
+  const planType =
+    explicit?.planType?.trim() || formatAntigravityPlanType(auth?.authMethod) || "";
+  if (!email && !planType) return null;
+  return {
+    ...(email ? { email } : {}),
+    ...(planType ? { planType } : {}),
+  };
 }
 
 function applyRelayCheckinEnvRemote(
@@ -661,6 +707,8 @@ export async function listAccountsViaPaseoClient(
     let baseUrl: string | null = null;
     let rawKey: string | undefined;
     let oauthTokenConfigured = false;
+    const syncedEmail = env[ACCOUNT_EMAIL_ENV]?.trim() || null;
+    const syncedPlan = env[ACCOUNT_PLAN_ENV]?.trim() || null;
 
     const codexSource =
       id === "codex" || kind === "codex-official" ? readCodexSourceBinding(env) : null;
@@ -669,13 +717,17 @@ export async function listAccountsViaPaseoClient(
     if (kind === "codex-official") {
       if (codexSource) {
         authState = "logged_in";
-        authSummary = `Model requests use ${codexSource.hostLabel} (${codexSource.providerId}). Files and commands run on this host.`;
+        authSummary = syncedEmail
+          ? `${syncedEmail} · Model requests use ${codexSource.hostLabel} (${codexSource.providerId}). Files and commands run on this host.`
+          : `Model requests use ${codexSource.hostLabel} (${codexSource.providerId}). Files and commands run on this host.`;
       } else {
         isolatedDir = env.CODEX_HOME ?? (inferredHome ? joinRemoteHome(inferredHome, ".codex") : null);
         authState = providerStatus === "ready" ? "logged_in" : "unknown";
         authSummary =
           providerStatus === "ready"
-            ? "Ready. Switch to this host for sign-in details."
+            ? syncedEmail
+              ? `${syncedEmail}${syncedPlan ? ` · ${syncedPlan}` : ""}`
+              : "Ready. Switch to this host for sign-in details."
             : "Select this host to view sign-in status and account email.";
       }
     } else if (kind === "claude-official") {
@@ -685,17 +737,23 @@ export async function listAccountsViaPaseoClient(
         oauthTokenConfigured = true;
         rawKey = env.CLAUDE_CODE_OAUTH_TOKEN;
         authState = "logged_in";
-        authSummary = "Official subscription token configured (CLAUDE_CODE_OAUTH_TOKEN)";
+        authSummary = syncedEmail
+          ? `${syncedEmail} · Official subscription token configured (CLAUDE_CODE_OAUTH_TOKEN)`
+          : "Official subscription token configured (CLAUDE_CODE_OAUTH_TOKEN)";
       } else {
         rawKey = env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN;
         authState = rawKey ? "api_key" : providerStatus === "ready" ? "logged_in" : "unknown";
         authSummary = rawKey
           ? "Official API key configured"
           : proxySource
-            ? `SSH route via ${proxySource.hostLabel} is configured`
-            : isBuiltin
-              ? "Built-in Claude. Switch to this host to sign in or configure a relay."
-              : "Isolated directory configured";
+            ? syncedEmail
+              ? `${syncedEmail} · SSH route via ${proxySource.hostLabel} is configured`
+              : `SSH route via ${proxySource.hostLabel} is configured`
+            : syncedEmail && providerStatus === "ready"
+              ? `${syncedEmail}${syncedPlan ? ` · ${syncedPlan}` : ""}`
+              : isBuiltin
+                ? "Built-in Claude. Switch to this host to sign in or configure a relay."
+                : "Isolated directory configured";
       }
     } else if (kind === "claude-relay") {
       baseUrl = env.ANTHROPIC_BASE_URL ?? null;
@@ -733,11 +791,15 @@ export async function listAccountsViaPaseoClient(
         }
         authState = providerStatus === "ready" ? "logged_in" : isBuiltin ? "unknown" : "logged_out";
         authSummary = proxySource
-          ? `SSH route via ${proxySource.hostLabel}${providerStatus === "ready" ? " · Ready" : " (no VPN required)"}`
+          ? syncedEmail
+            ? `${syncedEmail} · SSH route via ${proxySource.hostLabel}${providerStatus === "ready" ? " · Ready" : " (no VPN required)"}`
+            : `SSH route via ${proxySource.hostLabel}${providerStatus === "ready" ? " · Ready" : " (no VPN required)"}`
           : providerStatus === "ready"
-            ? isBuiltin
-              ? "Official Google CLI ready"
-              : "Isolated official Google CLI ready"
+            ? syncedEmail
+              ? `${syncedEmail} · ${isBuiltin ? "Google OAuth" : "Isolated Google OAuth"}`
+              : isBuiltin
+                ? "Official Google CLI ready"
+                : "Isolated official Google CLI ready"
             : entry?.error ||
               (isBuiltin
                 ? "Official Google CLI (single account in system credential store)"
@@ -754,7 +816,9 @@ export async function listAccountsViaPaseoClient(
         : domesticPreset === "custom-acp" && providerStatus === "ready"
           ? "ACP connected. CLI sign-in is unverified."
         : providerStatus === "ready"
-          ? `${presetMeta.title} · ACP ready`
+          ? syncedEmail
+            ? `${syncedEmail} · ${presetMeta.title} · ACP ready`
+            : `${presetMeta.title} · ACP ready`
           : entry?.error || `${presetMeta.title} · Switch to this host to sign in locally`;
     } else {
       authState = providerStatus === "ready" ? "logged_in" : "unknown";
@@ -858,8 +922,8 @@ export async function listAccountsViaPaseoClient(
       canLogout,
       authState,
       authSummary,
-      accountEmail: null,
-      planType: null,
+      accountEmail: syncedEmail,
+      planType: syncedPlan,
       isolatedDir,
       baseUrl,
       hasApiKey: Boolean(rawKey && rawKey.trim()),
@@ -1762,6 +1826,10 @@ export async function saveCodexSourceViaPaseoClient(
       PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
       PASEO_CODEX_SOURCE_FOR_BUILTIN: "1",
     };
+    applySyncedAccountMetaEnv(nextEnv, {
+      email: account.accountEmail,
+      planType: account.planType,
+    });
     if (originalCmd && originalCmd.length > 0) {
       nextEnv.PASEO_ORIGINAL_COMMAND = JSON.stringify(originalCmd);
     }
@@ -1795,6 +1863,15 @@ export async function saveCodexSourceViaPaseoClient(
     }
     savedId = id;
     savedLabel = `${account.label} · ${source.hostLabel}`;
+    const codexSourceEnv: Record<string, string> = {
+      PASEO_CODEX_SOURCE_SERVER: source.serverId,
+      PASEO_CODEX_SOURCE_PROVIDER: source.providerId,
+      PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
+    };
+    applySyncedAccountMetaEnv(codexSourceEnv, {
+      email: account.accountEmail,
+      planType: account.planType,
+    });
     await client.config.patch({
       providers: {
         [id]: {
@@ -1803,11 +1880,7 @@ export async function saveCodexSourceViaPaseoClient(
           description: `Model source ${source.hostLabel} · ${source.providerId}`,
           enabled: input.enabled ?? previous?.enabled ?? true,
           command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
-          env: {
-            PASEO_CODEX_SOURCE_SERVER: source.serverId,
-            PASEO_CODEX_SOURCE_PROVIDER: source.providerId,
-            PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
-          },
+          env: codexSourceEnv,
           models: input.models ?? account.models,
         },
       },
@@ -1873,6 +1946,7 @@ for (const p of candidates) {
       return {
         tokenJson: JSON.stringify(parsed),
         email: typeof parsed.id_token_email === 'string' && parsed.id_token_email.trim() ? parsed.id_token_email.trim() : null,
+        authMethod: typeof parsed.auth_method === 'string' && parsed.auth_method.trim() ? parsed.auth_method.trim() : null,
       };
     }
   } catch {}
@@ -1926,7 +2000,7 @@ export async function exportAntigravityAuthViaPaseoClient(
       isolatedHome = `~/.${providerId}`;
     }
   }
-  const res = await runRemoteNodeJson<{ tokenJson?: unknown; email?: unknown }>(client, {
+  const res = await runRemoteNodeJson<{ tokenJson?: unknown; email?: unknown; authMethod?: unknown }>(client, {
     name: "antigravity-auth-export",
     script: ANTIGRAVITY_AUTH_EXPORT_SCRIPT,
     payload: { ...(isolatedHome ? { isolatedHome } : {}) },
@@ -1943,6 +2017,7 @@ export async function exportAntigravityAuthViaPaseoClient(
   return {
     tokenJson: res.tokenJson.trim(),
     email: typeof res.email === "string" && res.email.trim() ? res.email.trim() : null,
+    authMethod: typeof res.authMethod === "string" && res.authMethod.trim() ? res.authMethod.trim() : null,
   };
 }
 
@@ -2130,6 +2205,7 @@ export async function saveProxySourceViaPaseoClient(
     antigravityAuth?: AntigravityExportedAuth;
     hydrateAntigravityAuth?: () => Promise<void>;
     antigravityAuthWarning?: string;
+    syncedAccountMeta?: SyncedAccountMetadata;
   } = {},
 ): Promise<{ id: string; label: string; warning?: string }> {
   const client = getPaseoClient(serverId);
@@ -2206,9 +2282,16 @@ export async function saveProxySourceViaPaseoClient(
     if (options.apiKey?.trim()) {
       nextEnv.GEMINI_API_KEY = options.apiKey.trim();
       delete nextEnv.GOOGLE_API_KEY;
+      stripSyncedAccountMetaEnv(nextEnv);
     } else if (hydratedAntigravityAuth) {
       delete nextEnv.GEMINI_API_KEY;
       delete nextEnv.GOOGLE_API_KEY;
+      applySyncedAccountMetaEnv(
+        nextEnv,
+        resolveAntigravitySyncedMeta(options.syncedAccountMeta, options.antigravityAuth),
+      );
+    } else if (options.syncedAccountMeta) {
+      applySyncedAccountMetaEnv(nextEnv, options.syncedAccountMeta);
     }
   }
   if (agentId === "claude") {
@@ -2216,6 +2299,9 @@ export async function saveProxySourceViaPaseoClient(
       nextEnv.CLAUDE_CODE_OAUTH_TOKEN = options.claudeOauthToken.trim();
     } else if (options.apiKey?.trim()) {
       nextEnv.ANTHROPIC_API_KEY = options.apiKey.trim();
+    }
+    if (options.syncedAccountMeta) {
+      applySyncedAccountMetaEnv(nextEnv, options.syncedAccountMeta);
     }
   }
 
@@ -2339,9 +2425,11 @@ export async function saveAccountViaPaseoClient(
     minimaxAuthSource?: { serverId: string; dataDir?: string };
     hydrateMiniMaxAuth?: (configDir?: string) => Promise<void>;
     antigravityAuth?: AntigravityExportedAuth;
-    hydrateAntigravityAuth?: () => Promise<void>;
+    hydrateAntigravityAuth?: (antigravityHome?: string) => Promise<void>;
     antigravityAuthWarning?: string;
+    syncedAccountMeta?: SyncedAccountMetadata;
     ensureRuntime?: () => Promise<void>;
+    ensureRoute?: () => Promise<EnsureRemoteSshRouteResult>;
   } = {},
 ): Promise<{ id: string; label: string; warning?: string }> {
   const client: HostPaseoClient = getPaseoClient(serverId);
@@ -2362,6 +2450,7 @@ export async function saveAccountViaPaseoClient(
     (!inferredHome &&
       (input.kind === "codex-official" ||
         input.kind === "claude-official" ||
+        (input.kind === "antigravity" && effectiveAntigravityMode === "google-oauth") ||
         (input.kind === "domestic-acp" &&
           effectiveDomesticPreset !== "custom-acp" &&
           (!input.reuseDesktopDir ||
@@ -2444,6 +2533,8 @@ export async function saveAccountViaPaseoClient(
   let workbuddySyncIsWindowsTarget = false;
   let minimaxSyncTargetDir = "";
   let minimaxSyncIsWindowsTarget = false;
+  let isolatedAntigravityRouteWarning: string | undefined;
+  let isolatedAntigravityCheckLiveStatus = false;
 
   if (id === "codex" || id === "claude") {
     const restoredCmd = resolveRestoredCommand(previous);
@@ -2475,6 +2566,7 @@ export async function saveAccountViaPaseoClient(
       if (models.length === 0) throw new Error("Enter at least one model ID.");
       nextEnv.OPENAI_BASE_URL = baseUrl;
       nextEnv.OPENAI_API_KEY = apiKey;
+      stripSyncedAccountMetaEnv(nextEnv);
       applyRelayCheckinEnvRemote(nextEnv, previousEnv, input);
       applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy, baseUrl);
       nextEntry = {
@@ -2514,6 +2606,7 @@ export async function saveAccountViaPaseoClient(
       nextEnv.CLAUDE_CODE_ATTRIBUTION_HEADER = "0";
       nextEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
       if (defaultModel) nextEnv.ANTHROPIC_MODEL = defaultModel;
+      stripSyncedAccountMetaEnv(nextEnv);
       applyRelayCheckinEnvRemote(nextEnv, previousEnv, input);
       applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy, baseUrl);
       const disableWebSearch = input.disableWebSearch ?? true;
@@ -2550,9 +2643,13 @@ export async function saveAccountViaPaseoClient(
           claudeOauthToken: input.claudeOauthToken,
           noProxy: input.noProxy,
           ensureRuntime: options.ensureRuntime,
+          syncedAccountMeta: options.syncedAccountMeta,
         });
       }
 
+      if (options.syncedAccountMeta) {
+        applySyncedAccountMetaEnv(nextEnv, options.syncedAccountMeta);
+      }
       applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy);
       nextEntry = {
         ...(restoredCmd ? { command: restoredCmd } : {}),
@@ -2571,6 +2668,7 @@ export async function saveAccountViaPaseoClient(
           antigravityAuth: effectiveAntigravityMode === "google-oauth" ? options.antigravityAuth : undefined,
           hydrateAntigravityAuth: effectiveAntigravityMode === "google-oauth" ? options.hydrateAntigravityAuth : undefined,
           antigravityAuthWarning: effectiveAntigravityMode === "google-oauth" ? options.antigravityAuthWarning : undefined,
+          syncedAccountMeta: effectiveAntigravityMode === "google-oauth" ? options.syncedAccountMeta : undefined,
         });
       }
       const restoredCmd = resolveRestoredCommand(previous);
@@ -2584,6 +2682,7 @@ export async function saveAccountViaPaseoClient(
         if (!apiKey) throw new Error("Enter a Gemini API key.");
         nextEnv.GEMINI_API_KEY = apiKey;
         delete nextEnv.GOOGLE_API_KEY;
+        stripSyncedAccountMetaEnv(nextEnv);
         const isWindowsTarget = await detectRemoteIsWindows(client, config);
         await hydrateRemoteAntigravityApiKeySettings(client, {
           isWindowsTarget,
@@ -2612,6 +2711,15 @@ export async function saveAccountViaPaseoClient(
             nextEnv.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22";
           }
         }
+        const builtinAgyMeta = resolveAntigravitySyncedMeta(
+          options.syncedAccountMeta,
+          options.antigravityAuth,
+        );
+        if (builtinAgyMeta) {
+          applySyncedAccountMetaEnv(nextEnv, builtinAgyMeta);
+        } else if (options.crossHostDeploy && !options.antigravityAuth) {
+          stripSyncedAccountMetaEnv(nextEnv);
+        }
       }
       const directCmd = normalizeAntigravityDirectCommand(restoredCmd);
       applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy);
@@ -2624,14 +2732,28 @@ export async function saveAccountViaPaseoClient(
     } else if (effectiveAntigravityMode === "google-oauth") {
       await options.ensureRuntime?.().catch(() => undefined);
       const isWindowsTarget = await detectRemoteIsWindows(client, config);
+      const rawInputDir = input.isolatedDir?.trim();
+      const validInputDir =
+        rawInputDir &&
+        (!options.crossHostDeploy ||
+          isCompatibleTargetDir(rawInputDir, isWindowsTarget, inferredHome))
+          ? rawInputDir
+          : undefined;
+      const validPrevDir = isCompatibleTargetDir(
+        previousEnv.ANTIGRAVITY_HOME,
+        isWindowsTarget,
+        inferredHome,
+      )
+        ? previousEnv.ANTIGRAVITY_HOME?.trim()
+        : undefined;
       const isolatedDir =
-        input.isolatedDir?.trim() ||
-        previousEnv.ANTIGRAVITY_HOME?.trim() ||
+        validInputDir ||
+        validPrevDir ||
         (inferredHome ? joinRemoteHome(inferredHome, `.${id}`) : `~/.${id}`);
 
       if (options.antigravityAuth) {
         if (options.hydrateAntigravityAuth) {
-          await options.hydrateAntigravityAuth();
+          await options.hydrateAntigravityAuth(isolatedDir);
         } else {
           await hydrateRemoteAntigravityAuth(client, {
             isWindowsTarget,
@@ -2653,18 +2775,58 @@ export async function saveAccountViaPaseoClient(
       nextEnv.ANTIGRAVITY_HOME = isolatedDir;
       nextEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE = "1";
       nextEnv.NO_PROXY = input.noProxy?.trim() || buildDefaultNoProxy();
-
-      if (input.proxySource && !input.clearSourceBinding) {
-        nextEnv.PASEO_PROXY_SOURCE_SERVER = input.proxySource.serverId.trim();
-        nextEnv.PASEO_PROXY_SOURCE_LABEL = input.proxySource.hostLabel.trim();
-        nextEnv.PASEO_PROXY_SOURCE_AGENT = "antigravity";
-        if (input.proxySource.fixedProxyUrl?.trim()) {
-          nextEnv.PASEO_PROXY_SOURCE_FIXED_URL = input.proxySource.fixedProxyUrl.trim();
-        }
-      } else {
-        applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy);
+      const isolatedAgyMeta = resolveAntigravitySyncedMeta(
+        options.syncedAccountMeta,
+        options.antigravityAuth,
+      );
+      if (isolatedAgyMeta) {
+        applySyncedAccountMetaEnv(nextEnv, isolatedAgyMeta);
+      } else if (options.crossHostDeploy && !options.antigravityAuth) {
+        stripSyncedAccountMetaEnv(nextEnv);
       }
 
+      if (input.proxySource && !input.clearSourceBinding) {
+        const proxySourceServerId = input.proxySource.serverId.trim();
+        const proxySourceHostLabel = input.proxySource.hostLabel.trim();
+        const fixedProxyUrl = input.proxySource.fixedProxyUrl?.trim() ?? "";
+        let routeResult: EnsureRemoteSshRouteResult | null = null;
+        if (!fixedProxyUrl) {
+          try {
+            routeResult = options.ensureRoute
+              ? await options.ensureRoute()
+              : await ensureRemoteSshRouteViaPaseoClient(serverId, proxySourceServerId, {
+                  agentId: "antigravity",
+                });
+          } catch {
+            routeResult = { status: "missing" };
+          }
+        }
+        const useDirectMode = !fixedProxyUrl && routeResult?.status === "direct";
+        if (useDirectMode) {
+          applyProxyEnvRemote(nextEnv, null, input.noProxy);
+        } else {
+          applyProxyEnvRemote(nextEnv, null, input.noProxy);
+          nextEnv.PASEO_PROXY_SOURCE_SERVER = proxySourceServerId;
+          nextEnv.PASEO_PROXY_SOURCE_LABEL = proxySourceHostLabel;
+          nextEnv.PASEO_PROXY_SOURCE_AGENT = "antigravity";
+          if (fixedProxyUrl) {
+            const normalizedFixed = normalizeProxyAddress(fixedProxyUrl);
+            if (normalizedFixed) {
+              nextEnv.PASEO_PROXY_SOURCE_FIXED_URL = normalizedFixed;
+            }
+          } else if (routeResult?.status === "missing") {
+            isolatedAntigravityRouteWarning = `Target host has no SSH route configured for ${proxySourceHostLabel} (${proxySourceServerId}). Open SSH Routes on the target host to configure it.`;
+          }
+        }
+        isolatedAntigravityCheckLiveStatus = true;
+      } else {
+        applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy);
+        if (options.crossHostDeploy) {
+          isolatedAntigravityCheckLiveStatus = true;
+        }
+      }
+
+      const models = input.models !== undefined ? input.models : asModels(previous.models);
       nextEntry = {
         extends: "acp",
         label: input.label,
@@ -2682,7 +2844,7 @@ export async function saveAccountViaPaseoClient(
         ],
         enabled,
         env: nextEnv,
-        ...(input.models && input.models.length > 0 ? { models: input.models } : {}),
+        ...(models.length > 0 ? { models } : {}),
       };
     } else if (effectiveAntigravityMode === "api-key") {
       const apiKey =
@@ -2743,6 +2905,7 @@ export async function saveAccountViaPaseoClient(
         NO_PROXY: input.noProxy?.trim() || buildDefaultNoProxy(baseUrl),
       };
       if (defaultModel) nextEnv.ANTHROPIC_MODEL = defaultModel;
+      stripSyncedAccountMetaEnv(nextEnv);
       applyRelayCheckinEnvRemote(nextEnv, previousEnv, input);
       applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy, baseUrl);
       const disableWebSearch = input.disableWebSearch ?? true;
@@ -2837,6 +3000,9 @@ export async function saveAccountViaPaseoClient(
       NO_PROXY: input.noProxy?.trim() || previousEnv.NO_PROXY || buildDefaultNoProxy(input.baseUrl),
     };
     stripRelayCheckinEnv(nextEnv);
+    if (options.syncedAccountMeta) {
+      applySyncedAccountMetaEnv(nextEnv, options.syncedAccountMeta);
+    }
     applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy ?? previousEnv.NO_PROXY, input.baseUrl);
     if (options.qoderBrowserAuth && !input.apiKey?.trim() && names.tokenEnv) {
       // Clear any stale PAT on the target so the freshly synced browser login takes effect cleanly.
@@ -2953,6 +3119,14 @@ export async function saveAccountViaPaseoClient(
       CODEX_HOME: dir,
       NO_PROXY: input.noProxy?.trim() || buildDefaultNoProxy(),
     };
+    if (options.syncedAccountMeta) {
+      applySyncedAccountMetaEnv(nextEnv, options.syncedAccountMeta);
+    } else if (!options.crossHostDeploy) {
+      applySyncedAccountMetaEnv(nextEnv, {
+        email: previousEnv[ACCOUNT_EMAIL_ENV],
+        planType: previousEnv[ACCOUNT_PLAN_ENV],
+      });
+    }
     applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy);
     nextEntry = {
       extends: "codex",
@@ -2980,6 +3154,14 @@ export async function saveAccountViaPaseoClient(
     };
     if (oauthToken) nextEnv.CLAUDE_CODE_OAUTH_TOKEN = oauthToken;
     else if (apiKey) nextEnv.ANTHROPIC_API_KEY = apiKey;
+    if (options.syncedAccountMeta) {
+      applySyncedAccountMetaEnv(nextEnv, options.syncedAccountMeta);
+    } else if (!options.crossHostDeploy) {
+      applySyncedAccountMetaEnv(nextEnv, {
+        email: previousEnv[ACCOUNT_EMAIL_ENV],
+        planType: previousEnv[ACCOUNT_PLAN_ENV],
+      });
+    }
     applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy);
     nextEntry = {
       extends: "claude",
@@ -3122,7 +3304,13 @@ export async function saveAccountViaPaseoClient(
     await options.deployModelKey(id);
     hasDeployedAcpKey = true;
   }
-  let deployWarning: string | undefined = options.antigravityAuthWarning;
+  const deployWarnings: string[] = [];
+  if (options.antigravityAuthWarning) {
+    deployWarnings.push(options.antigravityAuthWarning);
+  }
+  if (isolatedAntigravityRouteWarning) {
+    deployWarnings.push(isolatedAntigravityRouteWarning);
+  }
   if (options.crossHostDeploy && input.kind === "domestic-acp" && enabled) {
     await client.providers.refresh({ providers: [id] });
     const snapshot = await client.providers.snapshot();
@@ -3140,10 +3328,11 @@ export async function saveAccountViaPaseoClient(
           effectiveDomesticPreset === "minimax-code" ||
           input.mode === "create")
       ) {
-        deployWarning =
+        deployWarnings.push(
           effectiveDomesticPreset === "minimax-code"
             ? "Sign in on the target host, or enter a MiniMax API key and send the account again."
-            : "Sign in on the target host, or enter a PAT and send the account again.";
+            : "Sign in on the target host, or enter a PAT and send the account again.",
+        );
       } else {
         throw new Error(
           `Saved settings for ${input.label}, but the target host is not ready: ${entry?.error || entry?.status || "Provider not found"}. Check the target launch command and sign-in status.`,
@@ -3165,7 +3354,18 @@ export async function saveAccountViaPaseoClient(
     }
   } else {
     await client.providers.refresh({ providers: [id] }).catch(() => undefined);
+    if (isolatedAntigravityCheckLiveStatus && enabled && !isolatedAntigravityRouteWarning) {
+      const snap = await client.providers.snapshot().catch(() => null);
+      const liveEntry = snap?.entries.find((candidate) => candidate.provider === id);
+      if (liveEntry && (liveEntry.status === "error" || liveEntry.status === "unavailable")) {
+        deployWarnings.push(
+          liveEntry.error ||
+            `${id} is ${liveEntry.status} on the target host. Check that the CLI is installed and the SSH route / sign-in is ready.`,
+        );
+      }
+    }
   }
+  const deployWarning = deployWarnings.length > 0 ? deployWarnings.join(" ") : undefined;
   return { id, label: input.label, ...(deployWarning ? { warning: deployWarning } : {}) };
 }
 

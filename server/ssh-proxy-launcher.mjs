@@ -856,7 +856,11 @@ export async function readSharedTunnelProxy(sourceServerId, options = {}) {
 function stripInternalEnv(baseEnv) {
   const out = { ...baseEnv };
   for (const key of Object.keys(out)) {
-    if (/^(paseo_proxy_source_|paseo_original_command$|paseo_antigravity_use_token_file$)/i.test(key)) {
+    if (
+      /^(paseo_proxy_source_|paseo_original_command$|paseo_antigravity_use_token_file$|paseo_account_email$|paseo_account_plan$)/i.test(
+        key,
+      )
+    ) {
       delete out[key];
     }
   }

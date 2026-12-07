@@ -100,4 +100,75 @@ describe("antigravity-auth-sync", () => {
     );
     expect(imported).toEqual({ ok: true, email: "sync@example.com" });
   });
+
+  test("exportAntigravityAuth and importAntigravityAuth isolate accounts by provider id and antigravityHome", async () => {
+    const srcHome = await mkdtemp(path.join(os.tmpdir(), "paseo-agy-iso-src-"));
+    const dstHome = await mkdtemp(path.join(os.tmpdir(), "paseo-agy-iso-dst-"));
+    tempDirs.push(srcHome, dstHome);
+
+    const builtinPayload = JSON.stringify({
+      token: { refresh_token: "1//builtin-refresh" },
+      id_token_email: "builtin@example.com",
+    });
+    const isolatedPayload = JSON.stringify({
+      token: { refresh_token: "1//isolated-refresh" },
+      auth_method: "consumer",
+      id_token_email: "isolated@example.com",
+    });
+    const srcIsolatedDir = path.join(srcHome, ".antigravity-official");
+
+    const srcPaseo = {
+      config: {
+        get: async () => ({
+          config: {
+            providers: {
+              "antigravity-official": {
+                extends: "acp",
+                env: { ANTIGRAVITY_HOME: srcIsolatedDir },
+              },
+            },
+          },
+        }),
+      },
+    } as unknown as Parameters<typeof exportAntigravityAuth>[0];
+
+    await writeLocalAntigravityAuth(builtinPayload, { homedir: () => srcHome });
+    await importAntigravityAuth(
+      srcPaseo,
+      { id: "antigravity-official", tokenJson: isolatedPayload },
+      { homedir: () => srcHome },
+    );
+
+    // Export isolated account by id — must read isolated token, NOT built-in token.
+    const exported = await exportAntigravityAuth(
+      srcPaseo,
+      { id: "antigravity-official" },
+      { homedir: () => srcHome, antigravityHome: () => "" },
+    );
+    expect(exported.email).toBe("isolated@example.com");
+    expect(exported.authMethod).toBe("consumer");
+    expect(JSON.parse(exported.tokenJson).token.refresh_token).toBe("1//isolated-refresh");
+
+    // Import into target isolated dir without touching target default home token.
+    const dstPaseo = {
+      config: { get: async () => ({ config: { providers: {} } }) },
+    } as unknown as Parameters<typeof importAntigravityAuth>[0];
+    const imported = await importAntigravityAuth(
+      dstPaseo,
+      {
+        id: "antigravity-official",
+        antigravityHome: "~/.antigravity-official",
+        tokenJson: exported.tokenJson,
+      },
+      { homedir: () => dstHome },
+    );
+    expect(imported).toEqual({ ok: true, email: "isolated@example.com" });
+
+    const writtenIsolated = await readFile(
+      getAntigravityTokenPath(path.join(dstHome, ".antigravity-official")),
+      "utf8",
+    );
+    expect(JSON.parse(writtenIsolated).id_token_email).toBe("isolated@example.com");
+    await expect(readFile(getAntigravityTokenPath(dstHome), "utf8")).rejects.toThrow();
+  });
 });

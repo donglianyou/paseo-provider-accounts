@@ -237,6 +237,7 @@
     "offCreatesASeparateRelayProviderOn": "クリアは別々のリレープロバイダーを作成します. リレーの設定で目標の内蔵{{id}}を更新します.",
     "routeTargetHostTrafficThroughOverSsh": "{{value}} 経由で SSH を経由するターゲットホストトラフィック",
     "theTargetSBuiltInUsesThe": "標的の組み込み{{value}}は,SSH SOCKS5経路を {{value2}}で起動またはサインインする際に使用します.",
+    "theTargetSIsolatedUsesThe": "対象ホストに独立アカウント「{{value}}」を作成・更新し、組み込みの Antigravity に影響せずに {{value2}} 経由の SSH SOCKS5 で通信します。",
     "existingLocalTunnelOnTheTargetOptional": "ターゲット上の現存する本地トンネル (オプション,要求上のssh -Dトンネルのデフォルト)",
     "exampleSocks5127001178912": "例:socks5://127.0.0.1:17891. 対象ホストのSSH経路を使用するには空白を残す.",
     "signInAfterSavingTo": "{{targetHostLabel}} に保存後サインインする",

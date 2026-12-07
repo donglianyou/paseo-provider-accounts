@@ -237,6 +237,7 @@
     "offCreatesASeparateRelayProviderOn": "Off creates a separate relay provider. On updates the target's built-in {{id}} with the relay settings.",
     "routeTargetHostTrafficThroughOverSsh": "Route target host traffic through {{value}} over SSH",
     "theTargetSBuiltInUsesThe": "The target's built-in {{value}} uses the SSH SOCKS5 route through {{value2}} when it starts or signs in.",
+    "theTargetSIsolatedUsesThe": "Creates or updates the isolated account {{value}} on the target host and routes its traffic through {{value2}} over SSH SOCKS5 without touching built-in Antigravity.",
     "existingLocalTunnelOnTheTargetOptional": "Existing local tunnel on the target (optional, defaults to an on-demand ssh -D tunnel)",
     "exampleSocks5127001178912": "Example: socks5://127.0.0.1:17891. Leave blank to use the target host's SSH route.",
     "signInAfterSavingTo": "Sign in after saving to {{targetHostLabel}}",

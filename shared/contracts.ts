@@ -1238,6 +1238,14 @@ export const CHECKIN_TIME_REGEX = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 export const RELAY_CHECKIN_TOKEN_ENV = "PASEO_RELAY_CHECKIN_TOKEN";
 export const RELAY_CHECKIN_USER_ENV = "PASEO_RELAY_CHECKIN_USER";
 export const RELAY_CHECKIN_PATH_ENV = "PASEO_RELAY_CHECKIN_PATH";
+export const ACCOUNT_EMAIL_ENV = "PASEO_ACCOUNT_EMAIL";
+export const ACCOUNT_PLAN_ENV = "PASEO_ACCOUNT_PLAN";
+
+export function formatAntigravityPlanType(authMethod: string | null | undefined): string | null {
+  const trimmed = authMethod?.trim() ?? "";
+  if (!trimmed) return null;
+  return trimmed === "consumer" ? "Google personal" : trimmed;
+}
 
 export function normalizeRelayCheckinPath(rawPath: string | undefined | null): string | null {
   const trimmed = (rawPath ?? "").trim();
@@ -1560,6 +1568,7 @@ export const importMiniMaxAuthRpc = defineRpc({
 export const AntigravityExportedAuthSchema = z.object({
   tokenJson: z.string().min(1).max(32_768),
   email: z.string().nullable().optional(),
+  authMethod: z.string().nullable().optional(),
 });
 export type AntigravityExportedAuth = z.infer<typeof AntigravityExportedAuthSchema>;
 

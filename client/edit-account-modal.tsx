@@ -1042,7 +1042,9 @@ export function EditAccountModal({
 
   const supportsCrossHostSshProxyDeploy =
     pushesToOtherHosts &&
-    ((isAntigravity && antigravityMode !== "relay") || kind === "claude-official");
+    ((isAntigravity &&
+      (isEditingBuiltin ? antigravityMode !== "relay" : antigravityMode === "google-oauth")) ||
+      (kind === "claude-official" && isEditingBuiltin));
   const supportsCrossHostAntigravityAuthSync =
     isEdit && pushesToOtherHosts && isAntigravity && antigravityMode === "google-oauth";
 
@@ -1191,8 +1193,11 @@ export function EditAccountModal({
         kind === "claude-official" && claudeOauthToken.trim()
           ? claudeOauthToken.trim()
           : undefined,
-      proxySource: resolvedLocalProxySource,
-      clearSourceBinding: isEditingBuiltin && !useLocalProxySource ? true : undefined,
+      proxySource: deployMode ? null : resolvedLocalProxySource,
+      clearSourceBinding:
+        !deployMode && (isEditingBuiltin || isAntigravityOAuth) && !useLocalProxySource
+          ? true
+          : undefined,
       overwriteTargetBuiltin: overwriteTargetBuiltin || undefined,
       disableWebSearch:
         kind === "claude-relay" || isAntigravityRelay ? disableWebSearch : undefined,
@@ -2906,7 +2911,15 @@ export function EditAccountModal({
                         {t("editor.routeTargetHostTrafficThroughOverSsh", { value: editing?.proxySource?.hostLabel ?? targetHostLabel })}
                       </Text>
                       <Text style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}>
-                        {t("editor.theTargetSBuiltInUsesThe", { value: isAntigravity ? "Antigravity" : "Claude", value2: editing?.proxySource?.hostLabel ?? targetHostLabel })}
+                        {!isEditingBuiltin && isAntigravityOAuth
+                          ? t("editor.theTargetSIsolatedUsesThe", {
+                              value: label.trim() || editing?.label || "Antigravity",
+                              value2: editing?.proxySource?.hostLabel ?? targetHostLabel,
+                            })
+                          : t("editor.theTargetSBuiltInUsesThe", {
+                              value: isAntigravity ? "Antigravity" : "Claude",
+                              value2: editing?.proxySource?.hostLabel ?? targetHostLabel,
+                            })}
                       </Text>
                     </View>
                     <Switch

@@ -237,6 +237,7 @@
     "offCreatesASeparateRelayProviderOn": "On crée un fournisseur de relais séparé, en mettant à jour le {{id}} intégré de la cible avec les paramètres de relais.",
     "routeTargetHostTrafficThroughOverSsh": "Route du trafic d'hôte cible à travers {{value}} sur SSH",
     "theTargetSBuiltInUsesThe": "Le {{value}} intégré de la cible utilise la route SSH SOCKS5 à travers {{value2}} lorsqu'il démarre ou se connecte.",
+    "theTargetSIsolatedUsesThe": "Crée ou met à jour le compte isolé {{value}} sur l’hôte cible et achemine son trafic via SSH SOCKS5 à travers {{value2}} sans modifier Antigravity intégré.",
     "existingLocalTunnelOnTheTargetOptional": "Tunnel local existant sur la cible (facultatif, par défaut pour un tunnel ssh -D sur demande)",
     "exampleSocks5127001178912": "Exemple: socks5://127.0.0.1:17891. Laissez vide pour utiliser la route SSH de l'hôte cible.",
     "signInAfterSavingTo": "Connectez-vous après avoir enregistré à {{targetHostLabel}}",

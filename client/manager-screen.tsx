@@ -21,6 +21,7 @@ import {
   exportMiniMaxAuthRpc,
   exportQoderAuthRpc,
   exportWorkBuddyAuthRpc,
+  formatAntigravityPlanType,
   getAccountCheckinCapability,
   getCheckinStateRpc,
   getRuntimeBundleRpc,
@@ -32,6 +33,7 @@ import {
   isQoderPreset,
   isRelayAccountKind,
   isWorkBuddyPreset,
+  isManagedBuiltinId,
   isManagedDomesticPreset,
   lanProxySettings,
   listAccountsRpc,
@@ -87,6 +89,7 @@ import {
   saveCodexSourceViaPaseoClient,
   saveProxySourceViaPaseoClient,
   toggleAccountViaPaseoClient,
+  type SyncedAccountMetadata,
 } from "./remote-host-adapter";
 import { stageRuntimeBundleViaPaseoClient } from "./remote-exec";
 import {
@@ -1067,8 +1070,9 @@ export function AccountsManagerView({
         deployTargets.length > 0
       ) {
         try {
-          if (deployOriginId === host.id && (!input.id || input.id === "antigravity")) {
+          if (deployOriginId === host.id) {
             exportedAntigravityAuth = await exportAntigravityAuth({
+              ...(input.id ? { id: input.id } : {}),
               sourceServerId: deployOriginId,
             });
           } else {
@@ -1078,15 +1082,12 @@ export function AccountsManagerView({
                 input.id,
               );
             } catch (directErr) {
-              if (!input.id || input.id === "antigravity") {
-                try {
-                  exportedAntigravityAuth = await exportAntigravityAuth({
-                    sourceServerId: deployOriginId,
-                  });
-                } catch {
-                  throw directErr;
-                }
-              } else {
+              try {
+                exportedAntigravityAuth = await exportAntigravityAuth({
+                  ...(input.id ? { id: input.id } : {}),
+                  sourceServerId: deployOriginId,
+                });
+              } catch {
                 throw directErr;
               }
             }
@@ -1098,11 +1099,11 @@ export function AccountsManagerView({
       }
 
       const hydrateAntigravityFor = (targetId: string) =>
-        exportedAntigravityAuth &&
-        targetId === host.id &&
-        (!input.id || input.id === "antigravity")
-          ? async () => {
+        exportedAntigravityAuth && targetId === host.id
+          ? async (antigravityHome?: string) => {
               await importAntigravityAuth({
+                ...(input.id ? { id: input.id } : {}),
+                ...(antigravityHome ? { antigravityHome } : {}),
                 tokenJson: exportedAntigravityAuth!.tokenJson,
               });
             }
@@ -1182,27 +1183,84 @@ export function AccountsManagerView({
               input.kind === "domestic-acp" ? input.customCommand : undefined,
           };
         }
+        if (input.kind === "antigravity") {
+          return {
+            ...input,
+            ...mergedSecrets,
+            isolatedDir: undefined,
+          };
+        }
         return {
           ...input,
           ...mergedSecrets,
         };
       };
 
+      const syncedAccountMeta: SyncedAccountMetadata | undefined = (() => {
+        if (
+          input.kind === "antigravity" &&
+          (input.antigravityMode ?? "google-oauth") === "google-oauth"
+        ) {
+          if (!exportedAntigravityAuth) return undefined;
+          const email = exportedAntigravityAuth.email ?? editing?.accountEmail ?? null;
+          const planType =
+            formatAntigravityPlanType(exportedAntigravityAuth.authMethod) ??
+            editing?.planType ??
+            null;
+          return email || planType ? { email, planType } : undefined;
+        }
+        if (
+          input.kind === "domestic-acp" &&
+          (qoderBrowserAuth ||
+            workbuddyAuth ||
+            minimaxAuth ||
+            syncedQoderPat ||
+            syncedWorkBuddyApiKey ||
+            syncedMiniMaxApiKey)
+        ) {
+          const email = editing?.accountEmail ?? null;
+          const planType = editing?.planType ?? null;
+          return email || planType ? { email, planType } : undefined;
+        }
+        if (
+          input.kind === "claude-official" &&
+          (input.claudeOauthToken?.trim() ||
+            inheritedClaudeOauthToken ||
+            input.apiKey?.trim() ||
+            inheritedApiKey)
+        ) {
+          const email = editing?.accountEmail ?? null;
+          const planType = editing?.planType ?? null;
+          return email || planType ? { email, planType } : undefined;
+        }
+        return undefined;
+      })();
+
+      const isBuiltinDeployTarget = Boolean(
+        input.isBuiltinEdit || (input.id && isManagedBuiltinId(input.id)),
+      );
+      const isIsolatedAntigravityOAuthDeploy =
+        !isBuiltinDeployTarget &&
+        input.kind === "antigravity" &&
+        (input.antigravityMode ?? "google-oauth") === "google-oauth";
+
       let pushProxySource:
         | ((target: string) => Promise<{ id: string; label: string; warning?: string }>)
         | undefined;
       if (options.deployProxySource && deployTargets.length > 0) {
         const proxySrc = options.deployProxySource;
-        const agentId: "antigravity" | "claude" | "codex" =
-          input.kind === "antigravity"
-            ? "antigravity"
-            : input.kind === "claude-official"
-              ? "claude"
-              : "codex";
-        pushProxySource = (target) =>
-          target === proxySrc.serverId
-            ? saveAccountViaPaseoClient(target, buildRemotePayload(), {
+        if (isIsolatedAntigravityOAuthDeploy) {
+          pushProxySource = (target) =>
+            saveAccountViaPaseoClient(
+              target,
+              {
+                ...buildRemotePayload(),
+                proxySource: target === proxySrc.serverId ? null : proxySrc,
+                clearSourceBinding: undefined,
+              },
+              {
                 allowUpsert: true,
+                crossHostDeploy: true,
                 ensureRuntime: () => ensureRemoteRuntime(target),
                 ...(exportedAntigravityAuth
                   ? {
@@ -1213,23 +1271,51 @@ export function AccountsManagerView({
                 ...(antigravityAuthSkipWarning
                   ? { antigravityAuthWarning: antigravityAuthSkipWarning }
                   : {}),
-              })
-            : saveProxySourceViaPaseoClient(target, agentId, proxySrc, {
-                enabled: input.enabled,
-                apiKey: input.apiKey?.trim() || inheritedApiKey,
-                claudeOauthToken: input.claudeOauthToken?.trim() || inheritedClaudeOauthToken,
-                noProxy: input.noProxy,
-                ensureRuntime: () => ensureRemoteRuntime(target),
-                ...(agentId === "antigravity" && exportedAntigravityAuth
-                  ? {
-                      antigravityAuth: exportedAntigravityAuth,
-                      hydrateAntigravityAuth: hydrateAntigravityFor(target),
-                    }
-                  : {}),
-                ...(agentId === "antigravity" && antigravityAuthSkipWarning
-                  ? { antigravityAuthWarning: antigravityAuthSkipWarning }
-                  : {}),
-              });
+                ...(syncedAccountMeta ? { syncedAccountMeta } : {}),
+              },
+            );
+        } else if (isBuiltinDeployTarget) {
+          const agentId: "antigravity" | "claude" | "codex" =
+            input.kind === "antigravity"
+              ? "antigravity"
+              : input.kind === "claude-official"
+                ? "claude"
+                : "codex";
+          pushProxySource = (target) =>
+            target === proxySrc.serverId
+              ? saveAccountViaPaseoClient(target, buildRemotePayload(), {
+                  allowUpsert: true,
+                  crossHostDeploy: true,
+                  ensureRuntime: () => ensureRemoteRuntime(target),
+                  ...(exportedAntigravityAuth
+                    ? {
+                        antigravityAuth: exportedAntigravityAuth,
+                        hydrateAntigravityAuth: hydrateAntigravityFor(target),
+                      }
+                    : {}),
+                  ...(antigravityAuthSkipWarning
+                    ? { antigravityAuthWarning: antigravityAuthSkipWarning }
+                    : {}),
+                  ...(syncedAccountMeta ? { syncedAccountMeta } : {}),
+                })
+              : saveProxySourceViaPaseoClient(target, agentId, proxySrc, {
+                  enabled: input.enabled,
+                  apiKey: input.apiKey?.trim() || inheritedApiKey,
+                  claudeOauthToken: input.claudeOauthToken?.trim() || inheritedClaudeOauthToken,
+                  noProxy: input.noProxy,
+                  ensureRuntime: () => ensureRemoteRuntime(target),
+                  ...(agentId === "antigravity" && exportedAntigravityAuth
+                    ? {
+                        antigravityAuth: exportedAntigravityAuth,
+                        hydrateAntigravityAuth: hydrateAntigravityFor(target),
+                      }
+                    : {}),
+                  ...(agentId === "antigravity" && antigravityAuthSkipWarning
+                    ? { antigravityAuthWarning: antigravityAuthSkipWarning }
+                    : {}),
+                  ...(syncedAccountMeta ? { syncedAccountMeta } : {}),
+                });
+        }
       }
 
       if (targets.length === 1) {
@@ -1292,6 +1378,7 @@ export function AccountsManagerView({
                       ...(isDeployToAnotherHost && antigravityAuthSkipWarning
                         ? { antigravityAuthWarning: antigravityAuthSkipWarning }
                         : {}),
+                      ...(isDeployToAnotherHost && syncedAccountMeta ? { syncedAccountMeta } : {}),
                     },
                   );
           setModalOpen(false);
@@ -1395,6 +1482,7 @@ export function AccountsManagerView({
             ...(isDeployTarget && antigravityAuthSkipWarning
               ? { antigravityAuthWarning: antigravityAuthSkipWarning }
               : {}),
+            ...(isDeployTarget && syncedAccountMeta ? { syncedAccountMeta } : {}),
           });
           return { label: targetLabel, ...(savedRemote.warning ? { warning: translateDiagnostic(t, savedRemote.warning) } : {}) };
         }),

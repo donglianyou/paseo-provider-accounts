@@ -543,8 +543,9 @@ export function AccountCard({
 
         <View style={cardStyles.metaRow}>
           <MetaChip icon="Tag" text={`${visual.badge} · ${account.id}`} theme={theme} />
-          {isAntigravity && account.planType ? (
-            <MetaChip icon="Sparkles" text={account.planType} theme={theme} />
+          {account.planType &&
+          (isAntigravity || Boolean(account.codexSource) || Boolean(account.proxySource)) ? (
+            <MetaChip icon="Sparkles" text={translateDiagnostic(t, account.planType)} theme={theme} />
           ) : null}
           {account.isolatedDir ? (
             <MetaChip

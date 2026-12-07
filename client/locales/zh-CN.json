@@ -237,6 +237,7 @@
     "offCreatesASeparateRelayProviderOn": "关闭（推荐）：在目标机以独立中转站条目下发，绝对不会影响目标机原有的官方账号；开启：直接把中转写入目标机内置 {{id}}。",
     "routeTargetHostTrafficThroughOverSsh": "让目标机通过 SSH 借道「{{value}}」免 VPN 出网",
     "theTargetSBuiltInUsesThe": "开启后，目标机的内置 {{value}} 启动及登录时自动走「{{value2}}」的 SSH SOCKS5 出口，无需开任何 VPN。",
+    "theTargetSIsolatedUsesThe": "开启后，会在目标机创建或更新独立账号「{{value}}」，并让该独立账号通过「{{value2}}」的 SSH SOCKS5 免 VPN 出网，不影响目标机内置 Antigravity。",
     "existingLocalTunnelOnTheTargetOptional": "目标机常驻本地隧道地址（可选，留空自动按需拉起 ssh -D）",
     "exampleSocks5127001178912": "例如 socks5://127.0.0.1:17891（留空将读取目标机 SSH 跨机链路自动建隧道）",
     "signInAfterSavingTo": "保存后自动发起登录（写入「{{targetHostLabel}}」）",

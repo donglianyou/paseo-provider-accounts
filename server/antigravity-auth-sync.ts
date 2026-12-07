@@ -14,8 +14,11 @@ const MAX_TOKEN_JSON_BYTES = 32_768;
 
 const REMOTE_READ_ANTIGRAVITY_AUTH_SCRIPT =
   "const fs=require('node:fs'),os=require('node:os'),path=require('node:path');" +
-  "const candidates=[path.join(os.homedir(),'.gemini','antigravity-cli','antigravity-oauth-token')];" +
-  "if((process.env.ANTIGRAVITY_HOME||'').trim())candidates.push(path.join(process.env.ANTIGRAVITY_HOME.trim(),'antigravity-oauth-token'));" +
+  "const h=os.homedir();" +
+  "const exp=(v)=>!v?'':v==='~'?h:(v.startsWith('~/')||v.startsWith('~\\\\'))?path.join(h,v.slice(2)):v;" +
+  "const iso=exp((process.env.PASEO_AGY_EXPORT_HOME||'').trim());" +
+  "const candidates=iso?[path.join(iso,'.gemini','antigravity-cli','antigravity-oauth-token'),path.join(iso,'antigravity-oauth-token')]:[path.join(h,'.gemini','antigravity-cli','antigravity-oauth-token')];" +
+  "if(!iso&&(process.env.ANTIGRAVITY_HOME||'').trim())candidates.push(path.join(process.env.ANTIGRAVITY_HOME.trim(),'antigravity-oauth-token'));" +
   "for(const p of candidates){try{const raw=fs.readFileSync(p,'utf8');const parsed=JSON.parse(raw);" +
   "const tok=parsed&&typeof parsed==='object'&&!Array.isArray(parsed)?parsed.token:null;" +
   "if(tok&&typeof tok==='object'&&!Array.isArray(tok)&&((typeof tok.refresh_token==='string'&&tok.refresh_token.trim())||(typeof tok.access_token==='string'&&tok.access_token.trim()))){" +
@@ -43,6 +46,7 @@ export function getAntigravityTokenPath(homedir?: string): string {
 export function validateAntigravityTokenJson(rawJson: string): {
   tokenJson: string;
   email: string | null;
+  authMethod: string | null;
 } {
   const trimmed = rawJson.trim();
   if (!trimmed || trimmed.includes("\0")) {
@@ -78,9 +82,14 @@ export function validateAntigravityTokenJson(rawJson: string): {
     typeof rec.id_token_email === "string" && rec.id_token_email.trim()
       ? rec.id_token_email.trim()
       : null;
+  const authMethod =
+    typeof rec.auth_method === "string" && rec.auth_method.trim()
+      ? rec.auth_method.trim()
+      : null;
   return {
     tokenJson: JSON.stringify(parsed),
     email,
+    authMethod,
   };
 }
 
@@ -94,22 +103,78 @@ async function readLocalServerId(deps?: AntigravityAuthSyncDeps): Promise<string
   }
 }
 
+function expandUserHomePath(rawPath: string, home: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return home;
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(home, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+async function resolveLocalIsolatedAntigravityHome(
+  paseo: PaseoApi | undefined,
+  input: { id?: string; antigravityHome?: string },
+  deps?: AntigravityAuthSyncDeps,
+): Promise<string | undefined> {
+  const home = deps?.homedir?.() ?? os.homedir();
+  const explicit = input.antigravityHome?.trim();
+  if (explicit) {
+    return expandUserHomePath(explicit, home);
+  }
+  const providerId = input.id?.trim().toLowerCase();
+  if (!providerId || providerId === "antigravity") {
+    return undefined;
+  }
+  try {
+    const configResult = await paseo?.config?.get?.();
+    const providers = (configResult?.config?.providers ?? {}) as Record<
+      string,
+      { env?: Record<string, unknown> }
+    >;
+    const configuredHome = providers[providerId]?.env?.ANTIGRAVITY_HOME;
+    if (typeof configuredHome === "string" && configuredHome.trim()) {
+      return expandUserHomePath(configuredHome, home);
+    }
+  } catch {
+    // Fall back to default isolated directory convention below.
+  }
+  return path.join(home, `.${providerId}`);
+}
+
 export async function readLocalAntigravityAuth(
   deps?: AntigravityAuthSyncDeps,
+  isolatedHome?: string,
 ): Promise<AntigravityExportedAuth> {
   const home = deps?.homedir?.() ?? os.homedir();
-  const candidates = [getAntigravityTokenPath(home)];
-  const customHome = (deps?.antigravityHome ? deps.antigravityHome() : process.env.ANTIGRAVITY_HOME)?.trim();
-  if (customHome) {
-    const customToken = path.join(customHome, "antigravity-oauth-token");
-    if (!candidates.includes(customToken)) candidates.push(customToken);
+  const resolvedIsolated = isolatedHome?.trim()
+    ? expandUserHomePath(isolatedHome, home)
+    : undefined;
+  const candidates: string[] = resolvedIsolated
+    ? [
+        getAntigravityTokenPath(resolvedIsolated),
+        path.join(resolvedIsolated, "antigravity-oauth-token"),
+      ]
+    : [getAntigravityTokenPath(home)];
+  if (!resolvedIsolated) {
+    const customHome = (
+      deps?.antigravityHome ? deps.antigravityHome() : process.env.ANTIGRAVITY_HOME
+    )?.trim();
+    if (customHome) {
+      const customToken = path.join(customHome, "antigravity-oauth-token");
+      if (!candidates.includes(customToken)) candidates.push(customToken);
+    }
   }
 
   for (const candidate of candidates) {
     try {
       const raw = await readFile(candidate, "utf8");
       const validated = validateAntigravityTokenJson(raw);
-      return { tokenJson: validated.tokenJson, email: validated.email };
+      return {
+        tokenJson: validated.tokenJson,
+        email: validated.email,
+        authMethod: validated.authMethod,
+      };
     } catch {
       // Try next candidate.
     }
@@ -133,10 +198,12 @@ async function writeFileAtomic(filePath: string, content: string): Promise<void>
 export async function writeLocalAntigravityAuth(
   rawTokenJson: string,
   deps?: AntigravityAuthSyncDeps,
+  isolatedHome?: string,
 ): Promise<{ ok: true; email: string | null }> {
   const validated = validateAntigravityTokenJson(rawTokenJson);
   const home = deps?.homedir?.() ?? os.homedir();
-  const tokenPath = getAntigravityTokenPath(home);
+  const targetHome = isolatedHome?.trim() ? expandUserHomePath(isolatedHome, home) : home;
+  const tokenPath = getAntigravityTokenPath(targetHome);
   await mkdir(path.dirname(tokenPath), { recursive: true, mode: 0o700 });
   await writeFileAtomic(tokenPath, `${validated.tokenJson}\n`);
   return { ok: true, email: validated.email };
@@ -146,7 +213,11 @@ function quoteShellArg(arg: string): string {
   return `'${arg.replaceAll("'", "'\\''")}'`;
 }
 
-function buildRemoteReadCommand(route: SshSourceRoute): string {
+function buildRemoteReadCommand(route: SshSourceRoute, isolatedHome?: string): string {
+  const exportHome = isolatedHome?.trim() || "";
+  if (exportHome && (exportHome.includes("\0") || exportHome.includes("\n") || exportHome.includes("\r"))) {
+    throw new Error("Invalid Antigravity home directory.");
+  }
   const nodeArgs = ["node", "-e", REMOTE_READ_ANTIGRAVITY_AUTH_SCRIPT];
   if (route.container) {
     if (!SAFE_ID.test(route.container)) {
@@ -168,10 +239,14 @@ function buildRemoteReadCommand(route: SshSourceRoute): string {
       "exec",
       ...(containerUser ? ["-u", containerUser] : []),
       ...(containerHome ? ["-w", containerHome, "-e", `HOME=${containerHome}`] : []),
+      ...(exportHome ? ["-e", `PASEO_AGY_EXPORT_HOME=${exportHome}`] : []),
       route.container,
       ...nodeArgs,
     ];
     return dockerArgs.map(quoteShellArg).join(" ");
+  }
+  if (exportHome) {
+    return ["env", `PASEO_AGY_EXPORT_HOME=${exportHome}`, ...nodeArgs].map(quoteShellArg).join(" ");
   }
   return nodeArgs.map(quoteShellArg).join(" ");
 }
@@ -179,6 +254,7 @@ function buildRemoteReadCommand(route: SshSourceRoute): string {
 export async function readRemoteAntigravityAuthViaSsh(
   route: SshSourceRoute,
   deps?: AntigravityAuthSyncDeps,
+  isolatedHome?: string,
 ): Promise<AntigravityExportedAuth> {
   const sshHost = route.sshHost.trim();
   if (!SAFE_SSH_HOST.test(sshHost)) {
@@ -187,7 +263,7 @@ export async function readRemoteAntigravityAuthViaSsh(
   const exec = deps?.exec ?? execCommand;
   const platform = deps?.platform ?? process.platform;
   const sshBin = platform === "win32" ? "ssh" : "/usr/bin/ssh";
-  const remoteCmd = buildRemoteReadCommand(route);
+  const remoteCmd = buildRemoteReadCommand(route, isolatedHome);
   const sshArgs = [
     "-T",
     "-oBatchMode=yes",
@@ -200,18 +276,23 @@ export async function readRemoteAntigravityAuthViaSsh(
   ];
   const { stdout } = await exec(sshBin, sshArgs, { timeout: 15_000, maxBuffer: 65_536 });
   const validated = validateAntigravityTokenJson(stdout);
-  return { tokenJson: validated.tokenJson, email: validated.email };
+  return {
+    tokenJson: validated.tokenJson,
+    email: validated.email,
+    authMethod: validated.authMethod,
+  };
 }
 
 export async function exportAntigravityAuth(
-  _paseo: PaseoApi,
-  input: { sourceServerId?: string } = {},
+  paseo: PaseoApi,
+  input: { id?: string; sourceServerId?: string; antigravityHome?: string } = {},
   deps?: AntigravityAuthSyncDeps,
 ): Promise<AntigravityExportedAuth> {
   const localServerId = await readLocalServerId(deps);
   const requestedSource = input.sourceServerId?.trim();
   if (!requestedSource || (localServerId && requestedSource === localServerId)) {
-    return readLocalAntigravityAuth(deps);
+    const isolatedHome = await resolveLocalIsolatedAntigravityHome(paseo, input, deps);
+    return readLocalAntigravityAuth(deps, isolatedHome);
   }
   const listRoutesFn = deps?.listRoutes ?? listSshRoutes;
   const { routes } = await listRoutesFn();
@@ -221,13 +302,19 @@ export async function exportAntigravityAuth(
       `No SSH route configured for source host "${requestedSource}" to export Antigravity sign-in.`,
     );
   }
-  return readRemoteAntigravityAuthViaSsh(route, deps);
+  const remoteIsolatedHome =
+    input.antigravityHome?.trim() ||
+    (input.id?.trim() && input.id.trim().toLowerCase() !== "antigravity"
+      ? `~/.${input.id.trim().toLowerCase()}`
+      : undefined);
+  return readRemoteAntigravityAuthViaSsh(route, deps, remoteIsolatedHome);
 }
 
 export async function importAntigravityAuth(
-  _paseo: PaseoApi,
-  input: { tokenJson: string },
+  paseo: PaseoApi,
+  input: { id?: string; antigravityHome?: string; tokenJson: string },
   deps?: AntigravityAuthSyncDeps,
 ): Promise<{ ok: true; email: string | null }> {
-  return writeLocalAntigravityAuth(input.tokenJson, deps);
+  const isolatedHome = await resolveLocalIsolatedAntigravityHome(paseo, input, deps);
+  return writeLocalAntigravityAuth(input.tokenJson, deps, isolatedHome);
 }
