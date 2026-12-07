@@ -569,6 +569,39 @@ describe("resolveTargetCommand and readSharedTunnelProxy", () => {
     expect(withFile.SSH_CONNECTION).toBe("127.0.0.1 1 127.0.0.1 22");
   });
 
+  it("isolates HOME/USERPROFILE and forces SSH_CONNECTION when ANTIGRAVITY_HOME is set", () => {
+    const posixEnv: Record<string, string | undefined> = {};
+    applyAntigravityTokenFileEnv(
+      posixEnv,
+      "antigravity",
+      ["acp", "--disable-telemetry"],
+      { ANTIGRAVITY_HOME: "~/.antigravity-official" },
+      "/Users/tester",
+      "darwin",
+    );
+    expect(posixEnv.HOME).toBe(path.join("/Users/tester", ".antigravity-official"));
+    expect(posixEnv.USERPROFILE).toBeUndefined();
+    expect(posixEnv.SSH_CONNECTION).toBe("127.0.0.1 1 127.0.0.1 22");
+
+    const winEnv: Record<string, string | undefined> = {
+      HOMEDRIVE: "C:",
+      HOMEPATH: "\\Users\\tester",
+    };
+    applyAntigravityTokenFileEnv(
+      winEnv,
+      "antigravity",
+      ["acp", "--disable-telemetry"],
+      { ANTIGRAVITY_HOME: "C:\\Users\\tester\\.antigravity-official" },
+      "C:\\Users\\tester",
+      "win32",
+    );
+    expect(winEnv.HOME).toBe("C:\\Users\\tester\\.antigravity-official");
+    expect(winEnv.USERPROFILE).toBe("C:\\Users\\tester\\.antigravity-official");
+    expect(winEnv.HOMEDRIVE).toBeUndefined();
+    expect(winEnv.HOMEPATH).toBeUndefined();
+    expect(winEnv.SSH_CONNECTION).toBe("127.0.0.1 1 127.0.0.1 22");
+  });
+
   it("reads a live shared tunnel state file from PASEO_HOME", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paseo-shared-tunnel-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));

@@ -591,4 +591,44 @@ describe("single-host remote pluginless operations", () => {
       }),
     ).toEqual({ apiKey: "tok-custom" });
   });
+
+  test("creates an isolated official Antigravity Google OAuth account on a remote host without touching built-in", async () => {
+    mockClient.config.get.mockResolvedValueOnce({
+      config: {
+        providers: {
+          antigravity: { enabled: true },
+        },
+      },
+    });
+    const ensureRuntime = vi.fn().mockResolvedValue(undefined);
+    const saved = await saveAccountViaPaseoClient(
+      "srv_remote",
+      {
+        mode: "create",
+        id: "antigravity-official-2",
+        kind: "antigravity",
+        antigravityMode: "google-oauth",
+        label: "Antigravity (2号)",
+        enabled: true,
+      },
+      { ensureRuntime },
+    );
+
+    expect(saved.id).toBe("antigravity-official-2");
+    expect(ensureRuntime).toHaveBeenCalledTimes(1);
+    const patched = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
+      providers: Record<
+        string,
+        { extends?: string; command?: string[]; env?: Record<string, string> }
+      >;
+    };
+    expect(patched.providers.antigravity).toBeUndefined();
+    const entry = patched.providers["antigravity-official-2"];
+    expect(entry?.extends).toBe("acp");
+    expect(entry?.env?.PASEO_ACCOUNT_KIND).toBe("antigravity-oauth");
+    expect(entry?.env?.ANTIGRAVITY_HOME).toBe("~/.antigravity-official-2");
+    expect(entry?.env?.PASEO_ANTIGRAVITY_USE_TOKEN_FILE).toBe("1");
+    expect(entry?.env?.HOME).toBeUndefined();
+    expect(entry?.command?.slice(-3)).toEqual(["--paseo-agent=antigravity", "acp", "--disable-telemetry"]);
+  });
 });

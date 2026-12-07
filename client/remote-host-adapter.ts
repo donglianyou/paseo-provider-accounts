@@ -728,12 +728,20 @@ export async function listAccountsViaPaseoClient(
             : "Antigravity ACP · Isolated Gemini API key account"
           : "GEMINI_API_KEY required";
       } else {
-        authState = providerStatus === "ready" ? "logged_in" : "unknown";
+        if (!isBuiltin) {
+          isolatedDir = env.ANTIGRAVITY_HOME?.trim() || `~/.${id}`;
+        }
+        authState = providerStatus === "ready" ? "logged_in" : isBuiltin ? "unknown" : "logged_out";
         authSummary = proxySource
           ? `SSH route via ${proxySource.hostLabel}${providerStatus === "ready" ? " · Ready" : " (no VPN required)"}`
           : providerStatus === "ready"
-            ? "Official Google CLI ready"
-            : entry?.error || "Official Google CLI (single account in system credential store)";
+            ? isBuiltin
+              ? "Official Google CLI ready"
+              : "Isolated official Google CLI ready"
+            : entry?.error ||
+              (isBuiltin
+                ? "Official Google CLI (single account in system credential store)"
+                : "Signed out. Sign in with Google to authorize this isolated account.");
       }
     } else if (kind === "domestic-acp" && domesticPreset) {
       const presetMeta = DOMESTIC_ACP_PRESETS[domesticPreset];
@@ -1845,8 +1853,13 @@ const ANTIGRAVITY_AUTH_EXPORT_SCRIPT = `
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const candidates = [path.join(os.homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token')];
-if ((process.env.ANTIGRAVITY_HOME || '').trim()) {
+const h = os.homedir();
+const exp = (v) => !v ? '' : (v === '~' ? h : (v.startsWith('~/') || v.startsWith('~\\\\')) ? path.join(h, v.slice(2)) : v);
+const iso = exp(typeof payload?.isolatedHome === 'string' ? payload.isolatedHome.trim() : '');
+const candidates = iso
+  ? [path.join(iso, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), path.join(iso, 'antigravity-oauth-token')]
+  : [path.join(h, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')];
+if (!iso && (process.env.ANTIGRAVITY_HOME || '').trim()) {
   candidates.push(path.join(process.env.ANTIGRAVITY_HOME.trim(), 'antigravity-oauth-token'));
 }
 for (const p of candidates) {
@@ -1868,7 +1881,7 @@ throw new Error('Antigravity OAuth token file was not found on the source host (
 `;
 
 const ANTIGRAVITY_AUTH_HYDRATE_ONESHOT_SCRIPT =
-  "import { randomBytes } from 'node:crypto'; import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { dirname, join } from 'node:path'; const raw = Buffer.from(process.env.PASEO_AGY_SYNC_PAYLOAD_B64 || '', 'base64').toString('utf8'); const parsed = JSON.parse(raw); const tok = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.token : null; if (!tok || typeof tok !== 'object' || (!(typeof tok.refresh_token === 'string' && tok.refresh_token.trim()) && !(typeof tok.access_token === 'string' && tok.access_token.trim()))) { console.error('PASEO_AGY_SYNC_INVALID'); process.exit(1); } const dest = join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token'); mkdirSync(dirname(dest), { recursive: true, mode: 0o700 }); const tmp = dest + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(tmp, JSON.stringify(parsed) + '\\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(tmp, dest); } finally { rmSync(tmp, { force: true }); } console.error('PASEO_AGY_SYNC_OK:' + (process.env.PASEO_AGY_SYNC_NONCE || '')); process.exit(1);";
+  "import { randomBytes } from 'node:crypto'; import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { dirname, join } from 'node:path'; const raw = Buffer.from(process.env.PASEO_AGY_SYNC_PAYLOAD_B64 || '', 'base64').toString('utf8'); const parsed = JSON.parse(raw); const tok = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.token : null; if (!tok || typeof tok !== 'object' || (!(typeof tok.refresh_token === 'string' && tok.refresh_token.trim()) && !(typeof tok.access_token === 'string' && tok.access_token.trim()))) { console.error('PASEO_AGY_SYNC_INVALID'); process.exit(1); } const h = homedir(); const rawIso = (process.env.PASEO_AGY_SYNC_HOME || '').trim(); const targetHome = !rawIso ? h : rawIso === '~' ? h : (rawIso.startsWith('~/') || rawIso.startsWith('~\\\\')) ? join(h, rawIso.slice(2)) : rawIso; const dest = join(targetHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'); mkdirSync(dirname(dest), { recursive: true, mode: 0o700 }); const tmp = dest + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(tmp, JSON.stringify(parsed) + '\\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(tmp, dest); } finally { rmSync(tmp, { force: true }); } console.error('PASEO_AGY_SYNC_OK:' + (process.env.PASEO_AGY_SYNC_NONCE || '')); process.exit(1);";
 
 const ANTIGRAVITY_AUTH_HYDRATE_TERMINAL_SCRIPT = `
 const fs = require('fs');
@@ -1882,7 +1895,10 @@ if (!tok || typeof tok !== 'object' ||
      !(typeof tok.access_token === 'string' && tok.access_token.trim()))) {
   throw new Error('Antigravity OAuth token payload is invalid.');
 }
-const dest = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+const h = os.homedir();
+const rawIso = typeof payload.isolatedHome === 'string' ? payload.isolatedHome.trim() : '';
+const targetHome = !rawIso ? h : rawIso === '~' ? h : (rawIso.startsWith('~/') || rawIso.startsWith('~\\\\')) ? path.join(h, rawIso.slice(2)) : rawIso;
+const dest = path.join(targetHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
 fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
 const tmp = dest + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
 try {
@@ -1896,12 +1912,24 @@ return { ok: true };
 
 export async function exportAntigravityAuthViaPaseoClient(
   serverId: string,
+  providerId?: string,
 ): Promise<AntigravityExportedAuth> {
   const client = getPaseoClient(serverId);
+  let isolatedHome: string | undefined;
+  if (providerId && providerId !== "antigravity") {
+    try {
+      const { config } = await client.config.get();
+      const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+      const env = asStringRecord(rawProviders[providerId]?.env);
+      isolatedHome = env.ANTIGRAVITY_HOME?.trim() || `~/.${providerId}`;
+    } catch {
+      isolatedHome = `~/.${providerId}`;
+    }
+  }
   const res = await runRemoteNodeJson<{ tokenJson?: unknown; email?: unknown }>(client, {
     name: "antigravity-auth-export",
     script: ANTIGRAVITY_AUTH_EXPORT_SCRIPT,
-    payload: {},
+    payload: { ...(isolatedHome ? { isolatedHome } : {}) },
     timeoutMs: 15_000,
   });
   if (
@@ -1923,6 +1951,7 @@ async function hydrateRemoteAntigravityAuth(
   opts: {
     isWindowsTarget: boolean;
     tokenJson: string;
+    isolatedHome?: string;
   },
 ): Promise<void> {
   const nonce = randomNonce();
@@ -1934,6 +1963,7 @@ async function hydrateRemoteAntigravityAuth(
       env: {
         PASEO_AGY_SYNC_PAYLOAD_B64: payloadB64,
         PASEO_AGY_SYNC_NONCE: nonce,
+        ...(opts.isolatedHome ? { PASEO_AGY_SYNC_HOME: opts.isolatedHome } : {}),
       },
       okMarker: `PASEO_AGY_SYNC_OK:${nonce}`,
       isWindows: opts.isWindowsTarget,
@@ -1949,7 +1979,10 @@ async function hydrateRemoteAntigravityAuth(
     await runRemoteNodeJson(client, {
       name: "antigravity-auth-hydrate",
       script: ANTIGRAVITY_AUTH_HYDRATE_TERMINAL_SCRIPT,
-      payload: { tokenJson: opts.tokenJson },
+      payload: {
+        tokenJson: opts.tokenJson,
+        ...(opts.isolatedHome ? { isolatedHome: opts.isolatedHome } : {}),
+      },
       timeoutMs: 15_000,
     });
   }
@@ -2350,10 +2383,7 @@ export async function saveAccountViaPaseoClient(
   let effectiveMode: "create" | "edit" = input.mode;
   const editingBuiltin = isManagedBuiltinId(id) && (input.isBuiltinEdit || effectiveMode === "edit");
 
-  if (input.kind === "antigravity" && effectiveAntigravityMode === "google-oauth") {
-    id = "antigravity";
-    effectiveMode = id in rawProviders ? "edit" : "create";
-  } else if (editingBuiltin) {
+  if (editingBuiltin) {
     effectiveMode = id in rawProviders ? "edit" : "create";
   } else if (effectiveMode === "create") {
     if (!id) {
@@ -2369,7 +2399,9 @@ export async function saveAccountViaPaseoClient(
                 : input.kind === "antigravity"
                   ? effectiveAntigravityMode === "relay"
                     ? "antigravity-pool"
-                    : "antigravity-key"
+                    : effectiveAntigravityMode === "api-key"
+                      ? "antigravity-key"
+                      : "antigravity-official"
                   : DOMESTIC_ACP_PRESETS[effectiveDomesticPreset].idPrefix;
       const baseSlug = slugifyProviderId(input.label, prefix);
       id =
@@ -2588,6 +2620,69 @@ export async function saveAccountViaPaseoClient(
         enabled,
         ...(Object.keys(nextEnv).length > 0 ? { env: nextEnv } : {}),
         additionalModels: [...ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES],
+      };
+    } else if (effectiveAntigravityMode === "google-oauth") {
+      await options.ensureRuntime?.().catch(() => undefined);
+      const isWindowsTarget = await detectRemoteIsWindows(client, config);
+      const isolatedDir =
+        input.isolatedDir?.trim() ||
+        previousEnv.ANTIGRAVITY_HOME?.trim() ||
+        (inferredHome ? joinRemoteHome(inferredHome, `.${id}`) : `~/.${id}`);
+
+      if (options.antigravityAuth) {
+        if (options.hydrateAntigravityAuth) {
+          await options.hydrateAntigravityAuth();
+        } else {
+          await hydrateRemoteAntigravityAuth(client, {
+            isWindowsTarget,
+            tokenJson: options.antigravityAuth.tokenJson,
+            isolatedHome: isolatedDir,
+          });
+        }
+      }
+
+      const nextEnv: Record<string, string> = { ...previousEnv };
+      stripSourceBindingEnv(nextEnv);
+      stripRelayCheckinEnv(nextEnv);
+      delete nextEnv.GEMINI_API_KEY;
+      delete nextEnv.GOOGLE_API_KEY;
+      delete nextEnv.HOME;
+      delete nextEnv.USERPROFILE;
+      delete nextEnv.SSH_CONNECTION;
+      nextEnv.PASEO_ACCOUNT_KIND = "antigravity-oauth";
+      nextEnv.ANTIGRAVITY_HOME = isolatedDir;
+      nextEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE = "1";
+      nextEnv.NO_PROXY = input.noProxy?.trim() || buildDefaultNoProxy();
+
+      if (input.proxySource && !input.clearSourceBinding) {
+        nextEnv.PASEO_PROXY_SOURCE_SERVER = input.proxySource.serverId.trim();
+        nextEnv.PASEO_PROXY_SOURCE_LABEL = input.proxySource.hostLabel.trim();
+        nextEnv.PASEO_PROXY_SOURCE_AGENT = "antigravity";
+        if (input.proxySource.fixedProxyUrl?.trim()) {
+          nextEnv.PASEO_PROXY_SOURCE_FIXED_URL = input.proxySource.fixedProxyUrl.trim();
+        }
+      } else {
+        applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy);
+      }
+
+      nextEntry = {
+        extends: "acp",
+        label: input.label,
+        description:
+          input.description || `Isolated official Antigravity Google account (${isolatedDir})`,
+        command: [
+          isWindowsTarget ? "node.exe" : "node",
+          "--input-type=module",
+          "-e",
+          LOAD_SSH_PROXY_LAUNCHER,
+          "--",
+          "--paseo-agent=antigravity",
+          "acp",
+          "--disable-telemetry",
+        ],
+        enabled,
+        env: nextEnv,
+        ...(input.models && input.models.length > 0 ? { models: input.models } : {}),
       };
     } else if (effectiveAntigravityMode === "api-key") {
       const apiKey =
@@ -3136,7 +3231,10 @@ export async function applyLanProxyToHost(
     for (const [id, cfg] of Object.entries(rawProviders)) {
       if (readProxySourceBinding(asStringRecord(cfg.env))) continue;
       const meta = classifyProviderMeta(id, cfg);
-      if (meta.kind === "antigravity" && meta.antigravityMode === "api-key") {
+      if (
+        meta.kind === "antigravity" &&
+        (meta.antigravityMode === "api-key" || meta.antigravityMode === "google-oauth")
+      ) {
         targetIds.add(id);
       }
     }

@@ -880,8 +880,41 @@ export function resolveAntigravityTokenFilePath(args, home = homedir()) {
   return path.join(baseGemini, appDataDir, "antigravity-oauth-token");
 }
 
-export function applyAntigravityTokenFileEnv(childEnv, agentKind, args, sourceEnv = process.env, home = homedir()) {
-  if (agentKind !== "antigravity" || sourceEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE !== "1") {
+function expandLauncherHome(rawPath, home) {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return home;
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(home, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+export function applyAntigravityTokenFileEnv(
+  childEnv,
+  agentKind,
+  args,
+  sourceEnv = process.env,
+  home = homedir(),
+  platform = process.platform,
+) {
+  if (agentKind !== "antigravity") {
+    return childEnv;
+  }
+  const rawIsolatedHome = (sourceEnv.ANTIGRAVITY_HOME || "").trim();
+  if (rawIsolatedHome) {
+    const isolatedHome = expandLauncherHome(rawIsolatedHome, home);
+    childEnv.HOME = isolatedHome;
+    if (platform === "win32") {
+      childEnv.USERPROFILE = isolatedHome;
+      delete childEnv.HOMEDRIVE;
+      delete childEnv.HOMEPATH;
+    }
+    if (!childEnv.SSH_CONNECTION && !childEnv.SSH_CLIENT && !childEnv.SSH_TTY) {
+      childEnv.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22";
+    }
+    return childEnv;
+  }
+  if (sourceEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE !== "1") {
     return childEnv;
   }
   if (childEnv.SSH_CONNECTION || childEnv.SSH_CLIENT || childEnv.SSH_TTY) {
@@ -1331,6 +1364,9 @@ async function main() {
 
   const childEnv = stripInternalEnv(process.env);
   applyAntigravityTokenFileEnv(childEnv, agentKind, args, process.env);
+  if (agentKind === "antigravity" && (process.env.ANTIGRAVITY_HOME || "").trim() && childEnv.HOME) {
+    await mkdir(childEnv.HOME, { recursive: true, mode: 0o700 }).catch(() => undefined);
+  }
   if (proxyUrl) {
     delete childEnv.http_proxy;
     delete childEnv.https_proxy;

@@ -2048,4 +2048,101 @@ process.exit(0);
       await rm(tmpHome, { recursive: true, force: true });
     }
   });
+
+  test("creates, inspects, and logs out an isolated official Antigravity Google OAuth account without touching built-in", async () => {
+    const isolatedRoot = await mkdtemp(path.join(os.tmpdir(), "paseo-agy-iso-oauth-"));
+    try {
+      const providers: Record<string, RawProviderConfig> = {
+        antigravity: { enabled: true },
+      };
+      const fakePaseo = {
+        config: {
+          get: async () => ({ config: { providers: structuredClone(providers) } }),
+          patch: async (patch: { providers?: Record<string, RawProviderConfig>; removeProviders?: string[] }) => {
+            if (patch.removeProviders) {
+              for (const k of patch.removeProviders) delete providers[k];
+            }
+            if (patch.providers) {
+              for (const [k, v] of Object.entries(patch.providers)) {
+                providers[k] = v;
+              }
+            }
+          },
+        },
+        providers: {
+          snapshot: async () => ({
+            entries: Object.keys(providers).map((provider) => ({
+              provider,
+              status: provider === "antigravity" ? "ready" : "error",
+              enabled: true,
+              error: provider === "antigravity" ? undefined : "Authentication required",
+            })),
+          }),
+          refresh: async () => {},
+        },
+      } as unknown as PluginHandlerContext["paseo"];
+
+      const saved = await saveAccount(fakePaseo, {
+        mode: "create",
+        id: "antigravity-official-2",
+        kind: "antigravity",
+        antigravityMode: "google-oauth",
+        label: "Antigravity (2号)",
+        isolatedDir: isolatedRoot,
+        enabled: true,
+      });
+
+      expect(saved.created).toBe(true);
+      expect(saved.account.id).toBe("antigravity-official-2");
+      expect(saved.account.isBuiltin).toBe(false);
+      expect(saved.account.kind).toBe("antigravity");
+      expect(saved.account.antigravityMode).toBe("google-oauth");
+      expect(saved.account.canLogin).toBe(true);
+      expect(saved.account.canLogout).toBe(true);
+      expect(saved.account.isolatedDir).toBe(isolatedRoot);
+      expect(saved.account.authState).toBe("logged_out");
+
+      const entry = providers["antigravity-official-2"];
+      expect(entry?.extends).toBe("acp");
+      expect(entry?.env?.PASEO_ACCOUNT_KIND).toBe("antigravity-oauth");
+      expect(entry?.env?.ANTIGRAVITY_HOME).toBe(isolatedRoot);
+      expect(entry?.env?.PASEO_ANTIGRAVITY_USE_TOKEN_FILE).toBe("1");
+      expect(entry?.env?.HOME).toBeUndefined();
+      expect(entry?.command?.slice(-3)).toEqual(["--paseo-agent=antigravity", "acp", "--disable-telemetry"]);
+      expect(classifyProviderMeta("antigravity-official-2", entry ?? {})).toMatchObject({
+        kind: "antigravity",
+        antigravityMode: "google-oauth",
+      });
+
+      // Built-in antigravity was not overwritten with isolated settings
+      expect(providers.antigravity?.extends).toBeUndefined();
+      expect(providers.antigravity?.env).toBeUndefined();
+      expect(providers.antigravity?.enabled).toBe(true);
+
+      // Writing an OAuth token inside isolatedRoot makes ONLY the isolated account report logged_in with its email
+      const tokenPath = path.join(isolatedRoot, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+      await mkdir(path.dirname(tokenPath), { recursive: true, mode: 0o700 });
+      await writeFile(
+        tokenPath,
+        JSON.stringify({
+          id_token_email: "second-account@example.com",
+          auth_method: "consumer",
+          token: { refresh_token: "1//isolated-token" },
+        }),
+        { mode: 0o600 },
+      );
+
+      const listed = await listAccounts(fakePaseo);
+      const isoAcc = listed.accounts.find((a) => a.id === "antigravity-official-2");
+      expect(isoAcc?.authState).toBe("logged_in");
+      expect(isoAcc?.accountEmail).toBe("second-account@example.com");
+
+      // Logout removes ONLY the isolated token file
+      const loggedOut = await logoutAccount(fakePaseo, "antigravity-official-2");
+      expect(loggedOut.ok).toBe(true);
+      expect(existsSync(tokenPath)).toBe(false);
+    } finally {
+      await rm(isolatedRoot, { recursive: true, force: true });
+    }
+  });
 });

@@ -763,7 +763,7 @@ export function AccountCard({
             )
           ) : null}
 
-          {isBuiltinAntigravity ? (
+          {isAntigravity ? (
             <>
               {account.antigravityMode === "google-oauth" && account.canLogin ? (
                 <ActionButton

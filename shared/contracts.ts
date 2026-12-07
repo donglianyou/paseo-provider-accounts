@@ -18,6 +18,7 @@ export const PROXY_SCHEME_REGEX = /^(?:https?|socks(?:4a?|5h?)):\/\//i;
 export const ISOLATED_DIR_ENV_KEYS = [
   "CODEX_HOME",
   "CLAUDE_CONFIG_DIR",
+  "ANTIGRAVITY_HOME",
   "TRAE_HOME",
   "QODER_CONFIG_DIR",
   "QODERCN_CONFIG_DIR",
@@ -535,14 +536,25 @@ export function classifyProviderMeta(id: string, cfg: ProviderConfigLike): Class
     };
   }
 
+  if (env.PASEO_ACCOUNT_KIND === "antigravity-oauth") {
+    return {
+      kind: "antigravity",
+      antigravityMode: "google-oauth",
+      domesticPreset: null,
+      codebuddyRegion: null,
+    };
+  }
+
   if (
     env.PASEO_ACCOUNT_KIND === "antigravity-acp" ||
     (cfg.extends === "acp" &&
       (/(?:^|[/\\])agy(?:\.exe)?$/i.test(firstBin) || id.startsWith("antigravity-")))
   ) {
+    const hasApiKey = Boolean(env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim());
+    const isIsolatedOAuth = Boolean(env.ANTIGRAVITY_HOME?.trim()) && !hasApiKey;
     return {
       kind: "antigravity",
-      antigravityMode: "api-key",
+      antigravityMode: isIsolatedOAuth ? "google-oauth" : "api-key",
       domesticPreset: null,
       codebuddyRegion: null,
     };
@@ -1554,7 +1566,9 @@ export type AntigravityExportedAuth = z.infer<typeof AntigravityExportedAuthSche
 export const exportAntigravityAuthRpc = defineRpc({
   name: "accounts.antigravity.export-auth",
   input: z.object({
+    id: z.string().trim().min(1).optional(),
     sourceServerId: z.string().trim().min(1).optional(),
+    antigravityHome: z.string().trim().min(1).optional(),
   }),
   output: AntigravityExportedAuthSchema,
 });
@@ -1562,6 +1576,8 @@ export const exportAntigravityAuthRpc = defineRpc({
 export const importAntigravityAuthRpc = defineRpc({
   name: "accounts.antigravity.import-auth",
   input: z.object({
+    id: z.string().trim().min(1).optional(),
+    antigravityHome: z.string().trim().min(1).optional(),
     tokenJson: z.string().min(1).max(32_768),
   }),
   output: z.object({

@@ -665,12 +665,7 @@ export function AccountsManagerView({
     setEditing(null);
     setDeployMode(false);
     setInitialKind(kind);
-    setInitialAntigravityMode(
-      opts?.antigravityMode ??
-        (kind === "antigravity" && existingAccountIds.has("antigravity")
-          ? "api-key"
-          : "google-oauth"),
-    );
+    setInitialAntigravityMode(opts?.antigravityMode ?? "google-oauth");
     setInitialDomesticPreset(opts?.domesticPreset ?? "trae");
     setModalOpen(true);
   };
@@ -693,7 +688,7 @@ export function AccountsManagerView({
     } else if (account.id === "claude") {
       openCreate("claude-official");
     } else if (account.kind === "antigravity") {
-      openCreate("antigravity", { antigravityMode: "api-key" });
+      openCreate("antigravity", { antigravityMode: "google-oauth" });
     } else if (account.kind === "domestic-acp") {
       openCreate("domestic-acp", { domesticPreset: account.domesticPreset ?? "trae" });
     }
@@ -1072,19 +1067,26 @@ export function AccountsManagerView({
         deployTargets.length > 0
       ) {
         try {
-          if (deployOriginId === host.id) {
+          if (deployOriginId === host.id && (!input.id || input.id === "antigravity")) {
             exportedAntigravityAuth = await exportAntigravityAuth({
               sourceServerId: deployOriginId,
             });
           } else {
             try {
-              exportedAntigravityAuth = await exportAntigravityAuthViaPaseoClient(deployOriginId);
+              exportedAntigravityAuth = await exportAntigravityAuthViaPaseoClient(
+                deployOriginId,
+                input.id,
+              );
             } catch (directErr) {
-              try {
-                exportedAntigravityAuth = await exportAntigravityAuth({
-                  sourceServerId: deployOriginId,
-                });
-              } catch {
+              if (!input.id || input.id === "antigravity") {
+                try {
+                  exportedAntigravityAuth = await exportAntigravityAuth({
+                    sourceServerId: deployOriginId,
+                  });
+                } catch {
+                  throw directErr;
+                }
+              } else {
                 throw directErr;
               }
             }
@@ -1096,7 +1098,9 @@ export function AccountsManagerView({
       }
 
       const hydrateAntigravityFor = (targetId: string) =>
-        exportedAntigravityAuth && targetId === host.id
+        exportedAntigravityAuth &&
+        targetId === host.id &&
+        (!input.id || input.id === "antigravity")
           ? async () => {
               await importAntigravityAuth({
                 tokenJson: exportedAntigravityAuth!.tokenJson,
@@ -2236,7 +2240,7 @@ export function AccountsManagerView({
         savedLanProxy={lanProxyProfile.primaryProxy || null}
         suggestedNextCodexId={data?.suggestedNextCodexId ?? "codex-official-2"}
         suggestedNextClaudeId={data?.suggestedNextClaudeId ?? "claude-official"}
-        suggestedNextAntigravityId={data?.suggestedNextAntigravityId ?? "antigravity-key"}
+        suggestedNextAntigravityId={data?.suggestedNextAntigravityId ?? "antigravity-official"}
         hostHome={data?.hostHome ?? ""}
         saving={saving}
         theme={theme}

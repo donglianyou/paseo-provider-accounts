@@ -628,16 +628,26 @@ async function inspectClaudeAuth(
   };
 }
 
-async function inspectAntigravityOAuthFile(): Promise<{
+async function inspectAntigravityOAuthFile(isolatedHome?: string | null): Promise<{
   loggedIn: boolean;
   email: string | null;
   authMethod: string | null;
 }> {
-  const candidates = [path.join(os.homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token")];
-  const customHome = process.env.ANTIGRAVITY_HOME?.trim();
-  if (customHome) {
-    const customPath = path.join(customHome, "antigravity-oauth-token");
-    if (!candidates.includes(customPath)) candidates.push(customPath);
+  const candidates: string[] = [];
+  const trimmedIsolated = isolatedHome?.trim();
+  if (trimmedIsolated) {
+    const resolvedIsolated = expandUserPath(trimmedIsolated);
+    candidates.push(
+      path.join(resolvedIsolated, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+      path.join(resolvedIsolated, "antigravity-oauth-token"),
+    );
+  } else {
+    candidates.push(path.join(os.homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token"));
+    const customHome = process.env.ANTIGRAVITY_HOME?.trim();
+    if (customHome) {
+      const customPath = path.join(customHome, "antigravity-oauth-token");
+      if (!candidates.includes(customPath)) candidates.push(customPath);
+    }
   }
   for (const tokenPath of candidates) {
     try {
@@ -2299,24 +2309,45 @@ async function buildManagedAccount(
     } else {
       canLogin = true;
       canLogout = true;
-      const oauthInfo = await inspectAntigravityOAuthFile();
-      if (oauthInfo.loggedIn) {
-        antigravityPortableOAuth = true;
-        authState = "logged_in";
-        accountEmail = oauthInfo.email;
-        planType = oauthInfo.authMethod === "consumer" ? "Google personal" : oauthInfo.authMethod;
-        authSummary = oauthInfo.email
-          ? `${oauthInfo.email} · Google OAuth`
-          : "Signed in with Google OAuth";
-      } else if (providerStatus === "ready") {
-        authState = "logged_in";
-        authSummary = "Official Google CLI ready (system keychain sign-in)";
-      } else if (providerStatus === "error") {
-        authState = "logged_out";
-        authSummary = snapshotEntry?.error ?? "Sign in to Google or configure a proxy route.";
+      if (!isBuiltin) {
+        isolatedDir = env.ANTIGRAVITY_HOME
+          ? expandUserPath(env.ANTIGRAVITY_HOME)
+          : path.join(os.homedir(), `.${id}`);
+        const oauthInfo = await inspectAntigravityOAuthFile(isolatedDir);
+        if (oauthInfo.loggedIn) {
+          antigravityPortableOAuth = true;
+          authState = "logged_in";
+          accountEmail = oauthInfo.email;
+          planType = oauthInfo.authMethod === "consumer" ? "Google personal" : oauthInfo.authMethod;
+          authSummary = oauthInfo.email
+            ? `${oauthInfo.email} · Isolated Google OAuth`
+            : "Signed in with isolated Google OAuth";
+        } else {
+          authState = "logged_out";
+          authSummary =
+            snapshotEntry?.error ??
+            "Signed out. Sign in with Google to authorize this isolated account.";
+        }
       } else {
-        authState = "unknown";
-        authSummary = "Official Google CLI (single OAuth account in system keychain)";
+        const oauthInfo = await inspectAntigravityOAuthFile();
+        if (oauthInfo.loggedIn) {
+          antigravityPortableOAuth = true;
+          authState = "logged_in";
+          accountEmail = oauthInfo.email;
+          planType = oauthInfo.authMethod === "consumer" ? "Google personal" : oauthInfo.authMethod;
+          authSummary = oauthInfo.email
+            ? `${oauthInfo.email} · Google OAuth`
+            : "Signed in with Google OAuth";
+        } else if (providerStatus === "ready") {
+          authState = "logged_in";
+          authSummary = "Official Google CLI ready (system keychain sign-in)";
+        } else if (providerStatus === "error") {
+          authState = "logged_out";
+          authSummary = snapshotEntry?.error ?? "Sign in to Google or configure a proxy route.";
+        } else {
+          authState = "unknown";
+          authSummary = "Official Google CLI (single OAuth account in system keychain)";
+        }
       }
     }
   } else if (kind === "domestic-acp" && domesticPreset) {
@@ -2571,7 +2602,7 @@ export async function listAccounts(paseo: PaseoApi): Promise<ListAccountsOutput>
   const allExistingIds = new Set<string>([...Object.keys(rawProviders), ...RESERVED_BUILTIN_IDS]);
   const suggestedNextCodexId = suggestNextProviderId(allExistingIds, "codex-official");
   const suggestedNextClaudeId = suggestNextProviderId(allExistingIds, "claude-official");
-  const suggestedNextAntigravityId = suggestNextProviderId(allExistingIds, "antigravity-account");
+  const suggestedNextAntigravityId = suggestNextProviderId(allExistingIds, "antigravity-official");
 
   const network = await detectHostNetworkInfo(detectedProxy);
 
@@ -2603,10 +2634,7 @@ export async function saveAccount(
   let effectiveMode: "create" | "edit" = input.mode;
   const editingBuiltin = isManagedBuiltinId(id) && (input.isBuiltinEdit || effectiveMode === "edit");
 
-  if (input.kind === "antigravity" && effectiveAntigravityMode === "google-oauth") {
-    id = "antigravity";
-    effectiveMode = id in rawProviders ? "edit" : "create";
-  } else if (editingBuiltin) {
+  if (editingBuiltin) {
     effectiveMode = id in rawProviders ? "edit" : "create";
   } else if (effectiveMode === "create") {
     if (!id) {
@@ -2622,7 +2650,9 @@ export async function saveAccount(
                 : input.kind === "antigravity"
                   ? effectiveAntigravityMode === "relay"
                     ? "antigravity-pool"
-                    : "antigravity-key"
+                    : effectiveAntigravityMode === "api-key"
+                      ? "antigravity-key"
+                      : "antigravity-official"
                   : DOMESTIC_ACP_PRESETS[effectiveDomesticPreset].idPrefix;
       const baseSlug = slugifyProviderId(input.label, prefix);
       id =
@@ -2929,6 +2959,58 @@ export async function saveAccount(
           additionalModels,
         };
       }
+    } else if (effectiveAntigravityMode === "google-oauth") {
+      const isolatedDir = input.isolatedDir?.trim()
+        ? expandUserPath(input.isolatedDir)
+        : previousEnv.ANTIGRAVITY_HOME?.trim()
+          ? expandUserPath(previousEnv.ANTIGRAVITY_HOME)
+          : path.join(os.homedir(), `.${id}`);
+      await mkdir(isolatedDir, { recursive: true, mode: 0o700 });
+
+      const nextEnv: Record<string, string> = { ...previousEnv };
+      stripSourceBindingEnv(nextEnv);
+      stripRelayCheckinEnv(nextEnv);
+      delete nextEnv.GEMINI_API_KEY;
+      delete nextEnv.GOOGLE_API_KEY;
+      delete nextEnv.HOME;
+      delete nextEnv.USERPROFILE;
+      delete nextEnv.SSH_CONNECTION;
+      nextEnv.PASEO_ACCOUNT_KIND = "antigravity-oauth";
+      nextEnv.ANTIGRAVITY_HOME = isolatedDir;
+      nextEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE = "1";
+      nextEnv.NO_PROXY = input.noProxy?.trim() || buildDefaultNoProxy();
+
+      let command: string[];
+      let finalEnv: Record<string, string>;
+      if (input.proxySource && !input.clearSourceBinding) {
+        const wrapped = buildProxySourceWrappedEntry("antigravity", {}, nextEnv, input.proxySource);
+        command = wrapped.command;
+        finalEnv = wrapped.env;
+      } else {
+        applyProxyEnv(nextEnv, proxyUrl, input.noProxy);
+        command = [
+          process.platform === "win32" ? "node.exe" : "node",
+          "--input-type=module",
+          "-e",
+          LOAD_SSH_PROXY_LAUNCHER,
+          "--",
+          "--paseo-agent=antigravity",
+          "acp",
+          "--disable-telemetry",
+        ];
+        finalEnv = nextEnv;
+      }
+
+      nextEntry = {
+        extends: "acp",
+        label: input.label,
+        description:
+          input.description || `Isolated official Antigravity Google account (${isolatedDir})`,
+        command,
+        enabled,
+        env: finalEnv,
+        ...(input.models && input.models.length > 0 ? { models: input.models } : {}),
+      };
     } else if (effectiveAntigravityMode === "api-key") {
       const apiKey =
         input.apiKey?.trim() || previousEnv.GEMINI_API_KEY || previousEnv.GOOGLE_API_KEY || "";
@@ -3366,6 +3448,7 @@ export async function deleteAccount(
       ".kimi",
       ".qwen",
       ".gemini",
+      ".antigravity",
     ]);
 
     for (const key of ISOLATED_DIR_ENV_KEYS) {
@@ -3448,12 +3531,23 @@ export async function logoutAccount(
     };
   }
 
-  if (id === "antigravity" && meta.antigravityMode === "google-oauth") {
-    const candidates = [path.join(os.homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token")];
-    const customHome = (env.ANTIGRAVITY_HOME || process.env.ANTIGRAVITY_HOME)?.trim();
-    if (customHome) {
-      const customPath = path.join(customHome, "antigravity-oauth-token");
-      if (!candidates.includes(customPath)) candidates.push(customPath);
+  if (meta.kind === "antigravity" && meta.antigravityMode === "google-oauth") {
+    const candidates: string[] = [];
+    if (id !== "antigravity") {
+      const isolatedHome = env.ANTIGRAVITY_HOME?.trim()
+        ? expandUserPath(env.ANTIGRAVITY_HOME)
+        : path.join(os.homedir(), `.${id}`);
+      candidates.push(
+        path.join(isolatedHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+        path.join(isolatedHome, "antigravity-oauth-token"),
+      );
+    } else {
+      candidates.push(path.join(os.homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token"));
+      const customHome = (env.ANTIGRAVITY_HOME || process.env.ANTIGRAVITY_HOME)?.trim();
+      if (customHome) {
+        const customPath = path.join(customHome, "antigravity-oauth-token");
+        if (!candidates.includes(customPath)) candidates.push(customPath);
+      }
     }
     let hadFile = false;
     for (const tokenPath of candidates) {
@@ -3468,7 +3562,9 @@ export async function logoutAccount(
       ok: true,
       message: hadFile
         ? "Cleared the local Antigravity OAuth tokens. Sign in again to switch accounts."
-        : "If your sign-in is stored in the system keychain, use Google sign-in to switch accounts.",
+        : id !== "antigravity"
+          ? "Cleared local credentials from the isolated Antigravity directory."
+          : "If your sign-in is stored in the system keychain, use Google sign-in to switch accounts.",
     };
   }
 

@@ -282,6 +282,21 @@ export class LoginManager {
         ...args,
       ];
       spawnEnv.PASEO_PROXY_SOURCE_TARGET_CMD = JSON.stringify([binary]);
+    } else if (
+      meta.kind === "antigravity" &&
+      meta.antigravityMode === "google-oauth" &&
+      childEnv.ANTIGRAVITY_HOME?.trim()
+    ) {
+      const isolatedHome = childEnv.ANTIGRAVITY_HOME.trim();
+      spawnEnv.HOME = isolatedHome;
+      if (process.platform === "win32") {
+        spawnEnv.USERPROFILE = isolatedHome;
+        delete spawnEnv.HOMEDRIVE;
+        delete spawnEnv.HOMEPATH;
+      }
+      if (!spawnEnv.SSH_CONNECTION && !spawnEnv.SSH_CLIENT && !spawnEnv.SSH_TTY) {
+        spawnEnv.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22";
+      }
     }
 
     const child = spawnProcess(spawnBin, spawnArgs, {

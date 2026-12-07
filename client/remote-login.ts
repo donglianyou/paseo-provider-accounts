@@ -68,7 +68,9 @@ export function resolveRemoteBinary(
   cfg: RawProviderConfig,
   preset?: string,
 ): string {
-  const isAntigravity = providerId === "antigravity" || cfg.extends === "antigravity";
+  const meta = classifyProviderMeta(providerId, cfg);
+  const isAntigravity =
+    providerId === "antigravity" || cfg.extends === "antigravity" || meta.kind === "antigravity";
   const normalizeBin = (bin: string) =>
     isAntigravity && bin.trim().toLowerCase() === "antigravity" ? "agy" : bin.trim();
   const env = asStringRecord(cfg.env);
@@ -98,7 +100,9 @@ export function resolveRemoteBinary(
 }
 
 function resolveExplicitRemoteCommand(providerId: string, cfg: RawProviderConfig): string[] | null {
-  const isAntigravity = providerId === "antigravity" || cfg.extends === "antigravity";
+  const meta = classifyProviderMeta(providerId, cfg);
+  const isAntigravity =
+    providerId === "antigravity" || cfg.extends === "antigravity" || meta.kind === "antigravity";
   const env = asStringRecord(cfg.env);
   const clean = (arr: unknown): string[] | null => {
     if (!Array.isArray(arr) || arr.length === 0 || typeof arr[0] !== "string" || !arr[0].trim()) {
@@ -247,6 +251,12 @@ export async function startRemoteLoginViaPaseoClient(
     }
   }
 
+  const isolateAntigravityHome =
+    !proxySource &&
+    meta.kind === "antigravity" &&
+    meta.antigravityMode === "google-oauth" &&
+    Boolean(spawnEnv.ANTIGRAVITY_HOME?.trim());
+
   const nonce = randomNonce();
   const readyMarker = `RL_R_${nonce}`;
   const startMarker = `RL_S_${nonce}`;
@@ -262,6 +272,7 @@ export async function startRemoteLoginViaPaseoClient(
     `for(const k of pkt.dirKeys){if(env[k]){env[k]=exp(env[k].trim());try{fs.mkdirSync(env[k],{recursive:true,mode:0o700})}catch{}}}` +
     `let bin=pkt.bin;` +
     `if(bin==='agy'){const cands=process.platform==='win32'?[p.join(process.env.LOCALAPPDATA||p.join(h,'AppData','Local'),'agy','bin','agy.exe'),p.join(h,'.local','bin','agy.exe'),p.join(h,'.antigravity','bin','agy.exe')]:[p.join(h,'.local','bin','agy'),'/opt/homebrew/bin/agy','/usr/local/bin/agy'];const found=cands.find(c=>fs.existsSync(c));if(found)bin=found;}` +
+    `if(pkt.isolateAntigravityHome&&env.ANTIGRAVITY_HOME){env.HOME=env.ANTIGRAVITY_HOME;if(process.platform==='win32'){env.USERPROFILE=env.ANTIGRAVITY_HOME;delete env.HOMEDRIVE;delete env.HOMEPATH;}if(!env.SSH_CONNECTION&&!env.SSH_CLIENT&&!env.SSH_TTY)env.SSH_CONNECTION='127.0.0.1 1 127.0.0.1 22';}` +
     `const useShell=process.platform==='win32'&&(/\\.(?:cmd|bat)$/i.test(bin)||(!bin.includes('\\\\')&&!bin.includes('/')&&!/\\.[a-z0-9]+$/i.test(bin)));` +
     `console.log('RL_'+'S_'+n);` +
     `const ch=cp.spawn(bin,pkt.args,{env,stdio:'inherit',...(useShell?{shell:true}:{})});` +
@@ -297,6 +308,7 @@ export async function startRemoteLoginViaPaseoClient(
         args: spawnArgs,
         env: spawnEnv,
         dirKeys: [...ISOLATED_DIR_ENV_KEYS],
+        isolateAntigravityHome,
       }),
     );
     const loginChunks = chunkBase64Lines(encoded, 180);
@@ -480,12 +492,18 @@ if (kind === 'claude-official' || id === 'claude') {
   } catch {}
   return { ok: true, message: id === 'claude' ? 'Signed out of built-in Claude.' : 'Cleared local credentials from the isolated Claude directory.' };
 }
-if (id === 'antigravity' && antigravityMode === 'google-oauth') {
-  const dirs = [path.join(h, '.gemini', 'antigravity-cli')];
-  const customDir = (env.ANTIGRAVITY_HOME || process.env.ANTIGRAVITY_HOME || '').trim();
-  if (customDir) {
-    const resolved = exp(customDir);
-    if (!dirs.includes(resolved)) dirs.push(resolved);
+if (kind === 'antigravity' && antigravityMode === 'google-oauth') {
+  const dirs = [];
+  if (id !== 'antigravity') {
+    const iso = exp((env.ANTIGRAVITY_HOME || '').trim()) || path.join(h, '.' + id);
+    dirs.push(path.join(iso, '.gemini', 'antigravity-cli'), iso);
+  } else {
+    dirs.push(path.join(h, '.gemini', 'antigravity-cli'));
+    const customDir = (env.ANTIGRAVITY_HOME || process.env.ANTIGRAVITY_HOME || '').trim();
+    if (customDir) {
+      const resolved = exp(customDir);
+      if (!dirs.includes(resolved)) dirs.push(resolved);
+    }
   }
   let existed = false;
   for (const dir of dirs) {
@@ -495,7 +513,7 @@ if (id === 'antigravity' && antigravityMode === 'google-oauth') {
       fs.rmSync(tokenPath, { force: true });
     }
   }
-  return { ok: true, message: existed ? 'Cleared the local Antigravity OAuth tokens. Sign in again to switch accounts.' : 'If your sign-in is stored in the system keychain, use Google sign-in to switch accounts.' };
+  return { ok: true, message: existed ? 'Cleared the local Antigravity OAuth tokens. Sign in again to switch accounts.' : (id !== 'antigravity' ? 'Cleared local credentials from the isolated Antigravity directory.' : 'If your sign-in is stored in the system keychain, use Google sign-in to switch accounts.') };
 }
 if (kind === 'domestic-acp' && preset === 'trae') {
   const nextEnv = { ...childEnv, ...(env.TRAE_HOME ? { TRAE_HOME: exp(env.TRAE_HOME.trim()) } : {}) };

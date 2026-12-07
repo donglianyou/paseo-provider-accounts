@@ -375,7 +375,13 @@ function defaultLabelForState(
     return suffix ? t("editor.claudeOfficial", { suffix }) : t("editor.claudeIsolatedOfficial");
   }
   if (kind === "antigravity") {
-    if (antigravityMode === "google-oauth") return t("editor.antigravityBuiltIn");
+    if (antigravityMode === "google-oauth") {
+      const nextId = suggestDomesticNextId(existingIds, "antigravity-official");
+      const suffix = nextId.match(/-(\d+)$/)?.[1];
+      return suffix
+        ? t("editor.numberedAccount", { defaultLabel: "Antigravity", suffix })
+        : t("editor.antigravityIsolatedOfficial");
+    }
     if (antigravityMode === "api-key") {
       const nextId = suggestDomesticNextId(existingIds, "antigravity-key");
       const suffix = nextId.match(/-(\d+)$/)?.[1];
@@ -412,6 +418,7 @@ export function EditAccountModal({
   savedLanProxy,
   suggestedNextCodexId,
   suggestedNextClaudeId,
+  suggestedNextAntigravityId,
   hostHome,
   saving,
   theme,
@@ -685,10 +692,14 @@ export function EditAccountModal({
             ? suggestedNextClaudeId
             : initialKind === "domestic-acp"
               ? nextDomId
-              : initialKind === "antigravity" && initialAntigravityMode !== "google-oauth"
+              : initialKind === "antigravity"
                 ? suggestDomesticNextId(
                     existingIds,
-                    initialAntigravityMode === "relay" ? "antigravity-pool" : "antigravity-key",
+                    initialAntigravityMode === "relay"
+                      ? "antigravity-pool"
+                      : initialAntigravityMode === "api-key"
+                        ? "antigravity-key"
+                        : "antigravity-official",
                   )
                 : "",
       );
@@ -763,8 +774,7 @@ export function EditAccountModal({
     setRelayCheckinPath("");
     setShowRelayCheckin(false);
 
-    const nextAgyMode: AntigravitySubmode =
-      nextKind === "antigravity" && existingIds.has("antigravity") ? "api-key" : "google-oauth";
+    const nextAgyMode: AntigravitySubmode = "google-oauth";
     setAntigravityMode(nextAgyMode);
 
     const presetMeta = DOMESTIC_ACP_PRESETS[domesticPreset];
@@ -788,8 +798,8 @@ export function EditAccountModal({
           ? suggestedNextClaudeId
           : nextKind === "domestic-acp"
             ? nextDomId
-            : nextKind === "antigravity" && nextAgyMode !== "google-oauth"
-              ? suggestDomesticNextId(existingIds, "antigravity-key")
+            : nextKind === "antigravity"
+              ? suggestDomesticNextId(existingIds, "antigravity-official")
               : "",
     );
     setProxyUrl(
@@ -842,7 +852,9 @@ export function EditAccountModal({
     }
 
     if (nextMode === "google-oauth") {
-      setProviderId(isEditingBuiltin ? "antigravity" : "");
+      setProviderId(
+        isEditingBuiltin ? "antigravity" : suggestDomesticNextId(existingIds, "antigravity-official"),
+      );
       setProxyUrl(savedLanProxy || detectedProxy || "");
       setSelectedModels([]);
       setPostLogin(supportsDirectLogin && !isEditingBuiltin ? "browser" : "none");
@@ -984,8 +996,8 @@ export function EditAccountModal({
   );
 
   const isAntigravity = kind === "antigravity";
-  const isBuiltinAntigravityForm =
-    isAntigravity && antigravityMode !== "relay" && (isEditingBuiltin || antigravityMode === "google-oauth");
+  const isBuiltinAntigravityForm = isAntigravity && antigravityMode !== "relay" && isEditingBuiltin;
+  const isAntigravityOAuth = isAntigravity && antigravityMode === "google-oauth";
   const isAntigravityRelay = isAntigravity && antigravityMode === "relay";
   const isAntigravityApiKey = isAntigravity && antigravityMode === "api-key";
   const isRelay = isRelayAccountKind({ kind, antigravityMode });
@@ -1052,18 +1064,27 @@ export function EditAccountModal({
       return `${hostHome}${sep}${domesticAccountDirectory(idForDir)}`;
     }
     const idForDir =
-      providerId.trim() || (kind === "codex-official" ? suggestedNextCodexId : suggestedNextClaudeId);
+      providerId.trim() ||
+      (kind === "codex-official"
+        ? suggestedNextCodexId
+        : kind === "claude-official"
+          ? suggestedNextClaudeId
+          : isAntigravityOAuth
+            ? (suggestedNextAntigravityId || "antigravity-official")
+            : suggestedNextClaudeId);
     return `${hostHome}${sep}.${idForDir}`;
   }, [
     isolatedDir,
     providerId,
     kind,
     isDomestic,
+    isAntigravityOAuth,
     reuseDesktopDir,
     activeDomesticMeta,
     hostHome,
     suggestedNextCodexId,
     suggestedNextClaudeId,
+    suggestedNextAntigravityId,
   ]);
 
   const handleSave = async () => {
@@ -1189,7 +1210,7 @@ export function EditAccountModal({
       postLogin !== "none" &&
       (kind === "codex-official" ||
         kind === "claude-official" ||
-        isBuiltinAntigravityForm ||
+        isAntigravityOAuth ||
         (isDomestic && activeDomesticMeta.supportsCliLogin && !apiKey.trim()))
         ? postLogin
         : null;
@@ -1249,7 +1270,7 @@ export function EditAccountModal({
           ? postLogin === "device"
             ? t("editor.saveAndGetDeviceCode")
             : t("editor.saveAndOpenBrowserSignIn")
-          : !isEdit && supportsDirectLogin && postLogin === "browser" && isBuiltinAntigravityForm
+          : !isEdit && supportsDirectLogin && postLogin === "browser" && isAntigravityOAuth
             ? t("editor.saveAndStartGoogleSignIn")
             : isEdit
               ? t("editor.saveChanges")
@@ -2992,6 +3013,52 @@ export function EditAccountModal({
             </View>
           ) : null}
 
+          {!isEdit && isAntigravityOAuth && supportsDirectLogin ? (
+            <View style={modalStyles.field}>
+              <Text style={[modalStyles.fieldLabel, { color: theme.colors.foreground }]}>
+                {t("editor.signInAfterSavingTo", { targetHostLabel })}
+              </Text>
+              <View style={modalStyles.radioRow}>
+                {(
+                  [
+                    { value: "browser", icon: "LogIn", text: t("editor.signInInABrowserOn", { targetHostLabel }) },
+                    { value: "none", icon: "Clock", text: t("editor.signInLater") },
+                  ] as const
+                ).map((opt) => {
+                  const active = postLogin === opt.value;
+                  return (
+                    <Pressable
+                      key={opt.value}
+                      accessibilityRole="button"
+                      onPress={() => setPostLogin(opt.value)}
+                      style={[
+                        modalStyles.radioPill,
+                        {
+                          backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Icon
+                        name={opt.icon}
+                        size={13}
+                        color={active ? theme.colors.accent : theme.colors.foregroundMuted}
+                      />
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {opt.text}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          ) : null}
+
           {!isBuiltinAntigravityForm && !deployMode ? (
             <View style={modalStyles.field}>
               <Pressable
@@ -3005,7 +3072,7 @@ export function EditAccountModal({
                   color={theme.colors.foregroundMuted}
                 />
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  {t("editor.advancedOptions", { value: !isEditingBuiltin ? t("editor.providerIdPrefix") : "", value2: !isEditingBuiltin && (isOfficial || isDomestic) ? t("editor.isolatedDirectory") : "", value3: isDomestic && domesticPreset !== "custom-acp" ? t("editor.customLaunchCommand") : "", value4: kind === "claude-official" ? t("editor.officialApiKey") : "" })}
+                  {t("editor.advancedOptions", { value: !isEditingBuiltin ? t("editor.providerIdPrefix") : "", value2: !isEditingBuiltin && (isOfficial || isAntigravityOAuth || isDomestic) ? t("editor.isolatedDirectory") : "", value3: isDomestic && domesticPreset !== "custom-acp" ? t("editor.customLaunchCommand") : "", value4: kind === "claude-official" ? t("editor.officialApiKey") : "" })}
                 </Text>
               </Pressable>
               {showAdvanced ? (
@@ -3036,14 +3103,16 @@ export function EditAccountModal({
                     </View>
                   ) : null}
 
-                  {!isEditingBuiltin && (isOfficial || (isDomestic && activeDirEnv && !reuseDesktopDir)) ? (
+                  {!isEditingBuiltin && (isOfficial || isAntigravityOAuth || (isDomestic && activeDirEnv && !reuseDesktopDir)) ? (
                     <View style={modalStyles.field}>
                       <Text style={[modalStyles.fieldLabel, { color: theme.colors.foreground }]}>
                         {t("editor.isolatedCredentialsDirectory", { value: kind === "codex-official"
                           ? "CODEX_HOME"
                           : kind === "claude-official"
                             ? "CLAUDE_CONFIG_DIR"
-                            : activeDirEnv })}
+                            : isAntigravityOAuth
+                              ? "ANTIGRAVITY_HOME"
+                              : activeDirEnv })}
                       </Text>
                       <TextInput
                         value={isolatedDir}

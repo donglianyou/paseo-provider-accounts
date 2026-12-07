@@ -216,9 +216,22 @@ async function readAntigravity(
     : [resolveExecutableForProvider(account.id, config)];
   const acp = launch.indexOf("acp");
   if (launch.length > 1 && acp < 0) return empty("unsupported", googlePage);
-  const childEnv = { ...process.env, ...env };
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, ...env };
   delete childEnv.GEMINI_API_KEY;
   delete childEnv.GOOGLE_API_KEY;
+  const usesLauncher = launch.some((part) => part.includes("ssh-proxy-launcher"));
+  if (!usesLauncher && env.ANTIGRAVITY_HOME?.trim()) {
+    const isolatedHome = expandUserPath(env.ANTIGRAVITY_HOME);
+    childEnv.HOME = isolatedHome;
+    if (process.platform === "win32") {
+      childEnv.USERPROFILE = isolatedHome;
+      delete childEnv.HOMEDRIVE;
+      delete childEnv.HOMEPATH;
+    }
+    if (!childEnv.SSH_CONNECTION && !childEnv.SSH_CLIENT && !childEnv.SSH_TTY) {
+      childEnv.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22";
+    }
+  }
   try {
     const args = [
       ...launch.slice(1, acp < 0 ? undefined : acp),

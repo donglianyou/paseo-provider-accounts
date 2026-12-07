@@ -49,6 +49,7 @@ export function applyAntigravityTokenFileEnv(
   args: string[],
   sourceEnv?: Record<string, string | undefined>,
   home?: string,
+  platform?: NodeJS.Platform,
 ): Record<string, string | undefined>;
 
 export function resolveSshExecutable(): string;
