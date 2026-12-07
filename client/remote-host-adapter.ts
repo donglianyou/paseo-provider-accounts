@@ -381,6 +381,7 @@ function suggestNextId(existingIds: ReadonlySet<string
 function inferRemoteHome(
   providers: Record<string, RawProviderConfig>,
   extraPaths: readonly string[] = [],
+  options?: { isWindows?: boolean },
 ): string {
   const candidates: string[] = [...extraPaths];
   for (const cfg of Object.values(providers)) {
@@ -393,12 +394,16 @@ function inferRemoteHome(
     }
   }
   for (const raw of candidates) {
-    const macMatch = raw.match(/^(\/Users\/[^/]+)/);
-    if (macMatch?.[1]) return macMatch[1];
-    const linuxMatch = raw.match(/^(\/home\/[^/]+)/);
-    if (linuxMatch?.[1]) return linuxMatch[1];
-    const winMatch = raw.match(/^([A-Za-z]:\\Users\\[^\\]+)/);
-    if (winMatch?.[1]) return winMatch[1];
+    if (options?.isWindows !== true) {
+      const macMatch = raw.match(/^(\/Users\/[^/]+)/);
+      if (macMatch?.[1]) return macMatch[1];
+      const linuxMatch = raw.match(/^(\/home\/[^/]+)/);
+      if (linuxMatch?.[1]) return linuxMatch[1];
+    }
+    if (options?.isWindows !== false) {
+      const winMatch = raw.match(/^([A-Za-z]:\\Users\\[^\\]+)/);
+      if (winMatch?.[1]) return winMatch[1];
+    }
   }
   return "";
 }
@@ -2128,6 +2133,8 @@ export interface SourceAccountSecrets {
   apiKey?: string;
   claudeOauthToken?: string;
   relayCheckinToken?: string;
+  relayCheckinUser?: string;
+  relayCheckinPath?: string;
 }
 
 export async function readSourceAccountSecretsViaPaseoClient(
@@ -2153,11 +2160,23 @@ export async function readSourceAccountSecretsViaPaseoClient(
     if (env[RELAY_CHECKIN_TOKEN_ENV]?.trim()) {
       out.relayCheckinToken = env[RELAY_CHECKIN_TOKEN_ENV].trim();
     }
+    if (env[RELAY_CHECKIN_USER_ENV]?.trim()) {
+      out.relayCheckinUser = env[RELAY_CHECKIN_USER_ENV].trim();
+    }
+    if (env[RELAY_CHECKIN_PATH_ENV]?.trim()) {
+      out.relayCheckinPath = env[RELAY_CHECKIN_PATH_ENV].trim();
+    }
   } else if (opts.kind === "claude-relay") {
     const tok = env.ANTHROPIC_AUTH_TOKEN?.trim() || env.ANTHROPIC_API_KEY?.trim();
     if (tok) out.apiKey = tok;
     if (env[RELAY_CHECKIN_TOKEN_ENV]?.trim()) {
       out.relayCheckinToken = env[RELAY_CHECKIN_TOKEN_ENV].trim();
+    }
+    if (env[RELAY_CHECKIN_USER_ENV]?.trim()) {
+      out.relayCheckinUser = env[RELAY_CHECKIN_USER_ENV].trim();
+    }
+    if (env[RELAY_CHECKIN_PATH_ENV]?.trim()) {
+      out.relayCheckinPath = env[RELAY_CHECKIN_PATH_ENV].trim();
     }
   } else if (opts.kind === "claude-official") {
     if (env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) {
@@ -2174,6 +2193,12 @@ export async function readSourceAccountSecretsViaPaseoClient(
       if (tok) out.apiKey = tok;
       if (env[RELAY_CHECKIN_TOKEN_ENV]?.trim()) {
         out.relayCheckinToken = env[RELAY_CHECKIN_TOKEN_ENV].trim();
+      }
+      if (env[RELAY_CHECKIN_USER_ENV]?.trim()) {
+        out.relayCheckinUser = env[RELAY_CHECKIN_USER_ENV].trim();
+      }
+      if (env[RELAY_CHECKIN_PATH_ENV]?.trim()) {
+        out.relayCheckinPath = env[RELAY_CHECKIN_PATH_ENV].trim();
       }
     } else if (opts.antigravityMode === "api-key") {
       const key = env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim();
@@ -2446,6 +2471,24 @@ export async function saveAccountViaPaseoClient(
   const pluginHintPaths =
     typeof pluginPath === "string" && pluginPath.trim() ? [pluginPath.trim()] : [];
   let inferredHome = inferRemoteHome(rawProviders, pluginHintPaths);
+  const resolveCompatibleInferredHome = async (isWindowsTarget: boolean): Promise<string> => {
+    if (inferredHome && isCompatibleTargetDir(inferredHome, isWindowsTarget, "")) {
+      return inferredHome;
+    }
+    const localFiltered = inferRemoteHome(rawProviders, pluginHintPaths, {
+      isWindows: isWindowsTarget,
+    });
+    if (localFiltered) {
+      inferredHome = localFiltered;
+      return localFiltered;
+    }
+    const hintPaths = await collectRemoteHintPaths(client);
+    const hinted = inferRemoteHome(rawProviders, [...pluginHintPaths, ...hintPaths], {
+      isWindows: isWindowsTarget,
+    });
+    if (hinted) inferredHome = hinted;
+    return hinted;
+  };
   const shouldCollectHints =
     (!inferredHome &&
       (input.kind === "codex-official" ||
@@ -2494,7 +2537,7 @@ export async function saveAccountViaPaseoClient(
                   : DOMESTIC_ACP_PRESETS[effectiveDomesticPreset].idPrefix;
       const baseSlug = slugifyProviderId(input.label, prefix);
       id =
-        options.allowUpsert || (!existingIds.has(baseSlug) && !RESERVED_BUILTIN_IDS.has(baseSlug))
+        !RESERVED_BUILTIN_IDS.has(baseSlug) && (options.allowUpsert || !existingIds.has(baseSlug))
           ? baseSlug
           : suggestNextId(new Set([...existingIds, ...RESERVED_BUILTIN_IDS]), prefix);
     }
@@ -2732,24 +2775,25 @@ export async function saveAccountViaPaseoClient(
     } else if (effectiveAntigravityMode === "google-oauth") {
       await options.ensureRuntime?.().catch(() => undefined);
       const isWindowsTarget = await detectRemoteIsWindows(client, config);
+      const targetHome = await resolveCompatibleInferredHome(isWindowsTarget);
       const rawInputDir = input.isolatedDir?.trim();
       const validInputDir =
         rawInputDir &&
         (!options.crossHostDeploy ||
-          isCompatibleTargetDir(rawInputDir, isWindowsTarget, inferredHome))
+          isCompatibleTargetDir(rawInputDir, isWindowsTarget, targetHome))
           ? rawInputDir
           : undefined;
       const validPrevDir = isCompatibleTargetDir(
         previousEnv.ANTIGRAVITY_HOME,
         isWindowsTarget,
-        inferredHome,
+        targetHome,
       )
         ? previousEnv.ANTIGRAVITY_HOME?.trim()
         : undefined;
       const isolatedDir =
         validInputDir ||
         validPrevDir ||
-        (inferredHome ? joinRemoteHome(inferredHome, `.${id}`) : `~/.${id}`);
+        (targetHome ? joinRemoteHome(targetHome, `.${id}`) : `~/.${id}`);
 
       if (options.antigravityAuth) {
         if (options.hydrateAntigravityAuth) {
@@ -2958,6 +3002,7 @@ export async function saveAccountViaPaseoClient(
         : inferredHome
           ? isWindowsPath(inferredHome) || inferredHome.includes("\\")
           : false) || (await detectRemoteIsWindows(client, config));
+    inferredHome = await resolveCompatibleInferredHome(isWindowsTargetForAcp);
     const validExistingDir = isCompatibleTargetDir(
       existingDir,
       isWindowsTargetForAcp,
@@ -3106,10 +3151,21 @@ export async function saveAccountViaPaseoClient(
       ...(models.length > 0 ? { models } : {}),
     };
   } else if (input.kind === "codex-official") {
+    const isWindowsTarget = await detectRemoteIsWindows(client, config);
+    const targetHome = await resolveCompatibleInferredHome(isWindowsTarget);
+    const rawInputDir = input.isolatedDir?.trim();
+    const validInputDir =
+      rawInputDir &&
+      (!options.crossHostDeploy || isCompatibleTargetDir(rawInputDir, isWindowsTarget, targetHome))
+        ? rawInputDir
+        : undefined;
+    const validPrevDir = isCompatibleTargetDir(previousEnv.CODEX_HOME, isWindowsTarget, targetHome)
+      ? previousEnv.CODEX_HOME?.trim()
+      : undefined;
     const dir =
-      input.isolatedDir?.trim() ||
-      previousEnv.CODEX_HOME ||
-      (inferredHome ? joinRemoteHome(inferredHome, `.${id}`) : "");
+      validInputDir ||
+      validPrevDir ||
+      (targetHome ? joinRemoteHome(targetHome, `.${id}`) : "");
     if (!dir) {
       throw new Error(
         "The target's home directory could not be determined. Enter an absolute CODEX_HOME path in Advanced, or create the account from the plugin on the target host.",
@@ -3137,10 +3193,25 @@ export async function saveAccountViaPaseoClient(
       ...(input.models && input.models.length > 0 ? { models: input.models } : {}),
     };
   } else if (input.kind === "claude-official") {
+    const isWindowsTarget = await detectRemoteIsWindows(client, config);
+    const targetHome = await resolveCompatibleInferredHome(isWindowsTarget);
+    const rawInputDir = input.isolatedDir?.trim();
+    const validInputDir =
+      rawInputDir &&
+      (!options.crossHostDeploy || isCompatibleTargetDir(rawInputDir, isWindowsTarget, targetHome))
+        ? rawInputDir
+        : undefined;
+    const validPrevDir = isCompatibleTargetDir(
+      previousEnv.CLAUDE_CONFIG_DIR,
+      isWindowsTarget,
+      targetHome,
+    )
+      ? previousEnv.CLAUDE_CONFIG_DIR?.trim()
+      : undefined;
     const dir =
-      input.isolatedDir?.trim() ||
-      previousEnv.CLAUDE_CONFIG_DIR ||
-      (inferredHome ? joinRemoteHome(inferredHome, `.${id}`) : "");
+      validInputDir ||
+      validPrevDir ||
+      (targetHome ? joinRemoteHome(targetHome, `.${id}`) : "");
     if (!dir) {
       throw new Error(
         "The target's home directory could not be determined. Enter an absolute CLAUDE_CONFIG_DIR path in Advanced.",

@@ -10,6 +10,8 @@ import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
+  ACCOUNT_EMAIL_ENV,
+  ACCOUNT_PLAN_ENV,
   LanProxyProfileSchema,
   cancelLoginRpc,
   accountQuotaRpc,
@@ -44,6 +46,7 @@ import {
   runCheckinRpc,
   saveAccountRpc,
   saveSshRouteRpc,
+  slugifyProviderId,
   startLoginRpc,
   submitLoginCodeRpc,
   testProxyRpc,
@@ -91,7 +94,7 @@ import {
   toggleAccountViaPaseoClient,
   type SyncedAccountMetadata,
 } from "./remote-host-adapter";
-import { stageRuntimeBundleViaPaseoClient } from "./remote-exec";
+import { detectRemoteIsWindows, stageRuntimeBundleViaPaseoClient } from "./remote-exec";
 import {
   cancelRemoteLogin,
   isRemoteLoginJobId,
@@ -769,31 +772,62 @@ export function AccountsManagerView({
       const deployOriginLabel = activeHost.label;
       const deployTargets = targets.filter((target) => target !== deployOriginId);
 
-      if (deployMode && options.deployModelKey && editing?.hasPortableLogin && input.id &&
-          input.kind === "domestic-acp" && deployTargets.length && !input.apiKey?.trim()) {
+      if (
+        deployMode &&
+        options.deployModelKey &&
+        editing?.hasPortableLogin &&
+        input.id &&
+        ["workbuddy", "minimax-code", "zcode"].includes(input.id) &&
+        input.kind === "domestic-acp" &&
+        deployTargets.length &&
+        !input.apiKey?.trim()
+      ) {
         const id = input.id;
         const source = getPaseoClient(deployOriginId);
         const saved = (await source.config.get()).config.providers?.[id];
         const login = (saved?.env as Record<string, unknown> | undefined)?.PASEO_ACCOUNT_LOGIN;
-        if (typeof login !== "string" || !login) throw new Error("The source sign-in has changed. Reopen the account and retry.");
-        const entry = portableLoginEntry(id, input.label, login);
-        const results = await Promise.allSettled(deployTargets.map(async targetId => {
-          const targetLabel = hostEntries.find(h => h.serverId === targetId)?.label ?? targetId;
-          try {
-            const target = getPaseoClient(targetId);
-            await target.config.patch({providers:{[id]:entry}});
-            await target.providers.refresh({providers:[id]});
-            const live = (await target.providers.snapshot()).entries.find(p => p.provider === id);
-            if (live?.status !== "ready" || !live.models?.length)
-              throw new Error(live?.error || "No available models");
-          } catch (error) {
-            throw new Error(targetLabel + ": " + (error instanceof Error ? error.message : String(error)));
-          }
-        }));
-        const failures = results.flatMap(r => r.status === "rejected" ? [String(r.reason)] : []);
+        if (typeof login !== "string" || !login) {
+          throw new Error("The source sign-in has changed. Reopen the account and retry.");
+        }
+        const results = await Promise.allSettled(
+          deployTargets.map(async (targetId) => {
+            const targetLabel = hostEntries.find((h) => h.serverId === targetId)?.label ?? targetId;
+            try {
+              const target = getPaseoClient(targetId);
+              const { config: targetConfig } = await target.config.get();
+              const isWindowsTarget = await detectRemoteIsWindows(target, targetConfig);
+              const baseEntry = portableLoginEntry(id, input.label, login, {
+                isWindows: isWindowsTarget,
+              });
+              const nextEnv: Record<string, string> = { ...baseEntry.env };
+              if (editing.accountEmail?.trim()) {
+                nextEnv[ACCOUNT_EMAIL_ENV] = editing.accountEmail.trim();
+              }
+              if (editing.planType?.trim()) {
+                nextEnv[ACCOUNT_PLAN_ENV] = editing.planType.trim();
+              }
+              const entry = {
+                ...baseEntry,
+                env: nextEnv,
+                ...(input.models && input.models.length > 0 ? { models: input.models } : {}),
+              };
+              await target.config.patch({ providers: { [id]: entry } });
+              await target.providers.refresh({ providers: [id] });
+              const live = (await target.providers.snapshot()).entries.find((p) => p.provider === id);
+              if (live?.status !== "ready" || !live.models?.length) {
+                throw new Error(live?.error || "No available models");
+              }
+            } catch (error) {
+              throw new Error(
+                targetLabel + ": " + (error instanceof Error ? error.message : String(error)),
+              );
+            }
+          }),
+        );
+        const failures = results.flatMap((r) => (r.status === "rejected" ? [String(r.reason)] : []));
         if (failures.length) throw new Error(failures.join("\n"));
         setModalOpen(false);
-        toast.show(t("manager.saved", {label: input.label}), {variant:"success"});
+        toast.show(t("manager.saved", { label: input.label }), { variant: "success" });
         await load(true);
         return;
       }
@@ -844,6 +878,8 @@ export function AccountsManagerView({
                 apiKey?: string;
                 claudeOauthToken?: string;
                 relayCheckinToken?: string;
+                relayCheckinUser?: string;
+                relayCheckinPath?: string;
               },
           )
         : {};
@@ -862,6 +898,10 @@ export function AccountsManagerView({
         !input.relayCheckinToken?.trim() && !input.clearRelayCheckinToken
           ? inheritedSecrets.relayCheckinToken
           : undefined;
+      const inheritedRelayCheckinUser =
+        input.relayCheckinUser === undefined ? inheritedSecrets.relayCheckinUser : undefined;
+      const inheritedRelayCheckinPath =
+        input.relayCheckinPath === undefined ? inheritedSecrets.relayCheckinPath : undefined;
 
       if (
         options.deployModelKey &&
@@ -1112,7 +1152,12 @@ export function AccountsManagerView({
       let pushCodexSource:
         | ((target: string) => Promise<{ id: string; label: string; warning?: string }>)
         | undefined;
-      if (input.kind === "codex-official" && deployTargets.length > 0 && !input.proxySource) {
+      if (
+        input.kind === "codex-official" &&
+        input.mode === "edit" &&
+        deployTargets.length > 0 &&
+        !input.proxySource
+      ) {
         let sourceAccount: ManagedAccount;
         if (deployOriginId === host.id) {
           const { accounts: sourceAccounts } = await listAccounts({});
@@ -1149,17 +1194,20 @@ export function AccountsManagerView({
           ...(inheritedApiKey ? { apiKey: inheritedApiKey } : {}),
           ...(inheritedClaudeOauthToken ? { claudeOauthToken: inheritedClaudeOauthToken } : {}),
           ...(inheritedRelayCheckinToken ? { relayCheckinToken: inheritedRelayCheckinToken } : {}),
+          ...(inheritedRelayCheckinUser ? { relayCheckinUser: inheritedRelayCheckinUser } : {}),
+          ...(inheritedRelayCheckinPath ? { relayCheckinPath: inheritedRelayCheckinPath } : {}),
         };
         if (
           input.isBuiltinEdit &&
           (input.kind === "codex-relay" || input.kind === "claude-relay") &&
           !input.overwriteTargetBuiltin
         ) {
+          const relayPrefix = input.kind === "codex-relay" ? "codex-relay" : "claude-relay";
           return {
             ...input,
             ...mergedSecrets,
             mode: "create",
-            id: undefined,
+            id: slugifyProviderId(`${relayPrefix}-${deployOriginId}`, relayPrefix),
             isBuiltinEdit: undefined,
             label:
               input.kind === "codex-relay"

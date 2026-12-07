@@ -1048,7 +1048,7 @@ export function EditAccountModal({
   const supportsCrossHostAntigravityAuthSync =
     isEdit && pushesToOtherHosts && isAntigravity && antigravityMode === "google-oauth";
 
-  const supportsCrossHostCodexSourceDeploy = pushesToOtherHosts && kind === "codex-official";
+  const supportsCrossHostCodexSourceDeploy = isEdit && pushesToOtherHosts && kind === "codex-official";
   const supportsBuiltinRelayCrossHostToggle =
     pushesToOtherHosts &&
     isEditingBuiltin &&

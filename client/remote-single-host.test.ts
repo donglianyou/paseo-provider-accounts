@@ -782,4 +782,145 @@ describe("single-host remote pluginless operations", () => {
     };
     expect(missingPatch.providers["antigravity-official"]?.env?.PASEO_PROXY_SOURCE_SERVER).toBe("srv_mac");
   });
+
+  test("never collides with reserved built-in IDs when allowUpsert deploys Chinese-labeled relays or isolated accounts", async () => {
+    mockClient.config.get.mockResolvedValueOnce({
+      config: { providers: { codex: { enabled: true } } },
+    });
+    const saved = await saveAccountViaPaseoClient(
+      "srv_remote",
+      {
+        mode: "create",
+        kind: "codex-relay",
+        label: "Codex 中转（公司主机）",
+        baseUrl: "https://relay.example.com/v1",
+        apiKey: "sk-relay-123",
+        models: [{ id: "gpt-5.4", label: "GPT-5.4", isDefault: true }],
+      },
+      { allowUpsert: true, crossHostDeploy: true },
+    );
+    expect(saved.id).toBe("codex-relay");
+    const patched = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
+      providers: Record<string, { extends?: string; env?: Record<string, string> }>;
+    };
+    expect(patched.providers.codex).toBeUndefined();
+    expect(patched.providers["codex-relay"]?.extends).toBe("codex");
+  });
+
+  test("readSourceAccountSecretsViaPaseoClient preserves relayCheckinUser and relayCheckinPath on deploy", async () => {
+    mockClient.config.get.mockResolvedValueOnce({
+      config: {
+        providers: {
+          "claude-relay-2": {
+            extends: "claude",
+            env: {
+              ANTHROPIC_BASE_URL: "https://relay.example.com",
+              ANTHROPIC_AUTH_TOKEN: "sk-claude-2",
+              PASEO_RELAY_CHECKIN_TOKEN: "chk-tok-2",
+              PASEO_RELAY_CHECKIN_USER: "10086",
+              PASEO_RELAY_CHECKIN_PATH: "/api/user/checkin",
+            },
+          },
+        },
+      },
+    });
+    expect(
+      await readSourceAccountSecretsViaPaseoClient("srv_src", "claude-relay-2", {
+        kind: "claude-relay",
+      }),
+    ).toEqual({
+      apiKey: "sk-claude-2",
+      relayCheckinToken: "chk-tok-2",
+      relayCheckinUser: "10086",
+      relayCheckinPath: "/api/user/checkin",
+    });
+  });
+
+  test("guards cross-OS CLAUDE_CONFIG_DIR and syncs account metadata for isolated claude-official and multi-account Codex sources", async () => {
+    mockClient.config.get.mockResolvedValueOnce({
+      config: {
+        providers: {
+          "claude-official-2": {
+            extends: "claude",
+            env: { CLAUDE_CONFIG_DIR: "/Users/dong/.claude-official-2" },
+          },
+          "minimax-code-2": {
+            extends: "acp",
+            env: { MINIMAX_DATA_DIR: "C:\\Users\\11586\\.minimax-code-2" },
+          },
+        },
+      },
+    });
+    const claudeSaved = await saveAccountViaPaseoClient(
+      "srv_win",
+      {
+        mode: "edit",
+        id: "claude-official-2",
+        kind: "claude-official",
+        label: "Claude (2号)",
+        isolatedDir: "/Users/dong/.claude-official-2",
+        claudeOauthToken: "sk-ant-oat01-test",
+      },
+      {
+        allowUpsert: true,
+        crossHostDeploy: true,
+        syncedAccountMeta: { email: "claude2@example.com", planType: "Max" },
+      },
+    );
+    expect(claudeSaved.id).toBe("claude-official-2");
+    const claudePatch = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
+      providers: Record<string, { env?: Record<string, string> }>;
+    };
+    expect(claudePatch.providers["claude-official-2"]?.env?.CLAUDE_CONFIG_DIR).toBe(
+      "C:\\Users\\11586\\.claude-official-2",
+    );
+    expect(claudePatch.providers["claude-official-2"]?.env?.PASEO_ACCOUNT_EMAIL).toBe(
+      "claude2@example.com",
+    );
+    expect(claudePatch.providers["claude-official-2"]?.env?.PASEO_ACCOUNT_PLAN).toBe("Max");
+
+    mockClient.config.get.mockResolvedValueOnce({ config: { providers: {} } });
+    const codex2Saved = await saveCodexSourceViaPaseoClient(
+      "srv_win",
+      { serverId: "srv_mac", providerId: "codex-official-2", hostLabel: "Mac Mini" },
+      {
+        id: "codex-official-2",
+        label: "Codex (2号)",
+        description: "",
+        kind: "codex-official",
+        extendsProvider: "codex",
+        enabled: true,
+        isBuiltin: false,
+        canDelete: true,
+        canLogin: true,
+        supportsDeviceLogin: true,
+        canLogout: true,
+        authState: "logged_in",
+        authSummary: "codex2@example.com · Pro",
+        accountEmail: "codex2@example.com",
+        planType: "Pro",
+        isolatedDir: "/Users/dong/.codex-official-2",
+        baseUrl: null,
+        hasApiKey: false,
+        maskedApiKey: null,
+        proxyUrl: null,
+        noProxy: null,
+        disableWebSearch: false,
+        models: [{ id: "gpt-5.4", label: "GPT-5.4", isDefault: true }],
+        providerStatus: "ready",
+        providerError: null,
+      },
+      { mode: "edit", id: "codex-official-2", kind: "codex-official", label: "Codex (2号)" },
+      {
+        ensureRuntime: vi.fn().mockResolvedValue(undefined),
+        ensureRoute: vi.fn().mockResolvedValue({ status: "configured" as const }),
+      },
+    );
+    expect(codex2Saved.id).toBe("codex-official-2-from-srv-mac");
+    const codexPatch = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
+      providers: Record<string, { env?: Record<string, string> }>;
+    };
+    expect(codexPatch.providers[codex2Saved.id]?.env?.PASEO_ACCOUNT_EMAIL).toBe("codex2@example.com");
+    expect(codexPatch.providers[codex2Saved.id]?.env?.PASEO_ACCOUNT_PLAN).toBe("Pro");
+  });
 });
