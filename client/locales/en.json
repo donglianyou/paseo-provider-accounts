@@ -423,6 +423,7 @@
     "hostsUpdatedWithWarnings": "Updated {{succeeded}} host(s), with warnings: {{value}}"
   },
   "diagnostics": {
+    "codexSourceRouteRequired": "Target host needs a complete Codex SSH route (container & volume paths) for {{label}} ({{serverId}}). Open SSH Routes on the target host to verify it.",
     "builtInCodex": "Codex (built-in)",
     "builtInClaude": "Claude (built-in)",
     "modelRequestsUseFilesAndCommandsRun": "Model requests use {{hostLabel}} ({{providerId}}). Files and commands run on this host.",

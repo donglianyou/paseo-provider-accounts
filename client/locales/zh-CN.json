@@ -423,6 +423,7 @@
     "hostsUpdatedWithWarnings": "已下发到 {{succeeded}} 台主机，但有以下告警：{{value}}"
   },
   "diagnostics": {
+    "codexSourceRouteRequired": "目标主机缺少到 {{label}}（{{serverId}}）的完整 Codex SSH 路由。请切换到目标主机，在「SSH 路由」中检查 SSH 别名、容器及卷路径。",
     "builtInCodex": "Codex (内置)",
     "builtInClaude": "Claude (内置)",
     "modelRequestsUseFilesAndCommandsRun": "模型由「{{hostLabel}}」({{providerId}}) 调用，文件和命令在本机执行。",

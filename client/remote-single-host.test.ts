@@ -70,6 +70,14 @@ const baseCodexAccount = {
   supportsDeviceLogin: true,
 } as unknown as ManagedAccount;
 
+const configuredCodexRoute = (serverId: string) => ({
+  status: "existing" as const,
+  route: {
+    serverId, sshHost: "source", container: "paseo", containerUser: "paseo",
+    containerHome: "/home/paseo", volumeHome: "/vol/paseo", owner: "1000:1000",
+  },
+});
+
 describe("single-host remote pluginless operations", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -88,6 +96,22 @@ describe("single-host remote pluginless operations", () => {
     expect(isWindowsRemoteConfig({ providers: { x: { command: ["node", "-v"] } } }, ["/home/paseo/app"])).toBe(false);
   });
 
+  test.each([
+    { status: "missing" as const },
+    { status: "discovered" as const, route: { serverId: "source", sshHost: "source" } },
+  ])("keeps the target built-in when Codex route discovery returns $status without container metadata", async (result) => {
+    mockClient.config.get.mockResolvedValue({ config: { providers: { codex: { enabled: true } } } });
+    const ensureRuntime = vi.fn();
+    await expect(saveCodexSourceViaPaseoClient(
+      "target", { serverId: "source", providerId: baseCodexAccount.id, hostLabel: "Source" },
+      baseCodexAccount,
+      { mode: "edit", kind: "codex-official", label: "Codex", overwriteTargetBuiltin: true },
+      { ensureRoute: async () => result, ensureRuntime },
+    )).rejects.toThrow(/complete Codex SSH route/);
+    expect(mockClient.config.patch).not.toHaveBeenCalled();
+    expect(ensureRuntime).not.toHaveBeenCalled();
+  });
+
   test("saveCodexSourceViaPaseoClient works without provider-accounts installed on target and invokes ensureRuntime", async () => {
     mockClient.workspaces.list.mockResolvedValue({ entries: [{ id: "wks_1", cwd: "C:\\work\\repo" }] });
     const ensureRuntime = vi.fn(async () => undefined);
@@ -97,7 +121,7 @@ describe("single-host remote pluginless operations", () => {
       { serverId: "srv_idc", providerId: "codex-official-1", hostLabel: "IDC US" },
       baseCodexAccount,
       { mode: "create", kind: "codex-official", label: "Codex Official 1", enabled: true },
-      { ensureRuntime },
+      { ensureRuntime, ensureRoute: async () => configuredCodexRoute("srv_idc") },
     );
 
     expect(ensureRuntime).toHaveBeenCalledTimes(1);
@@ -941,7 +965,7 @@ describe("single-host remote pluginless operations", () => {
       { mode: "edit", id: "codex-official-2", kind: "codex-official", label: "Codex (2号)" },
       {
         ensureRuntime: vi.fn().mockResolvedValue(undefined),
-        ensureRoute: vi.fn().mockResolvedValue({ status: "configured" as const }),
+        ensureRoute: async () => configuredCodexRoute("srv_mac"),
       },
     );
     expect(codex2Saved.id).toBe("codex-official-2-from-srv-mac");
@@ -1227,7 +1251,7 @@ describe("single-host remote pluginless operations", () => {
       { mode: "edit", id: "codex-official-2", kind: "codex-official", label: "Codex zhangjian" },
       {
         ensureRuntime: vi.fn().mockResolvedValue(undefined),
-        ensureRoute: vi.fn().mockResolvedValue({ status: "existing" as const }),
+        ensureRoute: async () => configuredCodexRoute("srv_idc"),
         inspectLocalCodexAuth,
       },
     );
@@ -1289,7 +1313,7 @@ describe("single-host remote pluginless operations", () => {
       },
       {
         ensureRuntime: vi.fn().mockResolvedValue(undefined),
-        ensureRoute: vi.fn().mockResolvedValue({ status: "existing" as const }),
+        ensureRoute: async () => configuredCodexRoute("srv_idc"),
         inspectLocalCodexAuth,
       },
     );

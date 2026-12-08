@@ -1944,7 +1944,6 @@ export async function saveCodexSourceViaPaseoClient(
 ): Promise<{ id: string; label: string; warning?: string }> {
   const client = getPaseoClient(serverId);
   const { config } = await client.config.get();
-  await options.ensureRuntime?.();
   const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
 
   const isWindowsTarget = await detectRemoteIsWindows(client, config);
@@ -1952,16 +1951,16 @@ export async function saveCodexSourceViaPaseoClient(
 
   // Ensure the Codex container SSH route is discovered and persisted BEFORE
   // patching config so the daemon's initial provider probe has volumeHome/owner ready.
-  let routeResult: EnsureRemoteSshRouteResult | null = null;
-  try {
-    routeResult = options.ensureRoute
-      ? await options.ensureRoute()
-      : await ensureRemoteSshRouteViaPaseoClient(serverId, source.serverId, {
-          requireCodexContainer: true,
-        });
-  } catch {
-    routeResult = { status: "missing" };
+  const { route } = options.ensureRoute
+    ? await options.ensureRoute()
+    : await ensureRemoteSshRouteViaPaseoClient(serverId, source.serverId, {
+        requireCodexContainer: true,
+      });
+  if (!route?.sshHost || !route.container || !route.containerUser || !route.containerHome ||
+      !route.volumeHome || !route.owner) {
+    throw new Error(`Target host needs a complete Codex SSH route (container & volume paths) for ${source.hostLabel} (${source.serverId}). Open SSH Routes on the target host to verify it.`);
   }
+  await options.ensureRuntime?.();
 
   const suffixedId = slugifyProviderId(`${source.providerId}-from-${source.serverId}`, "codex-from-host");
   const suffixedPrevious = rawProviders[suffixedId];
@@ -2129,24 +2128,7 @@ export async function saveCodexSourceViaPaseoClient(
     await client.providers.refresh({ providers: providersToRefresh }).catch(() => undefined);
   }
 
-  let warning: string | undefined;
-  if (
-    routeResult?.status === "missing" ||
-    (routeResult?.route &&
-      (!routeResult.route.container ||
-        !routeResult.route.containerUser ||
-        !routeResult.route.containerHome ||
-        !routeResult.route.volumeHome ||
-        !routeResult.route.owner))
-  ) {
-    warning = `Target host needs a complete Codex SSH route (container & volume paths) for ${source.hostLabel} (${source.serverId}). Open SSH Routes on the target host to verify it.`;
-  }
-
-  return {
-    id: savedId,
-    label: savedLabel,
-    ...(warning ? { warning } : {}),
-  };
+  return { id: savedId, label: savedLabel };
 }
 
 export async function syncCodexSourceDependentsViaPaseoClient(
