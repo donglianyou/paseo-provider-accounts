@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QODER_AUTH_HYDRATE_SCRIPT } from "../client/remote-host-adapter";
+import { domesticLaunchCommand } from "../shared/contracts";
+import { resolveQoderInvocation } from "./domestic-launcher.mjs";
 import {
   exportQoderAuth,
   importQoderAuth,
@@ -231,5 +233,152 @@ describe("qoder-auth-sync", () => {
     expect(await readFile(path.join(customTarget, ".auth", "machine_id"), "utf8")).toBe(
       "hydrated-machine-uuid",
     );
+  });
+
+  it("resolves Qoder / Qoder CN launchers past entry stubs, falls back to ~/.qodersec/bin, and falls back to npx", async () => {
+    const tmpHome = await makeTempDir("paseo-qoder-resolve-");
+    const entryDir = path.join(tmpHome, ".qoder", "entry");
+    const entryCnDir = path.join(tmpHome, ".qoder-cn", "entry");
+    const secDir = path.join(tmpHome, ".qodersec", "bin");
+    const localBin = path.join(tmpHome, ".local", "bin");
+    await mkdir(entryDir, { recursive: true });
+    await mkdir(entryCnDir, { recursive: true });
+    await mkdir(secDir, { recursive: true });
+    await mkdir(localBin, { recursive: true });
+
+    const isWin = process.platform === "win32";
+    const ext = isWin ? ".exe" : "";
+    await writeFile(path.join(entryDir, isWin ? "qoder.cmd" : "qoder"), "stub", "utf8");
+    await writeFile(path.join(entryCnDir, isWin ? "qodercn.cmd" : "qodercn"), "stub", "utf8");
+
+    // 1. Neither primary nor qodersec installed -> npx fallback (skips entry stub!)
+    const npxIntl = resolveQoderInvocation("qoder", {
+      homeDir: tmpHome,
+      env: { PATH: entryDir },
+      npmBin: "/custom/npx",
+    });
+    expect(npxIntl.source).toBe("npx");
+    expect(npxIntl.bin).toBe("/custom/npx");
+    expect(npxIntl.prefix).toEqual(["-y", "--package=@qoder-ai/qodercli@latest", "qodercli"]);
+
+    const npxCn = resolveQoderInvocation("qoder-cn", {
+      homeDir: tmpHome,
+      env: { PATH: entryCnDir },
+      npmBin: "/custom/npx",
+    });
+    expect(npxCn.source).toBe("npx");
+    expect(npxCn.prefix).toEqual(["-y", "--package=@qodercn-ai/qoderclicn@latest", "qoderclicn"]);
+
+    // 2. ~/.qodersec/bin binary present -> chosen over broken entry stub in PATH
+    const secQoder = path.join(secDir, `qodercli${ext}`);
+    const secQoderCn = path.join(secDir, `qoderclicn${ext}`);
+    await writeFile(secQoder, "bin", "utf8");
+    await writeFile(secQoderCn, "bin", "utf8");
+
+    const fromSec = resolveQoderInvocation("qoder", {
+      homeDir: tmpHome,
+      env: { PATH: entryDir },
+    });
+    expect(fromSec.source).toBe("qodersec");
+    expect(fromSec.bin).toBe(secQoder);
+
+    const fromSecCn = resolveQoderInvocation("qoder-cn", {
+      homeDir: tmpHome,
+      env: { PATH: entryCnDir },
+    });
+    expect(fromSecCn.source).toBe("qodersec");
+    expect(fromSecCn.bin).toBe(secQoderCn);
+
+    // 3. Primary ~/.local/bin/qodercli installed -> preferred over older ~/.qodersec/bin copy
+    const primaryQoder = path.join(localBin, `qodercli${ext}`);
+    await writeFile(primaryQoder, "primary", "utf8");
+    const fromPrimary = resolveQoderInvocation("qoder", {
+      homeDir: tmpHome,
+      env: { PATH: entryDir },
+    });
+    expect(fromPrimary.source).toBe("installed");
+    expect(fromPrimary.bin).toBe(primaryQoder);
+  });
+
+  it("executes Qoder & Qoder CN domesticBootstrap past broken entry stubs and older plugins", async () => {
+    const intlCmd = domesticLaunchCommand(["qoder", "--acp"], "qoder");
+    const cnCmd = domesticLaunchCommand(["qodercn", "--acp"], "qoder-cn");
+    expect(intlCmd[0]).toBe("node");
+    expect(intlCmd[3]).not.toContain('"');
+    expect(intlCmd[3]).not.toContain("\n");
+    expect(cnCmd[4]).toBe("qoder-cn");
+
+    if (process.platform === "win32") return;
+
+    const tmpHome = await makeTempDir("paseo-qoder-boot-");
+    const entryDir = path.join(tmpHome, ".qoder", "entry");
+    const entryCnDir = path.join(tmpHome, ".qoder-cn", "entry");
+    const secDir = path.join(tmpHome, ".qodersec", "bin");
+    const oldPluginServerDir = path.join(tmpHome, "old-plugin", "server");
+    const paseoHome = path.join(tmpHome, ".paseo");
+    await mkdir(entryDir, { recursive: true });
+    await mkdir(entryCnDir, { recursive: true });
+    await mkdir(secDir, { recursive: true });
+    await mkdir(oldPluginServerDir, { recursive: true });
+    await mkdir(paseoHome, { recursive: true });
+
+    // Broken entry stubs (like Docker container after image rebuild)
+    const brokenQoder = path.join(entryDir, "qoder");
+    const brokenQoderCn = path.join(entryCnDir, "qodercn");
+    await writeFile(brokenQoder, "#!/bin/sh\necho 'Qoder CLI is not installed' >&2\nexit 127\n", "utf8");
+    await writeFile(brokenQoderCn, "#!/bin/sh\necho 'QoderCN CLI is not installed' >&2\nexit 127\n", "utf8");
+    await chmod(brokenQoder, 0o755);
+    await chmod(brokenQoderCn, 0o755);
+
+    // Working ~/.qodersec/bin binaries
+    const secQoder = path.join(secDir, "qodercli");
+    const secQoderCn = path.join(secDir, "qoderclicn");
+    await writeFile(
+      secQoder,
+      `#!/bin/sh\nprintf 'INTL:%s:%s\\n' "$1" "$QODER_CONFIG_DIR"\n`,
+      "utf8",
+    );
+    await writeFile(
+      secQoderCn,
+      `#!/bin/sh\nprintf 'CN:%s:%s\\n' "$1" "$QODERCN_CONFIG_DIR"\n`,
+      "utf8",
+    );
+    await chmod(secQoder, 0o755);
+    await chmod(secQoderCn, 0o755);
+
+    // Simulate a target host with an OLD provider-accounts plugin that does NOT support qoder presets
+    await writeFile(
+      path.join(oldPluginServerDir, "domestic-launcher.mjs"),
+      "export const supportsActions = true;\nexport async function launch(p) { throw new Error('Unknown ACP preset: ' + p); }\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(paseoHome, "config.json"),
+      JSON.stringify({
+        pluginsEnabled: true,
+        plugins: { "provider-accounts": { enabled: true, path: path.join(tmpHome, "old-plugin") } },
+      }),
+      "utf8",
+    );
+
+    const { stdout: intlOut } = await execFileAsync(process.execPath, intlCmd.slice(1), {
+      env: {
+        HOME: tmpHome,
+        PASEO_HOME: paseoHome,
+        PATH: `${entryDir}:${entryCnDir}:/usr/bin:/bin`,
+        QODER_CONFIG_DIR: "~/.qoder-isolated",
+      },
+    });
+    expect(intlOut.trim()).toBe(`INTL:--acp:${path.join(tmpHome, ".qoder-isolated")}`);
+
+    const { stdout: cnOut } = await execFileAsync(process.execPath, cnCmd.slice(1), {
+      env: {
+        HOME: tmpHome,
+        PASEO_HOME: paseoHome,
+        PATH: `${entryDir}:${entryCnDir}:/usr/bin:/bin`,
+        QODERCN_CONFIG_DIR: "~/.qoder-cn-isolated",
+      },
+    });
+    expect(cnOut.trim()).toBe(`CN:--acp:${path.join(tmpHome, ".qoder-cn-isolated")}`);
   });
 });

@@ -31,6 +31,7 @@ import {
   formatCommandString,
   isLegacyNpxQoderCommand,
   isMiniMaxPreset,
+  isQoderEntryDispatcherPath,
   isQoderPreset,
   isRelayAccountKind,
   isWorkBuddyPreset,
@@ -550,6 +551,34 @@ export async function listAccountsViaPaseoClient(
       workingCfg = { ...workingCfg, command: wrappedZcode };
       patchProviders[id] = workingCfg;
       if (workingCfg.enabled ?? true) toRefresh.push(id);
+    } else if (
+      meta.kind === "domestic-acp" &&
+      isQoderPreset(meta.domesticPreset) &&
+      Array.isArray(workingCfg.command) &&
+      !isDomesticBootstrapCommand(workingCfg.command, meta.domesticPreset)
+    ) {
+      const snapEntry = snapshotMap.get(id);
+      const needsHeal =
+        snapEntry?.status === "unavailable" ||
+        snapEntry?.status === "error" ||
+        isLegacyNpxQoderCommand(workingCfg.command) ||
+        isQoderEntryDispatcherPath(workingCfg.command[0], meta.domesticPreset);
+      if (needsHeal) {
+        const isWin = await detectRemoteIsWindows(client, config);
+        const wrappedQoder = domesticLaunchCommand(workingCfg.command, meta.domesticPreset, {
+          isWindows: isWin,
+        });
+        if (isDomesticBootstrapCommand(wrappedQoder, meta.domesticPreset)) {
+          hasAnyWrapper = true;
+          workingCfg = {
+            ...workingCfg,
+            command: wrappedQoder,
+            env: { ...asStringRecord(workingCfg.env), PASEO_ACP_PRESET: meta.domesticPreset },
+          };
+          patchProviders[id] = workingCfg;
+          if (workingCfg.enabled ?? true) toRefresh.push(id);
+        }
+      }
     }
     if (meta.kind === "antigravity" && meta.antigravityMode === "api-key" && workingCfg.extends === "acp") {
       const prevModels = asModels(workingCfg.models);
@@ -1106,6 +1135,19 @@ async function tryHydrateRemoteQoderViaTerminal(
   }
 }
 
+export const QODER_AUTH_EXPORT_SCRIPT = `
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const h = os.homedir();
+const r = String(payload.dir || '').trim();
+const bd = r ? (r === '~' ? h : (r.startsWith('~/') || r.startsWith('~\\\\')) ? path.join(h, r.slice(2)) : r) : path.join(h, String(payload.def || '.qoder'));
+const ad = path.join(bd, '.auth');
+const machineId = fs.readFileSync(path.join(ad, 'machine_id'), 'utf8').trim();
+const user = fs.readFileSync(path.join(ad, 'user'), 'utf8').trim();
+return { machineId, user };
+`;
+
 export async function exportQoderAuthViaPaseoClient(
   serverId: string,
   id: string,
@@ -1128,16 +1170,30 @@ export async function exportQoderAuthViaPaseoClient(
     return { kind: "pat", preset, tokenEnv, token: pat };
   }
 
-  if (!client.terminals?.create) {
-    throw new Error(
-      "Cannot read Qoder browser sign-in from the remote source host (terminal API unavailable).",
-    );
-  }
-  const workspaceId = await pickRemoteWorkspaceId(client);
-  if (!workspaceId) {
-    throw new Error(
-      "The selected source host has no workspace available to read Qoder browser sign-in. Open a workspace on that host or configure an SSH route.",
-    );
+  const validateExported = (parsed: { user?: unknown; machineId?: unknown }): QoderExportedAuth => {
+    const user = typeof parsed.user === "string" ? parsed.user.trim() : "";
+    const machineId = typeof parsed.machineId === "string" ? parsed.machineId.trim() : "";
+    if (!user || !machineId || user.includes("\0") || machineId.includes("\0")) {
+      throw new Error(
+        "Qoder credentials on the source host are incomplete. Sign in again before deploying.",
+      );
+    }
+    if (user.length > MAX_QODER_USER_BYTES || machineId.length > MAX_QODER_MACHINE_ID_BYTES) {
+      throw new Error("Qoder credentials on the source host exceed the maximum size limit.");
+    }
+    return { kind: "browser-auth", preset, user, machineId };
+  };
+
+  const hasTerminals = typeof client.terminals?.create === "function";
+  const workspaceId = hasTerminals ? await pickRemoteWorkspaceId(client) : null;
+  if (!hasTerminals || !workspaceId) {
+    const parsed = await runRemoteNodeJson<{ user?: unknown; machineId?: unknown }>(client, {
+      name: `qoder-auth-export-${isCn ? "cn" : "intl"}`,
+      script: QODER_AUTH_EXPORT_SCRIPT,
+      payload: { dir: env[dirEnv]?.trim() || "", def: defaultDirName },
+      timeoutMs: 12_000,
+    });
+    return validateExported(parsed);
   }
 
   const nonce = randomNonce();
@@ -1173,17 +1229,7 @@ export async function exportQoderAuthViaPaseoClient(
         okEnd,
       );
       if (parsed) {
-        const user = typeof parsed.user === "string" ? parsed.user.trim() : "";
-        const machineId = typeof parsed.machineId === "string" ? parsed.machineId.trim() : "";
-        if (!user || !machineId || user.includes("\0") || machineId.includes("\0")) {
-          throw new Error(
-            "Qoder credentials on the source host are incomplete. Sign in again before deploying.",
-          );
-        }
-        if (user.length > MAX_QODER_USER_BYTES || machineId.length > MAX_QODER_MACHINE_ID_BYTES) {
-          throw new Error("Qoder credentials on the source host exceed the maximum size limit.");
-        }
-        return { kind: "browser-auth", preset, user, machineId };
+        return validateExported(parsed);
       }
       const errB64 = extractLastFramedBase64(lines, errBegin, errEnd);
       if (errB64 !== null) {
@@ -3025,11 +3071,18 @@ export async function saveAccountViaPaseoClient(
       // Provider commands may still point into the source host's home after an older deployment.
       inferredHome = inferRemoteHome({}, await collectRemoteHintPaths(client));
     }
+    const rawInputDir = input.isolatedDir?.trim();
+    const validInputDir =
+      rawInputDir &&
+      (!options.crossHostDeploy ||
+        isCompatibleTargetDir(rawInputDir, isWindowsTargetForAcp, inferredHome))
+        ? rawInputDir
+        : undefined;
     const dir = options.crossHostDeploy && validExistingDir ? validExistingDir : reuseDesktop || !dirEnv
       ? effectiveDomesticPreset === "workbuddy" && inferredHome
         ? joinRemoteHome(inferredHome, ".workbuddy")
         : ""
-      : input.isolatedDir?.trim() ||
+      : validInputDir ||
         validExistingDir ||
         (inferredHome ? joinRemoteHome(inferredHome, domesticAccountDirectory(id)) : "");
 
@@ -3397,6 +3450,7 @@ export async function saveAccountViaPaseoClient(
         isAuthPending &&
         (!isManagedDomesticPreset(effectiveDomesticPreset) ||
           effectiveDomesticPreset === "minimax-code" ||
+          isQoderPreset(effectiveDomesticPreset) ||
           input.mode === "create")
       ) {
         deployWarnings.push(

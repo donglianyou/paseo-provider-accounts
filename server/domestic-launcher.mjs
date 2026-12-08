@@ -26,6 +26,7 @@ const npmCli = existsSync(siblingNpm) ? siblingNpm : win ? "npm.cmd" : "npm";
 
 export const MINIMAX_RUNTIME_VERSION = "0.8.4";
 export const supportsActions = true;
+export const supportedPresets = ["trae", "workbuddy", "minimax-code", "zcode", "qoder", "qoder-cn"];
 
 const MINIMAX_CLIENT_ID = "mcode-public";
 const MINIMAX_BUILD_ENV = "prod";
@@ -574,6 +575,176 @@ export async function resolveMiniMaxInvocation() {
   return { bin: process.execPath, prefix: [cliPath], useShell: false };
 }
 
+function isRegularFile(candidate) {
+  try {
+    return existsSync(candidate) && statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function collectWindowsPaseoRoots(localAppData, p) {
+  const roots = [];
+  const seen = new Set();
+  const add = (dir) => {
+    const key = dir.toLowerCase();
+    if (!dir || seen.has(key)) return;
+    seen.add(key);
+    roots.push(dir);
+  };
+  add(p.join(localAppData, "Dongliyun", "Paseo"));
+  add(p.join(localAppData, "Paseo"));
+  try {
+    for (const entry of readdirSync(localAppData, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const candidate = p.join(localAppData, entry.name, "Paseo");
+      if (existsSync(candidate)) add(candidate);
+    }
+  } catch {
+    // Ignore unreadable LOCALAPPDATA directory.
+  }
+  return roots;
+}
+
+export function resolveQoderInvocation(
+  preset,
+  { homeDir = home, platform = process.platform, env = process.env, npmBin = npm } = {},
+) {
+  const isCn = preset === "qoder-cn";
+  const isWin = platform === "win32";
+  const p = path;
+  const skipEntry = isCn ? /[\\/]\.qoder-cn[\\/]entry[\\/]?$/i : /[\\/]\.qoder[\\/]entry[\\/]?$/i;
+  const pathRaw = env.PATH || env.Path || "";
+  const pathSep = isWin && process.platform === "win32" ? ";" : path.delimiter;
+  const pathDirs = pathRaw
+    .split(pathSep)
+    .map((d) => d.trim())
+    .filter((d) => d && !skipEntry.test(d));
+
+  const cliNames = isWin
+    ? isCn
+      ? ["qoderclicn.exe", "qoderclicn.cmd"]
+      : ["qodercli.exe", "qodercli.cmd"]
+    : isCn
+      ? ["qoderclicn"]
+      : ["qodercli"];
+  const aliasNames = isWin
+    ? isCn
+      ? ["qodercn.exe", "qodercn.cmd"]
+      : ["qoder.exe", "qoder.cmd"]
+    : isCn
+      ? ["qodercn"]
+      : ["qoder"];
+
+  const dedupeDirs = (dirs) => {
+    const out = [];
+    const seen = new Set();
+    for (const dir of dirs) {
+      const trimmed = (dir || "").trim();
+      if (!trimmed || skipEntry.test(trimmed)) continue;
+      const key = isWin ? trimmed.toLowerCase() : trimmed;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(trimmed);
+    }
+    return out;
+  };
+
+  let providerDirs = [];
+  let primaryDirs = [];
+  if (isWin) {
+    const localApp = env.LOCALAPPDATA || p.join(homeDir, "AppData", "Local");
+    const roamingNpm = p.join(env.APPDATA || p.join(homeDir, "AppData", "Roaming"), "npm");
+    const vendorRoots = collectWindowsPaseoRoots(localApp, p);
+    providerDirs = dedupeDirs(
+      vendorRoots.flatMap((root) =>
+        isCn
+          ? [p.join(root, "providers", "qoder-cn"), p.join(root, "providers", "qodercn")]
+          : [p.join(root, "providers", "qoder")],
+      ),
+    );
+    primaryDirs = dedupeDirs([
+      ...pathDirs,
+      ...vendorRoots.map((root) => p.join(root, "npm-global")),
+      roamingNpm,
+      p.join(homeDir, ".local", "bin"),
+      p.join(homeDir, isCn ? ".qoder-cn" : ".qoder", "bin", isCn ? "qoderclicn" : "qodercli"),
+    ]);
+  } else {
+    primaryDirs = dedupeDirs([
+      ...pathDirs,
+      p.join(homeDir, ".npm-global", "bin"),
+      p.join(homeDir, ".local", "bin"),
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+      "/usr/bin",
+      p.join(homeDir, isCn ? ".qoder-cn" : ".qoder", "bin", isCn ? "qoderclicn" : "qodercli"),
+    ]);
+  }
+
+  const vendorInstalled = providerDirs
+    .flatMap((dir) => [...cliNames, ...aliasNames].map((name) => p.join(dir, name)))
+    .find(isRegularFile);
+  if (vendorInstalled) {
+    return {
+      bin: vendorInstalled,
+      prefix: [],
+      useShell: isWin && /\.(?:cmd|bat)$/i.test(vendorInstalled),
+      source: "installed",
+    };
+  }
+
+  const cliInstalled = primaryDirs
+    .flatMap((dir) => cliNames.map((name) => p.join(dir, name)))
+    .find(isRegularFile);
+  if (cliInstalled) {
+    return {
+      bin: cliInstalled,
+      prefix: [],
+      useShell: isWin && /\.(?:cmd|bat)$/i.test(cliInstalled),
+      source: "installed",
+    };
+  }
+
+  const aliasInstalled = primaryDirs
+    .flatMap((dir) => aliasNames.map((name) => p.join(dir, name)))
+    .find(isRegularFile);
+  if (aliasInstalled) {
+    return {
+      bin: aliasInstalled,
+      prefix: [],
+      useShell: isWin && /\.(?:cmd|bat)$/i.test(aliasInstalled),
+      source: "installed",
+    };
+  }
+
+  const qodersecBin = p.join(
+    homeDir,
+    ".qodersec",
+    "bin",
+    isWin ? (isCn ? "qoderclicn.exe" : "qodercli.exe") : isCn ? "qoderclicn" : "qodercli",
+  );
+  if (isRegularFile(qodersecBin)) {
+    return {
+      bin: qodersecBin,
+      prefix: [],
+      useShell: false,
+      source: "qodersec",
+    };
+  }
+
+  return {
+    bin: npmBin,
+    prefix: [
+      "-y",
+      `--package=${isCn ? "@qodercn-ai/qoderclicn@latest" : "@qoder-ai/qodercli@latest"}`,
+      isCn ? "qoderclicn" : "qodercli",
+    ],
+    useShell: isWin,
+    source: "npx",
+  };
+}
+
 export async function launch(preset, action = "acp") {
   let bin;
   let args;
@@ -690,6 +861,20 @@ export async function launch(preset, action = "acp") {
       }
       args = [...resolved.prefix, "acp"];
     }
+  } else if (preset === "qoder" || preset === "qoder-cn") {
+    const isCn = preset === "qoder-cn";
+    const dirEnv = isCn ? "QODERCN_CONFIG_DIR" : "QODER_CONFIG_DIR";
+    const rawConfigDir = (process.env[dirEnv] || "").trim();
+    if (rawConfigDir) {
+      const effectiveDir = expandHomeDir(rawConfigDir);
+      mkdirSync(effectiveDir, { recursive: true, mode: 0o700 });
+      process.env[dirEnv] = effectiveDir;
+    }
+    const resolved = resolveQoderInvocation(preset);
+    bin = resolved.bin;
+    useShell = resolved.useShell;
+    const actionArgs = action === "login" ? ["login"] : action === "logout" ? ["logout"] : ["--acp"];
+    args = [...resolved.prefix, ...actionArgs];
   } else if (preset === "zcode") {
     if (process.env.ZCODE_CODING_PLAN_API_KEY) {
       process.env.ZCODE_PROVIDER = "builtin:bigmodel-coding-plan";

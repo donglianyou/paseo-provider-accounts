@@ -10,6 +10,7 @@ import {
   ISOLATED_DIR_ENV_KEYS,
   classifyProviderMeta,
   domesticActionCommand,
+  isQoderEntryDispatcherPath,
   isQoderPreset,
   readCodexSourceBinding,
   readProxySourceBinding,
@@ -196,7 +197,11 @@ export class LoginManager {
       } else if (isQoderPreset(preset)) {
         const isCn = preset === "qoder-cn";
         const defaultPkgPrefix = isCn ? "@qodercn-ai/qoderclicn" : "@qoder-ai/qodercli";
-        if (path.basename(binary).toLowerCase() === "npx") {
+        const needsManagedLogin =
+          path.basename(binary).toLowerCase() === "npx" ||
+          (!binary.includes("/") && !binary.includes("\\")) ||
+          isQoderEntryDispatcherPath(binary, preset);
+        if (needsManagedLogin) {
           const installed = isCn
             ? findInstalledQoderCnExecutable()
             : findInstalledQoderExecutable();
@@ -204,13 +209,11 @@ export class LoginManager {
             binary = installed;
             args = ["login"];
           } else {
-            const pkgArg =
-              Array.isArray(cfg.command) &&
-              typeof cfg.command[2] === "string" &&
-              cfg.command[2].startsWith(defaultPkgPrefix)
-                ? cfg.command[2]
-                : `${defaultPkgPrefix}@latest`;
-            args = ["-y", pkgArg, "login"];
+            const loginCmd = domesticActionCommand(preset, "login", {
+              isWindows: process.platform === "win32",
+            });
+            binary = loginCmd[0]!;
+            args = loginCmd.slice(1);
           }
         } else {
           args = ["login"];

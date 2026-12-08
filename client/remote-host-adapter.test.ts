@@ -1253,3 +1253,90 @@ test("deploys IDC minimax-code and minimax-code-2 with synced OAuth, portable bo
     ),
   ).rejects.toThrow("Authentication required");
 });
+
+test("deploys bare Qoder / Qoder CN with domestic bootstrap, filters cross-host isolatedDir, and auto-heals unavailable targets", async () => {
+  const ensureRuntime = vi.fn(async () => undefined);
+  host.config.get.mockResolvedValue({
+    config: {
+      providers: {
+        qoder: {
+          extends: "acp",
+          command: ["/home/paseo/.qoder/entry/qoder", "--acp"],
+          env: { PASEO_ACP_PRESET: "qoder" },
+        },
+        "qoder-cn": {
+          extends: "acp",
+          command: ["qodercn", "--acp"],
+          env: { PASEO_ACP_PRESET: "qoder-cn" },
+        },
+      },
+    },
+  });
+  host.projects.list.mockResolvedValue({ entries: [{ rootPath: "/home/paseo/workspace" }] });
+  host.workspaces.list.mockResolvedValue({ entries: [] });
+  host.providers.snapshot.mockResolvedValue({
+    entries: [
+      { provider: "qoder", status: "ready", models: [{ id: "auto", label: "Auto" }] },
+      { provider: "qoder-cn", status: "ready", models: [{ id: "auto", label: "Auto" }] },
+      { provider: "qoder-2", status: "ready", models: [{ id: "auto", label: "Auto" }] },
+    ],
+  });
+
+  // 1. Deploying Qoder over a broken ~/.qoder/entry/qoder stub upgrades to domesticBootstrap
+  await saveAccountViaPaseoClient(
+    "linux-host",
+    {
+      mode: "edit",
+      kind: "domestic-acp",
+      domesticPreset: "qoder",
+      id: "qoder",
+      label: "Qoder CLI",
+      reuseDesktopDir: true,
+      customCommand: "qoder --acp",
+      models: [],
+    },
+    { ...deploy, ensureRuntime },
+  );
+  expect(ensureRuntime).toHaveBeenCalled();
+  expect(host.config.patch.mock.lastCall?.[0].providers.qoder.command).toEqual(
+    domesticLaunchCommand(["qoder", "--acp"], "qoder"),
+  );
+
+  // 2. Deploying an isolated Qoder account with a macOS isolatedDir onto a Linux host rewrites QODER_CONFIG_DIR to Linux home
+  await saveAccountViaPaseoClient(
+    "linux-host",
+    {
+      mode: "create",
+      kind: "domestic-acp",
+      domesticPreset: "qoder",
+      id: "qoder-2",
+      label: "Qoder CLI 2",
+      reuseDesktopDir: false,
+      isolatedDir: "/Users/dong/.qoder-2",
+      customCommand: "qoder --acp",
+      models: [],
+    },
+    { ...deploy, ensureRuntime },
+  );
+  const patchedIsolated = host.config.patch.mock.lastCall?.[0].providers["qoder-2"];
+  expect(patchedIsolated.command).toEqual(domesticLaunchCommand(["qoder", "--acp"], "qoder"));
+  expect(patchedIsolated.env.QODER_CONFIG_DIR).toBe("/home/paseo/.qoder-2");
+
+  // 3. Listing a remote host where bare qoder / qoder-cn is unavailable auto-heals both to domesticBootstrap
+  host.config.patch.mockClear();
+  host.config.patch.mockResolvedValue({ config: { providers: {} } });
+  host.providers.refresh.mockClear();
+  host.providers.snapshot.mockResolvedValue({
+    entries: [
+      { provider: "qoder", status: "unavailable", models: [] },
+      { provider: "qoder-cn", status: "unavailable", models: [] },
+    ],
+  });
+  await listAccountsViaPaseoClient("linux-host", { ensureRuntime });
+  const healPatch = host.config.patch.mock.calls[0]?.[0]?.providers;
+  expect(healPatch?.qoder?.command).toEqual(domesticLaunchCommand(["qoder", "--acp"], "qoder"));
+  expect(healPatch?.["qoder-cn"]?.command).toEqual(
+    domesticLaunchCommand(["qodercn", "--acp"], "qoder-cn"),
+  );
+  expect(host.providers.refresh).toHaveBeenCalledWith({ providers: ["qoder", "qoder-cn"] });
+});

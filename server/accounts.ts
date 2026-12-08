@@ -1,6 +1,6 @@
 import { inspectDeepSeekHarness } from "./deepseek-account";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
@@ -34,6 +34,7 @@ import {
   formatCommandString,
   formatDiscoveredModelLabel,
   isLegacyNpxQoderCommand,
+  isQoderEntryDispatcherPath,
   isQoderPreset,
   isRelayAccountKind,
   normalizePortableAcpCommand,
@@ -1112,10 +1113,21 @@ export async function healMissingAccountDirs(paseo: PaseoApi): Promise<string[]>
     }
 
     const meta = classifyProviderMeta(id, nextCfg ?? cfg);
-    if (meta.domesticPreset && isManagedDomesticPreset(meta.domesticPreset) && cfg.command) {
-      const command = domesticLaunchCommand(cfg.command, meta.domesticPreset);
-      if (command !== cfg.command) {
-        nextCfg = { ...(nextCfg ?? cfg), command, env: { ...(nextCfg ?? cfg).env, PASEO_ACP_PRESET: meta.domesticPreset } };
+    if (meta.domesticPreset && isManagedDomesticPreset(meta.domesticPreset) && (nextCfg ?? cfg).command) {
+      const baseCfg = nextCfg ?? cfg;
+      const command = domesticLaunchCommand(baseCfg.command!, meta.domesticPreset, {
+        isWindows: process.platform === "win32",
+      });
+      if (command !== baseCfg.command) {
+        nextCfg = {
+          ...baseCfg,
+          command,
+          env: { ...asStringRecord(baseCfg.env), PASEO_ACP_PRESET: meta.domesticPreset },
+          ...(isQoderPreset(meta.domesticPreset) &&
+          (baseCfg.installLink === "https://qoder.com" || !baseCfg.installLink)
+            ? { installLink: DOMESTIC_ACP_PRESETS[meta.domesticPreset].installUrl }
+            : {}),
+        };
       }
     }
     if (
@@ -1737,10 +1749,19 @@ export function resolveClaudeExecutable(): string {
   return "claude";
 }
 
+function isRegularFileSync(candidate: string): boolean {
+  try {
+    return existsSync(candidate) && statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function findCliInPathAndCommonDirs(
   names: readonly string[],
   options: {
     extraCandidates?: readonly string[];
+    fallbackCandidates?: readonly string[];
     skipDirPattern?: RegExp;
   } = {},
 ): string | null {
@@ -1762,40 +1783,54 @@ function findCliInPathAndCommonDirs(
         "/usr/bin",
       ];
 
-  const candidates: string[] = [...(options.extraCandidates ?? [])];
+  const dedupedDirs: string[] = [];
   const seenDirs = new Set<string>();
   for (const dir of [...pathDirs, ...commonDirs]) {
     const normalizedDir = dir.trim();
     if (!normalizedDir || seenDirs.has(normalizedDir)) continue;
     if (options.skipDirPattern?.test(normalizedDir)) continue;
     seenDirs.add(normalizedDir);
-    for (const name of names) {
+    dedupedDirs.push(normalizedDir);
+  }
+
+  const candidates: string[] = [...(options.extraCandidates ?? [])];
+  for (const name of names) {
+    for (const dir of dedupedDirs) {
       if (isWin && !/\.(?:cmd|exe|bat)$/i.test(name)) {
-        candidates.push(path.join(normalizedDir, `${name}.cmd`));
-        candidates.push(path.join(normalizedDir, `${name}.exe`));
+        candidates.push(path.join(dir, `${name}.exe`));
+        candidates.push(path.join(dir, `${name}.cmd`));
       } else {
-        candidates.push(path.join(normalizedDir, name));
+        candidates.push(path.join(dir, name));
       }
     }
   }
+  candidates.push(...(options.fallbackCandidates ?? []));
 
   for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+    if (isRegularFileSync(candidate)) return candidate;
   }
   return null;
 }
 
 export function findInstalledQoderExecutable(): string | null {
-  const extraCandidates =
-    process.platform === "win32"
-      ? [
-          ...findWindowsPaseoInstallPaths(["providers", "qoder", "qoder.cmd"]),
-          ...findWindowsPaseoInstallPaths(["providers", "qoder", "qodercli.cmd"]),
-        ]
-      : [];
+  const home = os.homedir();
+  const isWin = process.platform === "win32";
+  const extraCandidates = isWin
+    ? [
+        ...findWindowsPaseoInstallPaths(["providers", "qoder", "qodercli.exe"]),
+        ...findWindowsPaseoInstallPaths(["providers", "qoder", "qodercli.cmd"]),
+        ...findWindowsPaseoInstallPaths(["providers", "qoder", "qoder.exe"]),
+        ...findWindowsPaseoInstallPaths(["providers", "qoder", "qoder.cmd"]),
+        path.join(home, ".qoder", "bin", "qodercli", "qodercli.exe"),
+      ]
+    : [path.join(home, ".qoder", "bin", "qodercli", "qodercli")];
+  const fallbackCandidates = [
+    path.join(home, ".qodersec", "bin", isWin ? "qodercli.exe" : "qodercli"),
+  ];
   // Skip `~/.qoder/entry` IDE dispatcher stub so we only match an actual installed Qoder CLI.
-  return findCliInPathAndCommonDirs(["qoder", "qodercli"], {
+  return findCliInPathAndCommonDirs(["qodercli", "qoder"], {
     extraCandidates,
+    fallbackCandidates,
     skipDirPattern: /[\\/]\.qoder[\\/]entry[\\/]?$/i,
   });
 }
@@ -1805,18 +1840,28 @@ export function resolveQoderExecutable(): string {
 }
 
 export function findInstalledQoderCnExecutable(): string | null {
-  const extraCandidates =
-    process.platform === "win32"
-      ? [
-          ...findWindowsPaseoInstallPaths(["providers", "qoder-cn", "qodercn.cmd"]),
-          ...findWindowsPaseoInstallPaths(["providers", "qoder-cn", "qoderclicn.cmd"]),
-          ...findWindowsPaseoInstallPaths(["providers", "qodercn", "qodercn.cmd"]),
-          ...findWindowsPaseoInstallPaths(["providers", "qodercn", "qoderclicn.cmd"]),
-        ]
-      : [];
+  const home = os.homedir();
+  const isWin = process.platform === "win32";
+  const extraCandidates = isWin
+    ? [
+        ...findWindowsPaseoInstallPaths(["providers", "qoder-cn", "qoderclicn.exe"]),
+        ...findWindowsPaseoInstallPaths(["providers", "qoder-cn", "qoderclicn.cmd"]),
+        ...findWindowsPaseoInstallPaths(["providers", "qoder-cn", "qodercn.exe"]),
+        ...findWindowsPaseoInstallPaths(["providers", "qoder-cn", "qodercn.cmd"]),
+        ...findWindowsPaseoInstallPaths(["providers", "qodercn", "qoderclicn.exe"]),
+        ...findWindowsPaseoInstallPaths(["providers", "qodercn", "qoderclicn.cmd"]),
+        ...findWindowsPaseoInstallPaths(["providers", "qodercn", "qodercn.exe"]),
+        ...findWindowsPaseoInstallPaths(["providers", "qodercn", "qodercn.cmd"]),
+        path.join(home, ".qoder-cn", "bin", "qoderclicn", "qoderclicn.exe"),
+      ]
+    : [path.join(home, ".qoder-cn", "bin", "qoderclicn", "qoderclicn")];
+  const fallbackCandidates = [
+    path.join(home, ".qodersec", "bin", isWin ? "qoderclicn.exe" : "qoderclicn"),
+  ];
   // Skip `~/.qoder-cn/entry` IDE dispatcher stub so we only match an actual installed Qoder CN CLI.
-  return findCliInPathAndCommonDirs(["qodercn", "qoderclicn"], {
+  return findCliInPathAndCommonDirs(["qoderclicn", "qodercn"], {
     extraCandidates,
+    fallbackCandidates,
     skipDirPattern: /[\\/]\.qoder-cn[\\/]entry[\\/]?$/i,
   });
 }
@@ -1960,7 +2005,14 @@ export function resolveExecutableForProvider(
     typeof cfg.command[0] === "string" &&
     cfg.command[0].trim()
   ) {
-    return cfg.command[0].trim();
+    const first = cfg.command[0].trim();
+    if (
+      isQoderPreset(preset) &&
+      ((!first.includes("/") && !first.includes("\\")) || isQoderEntryDispatcherPath(first, preset))
+    ) {
+      return preset === "qoder-cn" ? resolveQoderCnExecutable() : resolveQoderExecutable();
+    }
+    return first;
   }
   const meta = classifyProviderMeta(id, cfg ?? {});
   if (meta.kind === "antigravity") {
@@ -2006,9 +2058,16 @@ function buildTerminalLoginCommand(
   }
   if (isQoderPreset(preset)) {
     const isCn = preset === "qoder-cn";
+    const normalized = command ? normalizePortableAcpCommand(command, preset) : undefined;
+    const rawBin =
+      normalized?.[0] &&
+      !isLegacyNpxQoderCommand(normalized) &&
+      !isQoderEntryDispatcherPath(normalized[0], preset)
+        ? normalized[0]
+        : null;
     const bin =
-      command?.[0] && !isLegacyNpxQoderCommand(command)
-        ? quoteShell(command[0])
+      rawBin && (rawBin.includes("/") || rawBin.includes("\\"))
+        ? quoteShell(rawBin)
         : quoteShell(isCn ? resolveQoderCnExecutable() : resolveQoderExecutable());
     return `${formatEnvPrefix(isCn ? "QODERCN_CONFIG_DIR" : "QODER_CONFIG_DIR", isolatedDir)}${bin} login`;
   }
@@ -3138,12 +3197,7 @@ export async function saveAccount(
       effectiveDomesticPreset === "minimax-code" && usesCopiedMiniMaxLogin(rawCommand)
         ? [...presetMeta.defaultCommand]
         : isQoderPreset(effectiveDomesticPreset) && isLegacyNpxQoderCommand(rawCommand)
-          ? [
-              effectiveDomesticPreset === "qoder-cn"
-                ? resolveQoderCnExecutable()
-                : resolveQoderExecutable(),
-              ...normalizePortableAcpCommand(rawCommand, effectiveDomesticPreset).slice(1),
-            ]
+          ? normalizePortableAcpCommand(rawCommand, effectiveDomesticPreset)
           : rawCommand;
 
     if (command.length === 0) {
