@@ -89,6 +89,7 @@ function resolveLocalCodexBinary(configuredExecutor) {
 // straight through to the local codex binary without touching the remote source.
 function shouldPassthroughToLocalCodex() {
   if (process.env.PASEO_CODEX_SOURCE_BYPASS === "1") return true;
+  if (process.env.PASEO_CODEX_SOURCE_FOR_BUILTIN === "0") return false;
   if (process.env.OPENAI_BASE_URL || process.env.OPENAI_API_KEY) return true;
   if (process.env.PASEO_CODEX_SOURCE_FOR_BUILTIN === "1" && process.env.CODEX_HOME) {
     const defaultCodexHome = path.resolve(path.join(homedir(), ".codex"));

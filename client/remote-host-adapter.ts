@@ -84,6 +84,7 @@ import {
   pickRemoteWorkspaceId,
   runRemoteNodeJson,
   runRemoteOneShotProvider,
+  runRemoteOneShotProviderJson,
 } from "./remote-exec";
 import {
   ensureRemoteSshRouteViaPaseoClient,
@@ -1847,6 +1848,88 @@ async function hydrateRemoteMiniMaxAuth(
   }
 }
 
+export interface RemoteCodexLocalAuthInfo {
+  hasAuth: boolean;
+  email: string | null;
+}
+
+const INSPECT_CODEX_LOCAL_AUTH_TERMINAL_SCRIPT = `
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const h = os.homedir();
+const raw = typeof payload?.codexHome === 'string' ? payload.codexHome.trim() : '';
+const dir = !raw ? path.join(h, '.codex') : raw === '~' ? h : (raw.startsWith('~/') || raw.startsWith('~\\\\')) ? path.join(h, raw.slice(2)) : raw;
+let hasAuth = false;
+let email = null;
+try {
+  const auth = JSON.parse(fs.readFileSync(path.join(dir, 'auth.json'), 'utf8'));
+  if (auth && typeof auth === 'object' && !Array.isArray(auth)) {
+    if (typeof auth.OPENAI_API_KEY === 'string' && auth.OPENAI_API_KEY.trim()) {
+      hasAuth = true;
+    } else if (auth.tokens && typeof auth.tokens === 'object' && !Array.isArray(auth.tokens)) {
+      const idTok = typeof auth.tokens.id_token === 'string' ? auth.tokens.id_token.trim() : '';
+      const accTok = typeof auth.tokens.access_token === 'string' ? auth.tokens.access_token.trim() : '';
+      if (idTok || accTok) {
+        hasAuth = true;
+        for (const tok of [idTok, accTok]) {
+          if (!tok) continue;
+          const parts = tok.split('.');
+          if (parts.length < 2) continue;
+          try {
+            const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+            const found = (typeof claims.email === 'string' && claims.email.trim()) ||
+              (claims['https://api.openai.com/profile'] && typeof claims['https://api.openai.com/profile'].email === 'string' && claims['https://api.openai.com/profile'].email.trim()) || '';
+            if (found) { email = found; break; }
+          } catch {}
+        }
+      }
+    }
+  }
+} catch {}
+return { hasAuth, email };
+`;
+
+const INSPECT_CODEX_LOCAL_AUTH_ONESHOT_SCRIPT =
+  "import { readFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { join } from 'node:path'; const nonce = process.env.PASEO_AUTH_NONCE || ''; const emit = (obj) => { const b64 = Buffer.from(JSON.stringify(obj), 'utf8').toString('base64'); console.error('PASEO_CA_B:' + nonce + ':' + b64 + ':PASEO_CA_E:' + nonce); process.exit(1); }; const h = homedir(); const raw = Buffer.from(process.env.PASEO_CODEX_HOME_B64 || '', 'base64').toString('utf8').trim(); const dir = !raw ? join(h, '.codex') : raw === '~' ? h : (raw.startsWith('~/') || raw.startsWith('~\\\\')) ? join(h, raw.slice(2)) : raw; let hasAuth = false; let email = null; try { const auth = JSON.parse(readFileSync(join(dir, 'auth.json'), 'utf8')); if (auth && typeof auth === 'object' && !Array.isArray(auth)) { if (typeof auth.OPENAI_API_KEY === 'string' && auth.OPENAI_API_KEY.trim()) { hasAuth = true; } else if (auth.tokens && typeof auth.tokens === 'object' && !Array.isArray(auth.tokens)) { const idTok = typeof auth.tokens.id_token === 'string' ? auth.tokens.id_token.trim() : ''; const accTok = typeof auth.tokens.access_token === 'string' ? auth.tokens.access_token.trim() : ''; if (idTok || accTok) { hasAuth = true; for (const tok of [idTok, accTok]) { if (!tok) continue; const parts = tok.split('.'); if (parts.length < 2) continue; try { const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')); const found = (typeof claims.email === 'string' && claims.email.trim()) || (claims['https://api.openai.com/profile'] && typeof claims['https://api.openai.com/profile'].email === 'string' && claims['https://api.openai.com/profile'].email.trim()) || ''; if (found) { email = found; break; } } catch {} } } } } } catch {} emit({ hasAuth, email });";
+
+export async function inspectRemoteCodexLocalAuthViaPaseoClient(
+  serverId: string,
+  codexHome: string,
+  options: { isWindows?: boolean } = {},
+): Promise<RemoteCodexLocalAuthInfo> {
+  const client = getPaseoClient(serverId);
+  const isWindows =
+    options.isWindows ??
+    (await detectRemoteIsWindows(client, (await client.config.get()).config));
+  const nonce = randomNonce();
+
+  try {
+    return await runRemoteOneShotProviderJson<RemoteCodexLocalAuthInfo>(client, {
+      idPrefix: "paseo-codex-auth",
+      script: INSPECT_CODEX_LOCAL_AUTH_ONESHOT_SCRIPT,
+      env: {
+        PASEO_CODEX_HOME_B64: utf8ToBase64(codexHome),
+        PASEO_AUTH_NONCE: nonce,
+      },
+      beginMarker: `PASEO_CA_B:${nonce}:`,
+      endMarker: `:PASEO_CA_E:${nonce}`,
+      isWindows,
+    });
+  } catch {
+    const workspaceId = await pickRemoteWorkspaceId(client);
+    if (!workspaceId || typeof client.terminals?.create !== "function") {
+      throw new Error("Unable to inspect local Codex credentials on target host.");
+    }
+    return await runRemoteNodeJson<RemoteCodexLocalAuthInfo>(client, {
+      name: "provider-accounts-inspect-codex-auth",
+      script: INSPECT_CODEX_LOCAL_AUTH_TERMINAL_SCRIPT,
+      payload: { codexHome },
+      timeoutMs: 12_000,
+    });
+  }
+}
+
 export async function saveCodexSourceViaPaseoClient(
   serverId: string,
   source: CodexSourceBinding,
@@ -1855,6 +1938,7 @@ export async function saveCodexSourceViaPaseoClient(
   options: {
     ensureRuntime?: () => Promise<void>;
     ensureRoute?: () => Promise<EnsureRemoteSshRouteResult>;
+    inspectLocalCodexAuth?: (codexHome: string) => Promise<RemoteCodexLocalAuthInfo>;
     skipRefresh?: boolean;
   } = {},
 ): Promise<{ id: string; label: string; warning?: string }> {
@@ -1879,9 +1963,76 @@ export async function saveCodexSourceViaPaseoClient(
     routeResult = { status: "missing" };
   }
 
+  const suffixedId = slugifyProviderId(`${source.providerId}-from-${source.serverId}`, "codex-from-host");
+  const suffixedPrevious = rawProviders[suffixedId];
+  const suffixedBinding = suffixedPrevious
+    ? readCodexSourceBinding(asStringRecord(suffixedPrevious.env))
+    : null;
+  const suffixedMatchesSameSource = Boolean(
+    suffixedBinding &&
+      suffixedBinding.serverId === source.serverId &&
+      suffixedBinding.providerId === source.providerId,
+  );
+
+  // If the target already has a same-ID isolated Codex entry (e.g. an unlogged-in stub
+  // created locally before cross-host codex-source deploy, or already bound to this source),
+  // upgrade it in-place so users selecting that account immediately use the source host's login
+  // instead of hitting a stale unauthenticated local CODEX_HOME.
+  let canRebindSameId = false;
+  const sameIdPrevious =
+    source.providerId !== "codex" ? rawProviders[source.providerId] : undefined;
+  if (sameIdPrevious) {
+    const sameIdEnv = asStringRecord(sameIdPrevious.env);
+    const sameIdBinding = readCodexSourceBinding(sameIdEnv);
+    if (
+      sameIdBinding &&
+      sameIdBinding.serverId === source.serverId &&
+      sameIdBinding.providerId === source.providerId
+    ) {
+      canRebindSameId = true;
+    } else if (
+      sameIdPrevious.extends === "codex" &&
+      !sameIdBinding &&
+      !sameIdEnv.OPENAI_BASE_URL &&
+      !sameIdEnv.OPENAI_API_KEY
+    ) {
+      const targetCodexHome = sameIdEnv.CODEX_HOME?.trim() || `~/.${source.providerId}`;
+      try {
+        const localAuth = options.inspectLocalCodexAuth
+          ? await options.inspectLocalCodexAuth(targetCodexHome)
+          : await inspectRemoteCodexLocalAuthViaPaseoClient(serverId, targetCodexHome, {
+              isWindows: isWindowsTarget,
+            });
+        const sameEmail = Boolean(
+          localAuth.email &&
+            account.accountEmail &&
+            localAuth.email.trim().toLowerCase() === account.accountEmail.trim().toLowerCase(),
+        );
+        if (!localAuth.hasAuth || sameEmail) {
+          canRebindSameId = true;
+        }
+      } catch {
+        // Leave target's existing local entry intact if local auth status cannot be verified.
+      }
+    }
+  }
+
   let savedId: string;
   let savedLabel: string;
   const explicitModels = input.models && input.models.length > 0 ? input.models : undefined;
+  const derivedLabel = `${input.label?.trim() || account.label} · ${source.hostLabel}`;
+  const derivedCodexSourceEnv: Record<string, string> = {
+    PASEO_CODEX_SOURCE_SERVER: source.serverId,
+    PASEO_CODEX_SOURCE_PROVIDER: source.providerId,
+    PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
+    PASEO_CODEX_SOURCE_FOR_BUILTIN: "0",
+  };
+  applySyncedAccountMetaEnv(derivedCodexSourceEnv, {
+    email: account.accountEmail,
+    planType: account.planType,
+  });
+
+  const providersToRefresh: string[] = [];
 
   if (input.overwriteTargetBuiltin) {
     const previous = rawProviders.codex ?? {};
@@ -1901,8 +2052,16 @@ export async function saveCodexSourceViaPaseoClient(
     }
     savedId = "codex";
     savedLabel = `Codex (built-in · source ${source.hostLabel})`;
-    if ("codex" in rawProviders) {
-      await client.config.patch({ removeProviders: ["codex"] });
+    const idsToRemove: string[] = [];
+    if ("codex" in rawProviders) idsToRemove.push("codex");
+    if (canRebindSameId) {
+      idsToRemove.push(source.providerId);
+      if (suffixedId !== source.providerId && suffixedMatchesSameSource) {
+        idsToRemove.push(suffixedId);
+      }
+    }
+    if (idsToRemove.length > 0) {
+      await client.config.patch({ removeProviders: idsToRemove });
     }
     await client.config.patch({
       providers: {
@@ -1912,30 +2071,43 @@ export async function saveCodexSourceViaPaseoClient(
           env: nextEnv,
           ...(explicitModels ? { models: explicitModels } : {}),
         },
+        ...(canRebindSameId
+          ? {
+              [source.providerId]: {
+                extends: "codex",
+                label: derivedLabel,
+                description: `Model source ${source.hostLabel} · ${source.providerId}`,
+                enabled: input.enabled ?? sameIdPrevious?.enabled ?? true,
+                command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
+                env: derivedCodexSourceEnv,
+                ...(explicitModels ? { models: explicitModels } : {}),
+              },
+            }
+          : {}),
       },
     });
+    providersToRefresh.push("codex");
+    if (canRebindSameId) providersToRefresh.push(source.providerId);
   } else {
-    const id = slugifyProviderId(`${source.providerId}-from-${source.serverId}`, "codex-from-host");
+    const id = canRebindSameId ? source.providerId : suffixedId;
     const previous = rawProviders[id];
-    if (previous) {
+    if (!canRebindSameId && previous) {
       const existing = readCodexSourceBinding(asStringRecord(previous.env));
       if (existing?.serverId !== source.serverId || existing.providerId !== source.providerId) {
         throw new Error(`Provider ID ${id} is already in use on the target host.`);
       }
     }
     savedId = id;
-    savedLabel = `${input.label?.trim() || account.label} · ${source.hostLabel}`;
-    const codexSourceEnv: Record<string, string> = {
-      PASEO_CODEX_SOURCE_SERVER: source.serverId,
-      PASEO_CODEX_SOURCE_PROVIDER: source.providerId,
-      PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
-    };
-    applySyncedAccountMetaEnv(codexSourceEnv, {
-      email: account.accountEmail,
-      planType: account.planType,
-    });
-    if (previous && Array.isArray(previous.models) && previous.models.length > 0 && !explicitModels) {
-      await client.config.patch({ removeProviders: [id] });
+    savedLabel = derivedLabel;
+    const idsToRemove: string[] = [];
+    if (previous) {
+      idsToRemove.push(id);
+    }
+    if (canRebindSameId && suffixedId !== id && suffixedMatchesSameSource) {
+      idsToRemove.push(suffixedId);
+    }
+    if (idsToRemove.length > 0) {
+      await client.config.patch({ removeProviders: idsToRemove });
     }
     await client.config.patch({
       providers: {
@@ -1945,15 +2117,16 @@ export async function saveCodexSourceViaPaseoClient(
           description: `Model source ${source.hostLabel} · ${source.providerId}`,
           enabled: input.enabled ?? previous?.enabled ?? true,
           command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
-          env: codexSourceEnv,
+          env: derivedCodexSourceEnv,
           ...(explicitModels ? { models: explicitModels } : {}),
         },
       },
     });
+    providersToRefresh.push(id);
   }
 
-  if (!options.skipRefresh) {
-    await client.providers.refresh({ providers: [savedId] }).catch(() => undefined);
+  if (!options.skipRefresh && providersToRefresh.length > 0) {
+    await client.providers.refresh({ providers: providersToRefresh }).catch(() => undefined);
   }
 
   let warning: string | undefined;

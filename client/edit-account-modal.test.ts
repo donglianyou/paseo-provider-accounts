@@ -438,4 +438,49 @@ describe("EditAccountModal save state and selection stability", () => {
       postCreateLogin: "device",
     });
   });
+
+  it("explains in deploy mode that sending to other hosts lets them directly use the current host login", () => {
+    const deployProps = makeProps({
+      deployMode: true,
+      editing: {
+        id: "codex-official-2",
+        label: "Codex zhangjian",
+        description: "Isolated official Codex account (/home/paseo/.codex-official-2)",
+        kind: "codex-official",
+        extendsProvider: "codex",
+        enabled: true,
+        isBuiltin: false,
+        canDelete: true,
+        canLogin: true,
+        supportsDeviceLogin: true,
+        canLogout: true,
+        authState: "logged_in",
+        authSummary: "zhangjian@wisdomisp.com",
+        accountEmail: "zhangjian@wisdomisp.com",
+        planType: "self_serve_business_prolite",
+        isolatedDir: "/home/paseo/.codex-official-2",
+        baseUrl: null,
+        hasApiKey: false,
+        maskedApiKey: null,
+        proxyUrl: null,
+        noProxy: null,
+        disableWebSearch: false,
+        models: [],
+        providerStatus: "ready",
+        providerError: null,
+      },
+      hosts: [
+        { serverId: "srv_idc", label: "IDC美国服务器", status: "online" },
+        { serverId: "srv_mac", label: "Mac Mini", status: "online" },
+        { serverId: "srv_win", label: "windows-dev", status: "online" },
+      ] as EditAccountModalProps["hosts"],
+      activeHostId: "srv_idc",
+      targetHostLabel: "IDC美国服务器",
+    });
+
+    const tree = renderModal(deployProps);
+    const text = collectText(tree);
+    expect(text).toContain("下发到其他主机是让别的主机直接使用当前主机「IDC美国服务器」的登录信息");
+    expect(text).toContain("Codex 免 VPN 跨主机下发（模型来源：IDC美国服务器）");
+  });
 });

@@ -74,6 +74,7 @@ describe("single-host remote pluginless operations", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     clearStagedRuntimeCache();
+    getPaseoClientMock.mockImplementation(() => mockClient);
     mockClient.config.get.mockResolvedValue({ config: { pluginsEnabled: false, providers: {} } });
     mockClient.config.patch.mockResolvedValue({ config: { providers: {} } });
     mockClient.providers.refresh.mockResolvedValue(undefined);
@@ -1110,5 +1111,201 @@ describe("single-host remote pluginless operations", () => {
       expect(script).toContain("!(r.containerUser === 'root' && r.containerHome !== '/root')");
       expect(script).toContain("ch=${sf%/.paseo/server-id}");
     }
+  });
+
+  test("saveCodexSourceViaPaseoClient upgrades an unauthenticated same-ID local Codex stub in-place and removes duplicate suffixed entry", async () => {
+    mockClient.config.get.mockResolvedValueOnce({
+      config: {
+        providers: {
+          "codex-official-2": {
+            extends: "codex",
+            label: "Codex zhangjian",
+            description: "Isolated official Codex account (/Users/dong/.codex-official-2)",
+            env: {
+              CODEX_HOME: "/Users/dong/.codex-official-2",
+              NO_PROXY: "localhost,127.0.0.1",
+            },
+            enabled: true,
+          },
+          "codex-official-2-from-srv-idc": {
+            extends: "codex",
+            label: "Codex zhangjian · IDC美国服务器",
+            env: {
+              PASEO_CODEX_SOURCE_SERVER: "srv_idc",
+              PASEO_CODEX_SOURCE_PROVIDER: "codex-official-2",
+              PASEO_CODEX_SOURCE_LABEL: "IDC美国服务器",
+            },
+            enabled: true,
+          },
+        },
+      },
+    });
+    const inspectLocalCodexAuth = vi.fn().mockResolvedValue({ hasAuth: false, email: null });
+
+    const saved = await saveCodexSourceViaPaseoClient(
+      "srv_mac",
+      { serverId: "srv_idc", providerId: "codex-official-2", hostLabel: "IDC美国服务器" },
+      {
+        ...baseCodexAccount,
+        id: "codex-official-2",
+        label: "Codex zhangjian",
+        accountEmail: "zhangjian@wisdomisp.com",
+        planType: "self_serve_business_prolite",
+      },
+      { mode: "edit", id: "codex-official-2", kind: "codex-official", label: "Codex zhangjian" },
+      {
+        ensureRuntime: vi.fn().mockResolvedValue(undefined),
+        ensureRoute: vi.fn().mockResolvedValue({
+          status: "existing" as const,
+          route: {
+            serverId: "srv_idc",
+            sshHost: "coolify-us",
+            container: "paseo-agents",
+            containerUser: "paseo",
+            containerHome: "/home/paseo",
+            volumeHome: "/var/lib/docker/volumes/paseo-agents_paseo-home/_data",
+            owner: "1000:1000",
+          },
+        }),
+        inspectLocalCodexAuth,
+      },
+    );
+
+    expect(inspectLocalCodexAuth).toHaveBeenCalledWith("/Users/dong/.codex-official-2");
+    expect(saved.id).toBe("codex-official-2");
+    expect(saved.label).toBe("Codex zhangjian · IDC美国服务器");
+    expect(mockClient.config.patch).toHaveBeenNthCalledWith(1, {
+      removeProviders: ["codex-official-2", "codex-official-2-from-srv-idc"],
+    });
+    const providerPatch = mockClient.config.patch.mock.calls[1]?.[0] as {
+      providers: Record<string, { command: string[]; env: Record<string, string> }>;
+    };
+    expect(providerPatch.providers["codex-official-2"]?.command[3]).toBe(LOAD_CODEX_SOURCE);
+    expect(providerPatch.providers["codex-official-2"]?.env).toEqual({
+      PASEO_CODEX_SOURCE_SERVER: "srv_idc",
+      PASEO_CODEX_SOURCE_PROVIDER: "codex-official-2",
+      PASEO_CODEX_SOURCE_LABEL: "IDC美国服务器",
+      PASEO_CODEX_SOURCE_FOR_BUILTIN: "0",
+      PASEO_ACCOUNT_EMAIL: "zhangjian@wisdomisp.com",
+      PASEO_ACCOUNT_PLAN: "self_serve_business_prolite",
+    });
+    expect(providerPatch.providers["codex-official-2"]?.env?.CODEX_HOME).toBeUndefined();
+    expect(mockClient.providers.refresh).toHaveBeenCalledWith({
+      providers: ["codex-official-2"],
+    });
+  });
+
+  test("saveCodexSourceViaPaseoClient preserves a different signed-in local same-ID Codex account and uses the suffixed ID", async () => {
+    mockClient.config.get.mockResolvedValueOnce({
+      config: {
+        providers: {
+          "codex-official-2": {
+            extends: "codex",
+            label: "Other Local Codex",
+            env: {
+              CODEX_HOME: "/Users/dong/.codex-official-2",
+            },
+            enabled: true,
+          },
+        },
+      },
+    });
+    const inspectLocalCodexAuth = vi.fn().mockResolvedValue({
+      hasAuth: true,
+      email: "someone-else@example.com",
+    });
+
+    const saved = await saveCodexSourceViaPaseoClient(
+      "srv_mac",
+      { serverId: "srv_idc", providerId: "codex-official-2", hostLabel: "IDC美国服务器" },
+      {
+        ...baseCodexAccount,
+        id: "codex-official-2",
+        label: "Codex zhangjian",
+        accountEmail: "zhangjian@wisdomisp.com",
+      },
+      { mode: "edit", id: "codex-official-2", kind: "codex-official", label: "Codex zhangjian" },
+      {
+        ensureRuntime: vi.fn().mockResolvedValue(undefined),
+        ensureRoute: vi.fn().mockResolvedValue({ status: "existing" as const }),
+        inspectLocalCodexAuth,
+      },
+    );
+
+    expect(saved.id).toBe("codex-official-2-from-srv-idc");
+    expect(mockClient.config.patch).toHaveBeenCalledTimes(1);
+    const providerPatch = mockClient.config.patch.mock.calls[0]?.[0] as {
+      providers: Record<string, { env: Record<string, string> }>;
+    };
+    expect(providerPatch.providers["codex-official-2-from-srv-idc"]?.env.PASEO_CODEX_SOURCE_FOR_BUILTIN).toBe("0");
+    expect(providerPatch.providers["codex-official-2"]).toBeUndefined();
+  });
+
+  test("saveCodexSourceViaPaseoClient with overwriteTargetBuiltin also repairs an unauthenticated same-ID local Codex stub", async () => {
+    mockClient.config.get.mockResolvedValueOnce({
+      config: {
+        providers: {
+          codex: {
+            enabled: true,
+          },
+          "codex-official-2": {
+            extends: "codex",
+            label: "Codex zhangjian",
+            env: {
+              CODEX_HOME: "C:\\Users\\11586\\.codex-official-2",
+            },
+            enabled: true,
+          },
+          "codex-official-2-from-srv-idc": {
+            extends: "codex",
+            label: "Codex zhangjian · IDC美国服务器",
+            env: {
+              PASEO_CODEX_SOURCE_SERVER: "srv_idc",
+              PASEO_CODEX_SOURCE_PROVIDER: "codex-official-2",
+              PASEO_CODEX_SOURCE_LABEL: "IDC美国服务器",
+            },
+            enabled: true,
+          },
+        },
+      },
+    });
+    const inspectLocalCodexAuth = vi.fn().mockResolvedValue({ hasAuth: false, email: null });
+
+    const saved = await saveCodexSourceViaPaseoClient(
+      "srv_win",
+      { serverId: "srv_idc", providerId: "codex-official-2", hostLabel: "IDC美国服务器" },
+      {
+        ...baseCodexAccount,
+        id: "codex-official-2",
+        label: "Codex zhangjian",
+        accountEmail: "zhangjian@wisdomisp.com",
+      },
+      {
+        mode: "edit",
+        id: "codex-official-2",
+        kind: "codex-official",
+        label: "Codex zhangjian",
+        overwriteTargetBuiltin: true,
+      },
+      {
+        ensureRuntime: vi.fn().mockResolvedValue(undefined),
+        ensureRoute: vi.fn().mockResolvedValue({ status: "existing" as const }),
+        inspectLocalCodexAuth,
+      },
+    );
+
+    expect(saved.id).toBe("codex");
+    expect(mockClient.config.patch).toHaveBeenNthCalledWith(1, {
+      removeProviders: ["codex", "codex-official-2", "codex-official-2-from-srv-idc"],
+    });
+    const providerPatch = mockClient.config.patch.mock.calls[1]?.[0] as {
+      providers: Record<string, { env: Record<string, string> }>;
+    };
+    expect(providerPatch.providers.codex?.env.PASEO_CODEX_SOURCE_FOR_BUILTIN).toBe("1");
+    expect(providerPatch.providers["codex-official-2"]?.env.PASEO_CODEX_SOURCE_FOR_BUILTIN).toBe("0");
+    expect(providerPatch.providers["codex-official-2"]?.env.CODEX_HOME).toBeUndefined();
+    expect(mockClient.providers.refresh).toHaveBeenCalledWith({
+      providers: ["codex", "codex-official-2"],
+    });
   });
 });

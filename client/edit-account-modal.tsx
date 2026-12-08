@@ -1365,9 +1365,11 @@ export function EditAccountModal({
               </Text>
             </View>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
-              {isEditingBuiltin
-                ? t("editor.builtInCodexAndClaudeStoreRelay")
-                : t("editor.settingsAndIsolatedCredentialDirectoriesAreCreated")}
+              {deployMode || pushesToOtherHosts
+                ? t("editor.sendToOtherHostsUsesCurrentHostLogin", { targetHostLabel })
+                : isEditingBuiltin
+                  ? t("editor.builtInCodexAndClaudeStoreRelay")
+                  : t("editor.settingsAndIsolatedCredentialDirectoriesAreCreated")}
             </Text>
           </View>
 
