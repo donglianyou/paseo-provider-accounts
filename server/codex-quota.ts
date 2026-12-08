@@ -1,9 +1,15 @@
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { PROVIDER_ID_REGEX, readCodexSourceBinding, type CodexQuota } from "../shared/contracts";
+import {
+  PROVIDER_ID_REGEX,
+  readCodexSourceBinding,
+  type AccountQuotaResult,
+  type CodexQuota,
+} from "../shared/contracts";
 import {
   asStringRecord,
   expandUserPath,
@@ -11,6 +17,7 @@ import {
   resolveCodexExecutable,
   type RawProviderConfig,
 } from "./accounts";
+import { getQuotaJson, type AccountQuotaRoute } from "./quota-http";
 
 const unknownQuota: CodexQuota = { status: "unknown", remainingPct: null, resetsAt: null };
 const unavailable: CodexQuota = { status: "unavailable", remainingPct: null, resetsAt: null };
@@ -97,6 +104,7 @@ export async function codexPoolMembers(providers: Providers): Promise<string[]> 
 const windowSchema = z.object({
   usedPercent: z.number().finite().min(0).max(100),
   resetsAt: z.number().int().min(0).max(8.64e12).nullish(),
+  windowDurationMins: z.number().finite().positive().nullish(),
 });
 const bucketSchema = z.object({
   limitId: z.string().nullish(),
@@ -108,11 +116,45 @@ const bucketSchema = z.object({
 
 function windowReset(windows: z.infer<typeof windowSchema>[]): string | null {
   const resets = windows.map((w) => w.resetsAt);
-  if (!resets.length || !resets.every((reset) => reset != null)) return null;
+  if (!resets.length || !resets.every((reset): reset is number => reset != null && reset > 0))
+    return null;
   return new Date(Math.max(...resets) * 1000).toISOString();
 }
 
-export function summarizeCodexQuota(result: unknown): CodexQuota {
+function codexWindowLabel(durationMins: number | null | undefined, fallback: string): string {
+  if (!durationMins || !Number.isFinite(durationMins) || durationMins <= 0) return fallback;
+  if (durationMins === 300) return "5h";
+  if (durationMins === 10080) return "7d";
+  if (durationMins % 1440 === 0) return `${durationMins / 1440}d`;
+  if (durationMins % 60 === 0) return `${durationMins / 60}h`;
+  return `${durationMins}m`;
+}
+
+function buildCodexWindows(
+  primary: z.infer<typeof windowSchema> | null | undefined,
+  secondary: z.infer<typeof windowSchema> | null | undefined,
+): NonNullable<AccountQuotaResult["windows"]> {
+  const result: NonNullable<AccountQuotaResult["windows"]> = [];
+  for (const [entry, fallback] of [
+    [primary, "5h"],
+    [secondary, "7d"],
+  ] as const) {
+    if (!entry) continue;
+    const remainingPct = Math.max(0, Math.min(100, Number((100 - entry.usedPercent).toFixed(2))));
+    const resetsAt =
+      entry.resetsAt != null && entry.resetsAt > 0
+        ? new Date(entry.resetsAt * 1000).toISOString()
+        : undefined;
+    result.push({
+      label: codexWindowLabel(entry.windowDurationMins, fallback),
+      remainingPct,
+      ...(resetsAt ? { resetsAt } : {}),
+    });
+  }
+  return result;
+}
+
+export function summarizeCodexAccountQuota(result: unknown): AccountQuotaResult {
   const parsed = z
     .object({
       rateLimits: z.unknown().optional(),
@@ -127,20 +169,108 @@ export function summarizeCodexQuota(result: unknown): CodexQuota {
     return unknownQuota;
   const { primary, secondary, credits, rateLimitReachedType } = bucket.data;
   const windows = [primary, secondary].filter((w) => w != null);
+  const displayWindows = buildCodexWindows(primary, secondary);
   const remainingPct = windows.length ? 100 - Math.max(...windows.map((w) => w.usedPercent)) : null;
   const resetsAt = windowReset(windows.filter((w) => 100 - w.usedPercent === remainingPct));
+  const extra = displayWindows.length ? { windows: displayWindows } : {};
   if (rateLimitReachedType || (remainingPct === 0 && !credits?.hasCredits && !credits?.unlimited)) {
-    return { status: "exhausted", remainingPct: 0, resetsAt: remainingPct === 0 ? resetsAt : null };
+    return {
+      status: "exhausted",
+      remainingPct: 0,
+      resetsAt: remainingPct === 0 ? resetsAt : null,
+      ...extra,
+    };
   }
   if (credits?.unlimited || credits?.hasCredits || remainingPct !== null) {
-    return { status: "available", remainingPct, resetsAt };
+    return { status: "available", remainingPct, resetsAt, ...extra };
   }
   return unknownQuota;
 }
 
-const inFlight = new Map<string, Promise<CodexQuota>>();
+export function summarizeCodexQuota(result: unknown): CodexQuota {
+  const full = summarizeCodexAccountQuota(result);
+  return {
+    status: full.status === "unsupported" ? "unknown" : full.status,
+    remainingPct: full.remainingPct,
+    resetsAt: full.resetsAt,
+  };
+}
 
-export async function readCodexQuota(provider: string, providers: Providers): Promise<CodexQuota> {
+async function queryCodexWhamHttp(
+  home: string,
+  route: AccountQuotaRoute,
+): Promise<AccountQuotaResult | null> {
+  try {
+    const raw = JSON.parse(await readFile(path.join(home, "auth.json"), "utf8")) as {
+      tokens?: { access_token?: unknown; account_id?: unknown };
+    };
+    const token = typeof raw.tokens?.access_token === "string" ? raw.tokens.access_token.trim() : "";
+    if (!token) return null;
+    const accountId =
+      typeof raw.tokens?.account_id === "string" ? raw.tokens.account_id.trim() : "";
+    const headers: Record<string, string> = {
+      "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      ...(accountId ? { "ChatGPT-Account-Id": accountId } : {}),
+    };
+    const res = await getQuotaJson(
+      "https://chatgpt.com/backend-api/wham/usage",
+      token,
+      route,
+      headers,
+    );
+    if (res.status === 401 || res.status === 403) return unavailable;
+    if (res.status < 200 || res.status >= 300 || !res.body || typeof res.body !== "object") {
+      return null;
+    }
+    const body = res.body as {
+      rate_limit?: {
+        primary_window?: { used_percent?: unknown; reset_at?: unknown; limit_window_seconds?: unknown };
+        secondary_window?: { used_percent?: unknown; reset_at?: unknown; limit_window_seconds?: unknown };
+      };
+      credits?: { has_credits?: unknown; unlimited?: unknown };
+    };
+    const mapWin = (
+      w: { used_percent?: unknown; reset_at?: unknown; limit_window_seconds?: unknown } | undefined,
+    ) => {
+      if (!w || typeof w.used_percent !== "number" || !Number.isFinite(w.used_percent)) return null;
+      const secs =
+        typeof w.limit_window_seconds === "number" && Number.isFinite(w.limit_window_seconds) && w.limit_window_seconds > 0
+          ? w.limit_window_seconds
+          : null;
+      return {
+        usedPercent: w.used_percent,
+        resetsAt: typeof w.reset_at === "number" && Number.isFinite(w.reset_at) ? Math.trunc(w.reset_at) : null,
+        windowDurationMins: secs ? Math.round(secs / 60) : null,
+      };
+    };
+    const primary = mapWin(body.rate_limit?.primary_window);
+    const secondary = mapWin(body.rate_limit?.secondary_window);
+    return summarizeCodexAccountQuota({
+      rateLimits: {
+        limitId: "codex",
+        primary,
+        secondary,
+        credits:
+          body.credits && typeof body.credits === "object"
+            ? {
+                hasCredits: Boolean(body.credits.has_credits),
+                unlimited: Boolean(body.credits.unlimited),
+              }
+            : null,
+      },
+    });
+  } catch {
+    return null;
+  }
+}
+
+const inFlight = new Map<string, Promise<AccountQuotaResult>>();
+
+export async function readCodexAccountQuota(
+  provider: string,
+  providers: Providers,
+  route: AccountQuotaRoute = {},
+): Promise<AccountQuotaResult> {
   const launch = await accountLaunch(provider, providers);
   if (!launch) return unavailable;
   // A configuration edit or account switch takes effect on the next request.
@@ -150,14 +280,33 @@ export async function readCodexQuota(provider: string, providers: Providers): Pr
     launch.env.CODEX_HOME,
     launch.env.PASEO_CODEX_SOURCE_SERVER,
     launch.env.PASEO_CODEX_SOURCE_PROVIDER,
+    route.proxyUrl ?? null,
+    route.proxySource?.serverId ?? null,
+    route.proxySource?.fixedProxyUrl ?? null,
   ]);
   const pending = inFlight.get(key);
   if (pending) return pending;
-  const task = queryAppServer(launch)
-    .catch(() => unknownQuota)
-    .finally(() => inFlight.delete(key));
+  const task = (async (): Promise<AccountQuotaResult> => {
+    const appServerResult = await queryAppServer(launch).catch(() => unknownQuota);
+    if (appServerResult.status !== "unknown") return appServerResult;
+    // Fallback to ChatGPT's direct usage endpoint when codex app-server is unavailable or times out.
+    if (!launch.env.PASEO_CODEX_SOURCE_SERVER && launch.env.CODEX_HOME) {
+      const httpFallback = await queryCodexWhamHttp(launch.env.CODEX_HOME, route);
+      if (httpFallback && httpFallback.status !== "unknown") return httpFallback;
+    }
+    return appServerResult;
+  })().finally(() => inFlight.delete(key));
   inFlight.set(key, task);
   return task;
+}
+
+export async function readCodexQuota(provider: string, providers: Providers): Promise<CodexQuota> {
+  const full = await readCodexAccountQuota(provider, providers);
+  return {
+    status: full.status === "unsupported" ? "unknown" : full.status,
+    remainingPct: full.remainingPct,
+    resetsAt: full.resetsAt,
+  };
 }
 
 const replySchema = z.object({
@@ -167,7 +316,7 @@ const replySchema = z.object({
 });
 const accountResultSchema = z.object({ account: z.object({ type: z.string() }).nullable() });
 
-async function queryAppServer({ command, env }: Launch): Promise<CodexQuota> {
+async function queryAppServer({ command, env }: Launch): Promise<AccountQuotaResult> {
   const child = spawnProcess(command[0]!, [...command.slice(1), "app-server"], {
     env,
     stdio: "pipe",
@@ -175,7 +324,7 @@ async function queryAppServer({ command, env }: Launch): Promise<CodexQuota> {
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   child.stderr.resume();
   const stop = () => lines.close();
-  const timeout = setTimeout(stop, 9_000);
+  const timeout = setTimeout(stop, 18_000);
   const send = (message: object) => child.stdin.write(JSON.stringify(message) + "\n");
   child.once("error", stop);
   child.stdin.on("error", stop);
@@ -211,7 +360,7 @@ async function queryAppServer({ command, env }: Launch): Promise<CodexQuota> {
         if (auth.data.account?.type !== "chatgpt") return unavailable;
         send({ id: 3, method: "account/rateLimits/read" });
       } else {
-        return summarizeCodexQuota(reply.result);
+        return summarizeCodexAccountQuota(reply.result);
       }
     }
     return unknownQuota;

@@ -22,6 +22,8 @@ import {
   listSshRoutesRpc,
   logoutAccountRpc,
   pollLoginRpc,
+  RELAY_CHECKIN_TOKEN_ENV,
+  RELAY_CHECKIN_USER_ENV,
   readProxySourceBinding,
   remoteRelayQuotaRpc,
   runCheckinRpc,
@@ -52,7 +54,7 @@ import {
   type RawProviderConfig,
 } from "./server/accounts";
 import { readAccountQuota } from "./server/account-quota";
-import { readApiBalance } from "./server/api-balance";
+import { readApiBalance, readRelayAccountQuota } from "./server/api-balance";
 import { CheckinManager } from "./server/checkin-manager";
 import { codexPoolMembers, readCodexQuota } from "./server/codex-quota";
 import { deployAcpKey } from "./server/deploy-acp-key";
@@ -180,18 +182,48 @@ export default function contribute(server: PluginServerContext) {
     return { providers: await codexPoolMembers(config.providers ?? {}) };
   });
 
-  server.handle(accountQuotaRpc, ({ provider }, { paseo }) => readAccountQuota(paseo, provider));
+  server.handle(accountQuotaRpc, async ({ provider }, { paseo }) => {
+    try {
+      const { config } = await paseo.config.get();
+      const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+      const env = asStringRecord(rawProviders[provider]?.env);
+      const proxySource = readProxySourceBinding(env);
+      if (proxySource?.serverId && !proxySource.fixedProxyUrl) {
+        await tunnelManager.ensureTunnel(proxySource.serverId, { waitMs: 5000 }).catch(() => undefined);
+      }
+    } catch {
+      // Non-fatal: quota reader falls back or reports proxy unavailability.
+    }
+    return readAccountQuota(paseo, provider);
+  });
 
   server.handle(remoteRelayQuotaRpc, async (input) => {
-    const balance = await readApiBalance(
-      {
-        baseUrl: input.baseUrl,
-        kind: input.kind,
-        proxyUrl: input.proxyUrl ?? null,
-      },
-      input.apiKey,
-    );
-    return balance ?? { status: "unsupported" as const, remainingPct: null, resetsAt: null };
+    const account = {
+      baseUrl: input.baseUrl,
+      kind: input.kind,
+      proxyUrl: input.proxyUrl ?? null,
+    };
+    const apiKey = input.apiKey.trim();
+    if (apiKey) {
+      const balance = await readApiBalance(account, apiKey);
+      if (balance) return balance;
+    }
+    if (
+      input.kind === "codex-relay" ||
+      input.kind === "claude-relay" ||
+      (input.kind === "antigravity" && input.antigravityMode === "relay") ||
+      Boolean(input.relayCheckinToken?.trim())
+    ) {
+      const relayEnv: Record<string, string> = {};
+      if (input.relayCheckinToken?.trim()) {
+        relayEnv[RELAY_CHECKIN_TOKEN_ENV] = input.relayCheckinToken.trim();
+      }
+      if (input.relayCheckinUser?.trim()) {
+        relayEnv[RELAY_CHECKIN_USER_ENV] = input.relayCheckinUser.trim();
+      }
+      return readRelayAccountQuota(account, apiKey || undefined, relayEnv);
+    }
+    return { status: "unsupported" as const, remainingPct: null, resetsAt: null };
   });
 
   server.handle(codexQuotaRpc, async ({ provider }, { paseo }) => {

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { ManagedAccount } from "../shared/contracts";
@@ -96,4 +96,79 @@ it("keeps remaining counts ambiguous unless the upstream supplies the direction 
       env: { MINIMAX_API_KEY: "sk-cp-key" },
     }),
   ).toMatchObject({ status: "unknown", remainingPct: null });
+});
+
+it("resolves X-Group-Id for MiniMax OAuth logins and reports anonymous OAuth accounts as unavailable", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "mcode-oauth-quota-"));
+  try {
+    const nsDir = path.join(dir, "auth", "prod", "cn", "mcode-public");
+    await mkdir(nsDir, { recursive: true });
+    await writeFile(
+      path.join(nsDir, "auth.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        records: {
+          "com.minimax.mcode.oauth.prod.cn\0acct": {
+            accessToken: "oauth-tok-123",
+            region: "cn",
+            expiresAtMs: Date.now() + 3_600_000,
+          },
+        },
+      }),
+    );
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("https://agent.minimaxi.com/v1/api/user/info")) {
+        return Response.json({ statusInfo: { code: 0 }, data: { userInfo: { realUserID: "u-99" } } });
+      }
+      if (url.startsWith("https://agent.minimaxi.com/matrix/api/v1/user/get_user_extra_info")) {
+        return Response.json({
+          statusInfo: { code: 0 },
+          data: { workspaces: [{ workspace_type: 0, workspace_id: 1, op_group_id: "grp-77", has_token_plan: true }] },
+        });
+      }
+      if (url.startsWith("https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains")) {
+        const headers = init?.headers as Record<string, string>;
+        expect(headers["X-Group-Id"]).toBe("grp-77");
+        return Response.json({
+          base_resp: { status_code: 0 },
+          model_remains: [
+            {
+              model_name: "MiniMax-M3.1",
+              current_interval_total_count: 100,
+              current_interval_usage_count: 82,
+              current_weekly_remaining_percent: 64,
+            },
+          ],
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const res = await readMiniMaxQuota(card(null, dir), {});
+    expect(res).toMatchObject({
+      status: "available",
+      remainingPct: 64,
+      windows: [
+        { label: "MiniMax-M3.1 · 5h", remainingPct: 82 },
+        { label: "MiniMax-M3.1 · 7d", remainingPct: 64 },
+      ],
+    });
+
+    // Signed-out anonymous state reports unavailable rather than unsupported even with mcode's placeholder sk-xxx
+    await writeFile(
+      path.join(dir, "config.yaml"),
+      "defaultModel: minimax/MiniMax-M3.1-Flash\nprovider:\n  minimax:\n    options:\n      baseURL: https://agent.minimaxi.com/mavis/api/v1/llm/v1\n      apiKey: sk-xxx\n",
+    );
+    await writeFile(path.join(nsDir, "auth.json"), JSON.stringify({ schemaVersion: 1, records: {} }));
+    await writeFile(
+      path.join(nsDir, "auth-state.json"),
+      JSON.stringify({ schemaVersion: 2, status: "anonymous", region: "cn" }),
+    );
+    expect(await readMiniMaxQuota(card(null, dir), {})).toMatchObject({
+      status: "unavailable",
+      usageUrl: "https://platform.minimaxi.com/user-center/payment/token-plan",
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

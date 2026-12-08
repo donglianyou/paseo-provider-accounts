@@ -486,9 +486,18 @@ export function AccountsManagerView({
         account: targetAccount,
         readLocalQuota: readQuota,
         readRemoteRelayQuota,
+        ensureRuntime: () => ensureRemoteRuntime(activeHost.serverId, { forceWhenPluginEnabled: true }),
       });
     },
-    [isLocalPluginHost, readQuota, loadedAccounts, activeHost.serverId, host.id, readRemoteRelayQuota],
+    [
+      isLocalPluginHost,
+      readQuota,
+      loadedAccounts,
+      activeHost.serverId,
+      host.id,
+      readRemoteRelayQuota,
+      ensureRemoteRuntime,
+    ],
   );
 
   const load = useCallback(

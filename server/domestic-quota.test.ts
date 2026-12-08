@@ -260,3 +260,88 @@ it("authenticates concurrent Qoder quota clicks once and skips the separate CLI 
     vi.unstubAllEnvs();
   }
 });
+
+it("reads CodeBuddy CN quota even when CODEBUDDY_INTERNET_ENVIRONMENT is unset and codebuddyRegion defaults to overseas", async () => {
+  const dir = await mkdtemp(path.join(folder, "codebuddy-default-region-"));
+  await writeFile(
+    path.join(dir, "paseo-auth-snapshot.json"),
+    JSON.stringify({
+      session: {
+        account: { type: "personal" },
+        auth: { domain: "www.codebuddy.cn", accessToken: "cn-token" },
+      },
+    }),
+  );
+  const fetchMock = vi.fn(async () =>
+    Response.json({
+      code: 0,
+      data: { Packages: [{ CycleTotalCapacity: 500, CycleRemainCapacity: 125 }] },
+    }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+  const res = await readDomesticQuota(
+    { ...card("codebuddy", dir), codebuddyRegion: "overseas" },
+    {},
+  );
+  expect(res).toMatchObject({
+    status: "available",
+    remainingPct: 25,
+    usageUrl: "https://www.codebuddy.cn/profile/plan",
+    windows: [{ label: "Credits", remaining: 125, limit: 500, unit: "credits" }],
+  });
+  // Explicit CODEBUDDY_INTERNET_ENVIRONMENT=overseas still stays unsupported without hitting network.
+  fetchMock.mockClear();
+  const explicitOverseas = await readDomesticQuota(
+    { ...card("codebuddy", dir), codebuddyRegion: "overseas" },
+    { env: { CODEBUDDY_INTERNET_ENVIRONMENT: "overseas" } },
+  );
+  expect(explicitOverseas.status).toBe("unsupported");
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it("reads Kimi .ai global credential slot and ZCode direct BigModel HTTP fallback", async () => {
+  const { createHash } = await import("node:crypto");
+  const aiSlot = `kimi-code-env-${createHash("sha256")
+    .update(JSON.stringify({ oauthHost: "https://auth.kimi.ai", baseUrl: "https://api.kimi.ai/coding/v1" }))
+    .digest("hex")
+    .slice(0, 16)}.json`;
+  const kimiDir = await mkdtemp(path.join(folder, "kimi-ai-"));
+  await mkdir(path.join(kimiDir, "credentials"), { recursive: true });
+  await writeFile(
+    path.join(kimiDir, "credentials", aiSlot),
+    JSON.stringify({ access_token: "global-ai-token" }),
+  );
+  const fetchMock = vi.fn(async (url: string) => {
+    if (url === "https://api.kimi.ai/coding/v1/usages") {
+      return Response.json({ usage: { limit: "200", remaining: "150" } });
+    }
+    if (url === "https://open.bigmodel.cn/api/monitor/usage/quota/limit") {
+      return Response.json({
+        success: true,
+        data: { limits: [{ type: "TOKENS_LIMIT", number: 5, percentage: 40 }] },
+      });
+    }
+    return new Response(null, { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  const kimiRes = await readDomesticQuota(card("kimi", kimiDir), {});
+  expect(kimiRes).toMatchObject({ status: "available", remainingPct: 75 });
+
+  // ZCode HTTP fallback when zcode-acp-server binary fails
+  const spawnMock = vi.mocked(pluginServer.spawnProcess).mockImplementation(() => {
+    throw new Error("missing binary");
+  });
+  try {
+    const zcodeRes = await readDomesticQuota(card("zcode"), {
+      env: { ZCODE_CODING_PLAN_API_KEY: "bigmodel-plan-key" },
+    });
+    expect(zcodeRes).toMatchObject({
+      status: "available",
+      remainingPct: 60,
+      windows: [{ label: "5h", remainingPct: 60 }],
+    });
+  } finally {
+    spawnMock.mockRestore();
+  }
+});

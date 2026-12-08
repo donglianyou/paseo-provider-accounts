@@ -24,22 +24,25 @@ export async function getQuotaJson(
   route: AccountQuotaRoute,
   extraHeaders: Record<string, string> = {},
   method: "GET" | "POST" = "GET",
+  body?: unknown,
 ): Promise<QuotaResponse> {
   const url = new URL(endpoint);
   if (url.protocol !== "https:" || url.username || url.password)
     throw new Error("Invalid quota endpoint");
   const headers: Record<string, string> = {
     ...extraHeaders,
-    Authorization: "Bearer " + token,
+    ...(token ? { Authorization: "Bearer " + token } : {}),
     Accept: "application/json",
   };
+  const serializedBody =
+    method === "POST" ? (body === undefined ? "{}" : JSON.stringify(body)) : undefined;
   if (method === "POST") headers["Content-Type"] = "application/json";
   for (const [name, value] of Object.entries(headers)) {
     if (!/^[a-z0-9-]+$/i.test(name) || /[\r\n]/.test(value))
       throw new Error("Invalid quota header");
   }
   const proxy = await accountProxy(route);
-  if (proxy) return getThroughProxy(endpoint, headers, proxy, method);
+  if (proxy) return getThroughProxy(endpoint, headers, proxy, method, serializedBody);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8500);
   try {
@@ -47,10 +50,15 @@ export async function getQuotaJson(
       redirect: "error",
       signal: controller.signal,
       method,
-      ...(method === "POST" ? { body: "{}" } : {}),
+      ...(method === "POST" ? { body: serializedBody } : {}),
       headers,
     });
-    return { status: response.status, body: response.ok ? await response.json() : null };
+    if (!response.ok) return { status: response.status, body: null };
+    try {
+      return { status: response.status, body: await response.json() };
+    } catch {
+      return { status: response.status, body: null };
+    }
   } finally {
     clearTimeout(timeout);
   }
@@ -61,6 +69,7 @@ async function getThroughProxy(
   headers: Record<string, string>,
   proxy: string,
   method: "GET" | "POST",
+  serializedBody?: string,
 ): Promise<QuotaResponse> {
   if (
     !["https:", "http:", "socks:", "socks5:", "socks5h:", "socks4:", "socks4a:"].includes(
@@ -82,7 +91,7 @@ async function getThroughProxy(
       "",
       "--header",
       "@-",
-      ...(method === "POST" ? ["--data-binary", "{}"] : []),
+      ...(method === "POST" ? ["--data-binary", serializedBody ?? "{}"] : []),
       "--write-out",
       "\n%{http_code}",
       endpoint,
@@ -102,5 +111,10 @@ async function getThroughProxy(
   const { stdout } = await launch;
   const end = stdout.lastIndexOf("\n");
   const status = Number(stdout.slice(end + 1));
-  return { status, body: status >= 200 && status < 300 ? JSON.parse(stdout.slice(0, end)) : null };
+  if (status < 200 || status >= 300) return { status, body: null };
+  try {
+    return { status, body: JSON.parse(stdout.slice(0, end)) };
+  } catch {
+    return { status, body: null };
+  }
 }

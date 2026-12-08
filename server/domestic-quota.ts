@@ -13,6 +13,9 @@ import {
   resolveExecutableForProvider,
   type RawProviderConfig,
 } from "./accounts";
+import { readGlmOrZaiQuota, readRelayAccountQuota } from "./api-balance";
+import { decodePortableLoginPayload } from "./checkin-utils";
+import { resolveQoderInvocation } from "./domestic-launcher.mjs";
 import { readMiniMaxQuota } from "./minimax-quota";
 import { accountProxy, getQuotaJson } from "./quota-http";
 
@@ -86,7 +89,7 @@ async function controlQuery(
   child.stderr.resume();
   child.once("error", close);
   child.stdin.on("error", close);
-  const deadline = setTimeout(close, 22_000);
+  const deadline = setTimeout(close, 25_000);
   const send = (message: Row) => {
     child.stdin.write(JSON.stringify(message) + "\n");
   };
@@ -241,6 +244,15 @@ async function cliQuota(
               .flatMap((dir) => suffixes.map((s) => path.join(dir, alias + s)))
               .find(existsSync)
           : undefined;
+      let qoderCommand: string[] = [sibling || bin, "--sdk"];
+      if (
+        !sibling &&
+        !path.isAbsolute(bin) &&
+        ["qoder", "qodercn", "qodercli", "qoderclicn"].includes(configuredBin)
+      ) {
+        const resolved = resolveQoderInvocation(preset, { env });
+        qoderCommand = [resolved.bin, ...resolved.prefix, "--sdk"];
+      }
       env.QODER_AGENT_SDK_DAEMON = "1";
       const token = env[isCn ? "QODERCN_PERSONAL_ACCESS_TOKEN" : "QODER_PERSONAL_ACCESS_TOKEN"];
       const request = {
@@ -257,7 +269,7 @@ async function cliQuota(
       };
       // Daemon-level account requests do not create a conversation or load project hooks.
       return await controlQuery(
-        [sibling || bin, "--sdk"],
+        qoderCommand,
         env,
         request,
         (msg, send) => {
@@ -302,7 +314,7 @@ async function cliQuota(
       const command = config.command?.length
         ? config.command
         : resolveDomesticDefaultCommand(preset);
-      return await controlQuery(
+      const rpcResult = await controlQuery(
         command,
         env,
         {
@@ -319,7 +331,10 @@ async function cliQuota(
         },
         usageUrl,
         cwd,
-      );
+      ).catch(() => empty("unknown", usageUrl));
+      if (rpcResult.status !== "unknown") return rpcResult;
+      const directFallback = await readZcodeDirectHttpQuota(account, config);
+      return directFallback ?? rpcResult;
     }
     if (account.isolatedDir) env.TRAE_HOME = expandUserPath(account.isolatedDir);
     return await controlQuery(
@@ -343,7 +358,21 @@ async function cliQuota(
           send({ id: 2, method: "account/rateLimits/read", params: {} });
         }
         if (msg.id !== 2) return;
-        const limits = row(row(msg.result).rateLimits);
+        const resultObj = row(msg.result);
+        const byId = row(resultObj.rateLimitsByLimitId);
+        const rawLimits = row(resultObj.rateLimits);
+        const limits =
+          Object.keys(rawLimits).length > 0
+            ? rawLimits
+            : row(byId.trae ?? byId.codex ?? Object.values(byId)[0]);
+        const formatWindowLabel = (mins: number | undefined, fallback: string) => {
+          if (!mins || mins <= 0) return fallback;
+          if (mins === 300) return "5h";
+          if (mins === 10080) return "7d";
+          if (mins % 1440 === 0) return `${mins / 1440}d`;
+          if (mins % 60 === 0) return `${mins / 60}h`;
+          return `${mins} min`;
+        };
         const windows = ["primary", "secondary"].flatMap((label) => {
           const w = row(limits[label]),
             used = pct(w.usedPercent),
@@ -352,9 +381,7 @@ async function cliQuota(
             ? []
             : [
                 {
-                  label: number(w.windowDurationMins)
-                    ? String(w.windowDurationMins) + " min"
-                    : label,
+                  label: formatWindowLabel(number(w.windowDurationMins), label),
                   remainingPct: 100 - used,
                   resetsAt: end === undefined ? undefined : date(end * 1000),
                 },
@@ -418,17 +445,65 @@ export function parseBuddyUsage(
   };
 }
 
+async function readZcodeDirectHttpQuota(
+  account: ManagedAccount,
+  config: RawProviderConfig,
+): Promise<AccountQuotaResult | null> {
+  const env = asStringRecord(config.env);
+  let apiKey =
+    env.ZCODE_CODING_PLAN_API_KEY?.trim() ||
+    env.BIGMODEL_API_KEY?.trim() ||
+    env.GLM_API_KEY?.trim() ||
+    env.Z_AI_API_KEY?.trim() ||
+    env.ZAI_API_KEY?.trim() ||
+    "";
+  let baseUrl = env.ZCODE_BASE_URL?.trim() || "";
+  if (!apiKey) {
+    const zcodeHome = expandUserPath(
+      env.ZCODE_HOME || account.isolatedDir || path.join(homedir(), ".zcode"),
+    );
+    const v2 = await fileJson(path.join(zcodeHome, "v2", "config.json"));
+    const providers = row(v2.providers);
+    const activeId = typeof v2.activeProvider === "string" ? v2.activeProvider : "";
+    const candidates = [
+      ...(activeId ? [row(providers[activeId])] : []),
+      ...Object.values(providers).map(row),
+    ];
+    for (const entry of candidates) {
+      const key =
+        (typeof entry.apiKey === "string" && entry.apiKey.trim()) ||
+        (typeof entry.api_key === "string" && entry.api_key.trim()) ||
+        "";
+      if (key) {
+        apiKey = key;
+        if (!baseUrl && typeof entry.baseURL === "string") baseUrl = entry.baseURL.trim();
+        if (!baseUrl && typeof entry.baseUrl === "string") baseUrl = entry.baseUrl.trim();
+        break;
+      }
+    }
+  }
+  if (!apiKey) return null;
+  const region = baseUrl.includes("api.z.ai") || Boolean(env.Z_AI_API_KEY || env.ZAI_API_KEY)
+    ? "intl"
+    : "cn";
+  return readGlmOrZaiQuota(account, apiKey, region);
+}
+
 async function buddyQuota(account: ManagedAccount, config: RawProviderConfig, usageUrl: string) {
   const env = asStringRecord(config.env),
     home = homedir();
+  const explicitInternetEnv = (env.CODEBUDDY_INTERNET_ENVIRONMENT ?? "").trim().toLowerCase();
   if (
     env.CODEBUDDY_BASE_URL ||
     env.CODEBUDDY_API_KEY ||
     env.CODEBUDDY_AUTH_TOKEN ||
-    ["ioa", "self_hosted", "overseas"].includes(String(account.codebuddyRegion))
+    account.codebuddyRegion === "ioa" ||
+    account.codebuddyRegion === "self_hosted" ||
+    explicitInternetEnv === "overseas" ||
+    explicitInternetEnv === "ioa"
   )
     return empty("unsupported", usageUrl);
-  const defaultDir = path.join(
+  const defaultDir = path.resolve(
     home,
     account.domesticPreset === "workbuddy" ? ".workbuddy" : ".codebuddy",
   );
@@ -440,72 +515,131 @@ async function buddyQuota(account: ManagedAccount, config: RawProviderConfig, us
     expandUserPath(env.CODEBUDDY_AUTH_SNAPSHOT_PATH || path.join(dir, "paseo-auth-snapshot.json")),
   );
   if (snapshot.session) session = row(snapshot.session);
-  else if (!env.CODEBUDDY_AUTH_SNAPSHOT_PATH && !snapshot.authToken && dir === defaultDir) {
-    const publicDir =
-      process.platform === "darwin"
-        ? path.join(home, "Library", "Application Support")
-        : process.platform === "win32"
-          ? process.env.LOCALAPPDATA || path.join(home, "AppData", "Local")
-          : path.join(home, ".local", "share");
-    for (const name of ["Tencent-Cloud.coding-copilot.info", "workbuddy-desktop.info"]) {
-      session = await fileJson(
-        path.join(publicDir, "CodeBuddyExtension", "Data", "Public", "auth", name),
-      );
-      if (session.auth) break;
+  else if (row(snapshot.auth).accessToken) session = snapshot;
+  else {
+    const portable = decodePortableLoginPayload(env.PASEO_ACCOUNT_LOGIN);
+    if (portable?.session) session = row(portable.session);
+    else if (portable && row(portable.auth).accessToken) session = portable;
+    else if (!env.CODEBUDDY_AUTH_SNAPSHOT_PATH && !snapshot.authToken && dir === defaultDir) {
+      const publicDir =
+        process.platform === "darwin"
+          ? path.join(home, "Library", "Application Support")
+          : process.platform === "win32"
+            ? process.env.LOCALAPPDATA || path.join(home, "AppData", "Local")
+            : path.join(home, ".local", "share");
+      const fileOrder =
+        account.domesticPreset === "workbuddy"
+          ? ["workbuddy-desktop.info", "Tencent-Cloud.coding-copilot.info"]
+          : ["Tencent-Cloud.coding-copilot.info", "workbuddy-desktop.info"];
+      for (const name of fileOrder) {
+        session = await fileJson(
+          path.join(publicDir, "CodeBuddyExtension", "Data", "Public", "auth", name),
+        );
+        if (session.auth) break;
+      }
     }
   }
   const auth = row(session.auth),
     selected = row(session.account);
+  const rawDomain = typeof auth.domain === "string" ? auth.domain.trim() : "";
+  const token = typeof auth.accessToken === "string" ? auth.accessToken.trim() : "";
+  if (!rawDomain && !token) return empty("unavailable", usageUrl);
   const acceptedDomain = [
     "www.codebuddy.cn",
     "https://www.codebuddy.cn",
     "https://www.codebuddy.cn/",
-  ].includes(String(auth.domain));
-  if (!acceptedDomain || typeof auth.accessToken !== "string" || !auth.accessToken.trim())
-    return empty("unsupported", usageUrl);
+    "www.workbuddy.cn",
+    "https://www.workbuddy.cn",
+    "https://www.workbuddy.cn/",
+  ].includes(rawDomain);
+  if (!acceptedDomain) return empty("unsupported", usageUrl);
+  if (!token) return empty("unavailable", usageUrl);
+  const resolvedUsageUrl =
+    account.domesticPreset === "workbuddy"
+      ? "https://www.workbuddy.cn/docs/workbuddy/Usage"
+      : "https://www.codebuddy.cn/profile/plan";
   const enterpriseId = selected.enterpriseId ?? selected.enterprise_id;
-  if (selected.type !== "personal" && typeof enterpriseId !== "string")
-    return empty("unsupported", usageUrl);
+  const hasExplicitType = typeof selected.type === "string" && selected.type.trim().length > 0;
+  if (hasExplicitType && selected.type !== "personal" && typeof enterpriseId !== "string")
+    return empty("unsupported", resolvedUsageUrl);
   const enterprise = typeof enterpriseId === "string" && enterpriseId !== "";
   const route = enterprise
     ? "/billing/meter/get-enterprise-user-usage"
     : "/billing/meter/get-user-resource-summary";
   const result = await getQuotaJson(
     "https://www.codebuddy.cn" + route,
-    auth.accessToken,
+    token,
     account,
     enterprise ? { "X-Enterprise-Id": enterpriseId } : {},
     "POST",
   );
-  if (result.status === 401 || result.status === 403) return empty("unavailable", usageUrl);
-  return parseBuddyUsage(result.body, enterprise, usageUrl);
+  if (result.status === 401 || result.status === 403) return empty("unavailable", resolvedUsageUrl);
+  return parseBuddyUsage(result.body, enterprise, resolvedUsageUrl);
 }
+
+const KIMI_AI_SLOT = `kimi-code-env-${createHash("sha256")
+  .update(JSON.stringify({ oauthHost: "https://auth.kimi.ai", baseUrl: "https://api.kimi.ai/coding/v1" }))
+  .digest("hex")
+  .slice(0, 16)}`;
 
 async function kimiQuota(account: ManagedAccount, config: RawProviderConfig, usageUrl: string) {
   const env = asStringRecord(config.env);
-  const base = (env.KIMI_BASE_URL || account.baseUrl || "https://api.kimi.com/coding/v1").replace(
-    /\/+$/,
-    "",
-  );
-  if (!["https://api.kimi.com/coding/v1", "https://api.kimi.ai/coding/v1"].includes(base))
+  const explicitBaseRaw = (env.KIMI_BASE_URL || account.baseUrl || "").trim().replace(/\/+$/, "");
+  const normalizedExplicit =
+    explicitBaseRaw === "https://api.kimi.com/coding" || explicitBaseRaw === "https://api.kimi.ai/coding"
+      ? `${explicitBaseRaw}/v1`
+      : explicitBaseRaw;
+  if (
+    normalizedExplicit &&
+    !["https://api.kimi.com/coding/v1", "https://api.kimi.ai/coding/v1"].includes(normalizedExplicit)
+  )
     return empty("unsupported");
   const candidates =
     env.KIMI_CODE_HOME || env.KIMI_SHARE_DIR || account.isolatedDir
       ? [expandUserPath(env.KIMI_CODE_HOME || env.KIMI_SHARE_DIR || account.isolatedDir!)]
       : [path.join(homedir(), ".kimi-code"), path.join(homedir(), ".kimi")];
+  let base = normalizedExplicit || "https://api.kimi.com/coding/v1";
   let token: unknown = env.KIMI_API_KEY || env.KIMI_TOKEN;
+  if (!token) {
+    const portable = decodePortableLoginPayload(env.PASEO_ACCOUNT_LOGIN);
+    if (portable) {
+      token = portable.access_token || portable.accessToken || portable.token;
+    }
+  }
+  const slots: Array<{ file: string; baseUrl: string }> =
+    normalizedExplicit === "https://api.kimi.ai/coding/v1"
+      ? [
+          { file: `${KIMI_AI_SLOT}.json`, baseUrl: "https://api.kimi.ai/coding/v1" },
+          { file: "kimi-code.json", baseUrl: "https://api.kimi.ai/coding/v1" },
+        ]
+      : normalizedExplicit === "https://api.kimi.com/coding/v1"
+        ? [{ file: "kimi-code.json", baseUrl: "https://api.kimi.com/coding/v1" }]
+        : [
+            { file: "kimi-code.json", baseUrl: "https://api.kimi.com/coding/v1" },
+            { file: `${KIMI_AI_SLOT}.json`, baseUrl: "https://api.kimi.ai/coding/v1" },
+          ];
   for (const dir of candidates) {
     if (token) break;
-    token = (await fileJson(path.join(dir, "credentials", "kimi-code.json"))).access_token;
+    for (const slot of slots) {
+      const cred = await fileJson(path.join(dir, "credentials", slot.file));
+      const found = cred.access_token || cred.accessToken;
+      if (typeof found === "string" && found.trim()) {
+        token = found.trim();
+        base = slot.baseUrl;
+        break;
+      }
+    }
   }
-  if (typeof token !== "string" || !token) return empty("unsupported", usageUrl);
+  if (typeof token !== "string" || !token) return empty("unavailable", usageUrl);
   const resp = await getQuotaJson(base + "/usages", token, account);
   if ([401, 403].includes(resp.status)) return empty("unavailable", usageUrl);
   const data = row(resp.body),
     limits = Array.isArray(data.limits) ? data.limits : [];
   const windows = [{ detail: data.usage }, ...limits].flatMap((v, i) => {
-    const w = row(row(v).detail),
-      limit = number(w.limit),
+    const entry = row(v);
+    const detail = row(entry.detail);
+    const w = number(detail.limit) !== undefined ? detail : entry;
+    const limit = number(w.limit),
       used = number(w.used);
     const remaining =
       number(w.remaining) ?? (limit !== undefined && used !== undefined ? limit - used : undefined);
@@ -517,10 +651,17 @@ async function kimiQuota(account: ManagedAccount, config: RawProviderConfig, usa
       remaining > limit
     )
       return [];
-    const window = row(row(v).window);
+    const window = row(entry.window);
+    const duration = number(window.duration ?? entry.duration ?? w.duration);
+    const timeUnit =
+      typeof window.timeUnit === "string"
+        ? window.timeUnit
+        : typeof entry.timeUnit === "string"
+          ? entry.timeUnit
+          : undefined;
     const label =
-      typeof window.timeUnit === "string" && number(window.duration)
-        ? String(window.duration) + " " + window.timeUnit.replace(/^TIME_UNIT_/, "").toLowerCase()
+      timeUnit && duration
+        ? String(duration) + " " + timeUnit.replace(/^TIME_UNIT_/i, "").toLowerCase()
         : i === 0
           ? "Kimi Code"
           : "Limit " + i;
@@ -530,7 +671,7 @@ async function kimiQuota(account: ManagedAccount, config: RawProviderConfig, usa
         remainingPct: (remaining * 100) / limit,
         remaining,
         limit,
-        resetsAt: date(w.resetTime || w.reset_time),
+        resetsAt: date(w.resetTime || w.reset_time || w.resetAt || w.reset_at),
       },
     ];
   });
@@ -587,10 +728,15 @@ export async function readDomesticQuota(
   if (!url) return empty("unsupported");
   try {
     if (preset === "qwen-code") {
+      const env = asStringRecord(config.env);
+      const qwenBase = (account.baseUrl || env.OPENAI_BASE_URL || "").trim();
+      const qwenKey = env.OPENAI_API_KEY?.trim() || env.DASHSCOPE_API_KEY?.trim();
+      if (qwenBase && qwenKey && !/^https:\/\/[^/]*\.aliyuncs\.com(?:\/|$)/i.test(qwenBase)) {
+        return await readRelayAccountQuota({ ...account, baseUrl: qwenBase }, qwenKey, env);
+      }
       return empty(
         "unsupported",
-        account.baseUrl &&
-          !/^https:\/\/coding\.dashscope\.aliyuncs\.com(?:\/|$)/.test(account.baseUrl)
+        qwenBase && !/^https:\/\/coding\.dashscope\.aliyuncs\.com(?:\/|$)/.test(qwenBase)
           ? undefined
           : url,
       );

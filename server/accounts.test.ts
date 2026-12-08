@@ -20,6 +20,7 @@ import {
   inferModelThinkingOptions,
   isLegacyNpxQoderCommand,
   isSocksProxyUrl,
+  LOAD_SSH_PROXY_LAUNCHER,
   maskSecret,
   mergeNoProxyValues,
   normalizePortableAcpCommand,
@@ -344,6 +345,16 @@ describe("account classification and built-in/antigravity/domestic presets", () 
     ).toMatchObject({
       kind: "antigravity",
       antigravityMode: "api-key",
+    });
+    expect(
+      classifyProviderMeta("antigravity-official", {
+        extends: "acp",
+        command: ["node", "--input-type=module", "-e", LOAD_SSH_PROXY_LAUNCHER, "--", "--paseo-agent=antigravity", "acp"],
+        env: { PASEO_ANTIGRAVITY_USE_TOKEN_FILE: "1" },
+      }),
+    ).toMatchObject({
+      kind: "antigravity",
+      antigravityMode: "google-oauth",
     });
     expect(
       classifyProviderMeta("antigravity-sub2api", {
@@ -2143,6 +2154,97 @@ process.exit(0);
       expect(existsSync(tokenPath)).toBe(false);
     } finally {
       await rm(isolatedRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("LOAD_SSH_PROXY_LAUNCHER falls back to staged runtime when local plugin lacks ANTIGRAVITY_HOME support and refuses silent fallback when both are outdated", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const sandbox = await mkdtemp(path.join(os.tmpdir(), "paseo-agy-loader-"));
+    try {
+      const paseoHome = path.join(sandbox, "paseo-home");
+      const oldPluginDir = path.join(sandbox, "old-plugin");
+      const runtimeDir = path.join(paseoHome, "plugin-data", "provider-accounts", "runtime");
+      await mkdir(path.join(oldPluginDir, "server"), { recursive: true });
+      await mkdir(runtimeDir, { recursive: true });
+
+      await writeFile(
+        path.join(paseoHome, "config.json"),
+        JSON.stringify({
+          pluginsEnabled: true,
+          plugins: {
+            "provider-accounts": { enabled: true, path: oldPluginDir },
+          },
+        }),
+      );
+
+      // Outdated v1.1.6 plugin launcher: does not mention ANTIGRAVITY_HOME
+      await writeFile(
+        path.join(oldPluginDir, "server", "ssh-proxy-launcher.mjs"),
+        "console.log('USED_OLD_PLUGIN');\n",
+      );
+      // Staged v1.1.7+ runtime launcher: supports ANTIGRAVITY_HOME
+      await writeFile(
+        path.join(runtimeDir, "ssh-proxy-launcher.mjs"),
+        "console.log('USED_STAGED_RUNTIME:' + process.env.ANTIGRAVITY_HOME);\n",
+      );
+
+      const isolatedHome = path.join(sandbox, "iso-home");
+      const out = execFileSync(
+        process.execPath,
+        ["--input-type=module", "-e", LOAD_SSH_PROXY_LAUNCHER, "--", "--paseo-agent=antigravity", "acp"],
+        {
+          env: {
+            ...process.env,
+            PASEO_HOME: paseoHome,
+            ANTIGRAVITY_HOME: isolatedHome,
+          },
+          encoding: "utf8",
+        },
+      );
+      expect(out.trim()).toBe(`USED_STAGED_RUNTIME:${isolatedHome}`);
+
+      // Without ANTIGRAVITY_HOME, normal built-in launches still use pluginLauncher as before
+      const builtinOut = execFileSync(
+        process.execPath,
+        ["--input-type=module", "-e", LOAD_SSH_PROXY_LAUNCHER, "--", "--paseo-agent=antigravity", "acp"],
+        {
+          env: {
+            ...process.env,
+            PASEO_HOME: paseoHome,
+            ANTIGRAVITY_HOME: "",
+          },
+          encoding: "utf8",
+        },
+      );
+      expect(builtinOut.trim()).toBe("USED_OLD_PLUGIN");
+
+      // When staged runtime is also outdated, refuse to silently run against default ~/.gemini
+      await writeFile(
+        path.join(runtimeDir, "ssh-proxy-launcher.mjs"),
+        "console.log('USED_OLD_RUNTIME');\n",
+      );
+      let failedMessage = "";
+      try {
+        execFileSync(
+          process.execPath,
+          ["--input-type=module", "-e", LOAD_SSH_PROXY_LAUNCHER, "--", "--paseo-agent=antigravity", "acp"],
+          {
+            env: {
+              ...process.env,
+              PASEO_HOME: paseoHome,
+              ANTIGRAVITY_HOME: isolatedHome,
+            },
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+      } catch (err) {
+        const stderr = (err as { stderr?: string }).stderr ?? "";
+        failedMessage = stderr || (err instanceof Error ? err.message : String(err));
+      }
+      expect(failedMessage).toContain("outdated and does not support isolated ANTIGRAVITY_HOME accounts");
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
     }
   });
 });

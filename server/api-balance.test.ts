@@ -7,7 +7,7 @@ import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { AccountQuotaResultSchema, isAccountQuotaEligible } from "../shared/contracts";
 import { readAccountQuota } from "./account-quota";
-import { readApiBalance } from "./api-balance";
+import { readApiBalance, readRelayAccountQuota } from "./api-balance";
 import { getQuotaJson } from "./quota-http";
 import { inspectDeepSeekHarness } from "./deepseek-account";
 
@@ -222,5 +222,200 @@ describe("account balances", () => {
       false,
     );
     expect(isAccountQuotaEligible({ authState: "api_key", providerStatus: "disabled" })).toBe(true);
+  });
+
+  test("queries Sub2API /v1/usage windows + balance and /backend-api/wham/usage fallback", async () => {
+    const sub2Fetch = vi.fn(async (url: string) => {
+      if (url === "https://sub2.example.com/v1/usage") {
+        return Response.json({
+          object: "sub2api.usage",
+          remaining: 42.5,
+          subscription: {
+            daily_usage_usd: 2.5,
+            daily_limit_usd: 10,
+            daily_window_resets_at: "2026-12-09T00:00:00Z",
+            weekly_usage_usd: 15,
+            weekly_limit_usd: 50,
+            weekly_window_resets_at: "2026-12-14T00:00:00Z",
+          },
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", sub2Fetch);
+    const res = await readRelayAccountQuota(relay("https://sub2.example.com/v1"), "sk-sub2");
+    expect(res).toMatchObject({
+      status: "available",
+      remainingPct: 70,
+      resetsAt: "2026-12-14T00:00:00.000Z",
+      balances: [{ currency: "USD", amount: 42.5 }],
+      windows: [
+        { label: "Daily", remaining: 7.5, limit: 10, unit: "USD", remainingPct: 75 },
+        { label: "Weekly", remaining: 35, limit: 50, unit: "USD", remainingPct: 70 },
+      ],
+    });
+
+    const whamFetch = vi.fn(async (url: string) => {
+      if (url === "https://wham-relay.example.com/backend-api/wham/usage") {
+        return Response.json({
+          rate_limit: {
+            primary_window: { used_percent: 25, limit_window_seconds: 18000, reset_at: 1893456000 },
+            secondary_window: { used_percent: 60, limit_window_seconds: 604800, reset_at: 1894060800 },
+          },
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", whamFetch);
+    const whamRes = await readRelayAccountQuota(relay("https://wham-relay.example.com/v1"), "sk-sub2");
+    expect(whamRes).toMatchObject({
+      status: "available",
+      remainingPct: 40,
+      windows: [
+        { label: "5h", remainingPct: 75 },
+        { label: "7d", remainingPct: 40 },
+      ],
+    });
+  });
+
+  test("queries New-API /api/usage/token and /api/user/self check-in session quota", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "https://newapi.example.com/api/usage/token") {
+          return Response.json({
+            code: true,
+            data: { total_granted: 5_000_000, total_used: 1_000_000, total_available: 4_000_000 },
+          });
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+    const tokRes = await readRelayAccountQuota(relay("https://newapi.example.com/v1"), "sk-new");
+    expect(tokRes).toMatchObject({
+      status: "available",
+      remainingPct: 80,
+      balances: [{ currency: "USD", amount: 8 }],
+    });
+
+    const selfFetch = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url === "https://oneapi.example.com/api/user/self") {
+        return Response.json({ success: true, data: { quota: 2_500_000, used_quota: 2_500_000 } });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", selfFetch);
+    const selfRes = await readRelayAccountQuota(relay("https://oneapi.example.com/v1"), undefined, {
+      PASEO_RELAY_CHECKIN_TOKEN: "user-tok",
+      PASEO_RELAY_CHECKIN_USER: "42",
+    });
+    expect(selfRes).toMatchObject({
+      status: "available",
+      remainingPct: 50,
+      balances: [{ currency: "USD", amount: 5 }],
+    });
+    expect(selfFetch.mock.calls[0]?.[1]?.headers).toMatchObject({
+      Authorization: "Bearer user-tok",
+      "New-Api-User": "42",
+      "Rix-Api-User": "42",
+      "Veloera-User": "42",
+    });
+  });
+
+  test("queries BigModel/Z.AI, MiniMax sk-cp-, Kimi Coding, and GLM Agent credentials.json", async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "https://open.bigmodel.cn/api/monitor/usage/quota/limit") {
+        return Response.json({
+          success: true,
+          data: {
+            limits: [
+              { type: "TOKENS_LIMIT", number: 5, percentage: 20, nextResetTime: 1900000000000 },
+              { type: "MCP_LIMIT", usage: 1000, currentValue: 250 },
+            ],
+          },
+        });
+      }
+      if (url === "https://api.z.ai/api/monitor/usage/quota/limit") {
+        return Response.json({
+          success: true,
+          data: { limits: [{ type: "TOKENS_LIMIT", number: 5, percentage: 10 }] },
+        });
+      }
+      if (url === "https://api.kimi.com/coding/v1/usages") {
+        return Response.json({ usage: { limit: "100", used: "30" } });
+      }
+      if (url === "https://api.minimaxi.com/v1/token_plan/remains") {
+        return Response.json({
+          base_resp: { status_code: 0 },
+          model_remains: [{ model_name: "M3", current_interval_remaining_percent: 75 }],
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(await readApiBalance(relay("https://open.bigmodel.cn/api/anthropic"), "glm-key")).toMatchObject({
+      status: "available",
+      remainingPct: 75,
+      windows: [
+        { label: "5h", remainingPct: 80 },
+        { label: "MCP", remainingPct: 75, remaining: 750, limit: 1000 },
+      ],
+    });
+    expect(await readApiBalance(relay("https://api.kimi.com/coding"), "kimi-key")).toMatchObject({
+      status: "available",
+      remainingPct: 70,
+    });
+    expect(await readApiBalance(relay("https://api.minimaxi.com/anthropic"), "sk-cp-123")).toMatchObject({
+      status: "available",
+      remainingPct: 75,
+    });
+
+    const xdgDir = await mkdtemp(path.join(os.tmpdir(), "glm-xdg-"));
+    try {
+      await mkdir(path.join(xdgDir, "glm-acp-agent"), { recursive: true });
+      await writeFile(
+        path.join(xdgDir, "glm-acp-agent", "credentials.json"),
+        JSON.stringify({ z_ai_api_key: "zai-from-file" }),
+      );
+      const paseo = {
+        config: {
+          get: async () => ({
+            config: {
+              providers: {
+                "glm-acp-agent": {
+                  extends: "acp",
+                  command: ["npx", "-y", "glm-acp-agent@1.15.0"],
+                  env: { XDG_CONFIG_HOME: xdgDir },
+                },
+                "glm-signed-out": {
+                  extends: "acp",
+                  command: ["npx", "-y", "glm-acp-agent@1.15.0"],
+                  env: { XDG_CONFIG_HOME: path.join(xdgDir, "empty") },
+                },
+              },
+            },
+          }),
+        },
+        providers: {
+          snapshot: async () => ({
+            entries: [
+              { provider: "glm-acp-agent", status: "ready" },
+              { provider: "glm-signed-out", status: "ready" },
+            ],
+          }),
+        },
+      } as unknown as Parameters<typeof readAccountQuota>[0];
+      expect(await readAccountQuota(paseo, "glm-acp-agent")).toMatchObject({
+        status: "available",
+        remainingPct: 90,
+      });
+      expect(await readAccountQuota(paseo, "glm-signed-out")).toMatchObject({
+        status: "unavailable",
+        usageUrl: "https://z.ai/manage-apikey/subscription",
+      });
+    } finally {
+      await rm(xdgDir, { recursive: true, force: true });
+    }
   });
 });

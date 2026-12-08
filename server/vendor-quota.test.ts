@@ -159,3 +159,43 @@ it.skipIf(process.platform === "win32")(
     expect(selected?.account.authState).toBe("logged_out");
   },
 );
+
+it("parses Claude extra_usage spend balance when standard windows are absent", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json({
+        extra_usage: { is_enabled: true, monthly_limit: 5000, used_credits: 1250, currency: "USD" },
+      }),
+    ),
+  );
+  const res = await readVendorQuota(account({}), {
+    env: { CLAUDE_CODE_OAUTH_TOKEN: "explicit-oauth" },
+  });
+  expect(res).toMatchObject({
+    status: "available",
+    balances: [{ currency: "USD", amount: 37.5 }],
+    windows: [{ label: "Monthly spend", remainingPct: 75 }],
+  });
+});
+
+it("reports Antigravity auth errors as unavailable rather than unknown", async () => {
+  const file = path.join(dir, "fake-agy-unauth.cjs");
+  await writeFile(
+    file,
+    'console.log(JSON.stringify({status:"ERROR",error:"Authentication required: not logged in"}));\n',
+  );
+  const res = await readVendorQuota(
+    account({
+      id: "antigravity",
+      kind: "antigravity",
+      isBuiltin: true,
+      antigravityMode: "google-oauth",
+    }),
+    { command: [process.execPath, file, "acp"] },
+  );
+  expect(res).toMatchObject({
+    status: "unavailable",
+    usageUrl: "https://antigravity.google/docs/cli/commands/usage",
+  });
+});

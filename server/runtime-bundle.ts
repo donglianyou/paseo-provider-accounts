@@ -16,6 +16,7 @@ export const RUNTIME_LAUNCHER_FILES = [
   "codex-source-bridge.cjs",
   "ssh-proxy-launcher.mjs",
   "domestic-launcher.mjs",
+  "remote-quota-probe.mjs",
 ] as const;
 
 export interface BuildRuntimeBundleOptions {

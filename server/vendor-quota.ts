@@ -29,8 +29,10 @@ function empty(status: AccountQuotaResult["status"], usageUrl?: string): Account
 }
 
 function reset(value: unknown): { resetsAt?: string } {
-  if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) return {};
-  return { resetsAt: new Date(value).toISOString() };
+  if (typeof value !== "string") return {};
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms) || ms <= 0) return {};
+  return { resetsAt: new Date(ms).toISOString() };
 }
 
 function limitingWindow(windows: Window[]): Window {
@@ -64,13 +66,25 @@ const agyGroup = z.object({
   ),
 });
 const agyResponse = z.object({
-  status: z.literal("SUCCESS"),
-  command: z.object({ name: z.literal("usage"), data: z.object({ groups: z.array(agyGroup) }) }),
+  status: z.string(),
+  error: z.string().optional(),
+  response: z.string().optional(),
+  command: z
+    .object({ name: z.literal("usage"), data: z.object({ groups: z.array(agyGroup) }) })
+    .optional(),
 });
 
 function parseAntigravity(raw: unknown): AccountQuotaResult {
   const parsed = agyResponse.safeParse(raw);
   if (!parsed.success) return empty("unknown", googlePage);
+  if (parsed.data.status !== "SUCCESS") {
+    const msg = parsed.data.error || parsed.data.response || "";
+    if (/GEMINI_API_KEY|api[ _-]?key/i.test(msg)) return empty("unsupported", studioPage);
+    if (/not (?:logged|signed) in|unauthenticated|authentication required|sign in|login required|401|403/i.test(msg))
+      return empty("unavailable", googlePage);
+    return empty("unknown", googlePage);
+  }
+  if (!parsed.data.command) return empty("unknown", googlePage);
   const groups = parsed.data.command.data.groups
     .map((g) =>
       g.buckets.flatMap((b) => {
@@ -128,6 +142,13 @@ function scopedClaudeLimits(limits: unknown, scoped: Map<string, Window>): void 
     });
   }
 }
+const extraUsageSchema = z.object({
+  is_enabled: z.boolean().optional(),
+  monthly_limit: z.coerce.number().finite().nullish(),
+  used_credits: z.coerce.number().finite().nullish(),
+  currency: z.string().nullish(),
+});
+
 function parseClaude(raw: unknown): AccountQuotaResult {
   const record = z.record(z.string(), z.unknown()).safeParse(raw);
   if (!record.success) return empty("unknown", claudePage);
@@ -150,6 +171,33 @@ function parseClaude(raw: unknown): AccountQuotaResult {
   }
   scopedClaudeLimits(record.data.limits, scoped);
   const windows = [...common, ...scoped.values()];
+  const extraParsed = extraUsageSchema.safeParse(record.data.extra_usage);
+  const extra = extraParsed.success ? extraParsed.data : null;
+  let balances: AccountQuotaResult["balances"];
+  if (
+    extra &&
+    extra.is_enabled !== false &&
+    extra.monthly_limit != null &&
+    extra.monthly_limit > 0 &&
+    extra.used_credits != null &&
+    extra.used_credits >= 0
+  ) {
+    const remainingPct = Math.max(
+      0,
+      Math.min(100, Number((((extra.monthly_limit - extra.used_credits) * 100) / extra.monthly_limit).toFixed(2))),
+    );
+    if (!windows.length) {
+      windows.push({ label: "Monthly spend", remainingPct });
+    }
+    if (extra.currency?.toUpperCase() === "USD") {
+      balances = [
+        {
+          currency: "USD",
+          amount: Number(Math.max(0, (extra.monthly_limit - extra.used_credits) / 100).toFixed(2)),
+        },
+      ];
+    }
+  }
   if (!windows.length) return empty("unknown", claudePage);
   // Model-specific limits are displayed separately from subscription-wide limits.
   const total = common.length ? limitingWindow(common) : null;
@@ -161,6 +209,7 @@ function parseClaude(raw: unknown): AccountQuotaResult {
     remainingPct: total?.remainingPct ?? null,
     resetsAt: total?.resetsAt ?? null,
     windows,
+    ...(balances ? { balances } : {}),
     usageUrl: claudePage,
   };
 }
@@ -172,35 +221,80 @@ async function readJson(file: string): Promise<unknown> {
     return null;
   }
 }
-const credentials = z.object({ claudeAiOauth: z.object({ accessToken: z.string().min(1) }) });
+const credentials = z.object({
+  claudeAiOauth: z.object({
+    accessToken: z.string().min(1),
+    expiresAt: z.number().finite().optional(),
+  }),
+});
 
-async function claudeToken(dir: string, explicitDir: boolean): Promise<string | undefined> {
+async function claudeToken(
+  dir: string,
+  explicitDir: boolean,
+  secureStorageDir?: string,
+): Promise<{ token: string; expired: boolean } | undefined> {
+  const normalizedDir = path.resolve(dir);
   if (process.platform === "darwin") {
     // Claude Code keys an explicit CLAUDE_CONFIG_DIR by the first eight hex digits of its digest.
-    const suffix = explicitDir
-      ? "-" + createHash("sha256").update(dir.normalize("NFC")).digest("hex").slice(0, 8)
+    // CLAUDE_SECURESTORAGE_CONFIG_DIR overrides the key directory (empty string forces the plain name).
+    const keychainDir =
+      secureStorageDir !== undefined
+        ? secureStorageDir.trim()
+          ? path.resolve(expandUserPath(secureStorageDir))
+          : null
+        : explicitDir
+          ? normalizedDir
+          : null;
+    const suffix = keychainDir
+      ? "-" + createHash("sha256").update(keychainDir.normalize("NFC")).digest("hex").slice(0, 8)
       : "";
-    try {
-      const { stdout } = await execCommand(
-        "/usr/bin/security",
-        [
-          "find-generic-password",
-          "-s",
-          "Claude Code-credentials" + suffix,
-          "-a",
-          userInfo().username,
-          "-w",
-        ],
-        { timeout: 2500, maxBuffer: 64 * 1024 },
-      );
-      const parsed = credentials.safeParse(JSON.parse(stdout));
-      if (parsed.success) return parsed.data.claudeAiOauth.accessToken;
-    } catch {
-      /* Some CLI installations store the login on disk. */
+    const service = "Claude Code-credentials" + suffix;
+    const lookups = [
+      ["find-generic-password", "-s", service, "-a", userInfo().username, "-w"],
+      ["find-generic-password", "-s", service, "-w"],
+    ];
+    for (const args of lookups) {
+      try {
+        const { stdout } = await execCommand("/usr/bin/security", args, {
+          timeout: 2500,
+          maxBuffer: 64 * 1024,
+        });
+        const parsed = credentials.safeParse(JSON.parse(stdout));
+        if (parsed.success) {
+          const { accessToken, expiresAt } = parsed.data.claudeAiOauth;
+          return {
+            token: accessToken,
+            expired: typeof expiresAt === "number" && expiresAt > 0 && expiresAt <= Date.now(),
+          };
+        }
+      } catch {
+        /* Some CLI installations store the login on disk or under another account label. */
+      }
     }
   }
-  const parsed = credentials.safeParse(await readJson(path.join(dir, ".credentials.json")));
-  return parsed.success ? parsed.data.claudeAiOauth.accessToken : undefined;
+  const parsed = credentials.safeParse(await readJson(path.join(normalizedDir, ".credentials.json")));
+  if (!parsed.success) return undefined;
+  const { accessToken, expiresAt } = parsed.data.claudeAiOauth;
+  return {
+    token: accessToken,
+    expired: typeof expiresAt === "number" && expiresAt > 0 && expiresAt <= Date.now(),
+  };
+}
+
+function parseJsonFromStdout(stdout: string): unknown {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // Tolerate leading/trailing non-JSON banner lines emitted by wrappers or CLI warnings.
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      return JSON.parse(trimmed.slice(start, end + 1));
+    }
+    throw new Error("No JSON payload found in stdout");
+  }
 }
 
 async function readAntigravity(
@@ -210,18 +304,22 @@ async function readAntigravity(
   const env = asStringRecord(config.env);
   if (account.antigravityMode === "api-key") return empty("unsupported", studioPage);
   if (account.antigravityMode === "relay" || account.baseUrl) return empty("unsupported");
-  if (!account.isBuiltin && !env.ANTIGRAVITY_HOME) return empty("unsupported", googlePage);
+  if (!account.isBuiltin && !env.ANTIGRAVITY_HOME && !account.isolatedDir)
+    return empty("unsupported", googlePage);
   const launch = config.command?.length
     ? config.command
     : [resolveExecutableForProvider(account.id, config)];
   const acp = launch.indexOf("acp");
-  if (launch.length > 1 && acp < 0) return empty("unsupported", googlePage);
+  const usesLauncher = launch.some((part) => part.includes("ssh-proxy-launcher"));
+  const isDirectAgy = /(?:^|[/\\])agy(?:\.exe|\.cmd)?$/i.test(launch[0] ?? "");
+  if (launch.length > 1 && acp < 0 && !usesLauncher && !isDirectAgy)
+    return empty("unsupported", googlePage);
   const childEnv: NodeJS.ProcessEnv = { ...process.env, ...env };
   delete childEnv.GEMINI_API_KEY;
   delete childEnv.GOOGLE_API_KEY;
-  const usesLauncher = launch.some((part) => part.includes("ssh-proxy-launcher"));
-  if (!usesLauncher && env.ANTIGRAVITY_HOME?.trim()) {
-    const isolatedHome = expandUserPath(env.ANTIGRAVITY_HOME);
+  const isolatedHomeRaw = env.ANTIGRAVITY_HOME?.trim() || (!account.isBuiltin ? account.isolatedDir?.trim() : "");
+  if (!usesLauncher && isolatedHomeRaw) {
+    const isolatedHome = expandUserPath(isolatedHomeRaw);
     childEnv.HOME = isolatedHome;
     if (process.platform === "win32") {
       childEnv.USERPROFILE = isolatedHome;
@@ -247,10 +345,10 @@ async function readAntigravity(
     const { stdout } = await execCommand(launch[0]!, args, {
       cwd: tmpdir(),
       env: childEnv,
-      timeout: 16000,
+      timeout: 24000,
       maxBuffer: 256 * 1024,
     });
-    return parseAntigravity(JSON.parse(stdout));
+    return parseAntigravity(parseJsonFromStdout(stdout));
   } catch {
     return empty("unknown", googlePage);
   }
@@ -279,8 +377,10 @@ async function resolveSubscriptionToken(
   )
     return empty("unsupported", consolePage);
 
-  const token = explicitToken || (await claudeToken(dir, Boolean(explicitDir)));
-  return token || empty("unavailable", claudePage);
+  if (explicitToken) return explicitToken;
+  const resolved = await claudeToken(dir, Boolean(explicitDir), env.CLAUDE_SECURESTORAGE_CONFIG_DIR);
+  if (!resolved || resolved.expired) return empty("unavailable", claudePage);
+  return resolved.token;
 }
 
 async function readClaude(
