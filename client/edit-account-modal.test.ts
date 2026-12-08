@@ -1,0 +1,441 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import type { ReactElement, ReactNode } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import zhCN from "./locales/zh-CN.json";
+
+const {
+  hookState,
+  depsEqual,
+  resetHooks,
+  Modal,
+  Icon,
+  ScrollView,
+  TextInput,
+  ActivityIndicator,
+  Pressable,
+  Switch,
+  Text,
+  View,
+} = vi.hoisted(() => {
+  const state = {
+    values: [] as unknown[],
+    effectDeps: [] as Array<readonly unknown[] | undefined>,
+    pendingEffects: [] as Array<() => void>,
+    cursor: 0,
+  };
+  const eq = (prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined) => {
+    if (!prev || !next || prev.length !== next.length) return false;
+    return prev.every((value, idx) => Object.is(value, next[idx]));
+  };
+  const reset = () => {
+    state.values = [];
+    state.effectDeps = [];
+    state.pendingEffects = [];
+    state.cursor = 0;
+  };
+  const ModalContent = (_props: Record<string, unknown>): null => null;
+  return {
+    hookState: state,
+    depsEqual: eq,
+    resetHooks: reset,
+    Modal: Object.assign((_props: Record<string, unknown>): null => null, { Content: ModalContent }),
+    Icon: (_props: Record<string, unknown>): null => null,
+    ScrollView: (_props: Record<string, unknown>): null => null,
+    TextInput: (_props: Record<string, unknown>): null => null,
+    ActivityIndicator: (_props: Record<string, unknown>): null => null,
+    Pressable: (_props: Record<string, unknown>): null => null,
+    Switch: (_props: Record<string, unknown>): null => null,
+    Text: (_props: Record<string, unknown>): null => null,
+    View: (_props: Record<string, unknown>): null => null,
+  };
+});
+
+vi.mock("react", async () => {
+  const actual = await vi.importActual<typeof import("react")>("react");
+  return {
+    ...actual,
+    useState<T>(initial: T | (() => T)) {
+      const idx = hookState.cursor++;
+      if (!(idx in hookState.values)) {
+        hookState.values[idx] = typeof initial === "function" ? (initial as () => T)() : initial;
+      }
+      const setState = (next: T | ((prev: T) => T)) => {
+        const prev = hookState.values[idx] as T;
+        hookState.values[idx] =
+          typeof next === "function" ? (next as (prev: T) => T)(prev) : next;
+      };
+      return [hookState.values[idx] as T, setState] as const;
+    },
+    useRef<T>(initial: T) {
+      const idx = hookState.cursor++;
+      if (!(idx in hookState.values)) {
+        hookState.values[idx] = { current: initial };
+      }
+      return hookState.values[idx] as { current: T };
+    },
+    useMemo<T>(factory: () => T, deps?: readonly unknown[]) {
+      const idx = hookState.cursor++;
+      const entry = hookState.values[idx] as { value: T; deps?: readonly unknown[] } | undefined;
+      if (!entry || !depsEqual(entry.deps, deps)) {
+        const value = factory();
+        hookState.values[idx] = { value, deps };
+        return value;
+      }
+      return entry.value;
+    },
+    useCallback<T extends (...args: never[]) => unknown>(fn: T, deps?: readonly unknown[]) {
+      const idx = hookState.cursor++;
+      const entry = hookState.values[idx] as { value: T; deps?: readonly unknown[] } | undefined;
+      if (!entry || !depsEqual(entry.deps, deps)) {
+        hookState.values[idx] = { value: fn, deps };
+        return fn;
+      }
+      return entry.value;
+    },
+    useEffect(effect: () => void, deps?: readonly unknown[]) {
+      const idx = hookState.cursor++;
+      const prevDeps = hookState.effectDeps[idx];
+      if (!deps || !depsEqual(prevDeps, deps)) {
+        hookState.effectDeps[idx] = deps;
+        hookState.pendingEffects.push(effect);
+      }
+    },
+  };
+});
+
+function lookupZh(key: string, params?: Record<string, unknown>): string {
+  const parts = key.split(".");
+  let current: unknown = zhCN;
+  for (const part of parts) {
+    current =
+      current && typeof current === "object"
+        ? (current as Record<string, unknown>)[part]
+        : undefined;
+  }
+  const template = typeof current === "string" ? current : key;
+  if (!params) return template;
+  return template.replace(/{{(\w+)}}/g, (_, name: string) => String(params[name] ?? ""));
+}
+
+vi.mock("@getpaseo/plugin/client", () => ({
+  defineTranslations: <T>(input: T) => input,
+  useTranslation: () => ({ t: lookupZh, locale: "zh-CN" }),
+}));
+
+vi.mock("@getpaseo/plugin/client/ui", () => ({
+  Modal,
+  Icon,
+  ScrollView,
+  TextInput,
+}));
+
+vi.mock("react-native", () => ({
+  ActivityIndicator,
+  Pressable,
+  Switch,
+  Text,
+  View,
+  StyleSheet: {
+    create: <T extends Record<string, unknown>>(styles: T) => styles,
+  },
+}));
+
+import { EditAccountModal, type EditAccountModalProps } from "./edit-account-modal";
+import { ActionButton } from "./ui-kit";
+
+const theme = {
+  colors: {
+    surface0: "#101010",
+    surface1: "#181818",
+    surface2: "#222222",
+    border: "#333333",
+    foreground: "#ffffff",
+    foregroundMuted: "#aaaaaa",
+    accent: "#22c55e",
+    accentForeground: "#000000",
+    statusSuccess: "#22c55e",
+    statusWarning: "#f59e0b",
+    statusDanger: "#ef4444",
+  },
+} as unknown as PluginTheme;
+
+function isReactElement(node: unknown): node is ReactElement<Record<string, unknown>> {
+  return Boolean(node && typeof node === "object" && "type" in node && "props" in node);
+}
+
+function collectText(node: ReactNode): string {
+  if (node == null || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(collectText).join("");
+  if (isReactElement(node)) {
+    return collectText(node.props.children as ReactNode);
+  }
+  return "";
+}
+
+function findAll(
+  node: ReactNode,
+  predicate: (el: ReactElement<Record<string, unknown>>) => boolean,
+  out: Array<ReactElement<Record<string, unknown>>> = [],
+): Array<ReactElement<Record<string, unknown>>> {
+  if (node == null || typeof node === "boolean" || typeof node === "string" || typeof node === "number") {
+    return out;
+  }
+  if (Array.isArray(node)) {
+    for (const child of node) findAll(child, predicate, out);
+    return out;
+  }
+  if (isReactElement(node)) {
+    if (predicate(node)) out.push(node);
+    findAll(node.props.children as ReactNode, predicate, out);
+  }
+  return out;
+}
+
+function renderModal(props: EditAccountModalProps): ReactElement<Record<string, unknown>> {
+  let tree!: ReactElement<Record<string, unknown>>;
+  for (let pass = 0; pass < 5; pass++) {
+    hookState.cursor = 0;
+    hookState.pendingEffects = [];
+    tree = EditAccountModal(props) as ReactElement<Record<string, unknown>>;
+    const effects = hookState.pendingEffects.splice(0);
+    if (effects.length === 0) break;
+    for (const effect of effects) effect();
+  }
+  return tree;
+}
+
+function makeProps(overrides: Partial<EditAccountModalProps> = {}): EditAccountModalProps {
+  return {
+    open: true,
+    editing: null,
+    deployMode: false,
+    initialKind: "codex-official",
+    initialAntigravityMode: "google-oauth",
+    initialDomesticPreset: "trae",
+    existingAccountIds: new Set(["codex", "claude", "antigravity"]),
+    hosts: [
+      {
+        serverId: "srv_idc",
+        label: "IDC美国服务器",
+        status: "online",
+      } as EditAccountModalProps["hosts"][number],
+    ],
+    sourceHostId: "srv_local",
+    sourceHostLabel: "Local Mac",
+    activeHostId: "srv_idc",
+    targetHostLabel: "IDC美国服务器",
+    supportsDirectLogin: true,
+    preferDeviceLogin: true,
+    detectedProxy: null,
+    savedLanProxy: null,
+    suggestedNextCodexId: "codex-official-2",
+    suggestedNextClaudeId: "claude-official",
+    suggestedNextAntigravityId: "antigravity-official",
+    hostHome: "/root",
+    saving: false,
+    theme,
+    onDiscoverModels: async () => ({ models: [], sourceUrl: "", note: "" }),
+    onClose: vi.fn(),
+    onSubmit: vi.fn(async () => {}),
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  resetHooks();
+  vi.clearAllMocks();
+});
+
+describe("EditAccountModal save state and selection stability", () => {
+  it("stays on Antigravity, shows saving state, and locks all controls when saving triggers a parent rerender", async () => {
+    let resolveSubmit!: () => void;
+    const onSubmit = vi.fn<EditAccountModalProps["onSubmit"]>(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSubmit = resolve;
+        }),
+    );
+    const onClose = vi.fn();
+    const baseProps = makeProps({ onSubmit, onClose });
+
+    let tree = renderModal(baseProps);
+
+    // Select Antigravity account type.
+    const antigravityTile = findAll(
+      tree,
+      (el) => el.type === Pressable && collectText(el).includes("Antigravity 账号"),
+    )[0];
+    expect(antigravityTile).toBeDefined();
+    (antigravityTile!.props.onPress as () => void)();
+
+    tree = renderModal(baseProps);
+    expect(collectText(tree)).toContain("Antigravity 接入方式");
+
+    // Click primary Save button.
+    const saveButton = findAll(
+      tree,
+      (el) => el.type === ActionButton && el.props.variant === "primary",
+    )[0];
+    expect(saveButton).toBeDefined();
+    const savePromise = (saveButton!.props.onPress as () => Promise<void>)();
+
+    // Parent updates saving=true and passes fresh prop references (like inline onDiscoverModels).
+    tree = renderModal({
+      ...baseProps,
+      saving: true,
+      existingAccountIds: new Set(["codex", "claude", "antigravity"]),
+      onDiscoverModels: async () => ({ models: [], sourceUrl: "", note: "" }),
+    });
+
+    // Must remain on Antigravity (not jump back to Codex).
+    expect(collectText(tree)).toContain("Antigravity 接入方式");
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0]?.[0]).toMatchObject({
+      kind: "antigravity",
+      antigravityMode: "google-oauth",
+    });
+
+    // Must show saving notice and saving button state.
+    expect(collectText(tree)).toContain(zhCN.editor.savingNotice);
+    const savingPrimaryBtn = findAll(
+      tree,
+      (el) => el.type === ActionButton && el.props.variant === "primary",
+    )[0];
+    expect(savingPrimaryBtn!.props.loading).toBe(true);
+    expect(savingPrimaryBtn!.props.disabled).toBe(true);
+    expect(savingPrimaryBtn!.props.loadingLabel).toBe(zhCN.editor.saving);
+
+    // Cancel button and modal dismiss must be blocked while saving.
+    const cancelBtn = findAll(
+      tree,
+      (el) => el.type === ActionButton && el.props.variant === "outline",
+    )[0];
+    expect(cancelBtn!.props.disabled).toBe(true);
+    (cancelBtn!.props.onPress as () => void)();
+    (tree.props.onOpenChange as (next: boolean) => void)(false);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Form fields wrapper must disable pointer events, and all controls must be locked.
+    const lockedWrapper = findAll(
+      tree,
+      (el) => el.type === View && el.props.pointerEvents === "none",
+    );
+    expect(lockedWrapper.length).toBeGreaterThan(0);
+
+    for (const pressable of findAll(tree, (el) => el.type === Pressable)) {
+      expect(pressable.props.disabled).toBe(true);
+    }
+    for (const input of findAll(tree, (el) => el.type === TextInput)) {
+      expect(input.props.editable).toBe(false);
+    }
+    for (const sw of findAll(tree, (el) => el.type === Switch)) {
+      expect(sw.props.disabled).toBe(true);
+    }
+
+    // Attempting to click Codex tile while saving must not switch away from Antigravity.
+    const codexTile = findAll(
+      tree,
+      (el) => el.type === Pressable && collectText(el).includes("Codex 官方账号"),
+    )[0];
+    (codexTile!.props.onPress as () => void)();
+    tree = renderModal({ ...baseProps, saving: true });
+    expect(collectText(tree)).toContain("Antigravity 接入方式");
+
+    resolveSubmit();
+    await savePromise;
+  });
+
+  it("preserves Antigravity selection and error message when saving fails, and resets only after reopening", async () => {
+    const onSubmit = vi.fn(async () => {
+      throw new Error("Remote host unreachable");
+    });
+    const baseProps = makeProps({ onSubmit });
+
+    let tree = renderModal(baseProps);
+    const antigravityTile = findAll(
+      tree,
+      (el) => el.type === Pressable && collectText(el).includes("Antigravity 账号"),
+    )[0];
+    (antigravityTile!.props.onPress as () => void)();
+    tree = renderModal(baseProps);
+
+    const saveButton = findAll(
+      tree,
+      (el) => el.type === ActionButton && el.props.variant === "primary",
+    )[0];
+    await (saveButton!.props.onPress as () => Promise<void>)();
+
+    // Parent finishes saving=false with a new inline callback reference.
+    tree = renderModal({
+      ...baseProps,
+      saving: false,
+      onDiscoverModels: async () => ({ models: [], sourceUrl: "", note: "" }),
+    });
+
+    expect(collectText(tree)).toContain("Antigravity 接入方式");
+    expect(collectText(tree)).toContain("Remote host unreachable");
+
+    // Closing and reopening resets cleanly to initialKind (Codex).
+    renderModal({ ...baseProps, open: false, saving: false });
+    tree = renderModal({ ...baseProps, open: true, saving: false });
+    expect(collectText(tree)).not.toContain("Antigravity 接入方式");
+    expect(collectText(tree)).not.toContain("Remote host unreachable");
+  });
+
+  it("shows cross-host Codex sharing notice and submits all online hosts when creating a new Codex official account with Select All", async () => {
+    const onSubmit = vi.fn<EditAccountModalProps["onSubmit"]>(async () => {});
+    const multiHostProps = makeProps({
+      onSubmit,
+      hosts: [
+        { serverId: "srv_idc", label: "IDC美国服务器", status: "online" },
+        { serverId: "srv_mac", label: "Mac Mini", status: "online" },
+        { serverId: "srv_win", label: "windows-dev", status: "online" },
+      ] as EditAccountModalProps["hosts"],
+      activeHostId: "srv_idc",
+      targetHostLabel: "IDC美国服务器",
+    });
+
+    let tree = renderModal(multiHostProps);
+
+    // Fill account label.
+    const labelInput = findAll(
+      tree,
+      (el) => el.type === TextInput && typeof el.props.value === "string" && el.props.onChangeText != null,
+    )[0];
+    expect(labelInput).toBeDefined();
+    (labelInput!.props.onChangeText as (v: string) => void)("Codex zhangjian");
+    tree = renderModal(multiHostProps);
+
+    // Click "全选全部 (3)" to deploy to all hosts.
+    const selectAllBtn = findAll(
+      tree,
+      (el) => el.type === Pressable && collectText(el).includes("全选全部 (3)"),
+    )[0];
+    expect(selectAllBtn).toBeDefined();
+    (selectAllBtn!.props.onPress as () => void)();
+    tree = renderModal(multiHostProps);
+
+    // Modal should show cross-host Codex sharing banner for IDC美国服务器.
+    expect(collectText(tree)).toContain("Codex 免 VPN 跨主机下发（模型来源：IDC美国服务器）");
+
+    // Submit.
+    const saveButton = findAll(
+      tree,
+      (el) => el.type === ActionButton && el.props.variant === "primary",
+    )[0];
+    expect(saveButton).toBeDefined();
+    await (saveButton!.props.onPress as () => Promise<void>)();
+
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0]?.[0]).toMatchObject({
+      mode: "create",
+      kind: "codex-official",
+      label: "Codex zhangjian",
+    });
+    expect(onSubmit.mock.calls[0]?.[1]).toMatchObject({
+      targetServerIds: ["srv_idc", "srv_mac", "srv_win"],
+      postCreateLogin: "device",
+    });
+  });
+});

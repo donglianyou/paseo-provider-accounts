@@ -123,6 +123,8 @@
     "saveAndStartGoogleSignIn": "Enregistrer et démarrer la connexion Google",
     "saveChanges": "Enregistrer les modifications",
     "saveAndAdd": "Enregistrer et ajouter",
+    "saving": "Enregistrement...",
+    "savingNotice": "Enregistrement de la configuration du compte en cours, veuillez patienter. Les autres options sont désactivées jusqu'à la fin de l'enregistrement.",
     "targetHosts": "Les hôtes cibles: {{targetSummaryNames}}",
     "builtInCodexAndClaudeStoreRelay": "Codex et Claude stockent des paramètres de relais intégrés dans leurs fichiers de configuration par défaut. Les comptes isolés conservent leurs propres paramètres. Vous pouvez envoyer les configurations officielles des comptes à d'autres hôtes.",
     "settingsAndIsolatedCredentialDirectoriesAreCreated": "Des paramètres et des répertoires d'accréditations isolés sont créés sur les hôtes cibles sélectionnés.",

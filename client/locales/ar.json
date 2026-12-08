@@ -123,6 +123,8 @@
     "saveAndStartGoogleSignIn": "حفظ وتشغيل تسجيل الدخول Google",
     "saveChanges": "حفظ التغييرات",
     "saveAndAdd": "حفظ وإضافة",
+    "saving": "جارٍ الحفظ...",
+    "savingNotice": "جارٍ حفظ إعدادات الحساب، يُرجى الانتظار. تبقى العناصر الأخرى معطّلة حتى يكتمل الحفظ.",
     "targetHosts": "المضيفين المستهدفين: {{targetSummaryNames}}",
     "builtInCodexAndClaudeStoreRelay": "إعدادات إرسال Codex و Claude المدمجة في ملفات التكوين الافتراضية الخاصة بهم. الحسابات المعزولة تحتفظ بإعداداتها الخاصة. يمكنك إرسال إعدادات الحساب الرسمية إلى مضيفين آخرين.",
     "settingsAndIsolatedCredentialDirectoriesAreCreated": "يتم إنشاء الإعدادات ومؤشرات الاعتماد المعزولة على المضيفين المستهدفين المختارين.",

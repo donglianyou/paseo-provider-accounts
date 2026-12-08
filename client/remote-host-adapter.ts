@@ -1855,6 +1855,7 @@ export async function saveCodexSourceViaPaseoClient(
   options: {
     ensureRuntime?: () => Promise<void>;
     ensureRoute?: () => Promise<EnsureRemoteSshRouteResult>;
+    skipRefresh?: boolean;
   } = {},
 ): Promise<{ id: string; label: string; warning?: string }> {
   const client = getPaseoClient(serverId);
@@ -1865,8 +1866,22 @@ export async function saveCodexSourceViaPaseoClient(
   const isWindowsTarget = await detectRemoteIsWindows(client, config);
   const nodeBin = isWindowsTarget ? "node.exe" : "node";
 
+  // Ensure the Codex container SSH route is discovered and persisted BEFORE
+  // patching config so the daemon's initial provider probe has volumeHome/owner ready.
+  let routeResult: EnsureRemoteSshRouteResult | null = null;
+  try {
+    routeResult = options.ensureRoute
+      ? await options.ensureRoute()
+      : await ensureRemoteSshRouteViaPaseoClient(serverId, source.serverId, {
+          requireCodexContainer: true,
+        });
+  } catch {
+    routeResult = { status: "missing" };
+  }
+
   let savedId: string;
   let savedLabel: string;
+  const explicitModels = input.models && input.models.length > 0 ? input.models : undefined;
 
   if (input.overwriteTargetBuiltin) {
     const previous = rawProviders.codex ?? {};
@@ -1895,11 +1910,7 @@ export async function saveCodexSourceViaPaseoClient(
           enabled: input.enabled ?? previous.enabled ?? true,
           command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
           env: nextEnv,
-          ...(input.models && input.models.length > 0
-            ? { models: input.models }
-            : account.models.length > 0
-              ? { models: account.models }
-              : {}),
+          ...(explicitModels ? { models: explicitModels } : {}),
         },
       },
     });
@@ -1913,7 +1924,7 @@ export async function saveCodexSourceViaPaseoClient(
       }
     }
     savedId = id;
-    savedLabel = `${account.label} · ${source.hostLabel}`;
+    savedLabel = `${input.label?.trim() || account.label} · ${source.hostLabel}`;
     const codexSourceEnv: Record<string, string> = {
       PASEO_CODEX_SOURCE_SERVER: source.serverId,
       PASEO_CODEX_SOURCE_PROVIDER: source.providerId,
@@ -1923,6 +1934,9 @@ export async function saveCodexSourceViaPaseoClient(
       email: account.accountEmail,
       planType: account.planType,
     });
+    if (previous && Array.isArray(previous.models) && previous.models.length > 0 && !explicitModels) {
+      await client.config.patch({ removeProviders: [id] });
+    }
     await client.config.patch({
       providers: {
         [id]: {
@@ -1932,24 +1946,15 @@ export async function saveCodexSourceViaPaseoClient(
           enabled: input.enabled ?? previous?.enabled ?? true,
           command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
           env: codexSourceEnv,
-          models: input.models ?? account.models,
+          ...(explicitModels ? { models: explicitModels } : {}),
         },
       },
     });
   }
 
-  let routeResult: EnsureRemoteSshRouteResult | null = null;
-  try {
-    routeResult = options.ensureRoute
-      ? await options.ensureRoute()
-      : await ensureRemoteSshRouteViaPaseoClient(serverId, source.serverId, {
-          requireCodexContainer: true,
-        });
-  } catch {
-    routeResult = { status: "missing" };
+  if (!options.skipRefresh) {
+    await client.providers.refresh({ providers: [savedId] }).catch(() => undefined);
   }
-
-  await client.providers.refresh({ providers: [savedId] }).catch(() => undefined);
 
   let warning: string | undefined;
   if (
@@ -1969,6 +1974,65 @@ export async function saveCodexSourceViaPaseoClient(
     label: savedLabel,
     ...(warning ? { warning } : {}),
   };
+}
+
+export async function syncCodexSourceDependentsViaPaseoClient(
+  originServerId: string,
+  originProviderId: string,
+  targetServerIds: string[],
+  options: {
+    meta?: SyncedAccountMetadata | null;
+  } = {},
+): Promise<{ refreshedHosts: string[]; failedHosts: string[] }> {
+  const uniqueTargets = [...new Set(targetServerIds)].filter((id) => id && id !== originServerId);
+  const refreshedHosts: string[] = [];
+  const failedHosts: string[] = [];
+
+  await Promise.all(
+    uniqueTargets.map(async (targetServerId) => {
+      try {
+        const client = getPaseoClient(targetServerId);
+        const { config } = await client.config.get();
+        const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+        const matchedIds: string[] = [];
+        const metadataPatches: Record<string, RawProviderConfig> = {};
+
+        for (const [providerId, rawCfg] of Object.entries(rawProviders)) {
+          if (!rawCfg || typeof rawCfg !== "object") continue;
+          const env = asStringRecord(rawCfg.env);
+          const binding = readCodexSourceBinding(env);
+          if (!binding) continue;
+          if (binding.serverId !== originServerId || binding.providerId !== originProviderId) continue;
+
+          matchedIds.push(providerId);
+          if (options.meta && (options.meta.email || options.meta.planType)) {
+            const nextEnv = { ...env };
+            const prevEmail = nextEnv[ACCOUNT_EMAIL_ENV];
+            const prevPlan = nextEnv[ACCOUNT_PLAN_ENV];
+            applySyncedAccountMetaEnv(nextEnv, options.meta);
+            if (nextEnv[ACCOUNT_EMAIL_ENV] !== prevEmail || nextEnv[ACCOUNT_PLAN_ENV] !== prevPlan) {
+              metadataPatches[providerId] = {
+                ...rawCfg,
+                env: nextEnv,
+              };
+            }
+          }
+        }
+
+        if (matchedIds.length === 0) return;
+
+        if (Object.keys(metadataPatches).length > 0) {
+          await client.config.patch({ providers: metadataPatches });
+        }
+        await client.providers.refresh({ providers: matchedIds });
+        refreshedHosts.push(targetServerId);
+      } catch {
+        failedHosts.push(targetServerId);
+      }
+    }),
+  );
+
+  return { refreshedHosts, failedHosts };
 }
 
 const MAX_ANTIGRAVITY_TOKEN_BYTES = 32_768;

@@ -123,6 +123,8 @@
     "saveAndStartGoogleSignIn": "Googleサインインを保存して起動する",
     "saveChanges": "変更を保存",
     "saveAndAdd": "保存して追加",
+    "saving": "保存中...",
+    "savingNotice": "アカウント設定を保存しています。保存が完了するまで他の操作はできません。",
     "targetHosts": "ターゲットホスト: {{targetSummaryNames}}",
     "builtInCodexAndClaudeStoreRelay": "Codex と Claude の内蔵のリレー設定は,デフォルトの設定ファイルで保存されます.孤立したアカウントは独自の設定を保持します.他のホストに公式アカウント設定を送信できます.",
     "settingsAndIsolatedCredentialDirectoriesAreCreated": "設定と単離認証ディレクトリが選択されたターゲットホストで作成されます.",

@@ -4,8 +4,8 @@ import { useTranslation } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import {
   DOMESTIC_ACP_PRESETS,
   domesticAccountDirectory,
@@ -129,6 +129,14 @@ const modalStyles = StyleSheet.create({
     borderWidth: 1,
   },
   errorBox: {
+    padding: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  savingBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
     padding: 10,
     borderRadius: 8,
     borderWidth: 1,
@@ -469,6 +477,11 @@ export function EditAccountModal({
   const [targetServerIds, setTargetServerIds] = useState<string[]>([activeHostId]);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [error, setError] = useState<null | string>(null);
+  const [localSubmitting, setLocalSubmitting] = useState(false);
+  const isSaving = saving || localSubmitting;
+  const initializedSessionKeyRef = useRef<string | null>(null);
+  const onDiscoverModelsRef = useRef(onDiscoverModels);
+  onDiscoverModelsRef.current = onDiscoverModels;
 
   // Built-in & cross-host zero-VPN options
   const [useLocalProxySource, setUseLocalProxySource] = useState(false);
@@ -498,7 +511,8 @@ export function EditAccountModal({
       proxy?: string;
       silent?: boolean;
     }) => {
-      if (!onDiscoverModels) {
+      const discoverModels = onDiscoverModelsRef.current;
+      if (!discoverModels) {
         if (!opts.silent) {
           setDiscoverError(t("editor.thisHostCannotDiscoverModelsAutomaticallyAdd"));
         }
@@ -513,7 +527,7 @@ export function EditAccountModal({
       setDiscoverError(null);
       if (!opts.silent) setDiscoverNote(null);
       try {
-        const res = await onDiscoverModels({
+        const res = await discoverModels({
           kind: opts.relayKind,
           baseUrl: trimmedUrl,
           apiKey: opts.key.trim() || undefined,
@@ -532,11 +546,20 @@ export function EditAccountModal({
         setDiscoveringModels(false);
       }
     },
-    [onDiscoverModels],
+    [t],
   );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      initializedSessionKeyRef.current = null;
+      setLocalSubmitting(false);
+      return;
+    }
+    const sessionKey = editing
+      ? `edit:${editing.id}:${deployMode ? "deploy" : "edit"}:${activeHostId}`
+      : `create:${initialKind}:${initialAntigravityMode}:${initialDomesticPreset}:${activeHostId}`;
+    if (initializedSessionKeyRef.current === sessionKey) return;
+    initializedSessionKeyRef.current = sessionKey;
     setError(null);
     setShowAdvanced(false);
     setDiscoveredModels([]);
@@ -762,6 +785,7 @@ export function EditAccountModal({
   ]);
 
   const handleSelectKind = (nextKind: EditableAccountKind) => {
+    if (isSaving) return;
     setKind(nextKind);
     setError(null);
     setDiscoveredModels([]);
@@ -828,6 +852,7 @@ export function EditAccountModal({
   };
 
   const handleSelectAntigravityMode = (nextMode: AntigravitySubmode) => {
+    if (isSaving) return;
     setAntigravityMode(nextMode);
     setError(null);
     setDiscoveredModels([]);
@@ -875,6 +900,7 @@ export function EditAccountModal({
   };
 
   const handleSelectBuiltinCodexMode = (mode: "official" | "relay" | "ssh-proxy") => {
+    if (isSaving) return;
     setError(null);
     setDiscoveredModels([]);
     setDiscoverNote(null);
@@ -898,6 +924,7 @@ export function EditAccountModal({
   };
 
   const handleSelectBuiltinClaudeMode = (mode: "official" | "relay" | "ssh-proxy") => {
+    if (isSaving) return;
     setError(null);
     setDiscoveredModels([]);
     setDiscoverNote(null);
@@ -921,6 +948,7 @@ export function EditAccountModal({
   };
 
   const handleSelectDomesticPreset = (nextPreset: DomesticAcpPreset) => {
+    if (isSaving) return;
     setDomesticPreset(nextPreset);
     setError(null);
     const meta = DOMESTIC_ACP_PRESETS[nextPreset];
@@ -949,6 +977,7 @@ export function EditAccountModal({
   };
 
   const toggleModelSelection = (model: ModelEntry) => {
+    if (isSaving) return;
     setSelectedModels((prev) => {
       const exists = prev.some((m) => m.id === model.id);
       if (exists) {
@@ -959,6 +988,7 @@ export function EditAccountModal({
   };
 
   const makeModelDefault = (modelId: string) => {
+    if (isSaving) return;
     setSelectedModels((prev) => {
       const target = prev.find((m) => m.id === modelId);
       if (!target) return prev;
@@ -967,6 +997,7 @@ export function EditAccountModal({
   };
 
   const handleAddCustomModel = () => {
+    if (isSaving) return;
     const raw = customModelId.trim();
     if (!raw) return;
     const [rawId, rawLabel] = raw.split("|").map((p) => p.trim());
@@ -978,6 +1009,7 @@ export function EditAccountModal({
   };
 
   const toggleHostSelection = (serverId: string) => {
+    if (isSaving) return;
     setTargetServerIds((prev) =>
       prev.includes(serverId) ? prev.filter((id) => id !== serverId) : [...prev, serverId],
     );
@@ -1048,7 +1080,11 @@ export function EditAccountModal({
   const supportsCrossHostAntigravityAuthSync =
     isEdit && pushesToOtherHosts && isAntigravity && antigravityMode === "google-oauth";
 
-  const supportsCrossHostCodexSourceDeploy = isEdit && pushesToOtherHosts && kind === "codex-official";
+  const supportsCrossHostCodexSourceDeploy =
+    pushesToOtherHosts &&
+    kind === "codex-official" &&
+    !useLocalProxySource &&
+    (isEdit || effectiveTargetIds.includes(activeHostId));
   const supportsBuiltinRelayCrossHostToggle =
     pushesToOtherHosts &&
     isEditingBuiltin &&
@@ -1090,6 +1126,7 @@ export function EditAccountModal({
   ]);
 
   const handleSave = async () => {
+    if (isSaving) return;
     setError(null);
     if (effectiveTargetIds.length === 0) {
       setError(t("editor.selectAtLeastOneOnlineTargetHost"));
@@ -1236,6 +1273,7 @@ export function EditAccountModal({
           }
         : null;
 
+    setLocalSubmitting(true);
     try {
       await onSubmit(payload, {
         postCreateLogin: nextLogin,
@@ -1255,6 +1293,8 @@ export function EditAccountModal({
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLocalSubmitting(false);
     }
   };
 
@@ -1300,10 +1340,14 @@ export function EditAccountModal({
     <Modal
       title={title}
       open={open}
-      onOpenChange={(next) => (!next && !saving ? onClose() : undefined)}
+      onOpenChange={(next) => (!next && !isSaving ? onClose() : undefined)}
     >
       <Modal.Content style={{ backgroundColor: theme.colors.surface1 }}>
         <View style={modalStyles.form}>
+          <View
+            pointerEvents={isSaving ? "none" : "auto"}
+            style={[modalStyles.form, isSaving ? { opacity: 0.55 } : null]}
+          >
           <View
             style={[
               modalStyles.errorBox,
@@ -1370,6 +1414,7 @@ export function EditAccountModal({
                     <Pressable
                       key={opt.value}
                       accessibilityRole="button"
+                      disabled={isSaving}
                       onPress={() => handleSelectBuiltinCodexMode(opt.value)}
                       style={[
                         modalStyles.radioPill,
@@ -1429,6 +1474,7 @@ export function EditAccountModal({
                     <Pressable
                       key={opt.value}
                       accessibilityRole="button"
+                      disabled={isSaving}
                       onPress={() => handleSelectBuiltinClaudeMode(opt.value)}
                       style={[
                         modalStyles.radioPill,
@@ -1494,7 +1540,9 @@ export function EditAccountModal({
                     <Pressable
                       key={opt.value}
                       accessibilityRole="button"
+                      disabled={isSaving}
                       onPress={() => {
+                        if (isSaving) return;
                         if (opt.value === "ssh-proxy") {
                           handleSelectAntigravityMode("google-oauth");
                           setUseLocalProxySource(true);
@@ -1555,6 +1603,7 @@ export function EditAccountModal({
                     <Pressable
                       key={item.kind}
                       accessibilityRole="button"
+                      disabled={isSaving}
                       onPress={() => handleSelectKind(item.kind)}
                       style={[
                         modalStyles.typeTile,
@@ -1614,6 +1663,7 @@ export function EditAccountModal({
                     <Pressable
                       key={opt.value}
                       accessibilityRole="button"
+                      disabled={isSaving}
                       onPress={() => handleSelectAntigravityMode(opt.value)}
                       style={[
                         modalStyles.radioPill,
@@ -1667,6 +1717,7 @@ export function EditAccountModal({
                     <Pressable
                       key={`src-${h.serverId}`}
                       accessibilityRole="button"
+                      disabled={isSaving}
                       onPress={() => setLocalProxySourceServerId(h.serverId)}
                       style={[
                         modalStyles.radioPill,
@@ -1705,7 +1756,7 @@ export function EditAccountModal({
                   autoCapitalize="none"
                   autoCorrect={false}
                   style={inputStyle}
-                  editable={!saving}
+                  editable={!isSaving}
                 />
                 <Text style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}>
                   {t("editor.setTheSshHostAliasForThis")}
@@ -1727,6 +1778,7 @@ export function EditAccountModal({
                     <Pressable
                       key={presetKey}
                       accessibilityRole="button"
+                      disabled={isSaving}
                       onPress={() => handleSelectDomesticPreset(presetKey)}
                       style={[
                         modalStyles.radioPill,
@@ -1766,7 +1818,7 @@ export function EditAccountModal({
                 placeholder={t("editor.exampleTrae2OrAntigravityIsolatedKey")}
                 placeholderTextColor={theme.colors.foregroundMuted}
                 style={inputStyle}
-                editable={!saving}
+                editable={!isSaving}
               />
             </View>
           ) : null}
@@ -1789,7 +1841,7 @@ export function EditAccountModal({
                 autoCorrect={false}
                 secureTextEntry
                 style={inputStyle}
-                editable={!saving}
+                editable={!isSaving}
               />
             </View>
           ) : null}
@@ -1812,7 +1864,7 @@ export function EditAccountModal({
                 autoCorrect={false}
                 secureTextEntry
                 style={inputStyle}
-                editable={!saving}
+                editable={!isSaving}
               />
             </View>
           ) : null}
@@ -1826,14 +1878,14 @@ export function EditAccountModal({
                     <TextInput value={customTokenEnv} onChangeText={setCustomTokenEnv}
                       placeholder={defaultNames.tokenEnv ?? t("editor.exampleExampleApiKey")}
                       placeholderTextColor={theme.colors.foregroundMuted} autoCapitalize="none"
-                      autoCorrect={false} style={inputStyle} editable={!saving} />
+                      autoCorrect={false} style={inputStyle} editable={!isSaving} />
                   </View>
                   <View style={modalStyles.field}>
                     <Text style={[modalStyles.fieldLabel, { color: theme.colors.foreground }]}>{t("editor.accountDirectoryEnvironmentVariableNameOptional")}</Text>
                     <TextInput value={customDirEnv} onChangeText={setCustomDirEnv}
                       placeholder={defaultNames.isolatedDirEnv ?? t("editor.exampleExampleHome")}
                       placeholderTextColor={theme.colors.foregroundMuted} autoCapitalize="none"
-                      autoCorrect={false} style={inputStyle} editable={!saving} />
+                      autoCorrect={false} style={inputStyle} editable={!isSaving} />
                   </View>
                 </>
               ) : null}
@@ -1854,7 +1906,7 @@ export function EditAccountModal({
                     trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
                     thumbColor="#ffffff"
                     onValueChange={(isolated) => setReuseDesktopDir(!isolated)}
-                    disabled={saving}
+                    disabled={isSaving}
                   />
                 </View>
               ) : null}
@@ -1877,7 +1929,7 @@ export function EditAccountModal({
                     autoCorrect={false}
                     secureTextEntry
                     style={inputStyle}
-                    editable={!saving}
+                    editable={!isSaving}
                   />
                 </View>
               ) : null}
@@ -1901,6 +1953,7 @@ export function EditAccountModal({
                         <Pressable
                           key={opt.value}
                           accessibilityRole="button"
+                          disabled={isSaving}
                           onPress={() => setCodebuddyRegion(opt.value)}
                           style={[
                             modalStyles.radioPill,
@@ -1943,7 +1996,7 @@ export function EditAccountModal({
                     autoCapitalize="none"
                     autoCorrect={false}
                     style={inputStyle}
-                    editable={!saving}
+                    editable={!isSaving}
                   />
                 </View>
               ) : null}
@@ -1961,7 +2014,7 @@ export function EditAccountModal({
                     autoCapitalize="none"
                     autoCorrect={false}
                     style={inputStyle}
-                    editable={!saving}
+                    editable={!isSaving}
                   />
                 </View>
               ) : null}
@@ -1974,6 +2027,7 @@ export function EditAccountModal({
                   {selectedModels.length > 0 ? (
                     <Pressable
                       accessibilityRole="button"
+                      disabled={isSaving}
                       onPress={() => setSelectedModels([])}
                       style={[
                         modalStyles.quickChip,
@@ -2018,6 +2072,7 @@ export function EditAccountModal({
                           >
                             <Pressable
                               accessibilityRole="button"
+                              disabled={isSaving}
                               onPress={() => makeModelDefault(model.id)}
                               style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
                             >
@@ -2035,6 +2090,7 @@ export function EditAccountModal({
                             </Pressable>
                             <Pressable
                               accessibilityRole="button"
+                              disabled={isSaving}
                               hitSlop={6}
                               onPress={() => toggleModelSelection(model)}
                             >
@@ -2059,7 +2115,7 @@ export function EditAccountModal({
                       placeholderTextColor={theme.colors.foregroundMuted}
                       autoCapitalize="none"
                       autoCorrect={false}
-                      editable={!saving}
+                      editable={!isSaving}
                       style={[...inputStyle, { flex: 1 }]}
                     />
                     <ActionButton
@@ -2067,7 +2123,7 @@ export function EditAccountModal({
                       icon="Plus"
                       variant="outline"
                       size="sm"
-                      disabled={saving || !customModelId.trim()}
+                      disabled={isSaving || !customModelId.trim()}
                       theme={theme}
                       onPress={handleAddCustomModel}
                     />
@@ -2095,7 +2151,7 @@ export function EditAccountModal({
                   autoCapitalize="none"
                   autoCorrect={false}
                   style={inputStyle}
-                  editable={!saving}
+                  editable={!isSaving}
                 />
                 {kind === "codex-relay" ? (
                   <Text style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}>
@@ -2123,7 +2179,7 @@ export function EditAccountModal({
                   autoCorrect={false}
                   secureTextEntry
                   style={inputStyle}
-                  editable={!saving}
+                  editable={!isSaving}
                 />
                 {isEdit && pushesToOtherHosts && !apiKey.trim() ? (
                   <Text style={[modalStyles.fieldHint, { color: theme.colors.statusWarning }]}>
@@ -2143,7 +2199,7 @@ export function EditAccountModal({
                     variant="secondary"
                     size="sm"
                     loading={discoveringModels}
-                    disabled={saving || !baseUrl.trim()}
+                    disabled={isSaving || !baseUrl.trim()}
                     theme={theme}
                     onPress={() => {
                       void runDiscoverModels({
@@ -2204,6 +2260,7 @@ export function EditAccountModal({
                             >
                               <Pressable
                                 accessibilityRole="button"
+                                disabled={isSaving}
                                 onPress={() => makeModelDefault(model.id)}
                                 style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
                               >
@@ -2232,6 +2289,7 @@ export function EditAccountModal({
                               </Pressable>
                               <Pressable
                                 accessibilityRole="button"
+                                disabled={isSaving}
                                 hitSlop={6}
                                 onPress={() => toggleModelSelection(model)}
                               >
@@ -2275,6 +2333,7 @@ export function EditAccountModal({
                               placeholderTextColor={theme.colors.foregroundMuted}
                               autoCapitalize="none"
                               autoCorrect={false}
+                              editable={!isSaving}
                               style={inputStyle}
                             />
                           ) : null}
@@ -2283,6 +2342,7 @@ export function EditAccountModal({
                               <>
                                 <Pressable
                                   accessibilityRole="button"
+                                  disabled={isSaving}
                                   onPress={() => setOnlyRecommended(true)}
                                   style={[
                                     modalStyles.quickChip,
@@ -2309,6 +2369,7 @@ export function EditAccountModal({
                                 </Pressable>
                                 <Pressable
                                   accessibilityRole="button"
+                                  disabled={isSaving}
                                   onPress={() => setOnlyRecommended(false)}
                                   style={[
                                     modalStyles.quickChip,
@@ -2337,6 +2398,7 @@ export function EditAccountModal({
                             ) : null}
                             <Pressable
                               accessibilityRole="button"
+                              disabled={isSaving}
                               onPress={() =>
                                 setSelectedModels((prev) =>
                                   normalizeModelSelection([...prev, ...filtered]),
@@ -2356,6 +2418,7 @@ export function EditAccountModal({
                             </Pressable>
                             <Pressable
                               accessibilityRole="button"
+                              disabled={isSaving}
                               onPress={() => setSelectedModels([])}
                               style={[
                                 modalStyles.quickChip,
@@ -2383,6 +2446,7 @@ export function EditAccountModal({
                                   <Pressable
                                     key={`opt-${model.id}`}
                                     accessibilityRole="button"
+                                    disabled={isSaving}
                                     onPress={() => toggleModelSelection(model)}
                                     style={[
                                       modalStyles.modelOptionPill,
@@ -2443,7 +2507,7 @@ export function EditAccountModal({
                       placeholderTextColor={theme.colors.foregroundMuted}
                       autoCapitalize="none"
                       autoCorrect={false}
-                      editable={!saving}
+                      editable={!isSaving}
                       style={[...inputStyle, { flex: 1 }]}
                     />
                     <ActionButton
@@ -2451,7 +2515,7 @@ export function EditAccountModal({
                       icon="Plus"
                       variant="outline"
                       size="sm"
-                      disabled={saving || !customModelId.trim()}
+                      disabled={isSaving || !customModelId.trim()}
                       theme={theme}
                       onPress={handleAddCustomModel}
                     />
@@ -2474,7 +2538,7 @@ export function EditAccountModal({
                     trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
                     thumbColor="#ffffff"
                     onValueChange={setDisableWebSearch}
-                    disabled={saving}
+                    disabled={isSaving}
                   />
                 </View>
               ) : null}
@@ -2483,6 +2547,7 @@ export function EditAccountModal({
                 <View style={modalStyles.field}>
                   <Pressable
                     accessibilityRole="button"
+                    disabled={isSaving}
                     onPress={() => setShowRelayCheckin((prev) => !prev)}
                     style={modalStyles.advancedToggle}
                   >
@@ -2537,14 +2602,14 @@ export function EditAccountModal({
                           autoCorrect={false}
                           secureTextEntry
                           style={inputStyle}
-                          editable={!saving}
+                          editable={!isSaving}
                         />
                       </View>
 
                       {isEdit && editing?.hasRelayCheckinConfig ? (
                         <Pressable
                           accessibilityRole="checkbox"
-                          disabled={saving}
+                          disabled={isSaving}
                           onPress={() => {
                             setClearRelayCheckinToken((prev) => {
                               const next = !prev;
@@ -2588,7 +2653,7 @@ export function EditAccountModal({
                           autoCapitalize="none"
                           autoCorrect={false}
                           style={inputStyle}
-                          editable={!saving}
+                          editable={!isSaving}
                         />
                       </View>
 
@@ -2604,7 +2669,7 @@ export function EditAccountModal({
                           autoCapitalize="none"
                           autoCorrect={false}
                           style={inputStyle}
-                          editable={!saving}
+                          editable={!isSaving}
                         />
                         <Text
                           style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}
@@ -2632,12 +2697,13 @@ export function EditAccountModal({
                 autoCapitalize="none"
                 autoCorrect={false}
                 style={inputStyle}
-                editable={!saving}
+                editable={!isSaving}
               />
               <View style={modalStyles.quickChips}>
                 {savedLanProxy ? (
                   <Pressable
                     accessibilityRole="button"
+                    disabled={isSaving}
                     onPress={() => setProxyUrl(savedLanProxy)}
                     style={[
                       modalStyles.quickChip,
@@ -2655,6 +2721,7 @@ export function EditAccountModal({
                 {detectedProxy && detectedProxy !== savedLanProxy ? (
                   <Pressable
                     accessibilityRole="button"
+                    disabled={isSaving}
                     onPress={() => setProxyUrl(detectedProxy)}
                     style={[
                       modalStyles.quickChip,
@@ -2671,6 +2738,7 @@ export function EditAccountModal({
                 ) : null}
                 <Pressable
                   accessibilityRole="button"
+                  disabled={isSaving}
                   onPress={() => setProxyUrl("")}
                   style={[
                     modalStyles.quickChip,
@@ -2698,6 +2766,7 @@ export function EditAccountModal({
                   {otherOnlineHosts.length > 0 ? (
                     <Pressable
                       accessibilityRole="button"
+                      disabled={isSaving}
                       onPress={() =>
                         setTargetServerIds(otherOnlineHosts.map((h) => h.serverId))
                       }
@@ -2716,6 +2785,7 @@ export function EditAccountModal({
                   ) : null}
                   <Pressable
                     accessibilityRole="button"
+                    disabled={isSaving}
                     onPress={() =>
                       setTargetServerIds(
                         targetServerIds.length === onlineHosts.length
@@ -2747,7 +2817,7 @@ export function EditAccountModal({
                     <Pressable
                       key={item.serverId}
                       accessibilityRole="button"
-                      disabled={!online || saving}
+                      disabled={!online || isSaving}
                       onPress={() => toggleHostSelection(item.serverId)}
                       style={[
                         modalStyles.radioPill,
@@ -2791,7 +2861,7 @@ export function EditAccountModal({
                         : t("editor.theSelectedTargetsStoreTheAccountS", { value: activeDomesticMeta.tokenEnv ?? "API Key" })}
                     </Text>
                   </View>
-                  <Switch value={shareModelKey} onValueChange={setShareModelKey} disabled={saving} />
+                  <Switch value={shareModelKey} onValueChange={setShareModelKey} disabled={isSaving} />
                 </View>
               ) : null}
 
@@ -2832,7 +2902,7 @@ export function EditAccountModal({
                       autoCorrect={false}
                       secureTextEntry
                       style={inputStyle}
-                      editable={!saving}
+                      editable={!isSaving}
                     />
                   </View>
                 </View>
@@ -2865,7 +2935,7 @@ export function EditAccountModal({
                       trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
                       thumbColor="#ffffff"
                       onValueChange={setOverwriteTargetBuiltin}
-                      disabled={saving}
+                      disabled={isSaving}
                     />
                   </View>
                 </View>
@@ -2892,7 +2962,7 @@ export function EditAccountModal({
                       trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
                       thumbColor="#ffffff"
                       onValueChange={setOverwriteTargetBuiltin}
-                      disabled={saving}
+                      disabled={isSaving}
                     />
                   </View>
                 </View>
@@ -2927,7 +2997,7 @@ export function EditAccountModal({
                       trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
                       thumbColor="#ffffff"
                       onValueChange={setDeployViaSourceSshProxy}
-                      disabled={saving}
+                      disabled={isSaving}
                     />
                   </View>
                   {deployViaSourceSshProxy ? (
@@ -2943,7 +3013,7 @@ export function EditAccountModal({
                         autoCapitalize="none"
                         autoCorrect={false}
                         style={inputStyle}
-                        editable={!saving}
+                        editable={!isSaving}
                       />
                     </View>
                   ) : null}
@@ -2971,7 +3041,7 @@ export function EditAccountModal({
                       trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
                       thumbColor="#ffffff"
                       onValueChange={setSyncAntigravityAuth}
-                      disabled={saving}
+                      disabled={isSaving}
                     />
                   </View>
                 </View>
@@ -2997,6 +3067,7 @@ export function EditAccountModal({
                     <Pressable
                       key={opt.value}
                       accessibilityRole="button"
+                      disabled={isSaving}
                       onPress={() => setPostLogin(opt.value)}
                       style={[
                         modalStyles.radioPill,
@@ -3043,6 +3114,7 @@ export function EditAccountModal({
                     <Pressable
                       key={opt.value}
                       accessibilityRole="button"
+                      disabled={isSaving}
                       onPress={() => setPostLogin(opt.value)}
                       style={[
                         modalStyles.radioPill,
@@ -3076,6 +3148,7 @@ export function EditAccountModal({
             <View style={modalStyles.field}>
               <Pressable
                 accessibilityRole="button"
+                disabled={isSaving}
                 onPress={() => setShowAdvanced((prev) => !prev)}
                 style={modalStyles.advancedToggle}
               >
@@ -3110,7 +3183,7 @@ export function EditAccountModal({
                         placeholderTextColor={theme.colors.foregroundMuted}
                         autoCapitalize="none"
                         autoCorrect={false}
-                        editable={!isEdit && !saving}
+                        editable={!isEdit && !isSaving}
                         style={[...inputStyle, isEdit ? { opacity: 0.6 } : null]}
                       />
                     </View>
@@ -3134,7 +3207,7 @@ export function EditAccountModal({
                         placeholderTextColor={theme.colors.foregroundMuted}
                         autoCapitalize="none"
                         autoCorrect={false}
-                        editable={!saving}
+                        editable={!isSaving}
                         style={inputStyle}
                       />
                       <Text style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}>
@@ -3155,7 +3228,7 @@ export function EditAccountModal({
                         placeholderTextColor={theme.colors.foregroundMuted}
                         autoCapitalize="none"
                         autoCorrect={false}
-                        editable={!saving}
+                        editable={!isSaving}
                         style={inputStyle}
                       />
                     </View>
@@ -3174,7 +3247,7 @@ export function EditAccountModal({
                         autoCapitalize="none"
                         autoCorrect={false}
                         secureTextEntry
-                        editable={!saving}
+                        editable={!isSaving}
                         style={inputStyle}
                       />
                     </View>
@@ -3191,12 +3264,31 @@ export function EditAccountModal({
                       placeholderTextColor={theme.colors.foregroundMuted}
                       autoCapitalize="none"
                       autoCorrect={false}
-                      editable={!saving}
+                      editable={!isSaving}
                       style={inputStyle}
                     />
                   </View>
                 </View>
               ) : null}
+            </View>
+          ) : null}
+
+          </View>
+
+          {isSaving ? (
+            <View
+              style={[
+                modalStyles.savingBox,
+                {
+                  borderColor: theme.colors.accent,
+                  backgroundColor: theme.colors.surface0,
+                },
+              ]}
+            >
+              <ActivityIndicator size="small" color={theme.colors.accent} />
+              <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500", flex: 1 }}>
+                {t("editor.savingNotice")}
+              </Text>
             </View>
           ) : null}
 
@@ -3219,16 +3311,20 @@ export function EditAccountModal({
               label={t("account.cancel")}
               variant="outline"
               size="md"
-              disabled={saving}
+              disabled={isSaving}
               theme={theme}
-              onPress={onClose}
+              onPress={() => {
+                if (!isSaving) onClose();
+              }}
             />
             <ActionButton
               label={primaryLabel}
+              loadingLabel={t("editor.saving")}
               icon="Check"
               variant="primary"
               size="md"
-              loading={saving}
+              loading={isSaving}
+              disabled={isSaving}
               theme={theme}
               onPress={() => void handleSave()}
             />

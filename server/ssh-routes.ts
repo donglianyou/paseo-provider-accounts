@@ -287,8 +287,9 @@ export async function testSshRoute(input: SshSourceRoute): Promise<SshRouteTestR
       "-e",
       `HOME=${validated.containerHome}`,
       validated.container,
-      "codex",
-      "--version",
+      "sh",
+      "-c",
+      'if [ -x "$HOME/.local/opt/codex/paseo-codex" ]; then exec "$HOME/.local/opt/codex/paseo-codex" --version; else exec codex --version; fi',
     ]
       .map(quote)
       .join(" ");

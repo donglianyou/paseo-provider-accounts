@@ -19,7 +19,7 @@ const { mockClient, getPaseoClientMock } = vi.hoisted(() => {
   };
   return {
     mockClient,
-    getPaseoClientMock: vi.fn(() => mockClient),
+    getPaseoClientMock: vi.fn((_serverId?: string) => mockClient),
   };
 });
 
@@ -46,10 +46,16 @@ import {
   saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
   saveProxySourceViaPaseoClient,
+  syncCodexSourceDependentsViaPaseoClient,
 } from "./remote-host-adapter";
 import { resolveRemoteBinary } from "./remote-login";
 import { readRemoteAccountQuotaViaPaseoClient } from "./remote-quota";
-import { ensureRemoteSshRouteViaPaseoClient, validateRemoteSshRoute } from "./remote-routes";
+import {
+  ENSURE_ROUTE_ONESHOT_SCRIPT,
+  ENSURE_ROUTE_TERMINAL_SCRIPT,
+  ensureRemoteSshRouteViaPaseoClient,
+  validateRemoteSshRoute,
+} from "./remote-routes";
 
 const baseCodexAccount = {
   id: "codex-official-1",
@@ -95,11 +101,15 @@ describe("single-host remote pluginless operations", () => {
 
     expect(ensureRuntime).toHaveBeenCalledTimes(1);
     expect(res.id).toBe("codex-official-1-from-srv-idc");
-    const patched = mockClient.config.patch.mock.calls[0]?.[0] as {
-      providers: Record<string, { command: string[] }>;
+    const patchCall = mockClient.config.patch.mock.calls.find(
+      (call) => Boolean((call[0] as { providers?: Record<string, unknown> })?.providers?.[res.id]),
+    );
+    const patched = patchCall?.[0] as {
+      providers: Record<string, { command: string[]; models?: unknown[] }>;
     };
     expect(patched.providers[res.id]?.command[0]).toBe("node.exe");
     expect(patched.providers[res.id]?.command[3]).toBe(LOAD_CODEX_SOURCE);
+    expect(patched.providers[res.id]?.models).toBeUndefined();
   });
 
   test("saveProxySourceViaPaseoClient works without provider-accounts installed on target and invokes ensureRuntime", async () => {
@@ -146,6 +156,23 @@ describe("single-host remote pluginless operations", () => {
     }));
 
     await stageRuntimeBundleViaPaseoClient("srv_no_plugin", { version: "v2", gzipBase64: "H4sIAAAAAAAA/w==" });
+    expect(tempId).toMatch(/^paseo-rt-stage-/);
+    expect(mockClient.config.patch).toHaveBeenCalledWith({ removeProviders: [tempId] });
+
+    // forceWhenPluginEnabled still stages runtime when a remote host has an enabled (possibly older) plugin
+    tempId = "";
+    nonce = "";
+    mockClient.config.get.mockResolvedValueOnce({
+      config: {
+        pluginsEnabled: true,
+        plugins: { "provider-accounts": { enabled: true, path: "/opt/plugins/provider-accounts" } },
+      },
+    });
+    await stageRuntimeBundleViaPaseoClient(
+      "srv_with_plugin",
+      { version: "v1", gzipBase64: "H4sIAAAAAAAA/w==" },
+      { forceWhenPluginEnabled: true },
+    );
     expect(tempId).toMatch(/^paseo-rt-stage-/);
     expect(mockClient.config.patch).toHaveBeenCalledWith({ removeProviders: [tempId] });
   });
@@ -922,5 +949,166 @@ describe("single-host remote pluginless operations", () => {
     };
     expect(codexPatch.providers[codex2Saved.id]?.env?.PASEO_ACCOUNT_EMAIL).toBe("codex2@example.com");
     expect(codexPatch.providers[codex2Saved.id]?.env?.PASEO_ACCOUNT_PLAN).toBe("Pro");
+    expect((codexPatch.providers[codex2Saved.id] as { models?: unknown }).models).toBeUndefined();
+  });
+
+  test("saveCodexSourceViaPaseoClient ensures SSH route before patching, clears stale frozen models, and honors skipRefresh", async () => {
+    const order: string[] = [];
+    mockClient.config.get.mockResolvedValueOnce({
+      config: {
+        providers: {
+          "codex-official-2-from-srv-idc": {
+            extends: "codex",
+            env: {
+              PASEO_CODEX_SOURCE_SERVER: "srv_idc",
+              PASEO_CODEX_SOURCE_PROVIDER: "codex-official-2",
+              PASEO_CODEX_SOURCE_LABEL: "IDC US",
+            },
+            models: [{ id: "gpt-6.1-sol", label: "GPT-6.1-Sol" }],
+          },
+        },
+      },
+    });
+    mockClient.config.patch.mockImplementation(async (patch: Record<string, unknown>) => {
+      if ("removeProviders" in patch) order.push("removeProviders");
+      if ("providers" in patch) order.push("patchProvider");
+      return { config: {} };
+    });
+    const ensureRoute = vi.fn(async () => {
+      order.push("ensureRoute");
+      return {
+        status: "discovered" as const,
+        route: {
+          serverId: "srv_idc",
+          sshHost: "coolify-us",
+          container: "paseo-agents",
+          containerUser: "paseo",
+          containerHome: "/home/paseo",
+          volumeHome: "/var/lib/docker/volumes/paseo-agents_paseo-home/_data",
+          owner: "1000:1000",
+        },
+      };
+    });
+
+    const saved = await saveCodexSourceViaPaseoClient(
+      "srv_mac",
+      { serverId: "srv_idc", providerId: "codex-official-2", hostLabel: "IDC US" },
+      {
+        ...baseCodexAccount,
+        id: "codex-official-2",
+        label: "Codex zhangjian",
+        models: [{ id: "gpt-6.1-sol", label: "GPT-6.1-Sol" }],
+      },
+      { mode: "create", id: "codex-official-2", kind: "codex-official", label: "Codex zhangjian" },
+      {
+        ensureRuntime: vi.fn().mockResolvedValue(undefined),
+        ensureRoute,
+        skipRefresh: true,
+      },
+    );
+
+    expect(saved.id).toBe("codex-official-2-from-srv-idc");
+    expect(saved.label).toBe("Codex zhangjian · IDC US");
+    expect(saved.warning).toBeUndefined();
+    expect(order).toEqual(["ensureRoute", "removeProviders", "patchProvider"]);
+    expect(mockClient.providers.refresh).not.toHaveBeenCalled();
+    const providerPatch = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
+      providers: Record<string, { models?: unknown[] }>;
+    };
+    expect(providerPatch.providers[saved.id]?.models).toBeUndefined();
+  });
+
+  test("syncCodexSourceDependentsViaPaseoClient syncs metadata and refreshes only matching codex-source targets after login", async () => {
+    const macClient = {
+      config: {
+        get: vi.fn().mockResolvedValue({
+          config: {
+            providers: {
+              "codex-official-2-from-srv-idc": {
+                extends: "codex",
+                label: "Codex zhangjian · IDC US",
+                env: {
+                  PASEO_CODEX_SOURCE_SERVER: "srv_idc",
+                  PASEO_CODEX_SOURCE_PROVIDER: "codex-official-2",
+                  PASEO_CODEX_SOURCE_LABEL: "IDC US",
+                },
+              },
+              "codex-other": {
+                extends: "codex",
+                env: {
+                  PASEO_CODEX_SOURCE_SERVER: "srv_idc",
+                  PASEO_CODEX_SOURCE_PROVIDER: "codex-official-1",
+                  PASEO_CODEX_SOURCE_LABEL: "IDC US",
+                },
+              },
+            },
+          },
+        }),
+        patch: vi.fn().mockResolvedValue({ config: {} }),
+      },
+      providers: {
+        refresh: vi.fn().mockResolvedValue({}),
+      },
+    };
+    const winClient = {
+      config: {
+        get: vi.fn().mockResolvedValue({
+          config: {
+            providers: {
+              codex: {
+                enabled: true,
+                env: { CODEX_HOME: "C:\\Users\\demo\\.codex" },
+              },
+            },
+          },
+        }),
+        patch: vi.fn().mockResolvedValue({ config: {} }),
+      },
+      providers: {
+        refresh: vi.fn().mockResolvedValue({}),
+      },
+    };
+    getPaseoClientMock.mockImplementation((serverId?: string) => {
+      if (serverId === "srv_mac") return macClient as unknown as typeof mockClient;
+      if (serverId === "srv_win") return winClient as unknown as typeof mockClient;
+      return mockClient;
+    });
+
+    const result = await syncCodexSourceDependentsViaPaseoClient(
+      "srv_idc",
+      "codex-official-2",
+      ["srv_idc", "srv_mac", "srv_win"],
+      { meta: { email: "zhangjian@example.com", planType: "Business" } },
+    );
+
+    expect(result).toEqual({ refreshedHosts: ["srv_mac"], failedHosts: [] });
+    expect(macClient.config.patch).toHaveBeenCalledWith({
+      providers: {
+        "codex-official-2-from-srv-idc": {
+          extends: "codex",
+          label: "Codex zhangjian · IDC US",
+          env: {
+            PASEO_CODEX_SOURCE_SERVER: "srv_idc",
+            PASEO_CODEX_SOURCE_PROVIDER: "codex-official-2",
+            PASEO_CODEX_SOURCE_LABEL: "IDC US",
+            PASEO_ACCOUNT_EMAIL: "zhangjian@example.com",
+            PASEO_ACCOUNT_PLAN: "Business",
+          },
+        },
+      },
+    });
+    expect(macClient.providers.refresh).toHaveBeenCalledWith({
+      providers: ["codex-official-2-from-srv-idc"],
+    });
+    expect(winClient.config.patch).not.toHaveBeenCalled();
+    expect(winClient.providers.refresh).not.toHaveBeenCalled();
+  });
+
+  test("Docker route discovery scripts inspect server-id owner via stat and self-heal mismatched root containerUser", () => {
+    for (const script of [ENSURE_ROUTE_TERMINAL_SCRIPT, ENSURE_ROUTE_ONESHOT_SCRIPT]) {
+      expect(script).toContain("stat -c %U:%u:%g");
+      expect(script).toContain("!(r.containerUser === 'root' && r.containerHome !== '/root')");
+      expect(script).toContain("ch=${sf%/.paseo/server-id}");
+    }
   });
 });

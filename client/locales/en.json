@@ -123,6 +123,8 @@
     "saveAndStartGoogleSignIn": "Save and start Google sign-in",
     "saveChanges": "Save changes",
     "saveAndAdd": "Save and add",
+    "saving": "Saving...",
+    "savingNotice": "Saving account configuration, please wait. Other controls are disabled until saving finishes.",
     "targetHosts": "Target hosts: {{targetSummaryNames}}",
     "builtInCodexAndClaudeStoreRelay": "Built-in Codex and Claude store relay settings in their default config files. Isolated accounts keep their own settings. You can send official account configurations to other hosts.",
     "settingsAndIsolatedCredentialDirectoriesAreCreated": "Settings and isolated credential directories are created on the selected target hosts.",

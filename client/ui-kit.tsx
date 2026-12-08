@@ -3,12 +3,13 @@ import { messages } from "./messages";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { ReactNode } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 
 export type ButtonVariant = "primary" | "secondary" | "outline" | "ghost" | "danger";
 
 export interface ActionButtonProps {
   label: string;
+  loadingLabel?: string;
   icon?: string;
   variant?: ButtonVariant;
   size?: "sm" | "md";
@@ -113,6 +114,7 @@ const uiStyles = StyleSheet.create({
 
 export function ActionButton({
   label,
+  loadingLabel,
   icon,
   variant = "secondary",
   size = "sm",
@@ -160,12 +162,16 @@ export function ActionButton({
         },
       ]}
     >
-      {icon ? <Icon name={icon} size={size === "sm" ? 13 : 15} color={textColor} /> : null}
+      {loading ? (
+        <ActivityIndicator size="small" color={textColor} />
+      ) : icon ? (
+        <Icon name={icon} size={size === "sm" ? 13 : 15} color={textColor} />
+      ) : null}
       <Text accessibilityLanguage={locale}
         numberOfLines={1}
         style={[size === "sm" ? uiStyles.buttonTextSm : uiStyles.buttonTextMd, { color: textColor }]}
       >
-        {loading ? `${label}...` : label}
+        {loading ? (loadingLabel ?? `${label}...`) : label}
       </Text>
     </Pressable>
   );

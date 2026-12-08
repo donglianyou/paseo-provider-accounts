@@ -392,13 +392,15 @@ const STAGE_RUNTIME_ONESHOT_SCRIPT =
 export async function stageRuntimeBundleViaPaseoClient(
   serverId: string,
   bundle: RuntimeBundleOutput,
+  options?: { forceWhenPluginEnabled?: boolean },
 ): Promise<void> {
-  const cacheKey = `${serverId}:${bundle.version}`;
+  const forceWhenPluginEnabled = Boolean(options?.forceWhenPluginEnabled);
+  const cacheKey = `${serverId}:${bundle.version}:${forceWhenPluginEnabled ? "force" : "auto"}`;
   if (stagedRuntimeCache.has(cacheKey)) return;
 
   const client = getPaseoClient(serverId);
   const { config } = await client.config.get();
-  if (hasEnabledLocalPlugin(config as RemoteConfigLike)) {
+  if (!forceWhenPluginEnabled && hasEnabledLocalPlugin(config as RemoteConfigLike)) {
     stagedRuntimeCache.add(cacheKey);
     return;
   }

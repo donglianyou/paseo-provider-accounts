@@ -306,7 +306,12 @@ if (shouldPassthroughToLocalCodex()) {
     ];
     if (args.length === 1 && args[0] === "--version") {
       const result = await runSsh(
-        shell([...containerExec, "codex", "--version"]),
+        shell([
+          ...containerExec,
+          "sh",
+          "-c",
+          'if [ -x "$HOME/.local/opt/codex/paseo-codex" ]; then exec "$HOME/.local/opt/codex/paseo-codex" --version; else exec codex --version; fi',
+        ]),
         "Checking the source Codex version",
         true,
       );

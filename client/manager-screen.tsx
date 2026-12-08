@@ -91,6 +91,7 @@ import {
   saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
   saveProxySourceViaPaseoClient,
+  syncCodexSourceDependentsViaPaseoClient,
   toggleAccountViaPaseoClient,
   type SyncedAccountMetadata,
 } from "./remote-host-adapter";
@@ -460,12 +461,12 @@ export function AccountsManagerView({
 
   const runtimeBundleRef = useRef<RuntimeBundleOutput | null>(null);
   const ensureRemoteRuntime = useCallback(
-    async (targetServerId: string) => {
+    async (targetServerId: string, options?: { forceWhenPluginEnabled?: boolean }) => {
       if (targetServerId === host.id) return;
       if (!runtimeBundleRef.current) {
         runtimeBundleRef.current = await getRuntimeBundle({});
       }
-      await stageRuntimeBundleViaPaseoClient(targetServerId, runtimeBundleRef.current);
+      await stageRuntimeBundleViaPaseoClient(targetServerId, runtimeBundleRef.current, options);
     },
     [host.id, getRuntimeBundle],
   );
@@ -557,6 +558,47 @@ export function AccountsManagerView({
   }, [load]);
 
   const currentLogin = useRef<LoginJobSnapshot | null>(null);
+  const loginContextRef = useRef<{ serverId: string; accountId: string } | null>(null);
+
+  const refreshCodexDependentsAfterLogin = useCallback(
+    async (originServerId: string, originProviderId: string) => {
+      const otherOnlineIds = hostEntries
+        .filter((h) => h.status === "online" && h.serverId !== originServerId)
+        .map((h) => h.serverId);
+      if (otherOnlineIds.length === 0) return;
+
+      let meta: SyncedAccountMetadata | null = null;
+      let isOfficialCodexOrigin =
+        originProviderId === "codex" || originProviderId.startsWith("codex-");
+      try {
+        const listed =
+          originServerId === host.id
+            ? await listAccounts({})
+            : await listAccountsViaPaseoClient(originServerId, {
+                ensureRuntime: () => ensureRemoteRuntime(originServerId),
+              });
+        const acc = listed.accounts.find((a) => a.id === originProviderId);
+        if (acc) {
+          isOfficialCodexOrigin = acc.kind === "codex-official" && !acc.codexSource;
+          if (acc.accountEmail || acc.planType) {
+            meta = { email: acc.accountEmail, planType: acc.planType };
+          }
+        }
+      } catch {
+        // Still refresh remote dependents even if reading fresh metadata fails.
+      }
+      if (!isOfficialCodexOrigin) return;
+
+      await syncCodexSourceDependentsViaPaseoClient(
+        originServerId,
+        originProviderId,
+        otherOnlineIds,
+        { meta },
+      ).catch(() => undefined);
+    },
+    [hostEntries, host.id, listAccounts, ensureRemoteRuntime],
+  );
+
   const acceptLoginUpdate = useCallback(
     (next: LoginJobSnapshot) => {
       const current = currentLogin.current;
@@ -567,9 +609,13 @@ export function AccountsManagerView({
       if (next.status === "succeeded") {
         toast.show(t("manager.accountSignedIn"), { variant: "success" });
         void load(true);
+        const ctx = loginContextRef.current;
+        if (ctx) {
+          void refreshCodexDependentsAfterLogin(ctx.serverId, ctx.accountId);
+        }
       }
     },
-    [toast, load],
+    [toast, load, t, refreshCodexDependentsAfterLogin],
   );
 
   useEffect(() => {
@@ -713,17 +759,19 @@ export function AccountsManagerView({
       setBusyId(account.id);
       setLoginTarget(account);
       setLoginMethod(method);
+      loginContextRef.current = { serverId: activeHost.serverId, accountId: account.id };
       try {
         const snapshot = isLocalPluginHost
           ? await startLogin({ id: account.id, method })
           : await startRemoteLoginViaPaseoClient(activeHost.serverId, account.id, method, {
-              ensureRuntime: () => ensureRemoteRuntime(activeHost.serverId),
+              ensureRuntime: () => ensureRemoteRuntime(activeHost.serverId, { forceWhenPluginEnabled: true }),
             });
         currentLogin.current = snapshot;
         setLoginJob(snapshot);
         if (snapshot.status === "succeeded") {
           toast.show(t("manager.accountSignedIn"), { variant: "success" });
           await load(true);
+          void refreshCodexDependentsAfterLogin(activeHost.serverId, account.id);
         }
       } catch (err) {
         toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
@@ -731,7 +779,7 @@ export function AccountsManagerView({
         setBusyId(null);
       }
     },
-    [isLocalPluginHost, activeHost.serverId, startLogin, ensureRemoteRuntime, toast, load, t],
+    [isLocalPluginHost, activeHost.serverId, startLogin, ensureRemoteRuntime, toast, load, t, refreshCodexDependentsAfterLogin],
   );
 
   const handleSubmitLoginCode = async (code: string) => {
@@ -1149,6 +1197,14 @@ export function AccountsManagerView({
             }
           : undefined;
 
+      let originSavedAccount: {
+        id: string;
+        label: string;
+        isolatedDir?: string | null;
+        supportsDeviceLogin?: boolean;
+      } | null = null;
+      let originPreSavedResult: { label: string; warning?: string } | null = null;
+
       let pushCodexSource:
         | ((target: string) => Promise<{ id: string; label: string; warning?: string }>)
         | undefined;
@@ -1185,7 +1241,93 @@ export function AccountsManagerView({
             },
             sourceAccount,
             input,
-            { ensureRuntime: () => ensureRemoteRuntime(target) },
+            { ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }) },
+          );
+      } else if (
+        input.kind === "codex-official" &&
+        input.mode === "create" &&
+        deployTargets.length > 0 &&
+        !input.proxySource &&
+        targets.includes(deployOriginId)
+      ) {
+        let createdSourceAccount: ManagedAccount;
+        if (deployOriginId === host.id) {
+          try {
+            const res = await saveAccount(input);
+            createdSourceAccount = res.account;
+          } catch (err) {
+            if (input.id) {
+              const res = await saveAccount({ ...input, mode: "edit" });
+              createdSourceAccount = res.account;
+            } else {
+              throw err;
+            }
+          }
+          originSavedAccount = createdSourceAccount;
+          originPreSavedResult = { label: deployOriginLabel };
+        } else {
+          const savedOrigin = await saveAccountViaPaseoClient(deployOriginId, input, {
+            allowUpsert: true,
+            crossHostDeploy: false,
+            ensureRuntime: () =>
+              ensureRemoteRuntime(deployOriginId, { forceWhenPluginEnabled: true }),
+          });
+          originSavedAccount = {
+            id: savedOrigin.id,
+            label: savedOrigin.label,
+            supportsDeviceLogin: true,
+          };
+          originPreSavedResult = {
+            label: deployOriginLabel,
+            ...(savedOrigin.warning
+              ? { warning: translateDiagnostic(t, savedOrigin.warning) }
+              : {}),
+          };
+          createdSourceAccount = {
+            id: savedOrigin.id,
+            label: savedOrigin.label,
+            description: "",
+            kind: "codex-official",
+            extendsProvider: "codex",
+            enabled: input.enabled ?? true,
+            isBuiltin: savedOrigin.id === "codex",
+            canDelete: savedOrigin.id !== "codex",
+            canLogin: true,
+            supportsDeviceLogin: true,
+            canLogout: true,
+            authState: "logged_out",
+            authSummary: "",
+            accountEmail: null,
+            planType: null,
+            isolatedDir: input.isolatedDir ?? null,
+            baseUrl: null,
+            hasApiKey: false,
+            maskedApiKey: null,
+            proxyUrl: input.proxyUrl ?? null,
+            noProxy: input.noProxy ?? null,
+            disableWebSearch: false,
+            models: [],
+            providerStatus: "loading",
+            providerError: null,
+          };
+        }
+        const skipPreLoginRefresh = Boolean(
+          options.postCreateLogin && createdSourceAccount.authState !== "logged_in",
+        );
+        pushCodexSource = (target) =>
+          saveCodexSourceViaPaseoClient(
+            target,
+            {
+              serverId: deployOriginId,
+              providerId: createdSourceAccount.id,
+              hostLabel: deployOriginLabel,
+            },
+            createdSourceAccount,
+            { ...input, id: createdSourceAccount.id },
+            {
+              ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }),
+              skipRefresh: skipPreLoginRefresh,
+            },
           );
       }
 
@@ -1309,7 +1451,7 @@ export function AccountsManagerView({
               {
                 allowUpsert: true,
                 crossHostDeploy: true,
-                ensureRuntime: () => ensureRemoteRuntime(target),
+                ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }),
                 ...(exportedAntigravityAuth
                   ? {
                       antigravityAuth: exportedAntigravityAuth,
@@ -1334,7 +1476,7 @@ export function AccountsManagerView({
               ? saveAccountViaPaseoClient(target, buildRemotePayload(), {
                   allowUpsert: true,
                   crossHostDeploy: true,
-                  ensureRuntime: () => ensureRemoteRuntime(target),
+                  ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }),
                   ...(exportedAntigravityAuth
                     ? {
                         antigravityAuth: exportedAntigravityAuth,
@@ -1351,7 +1493,7 @@ export function AccountsManagerView({
                   apiKey: input.apiKey?.trim() || inheritedApiKey,
                   claudeOauthToken: input.claudeOauthToken?.trim() || inheritedClaudeOauthToken,
                   noProxy: input.noProxy,
-                  ensureRuntime: () => ensureRemoteRuntime(target),
+                  ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }),
                   ...(agentId === "antigravity" && exportedAntigravityAuth
                     ? {
                         antigravityAuth: exportedAntigravityAuth,
@@ -1397,7 +1539,7 @@ export function AccountsManagerView({
                       allowUpsert: isDeployToAnotherHost,
                       crossHostDeploy: isDeployToAnotherHost,
                       deployModelKey: deployKeyTo(onlyTarget),
-                      ensureRuntime: () => ensureRemoteRuntime(onlyTarget),
+                      ensureRuntime: () => ensureRemoteRuntime(onlyTarget, { forceWhenPluginEnabled: true }),
                       ...(isDeployToAnotherHost && qoderBrowserAuth
                         ? {
                             qoderBrowserAuth,
@@ -1463,20 +1605,22 @@ export function AccountsManagerView({
         return;
       }
 
-      let localSavedAccount: ManagedAccount | null = null;
       const results = await Promise.allSettled(
         targets.map(async (serverId): Promise<{ label: string; warning?: string }> => {
           const targetLabel = hostEntries.find((h) => h.serverId === serverId)?.label ?? serverId;
           const isDeployTarget = serverId !== deployOriginId;
+          if (!isDeployTarget && originPreSavedResult) {
+            return originPreSavedResult;
+          }
           if (!isDeployTarget && serverId === host.id) {
             try {
               const res = await saveAccount(input);
-              localSavedAccount = res.account;
+              originSavedAccount = res.account;
               return { label: targetLabel };
             } catch (err) {
               if (input.mode === "create" && input.id) {
                 const res = await saveAccount({ ...input, mode: "edit" });
-                localSavedAccount = res.account;
+                originSavedAccount = res.account;
                 return { label: targetLabel };
               }
               throw err;
@@ -1501,7 +1645,7 @@ export function AccountsManagerView({
             allowUpsert: true,
             crossHostDeploy: isDeployTarget,
             deployModelKey: deployKeyTo(serverId),
-            ensureRuntime: () => ensureRemoteRuntime(serverId),
+            ensureRuntime: () => ensureRemoteRuntime(serverId, { forceWhenPluginEnabled: true }),
             ...(isDeployTarget && qoderBrowserAuth
               ? {
                   qoderBrowserAuth,
@@ -1532,6 +1676,13 @@ export function AccountsManagerView({
               : {}),
             ...(isDeployTarget && syncedAccountMeta ? { syncedAccountMeta } : {}),
           });
+          if (!isDeployTarget) {
+            originSavedAccount = {
+              id: savedRemote.id,
+              label: savedRemote.label,
+              supportsDeviceLogin: input.kind === "codex-official",
+            };
+          }
           return { label: targetLabel, ...(savedRemote.warning ? { warning: translateDiagnostic(t, savedRemote.warning) } : {}) };
         }),
       );
@@ -1578,8 +1729,8 @@ export function AccountsManagerView({
         });
       }
       await load(true);
-      if (options.postCreateLogin && localSavedAccount) {
-        await handleTriggerLogin(localSavedAccount, options.postCreateLogin);
+      if (options.postCreateLogin && originSavedAccount) {
+        await handleTriggerLogin(originSavedAccount, options.postCreateLogin);
       }
     } finally {
       setSaving(false);
@@ -2090,7 +2241,18 @@ export function AccountsManagerView({
           >
             <Icon name="Sparkles" size={13} color={theme.colors.accent} />
             <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
-              Codex / Claude {counts.codex + counts.claude}
+              Codex {counts.codex}
+            </Text>
+          </View>
+          <View
+            style={[
+              screenStyles.statPill,
+              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            ]}
+          >
+            <Icon name="Bot" size={13} color={theme.colors.accent} />
+            <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
+              Claude {counts.claude}
             </Text>
           </View>
           <View
@@ -2380,8 +2542,9 @@ export function AccountsManagerView({
         hostHome={data?.hostHome ?? ""}
         saving={saving}
         theme={theme}
-        onDiscoverModels={(input) => discoverModels(input)}
+        onDiscoverModels={discoverModels}
         onClose={() => {
+          if (saving) return;
           setModalOpen(false);
           setDeployMode(false);
         }}

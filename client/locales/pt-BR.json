@@ -123,6 +123,8 @@
     "saveAndStartGoogleSignIn": "Salvar e iniciar o login Google",
     "saveChanges": "Salvar alterações",
     "saveAndAdd": "Salvar e adicionar",
+    "saving": "Salvando...",
+    "savingNotice": "Salvando a configuração da conta, aguarde. Os outros controles ficam desabilitados até concluir o salvamento.",
     "targetHosts": "Anfitriões alvo: {{targetSummaryNames}}",
     "builtInCodexAndClaudeStoreRelay": "Configurações de relaxe de armazenamento Codex e Claude integradas em seus arquivos de configuração padrão. As contas isoladas mantêm suas próprias configurações. Você pode enviar configurações oficiais de contas para outros hosts.",
     "settingsAndIsolatedCredentialDirectoriesAreCreated": "As configurações e os diretórios de credenciais isolados são criados nos anfitriões-alvo selecionados.",

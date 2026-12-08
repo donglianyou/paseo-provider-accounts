@@ -123,6 +123,8 @@
     "saveAndStartGoogleSignIn": "保存并触发 Google 登录",
     "saveChanges": "保存修改",
     "saveAndAdd": "保存并添加",
+    "saving": "保存中...",
+    "savingNotice": "正在保存配置，请稍候，保存完成前暂不可操作其他选项。",
     "targetHosts": "目标写入主机：{{targetSummaryNames}}",
     "builtInCodexAndClaudeStoreRelay": "内置 Codex / Claude 的中转模式写入各自默认配置文件，不会污染同机其他独立官方账号；官方模式支持直接下发到无 VPN 主机复用。",
     "settingsAndIsolatedCredentialDirectoriesAreCreated": "配置和独立凭证目录只会写入上述选中的目标主机，并自动创建隔离文件夹，绝不串改其他账号。",
