@@ -554,11 +554,12 @@ describe("resolveTargetCommand and readSharedTunnelProxy", () => {
       fakeHome,
     );
     expect(withoutFile.SSH_CONNECTION).toBeUndefined();
+    expect(withoutFile.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined();
 
-    // Once token file exists, inject SSH_CONNECTION so desktop agy reads the token file instead of OS keyring
+    // Newer agy versions need an explicit file store even in an SSH session.
     await mkdir(path.dirname(tokenPath), { recursive: true });
     await writeFile(tokenPath, JSON.stringify({ token: { refresh_token: "1//ok" } }), { mode: 0o600 });
-    const withFile: Record<string, string | undefined> = {};
+    const withFile: Record<string, string | undefined> = { SSH_CONNECTION: "existing" };
     applyAntigravityTokenFileEnv(
       withFile,
       "antigravity",
@@ -566,7 +567,8 @@ describe("resolveTargetCommand and readSharedTunnelProxy", () => {
       { PASEO_ANTIGRAVITY_USE_TOKEN_FILE: "1" },
       fakeHome,
     );
-    expect(withFile.SSH_CONNECTION).toBe("127.0.0.1 1 127.0.0.1 22");
+    expect(withFile.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true");
+    expect(withFile.SSH_CONNECTION).toBe("existing");
   });
 
   it("isolates HOME/USERPROFILE and forces SSH_CONNECTION when ANTIGRAVITY_HOME is set", () => {
@@ -581,6 +583,7 @@ describe("resolveTargetCommand and readSharedTunnelProxy", () => {
     );
     expect(posixEnv.HOME).toBe(path.join("/Users/tester", ".antigravity-official"));
     expect(posixEnv.USERPROFILE).toBeUndefined();
+    expect(posixEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true");
     expect(posixEnv.SSH_CONNECTION).toBe("127.0.0.1 1 127.0.0.1 22");
 
     const winEnv: Record<string, string | undefined> = {

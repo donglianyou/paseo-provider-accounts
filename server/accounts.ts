@@ -1,3 +1,5 @@
+import { ANTIGRAVITY_SYNC_ENV_KEYS, clearAntigravitySnapshot, readLocalAntigravityAuth } from "./antigravity-auth-sync";
+import { clearAntigravityKeyring, ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
 import { inspectDeepSeekHarness } from "./deepseek-account";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
@@ -928,6 +930,7 @@ function stripSourceBindingEnv(env: Record<string, string>): void {
   delete env.PASEO_PROXY_SOURCE_TARGET_CMD;
   delete env.PASEO_ORIGINAL_COMMAND;
   delete env.PASEO_ANTIGRAVITY_USE_TOKEN_FILE;
+  delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
 }
 
 export function expandUserPath(rawPath: string): string {
@@ -2370,6 +2373,7 @@ async function buildManagedAccount(
     } else {
       canLogin = true;
       canLogout = true;
+      await ensureSyncedAntigravityAuth(env);
       if (!isBuiltin) {
         isolatedDir = env.ANTIGRAVITY_HOME
           ? expandUserPath(env.ANTIGRAVITY_HOME)
@@ -2390,7 +2394,8 @@ async function buildManagedAccount(
             "Signed out. Sign in with Google to authorize this isolated account.";
         }
       } else {
-        const oauthInfo = await inspectAntigravityOAuthFile();
+        const portable = await readLocalAntigravityAuth().catch(() => null);
+        const oauthInfo = { loggedIn: !!portable, email: portable?.email ?? null, authMethod: portable?.authMethod ?? null };
         if (oauthInfo.loggedIn) {
           antigravityPortableOAuth = true;
           authState = "logged_in";
@@ -2995,6 +3000,7 @@ export async function saveAccount(
         await clearAntigravityApiKeySettings(defaultGeminiDir);
         if (preserveAgyTokenFile) {
           nextEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE = "1";
+          nextEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
         }
       }
 
@@ -3050,6 +3056,7 @@ export async function saveAccount(
       nextEnv.PASEO_ACCOUNT_KIND = "antigravity-oauth";
       nextEnv.ANTIGRAVITY_HOME = isolatedDir;
       nextEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE = "1";
+      nextEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
       nextEnv.NO_PROXY = input.noProxy?.trim() || buildDefaultNoProxy();
 
       let command: string[];
@@ -3429,6 +3436,17 @@ export async function saveAccount(
     };
   }
 
+  if (input.kind === "antigravity" && effectiveAntigravityMode !== "google-oauth") {
+    await clearAntigravitySnapshot(id);
+    if (nextEntry.env) {
+      for (const key of ANTIGRAVITY_SYNC_ENV_KEYS) delete nextEntry.env[key];
+      delete nextEntry.env.PASEO_ANTIGRAVITY_USE_TOKEN_FILE;
+      delete nextEntry.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+      delete nextEntry.env[ACCOUNT_EMAIL_ENV];
+      delete nextEntry.env[ACCOUNT_PLAN_ENV];
+    }
+  }
+
   const needsCleanReplace =
     id in rawProviders &&
     (Object.keys(previousEnv).some((key) => !(key in (nextEntry.env ?? {}))) ||
@@ -3612,6 +3630,7 @@ export async function logoutAccount(
   }
 
   if (meta.kind === "antigravity" && meta.antigravityMode === "google-oauth") {
+    await clearAntigravitySnapshot(id);
     const candidates: string[] = [];
     if (id !== "antigravity") {
       const isolatedHome = env.ANTIGRAVITY_HOME?.trim()
@@ -3636,7 +3655,8 @@ export async function logoutAccount(
         await rm(tokenPath, { force: true }).catch(() => undefined);
       }
     }
-    await clearSyncedMetaEnv();
+    if (id === "antigravity") clearAntigravityKeyring();
+    await clearSyncedMetaEnv(ANTIGRAVITY_SYNC_ENV_KEYS);
     await paseo.providers.refresh({ providers: [id] }).catch(() => undefined);
     void refreshLocalUsageCache();
     return {

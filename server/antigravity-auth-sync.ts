@@ -1,5 +1,5 @@
-import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { asStringRecord } from "./accounts";
+import { readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -8,22 +8,23 @@ import { listSshRoutes } from "./ssh-routes";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
-const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
-const SAFE_SSH_HOST = /^[a-zA-Z0-9][a-zA-Z0-9._@:-]*$/;
-const MAX_TOKEN_JSON_BYTES = 32_768;
+import {
+  antigravitySnapshotPath,
+  antigravitySshArgs,
+  clearAntigravityKeyring,
+  ensureSyncedAntigravityAuth,
+  withAntigravityWriter,
+  writeAntigravityJson,
+} from "./antigravity-storage.mjs";
+import {
+  ANTIGRAVITY_AUTH_SOURCE_HOME_ENV,
+  ANTIGRAVITY_AUTH_SOURCE_SERVER_ENV,
+  ANTIGRAVITY_PROVIDER_ID_ENV,
+  ACCOUNT_EMAIL_ENV,
+  ACCOUNT_PLAN_ENV,
+} from "../shared/contracts";
 
-const REMOTE_READ_ANTIGRAVITY_AUTH_SCRIPT =
-  "const fs=require('node:fs'),os=require('node:os'),path=require('node:path');" +
-  "const h=os.homedir();" +
-  "const exp=(v)=>!v?'':v==='~'?h:(v.startsWith('~/')||v.startsWith('~\\\\'))?path.join(h,v.slice(2)):v;" +
-  "const iso=exp((process.env.PASEO_AGY_EXPORT_HOME||'').trim());" +
-  "const candidates=iso?[path.join(iso,'.gemini','antigravity-cli','antigravity-oauth-token'),path.join(iso,'antigravity-oauth-token')]:[path.join(h,'.gemini','antigravity-cli','antigravity-oauth-token')];" +
-  "if(!iso&&(process.env.ANTIGRAVITY_HOME||'').trim())candidates.push(path.join(process.env.ANTIGRAVITY_HOME.trim(),'antigravity-oauth-token'));" +
-  "for(const p of candidates){try{const raw=fs.readFileSync(p,'utf8');const parsed=JSON.parse(raw);" +
-  "const tok=parsed&&typeof parsed==='object'&&!Array.isArray(parsed)?parsed.token:null;" +
-  "if(tok&&typeof tok==='object'&&!Array.isArray(tok)&&((typeof tok.refresh_token==='string'&&tok.refresh_token.trim())||(typeof tok.access_token==='string'&&tok.access_token.trim()))){" +
-  "process.stdout.write(JSON.stringify(parsed));process.exit(0);}}catch{}}" +
-  "console.error('NOT_FOUND');process.exit(1);";
+const MAX_TOKEN_JSON_BYTES = 32_768;
 
 export interface AntigravityAuthSyncDeps {
   exec?: typeof execCommand;
@@ -180,75 +181,60 @@ export async function readLocalAntigravityAuth(
     }
   }
 
-  throw new Error(
-    "Antigravity OAuth token file was not found on the source host (desktop hosts using OS keychain do not store a portable token file).",
-  );
-}
-
-async function writeFileAtomic(filePath: string, content: string): Promise<void> {
-  const tempPath = `${filePath}.${randomBytes(6).toString("hex")}.tmp`;
-  try {
-    await writeFile(tempPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
-    await rename(tempPath, filePath);
-  } finally {
-    await rm(tempPath, { force: true }).catch(() => undefined);
+  if (!resolvedIsolated && (deps?.platform ?? process.platform) === "darwin") {
+    try {
+      const { stdout } = await (deps?.exec ?? execCommand)("/usr/bin/security", [
+        "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w",
+      ], { timeout: 2000, maxBuffer: 65_536 });
+      const raw = stdout.trim();
+      const prefix = "go-keyring-base64:";
+      return validateAntigravityTokenJson(raw.startsWith(prefix)
+        ? Buffer.from(raw.slice(prefix.length), "base64").toString("utf8")
+        : raw);
+    } catch {
+      // No readable macOS Keychain login.
+    }
   }
+  throw new Error("No portable Antigravity OAuth sign-in was found on the source host.");
 }
 
 export async function writeLocalAntigravityAuth(
   rawTokenJson: string,
   deps?: AntigravityAuthSyncDeps,
   isolatedHome?: string,
+  providerId?: string,
 ): Promise<{ ok: true; email: string | null }> {
   const validated = validateAntigravityTokenJson(rawTokenJson);
   const home = deps?.homedir?.() ?? os.homedir();
   const targetHome = isolatedHome?.trim() ? expandUserHomePath(isolatedHome, home) : home;
-  const tokenPath = getAntigravityTokenPath(targetHome);
-  await mkdir(path.dirname(tokenPath), { recursive: true, mode: 0o700 });
-  await writeFileAtomic(tokenPath, `${validated.tokenJson}\n`);
+  const token = withAntigravityWriter(JSON.parse(validated.tokenJson));
+  const snapshot = providerId ? antigravitySnapshotPath(providerId, getPaseoHome(deps)) : undefined;
+  if (snapshot && !validated.email) throw new Error("Antigravity OAuth token has no account email.");
+  if ((providerId === "antigravity" || !isolatedHome) && (deps?.platform || !deps?.homedir)) clearAntigravityKeyring(deps?.platform);
+  writeAntigravityJson(getAntigravityTokenPath(targetHome), token);
+  if (snapshot) writeAntigravityJson(snapshot, token);
   return { ok: true, email: validated.email };
 }
 
-function quoteShellArg(arg: string): string {
-  return `'${arg.replaceAll("'", "'\\''")}'`;
+export const ANTIGRAVITY_SYNC_ENV_KEYS = [
+  ANTIGRAVITY_PROVIDER_ID_ENV, ANTIGRAVITY_AUTH_SOURCE_SERVER_ENV, ANTIGRAVITY_AUTH_SOURCE_HOME_ENV,
+] as const;
+
+export async function clearAntigravitySnapshot(id: string): Promise<void> {
+  await rm(antigravitySnapshotPath(id), { force: true });
 }
 
-function buildRemoteReadCommand(route: SshSourceRoute, isolatedHome?: string): string {
-  const exportHome = isolatedHome?.trim() || "";
-  if (exportHome && (exportHome.includes("\0") || exportHome.includes("\n") || exportHome.includes("\r"))) {
-    throw new Error("Invalid Antigravity home directory.");
-  }
-  const nodeArgs = ["node", "-e", REMOTE_READ_ANTIGRAVITY_AUTH_SCRIPT];
-  if (route.container) {
-    if (!SAFE_ID.test(route.container)) {
-      throw new Error("Invalid container setting in the source host SSH route.");
-    }
-    const containerUser = route.containerUser?.trim() || "";
-    const containerHome = route.containerHome?.trim() || "";
-    if (containerUser && !SAFE_ID.test(containerUser)) {
-      throw new Error("Invalid containerUser setting in the source host SSH route.");
-    }
-    if (
-      containerHome &&
-      (!/^\/[a-zA-Z0-9_./-]+$/.test(containerHome) || path.posix.normalize(containerHome) !== containerHome)
-    ) {
-      throw new Error("Invalid containerHome setting in the source host SSH route.");
-    }
-    const dockerArgs = [
-      "docker",
-      "exec",
-      ...(containerUser ? ["-u", containerUser] : []),
-      ...(containerHome ? ["-w", containerHome, "-e", `HOME=${containerHome}`] : []),
-      ...(exportHome ? ["-e", `PASEO_AGY_EXPORT_HOME=${exportHome}`] : []),
-      route.container,
-      ...nodeArgs,
-    ];
-    return dockerArgs.map(quoteShellArg).join(" ");
-  }
-  if (exportHome) {
-    return ["env", `PASEO_AGY_EXPORT_HOME=${exportHome}`, ...nodeArgs].map(quoteShellArg).join(" ");
-  }
-  return nodeArgs.map(quoteShellArg).join(" ");
+export async function detachSyncedAntigravity(paseo: PaseoApi, id: string): Promise<void> {
+  await clearAntigravitySnapshot(id);
+  const { config } = await paseo.config.get();
+  const provider = config.providers?.[id];
+  if (!provider?.env) return;
+  const env = asStringRecord(provider.env);
+  const keys = [...ANTIGRAVITY_SYNC_ENV_KEYS, ACCOUNT_EMAIL_ENV, ACCOUNT_PLAN_ENV];
+  if (!keys.some((key) => key in env)) return;
+  for (const key of keys) delete env[key];
+  await paseo.config.patch({ removeProviders: [id] });
+  await paseo.config.patch({ providers: { [id]: { ...provider, env } } });
 }
 
 export async function readRemoteAntigravityAuthViaSsh(
@@ -256,30 +242,17 @@ export async function readRemoteAntigravityAuthViaSsh(
   deps?: AntigravityAuthSyncDeps,
   isolatedHome?: string,
 ): Promise<AntigravityExportedAuth> {
-  const sshHost = route.sshHost.trim();
-  if (!SAFE_SSH_HOST.test(sshHost)) {
-    throw new Error("Invalid sshHost in the source host SSH route.");
-  }
   const exec = deps?.exec ?? execCommand;
   const platform = deps?.platform ?? process.platform;
   const sshBin = platform === "win32" ? "ssh" : "/usr/bin/ssh";
-  const remoteCmd = buildRemoteReadCommand(route, isolatedHome);
-  const sshArgs = [
-    "-T",
-    "-oBatchMode=yes",
-    "-oStrictHostKeyChecking=yes",
-    "-oConnectTimeout=8",
-    "-oControlMaster=no",
-    "-oControlPath=none",
-    sshHost,
-    remoteCmd,
-  ];
+  const sshArgs = antigravitySshArgs(route, isolatedHome);
   const { stdout } = await exec(sshBin, sshArgs, { timeout: 15_000, maxBuffer: 65_536 });
   const validated = validateAntigravityTokenJson(stdout);
   return {
     tokenJson: validated.tokenJson,
     email: validated.email,
     authMethod: validated.authMethod,
+    sourceHome: isolatedHome,
   };
 }
 
@@ -292,7 +265,13 @@ export async function exportAntigravityAuth(
   const requestedSource = input.sourceServerId?.trim();
   if (!requestedSource || (localServerId && requestedSource === localServerId)) {
     const isolatedHome = await resolveLocalIsolatedAntigravityHome(paseo, input, deps);
-    return readLocalAntigravityAuth(deps, isolatedHome);
+    const id = input.id ?? "antigravity";
+    const config = await paseo.config?.get?.();
+    await ensureSyncedAntigravityAuth(asStringRecord(config?.config.providers?.[id]?.env), {
+      home: deps?.homedir?.(),
+      paseoHome: getPaseoHome(deps),
+    });
+    return { ...await readLocalAntigravityAuth(deps, isolatedHome), sourceHome: isolatedHome };
   }
   const listRoutesFn = deps?.listRoutes ?? listSshRoutes;
   const { routes } = await listRoutesFn();
@@ -312,9 +291,9 @@ export async function exportAntigravityAuth(
 
 export async function importAntigravityAuth(
   paseo: PaseoApi,
-  input: { id?: string; antigravityHome?: string; tokenJson: string },
+  input: { id?: string; antigravityHome?: string; tokenJson: string; sourceServerId?: string; sourceHome?: string },
   deps?: AntigravityAuthSyncDeps,
 ): Promise<{ ok: true; email: string | null }> {
   const isolatedHome = await resolveLocalIsolatedAntigravityHome(paseo, input, deps);
-  return writeLocalAntigravityAuth(input.tokenJson, deps, isolatedHome);
+  return writeLocalAntigravityAuth(input.tokenJson, deps, isolatedHome, input.id ?? "antigravity");
 }

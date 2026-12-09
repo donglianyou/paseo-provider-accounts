@@ -2,6 +2,9 @@ import { getPaseoClient } from "@getpaseo/plugin/client";
 import {
   ACCOUNT_EMAIL_ENV,
   ACCOUNT_PLAN_ENV,
+  ANTIGRAVITY_PROVIDER_ID_ENV,
+  ANTIGRAVITY_AUTH_SOURCE_SERVER_ENV,
+  ANTIGRAVITY_AUTH_SOURCE_HOME_ENV,
   DOMESTIC_ACP_PRESETS,
   ISOLATED_DIR_ENV_KEYS,
   LOAD_SSH_PROXY_LAUNCHER,
@@ -372,6 +375,32 @@ async function cleanupRemoteLoginJob(job: RemoteLoginJob): Promise<void> {
   await job.term.kill().catch(() => undefined);
 }
 
+const ANTIGRAVITY_LOGIN_SOURCE_ENV = [
+  ANTIGRAVITY_PROVIDER_ID_ENV, ANTIGRAVITY_AUTH_SOURCE_SERVER_ENV, ANTIGRAVITY_AUTH_SOURCE_HOME_ENV,
+] as const;
+
+const CLEAR_ANTIGRAVITY_SNAPSHOT_SCRIPT = `
+if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(payload.id)) throw new Error('Invalid Antigravity provider ID.');
+const path = require('node:path');
+const home = process.env.PASEO_HOME || path.join(require('node:os').homedir(), '.paseo');
+require('node:fs').rmSync(path.join(home, 'plugin-data', 'provider-accounts', 'antigravity-synced', payload.id + '.json'), { force: true });
+`;
+
+async function clearRemoteAntigravityBindingAfterLogin(job: RemoteLoginJob): Promise<void> {
+  const { config } = await job.client.config.get();
+  const cfg = config.providers?.[job.providerId];
+  const env = asStringRecord(cfg?.env);
+  if (!cfg || env[ANTIGRAVITY_PROVIDER_ID_ENV] !== job.providerId) return;
+  await runRemoteNodeJson(job.client, {
+    name: "antigravity-auth-detach",
+    script: CLEAR_ANTIGRAVITY_SNAPSHOT_SCRIPT,
+    payload: { id: job.providerId },
+  });
+  for (const key of [...ANTIGRAVITY_LOGIN_SOURCE_ENV, ACCOUNT_EMAIL_ENV, ACCOUNT_PLAN_ENV]) delete env[key];
+  await job.client.config.patch({ removeProviders: [job.providerId] });
+  await job.client.config.patch({ providers: { [job.providerId]: { ...cfg, env } } });
+}
+
 export async function pollRemoteLogin(jobId: string): Promise<LoginJobSnapshot> {
   const job = remoteLoginJobs.get(jobId);
   if (!job) {
@@ -423,6 +452,13 @@ export async function pollRemoteLogin(jobId: string): Promise<LoginJobSnapshot> 
     const exitCode = Number(exitMatch[1]);
     await cleanupRemoteLoginJob(job);
     if (exitCode === 0) {
+      try {
+        await clearRemoteAntigravityBindingAfterLogin(job);
+      } catch {
+        job.snapshot.status = "failed";
+        job.snapshot.message = "Sign-in completed, but clearing the previous Antigravity sync binding failed.";
+        return { ...job.snapshot };
+      }
       job.snapshot.status = "succeeded";
       job.snapshot.message = "Sign-in succeeded. Refreshing Paseo provider status...";
       await job.client.providers.refresh({ providers: [job.providerId] }).catch(() => undefined);
@@ -495,6 +531,7 @@ if (kind === 'claude-official' || id === 'claude') {
   return { ok: true, message: id === 'claude' ? 'Signed out of built-in Claude.' : 'Cleared local credentials from the isolated Claude directory.' };
 }
 if (kind === 'antigravity' && antigravityMode === 'google-oauth') {
+  ${CLEAR_ANTIGRAVITY_SNAPSHOT_SCRIPT}
   const dirs = [];
   if (id !== 'antigravity') {
     const iso = exp((env.ANTIGRAVITY_HOME || '').trim()) || path.join(h, '.' + id);
@@ -507,7 +544,15 @@ if (kind === 'antigravity' && antigravityMode === 'google-oauth') {
       if (!dirs.includes(resolved)) dirs.push(resolved);
     }
   }
-  let existed = false;
+  if (id === 'antigravity') {
+    const keyring = {
+      darwin: ['/usr/bin/security', 'delete-generic-password', '-s', 'gemini', '-a', 'antigravity'],
+      linux: ['secret-tool', 'clear', 'service', 'gemini', 'username', 'antigravity'],
+      win32: ['cmdkey.exe', '/delete:gemini:antigravity'],
+    }[process.platform];
+    if (keyring) cp.spawnSync(keyring[0], keyring.slice(1), { timeout: 2000, stdio: 'ignore' });
+  }
+  let existed = id === 'antigravity';
   for (const dir of dirs) {
     const tokenPath = path.join(dir, 'antigravity-oauth-token');
     if (fs.existsSync(tokenPath)) {
@@ -586,11 +631,16 @@ export async function logoutAccountViaPaseoClient(
     meta.domesticPreset === "minimax-code" &&
     Boolean(env[MINIMAX_AUTH_SOURCE_SERVER_ENV] || env[MINIMAX_AUTH_SOURCE_DIR_ENV]);
   const hasSyncedMeta = Boolean(env[ACCOUNT_EMAIL_ENV] || env[ACCOUNT_PLAN_ENV]);
-  if (shouldCleanMiniMaxSource || hasSyncedMeta) {
+  const shouldCleanAntigravitySource = meta.kind === "antigravity" &&
+    ANTIGRAVITY_LOGIN_SOURCE_ENV.some((key) => key in env);
+  if (shouldCleanMiniMaxSource || shouldCleanAntigravitySource || hasSyncedMeta) {
     const cleanedEnv = { ...env };
     if (shouldCleanMiniMaxSource) {
       delete cleanedEnv[MINIMAX_AUTH_SOURCE_SERVER_ENV];
       delete cleanedEnv[MINIMAX_AUTH_SOURCE_DIR_ENV];
+    }
+    if (shouldCleanAntigravitySource) {
+      for (const key of ANTIGRAVITY_LOGIN_SOURCE_ENV) delete cleanedEnv[key];
     }
     delete cleanedEnv[ACCOUNT_EMAIL_ENV];
     delete cleanedEnv[ACCOUNT_PLAN_ENV];

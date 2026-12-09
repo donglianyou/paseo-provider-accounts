@@ -580,7 +580,7 @@ export function EditAccountModal({
             editing.providerStatus === "ready"),
       ),
     );
-    setOverwriteTargetBuiltin(false);
+    setOverwriteTargetBuiltin(deployMode && editing?.id === "codex");
     const sourceCommand = tokenizeCommandString(editing?.commandPreview ?? "");
     const sourceUsesDsh = editing?.domesticPreset === "custom-acp" &&
       resolveAcpEnvironment("custom-acp", sourceCommand, {}).tokenEnv === "DEEPSEEK_API_KEY";
@@ -1280,14 +1280,13 @@ export function EditAccountModal({
         targetServerIds: effectiveTargetIds,
         deployProxySource,
         syncAntigravityAuth: Boolean(
-          supportsCrossHostAntigravityAuthSync && syncAntigravityAuth,
+          supportsCrossHostAntigravityAuthSync && (deployMode || syncAntigravityAuth),
         ),
         deployModelKey: Boolean(
           isEdit &&
             isDomestic &&
             pushesToOtherHosts &&
-            sourceCanShareModelKey &&
-            shareModelKey &&
+            (deployMode || (sourceCanShareModelKey && shareModelKey)) &&
             !apiKey.trim(),
         ),
       });
@@ -2849,7 +2848,7 @@ export function EditAccountModal({
                 })}
               </View>
 
-              {isEdit && isDomestic && pushesToOtherHosts && sourceCanShareModelKey && !apiKey.trim() ? (
+              {!deployMode && isEdit && isDomestic && pushesToOtherHosts && sourceCanShareModelKey && !apiKey.trim() ? (
                 <View style={modalStyles.switchRow}>
                   <View style={{ flex: 1, gap: 2 }}>
                     <Text style={{ color: theme.colors.foreground }}>
@@ -2874,7 +2873,7 @@ export function EditAccountModal({
                     { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
                   ]}
                 >
-                  {!sourceCanShareModelKey && !apiKey.trim() ? (
+                  {!sourceCanShareModelKey && !apiKey.trim() && !deployMode ? (
                     <Text style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}>
                       {isSessionSyncForm
                         ? t("editor.theSourceHostIsSignedOutSign", { value: qoderPatGuideUrl ? t("editor.createOneAt", { qoderPatGuideUrl }) : "" })
@@ -3022,7 +3021,7 @@ export function EditAccountModal({
                 </View>
               ) : null}
 
-              {supportsCrossHostAntigravityAuthSync ? (
+              {!deployMode && supportsCrossHostAntigravityAuthSync ? (
                 <View
                   style={[
                     modalStyles.advancedBox,

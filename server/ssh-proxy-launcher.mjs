@@ -1,3 +1,5 @@
+import { ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
+export { ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -857,7 +859,7 @@ function stripInternalEnv(baseEnv) {
   const out = { ...baseEnv };
   for (const key of Object.keys(out)) {
     if (
-      /^(paseo_proxy_source_|paseo_original_command$|paseo_antigravity_use_token_file$|paseo_account_email$|paseo_account_plan$)/i.test(
+      /^(paseo_proxy_source_|paseo_original_command$|paseo_antigravity_(?:use_token_file|auth_source_server|auth_source_home|provider_id)$|paseo_account_email$|paseo_account_plan$)/i.test(
         key,
       )
     ) {
@@ -908,6 +910,7 @@ export function applyAntigravityTokenFileEnv(
   if (rawIsolatedHome) {
     const isolatedHome = expandLauncherHome(rawIsolatedHome, home);
     childEnv.HOME = isolatedHome;
+    childEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
     if (platform === "win32") {
       childEnv.USERPROFILE = isolatedHome;
       delete childEnv.HOMEDRIVE;
@@ -921,12 +924,12 @@ export function applyAntigravityTokenFileEnv(
   if (sourceEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE !== "1") {
     return childEnv;
   }
-  if (childEnv.SSH_CONNECTION || childEnv.SSH_CLIENT || childEnv.SSH_TTY) {
-    return childEnv;
-  }
   const tokenPath = resolveAntigravityTokenFilePath(args, home);
   if (existsSync(tokenPath) || args.includes("--login")) {
-    childEnv.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22";
+    childEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
+    if (!childEnv.SSH_CONNECTION && !childEnv.SSH_CLIENT && !childEnv.SSH_TTY) {
+      childEnv.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22";
+    }
   }
   return childEnv;
 }
@@ -1366,6 +1369,11 @@ async function main() {
     stopHttpBridge = bridge.stop;
   }
 
+  if (agentKind === "antigravity" && !args.includes("--login")) {
+    const isolated = process.env.ANTIGRAVITY_HOME?.trim();
+    const home = isolated ? expandLauncherHome(isolated, homedir()) : homedir();
+    await ensureSyncedAntigravityAuth(process.env, { tokenFile: resolveAntigravityTokenFilePath(args, home) });
+  }
   const childEnv = stripInternalEnv(process.env);
   applyAntigravityTokenFileEnv(childEnv, agentKind, args, process.env);
   if (agentKind === "antigravity" && (process.env.ANTIGRAVITY_HOME || "").trim() && childEnv.HOME) {

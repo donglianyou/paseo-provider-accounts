@@ -146,6 +146,7 @@ export async function writeLocalQoderBrowserAuth(
   await mkdir(authDir, { recursive: true, mode: 0o700 });
   await writeFileAtomic(path.join(authDir, "machine_id"), validated.machineId);
   await writeFileAtomic(path.join(authDir, "user"), validated.user);
+  await rm(path.join(authDir, "user.json"), { force: true });
 }
 
 function quoteShellArg(arg: string): string {

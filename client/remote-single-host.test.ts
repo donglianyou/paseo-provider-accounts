@@ -496,7 +496,7 @@ describe("single-host remote pluginless operations", () => {
     const patched = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
       providers: { antigravity: { command?: string[]; env: Record<string, string> } };
     };
-    expect(patched.providers.antigravity.command).toBeUndefined();
+    expect(patched.providers.antigravity.command?.[3]).toBe(LOAD_SSH_PROXY_LAUNCHER);
     expect(patched.providers.antigravity.env.PASEO_PROXY_SOURCE_SERVER).toBeUndefined();
     expect(patched.providers.antigravity.env.PASEO_ANTIGRAVITY_USE_TOKEN_FILE).toBe("1");
     expect(patched.providers.antigravity.env.SSH_CONNECTION).toBe("127.0.0.1 1 127.0.0.1 22");
@@ -765,6 +765,14 @@ describe("single-host remote pluginless operations", () => {
     });
     mockClient.providers.snapshot.mockResolvedValueOnce({
       entries: [{ provider: "antigravity-official", status: "ready", enabled: true, models: [] }],
+    });
+    mockClient.providers.snapshot.mockImplementationOnce(async () => {
+      const patch = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
+        providers: Record<string, { env: { PASEO_AUTH_SYNC_NONCE: string } }>;
+      };
+      const [provider, { env }] = Object.entries(patch.providers)[0]!;
+      expect(provider).toMatch(/^agy-auth-verify-/);
+      return { entries: [{ provider, status: "error", error: `PASEO_AUTH_SYNC_OK:${env.PASEO_AUTH_SYNC_NONCE}` }] };
     });
     const listed = await listAccountsViaPaseoClient("srv_win");
     const remoteAgy = listed.accounts.find((a) => a.id === "antigravity-official");

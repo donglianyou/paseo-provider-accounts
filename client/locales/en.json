@@ -349,6 +349,7 @@
     "done": "Done"
   },
   "manager": {
+    "sourceCredentialRequired": "This account has no shareable source credential. Configure its API key or supported sign-in on the source host, then send it again.",
     "signInToTheCodexAccountWith": "Sign in to the Codex account with ChatGPT on {{sourceLabel}} before sending it to the target host.",
     "isOfflineWaitForItToReconnect": "{{label}} is offline. Wait for it to reconnect before making changes.",
     "accountSignedIn": "Account signed in",

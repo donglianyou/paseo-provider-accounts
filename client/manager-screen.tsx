@@ -1,3 +1,4 @@
+import { exportClaudeAuthRpc, importClaudeAuthRpc, type ClaudeSyncedAuth } from "../shared/contracts";
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import { portableLoginEntry } from "../shared/portable-login.mjs";
 import { detectRemoteBrowserAccess } from "./web";
@@ -86,8 +87,10 @@ import {
   exportMiniMaxAuthViaPaseoClient,
   exportQoderAuthViaPaseoClient,
   exportWorkBuddyAuthViaPaseoClient,
+  exportClaudeAuthViaPaseoClient,
   listAccountsViaPaseoClient,
   readSourceAccountSecretsViaPaseoClient,
+  type SourceAccountSecrets,
   saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
   saveProxySourceViaPaseoClient,
@@ -354,6 +357,8 @@ export function AccountsManagerView({
   const importWorkBuddyAuth = useRpc(importWorkBuddyAuthRpc);
   const exportMiniMaxAuth = useRpc(exportMiniMaxAuthRpc);
   const importMiniMaxAuth = useRpc(importMiniMaxAuthRpc);
+  const exportClaudeAuth = useRpc(exportClaudeAuthRpc);
+  const importClaudeAuth = useRpc(importClaudeAuthRpc);
   const exportAntigravityAuth = useRpc(exportAntigravityAuthRpc);
   const importAntigravityAuth = useRpc(importAntigravityAuthRpc);
   const toggleAccount = useRpc(toggleAccountRpc);
@@ -923,22 +928,16 @@ export function AccountsManagerView({
                 !isWorkBuddyDeploy &&
                 !isMiniMaxDeploy &&
                 !input.apiKey?.trim());
-      const inheritedSecrets = shouldInheritSourceSecrets && input.id
+      const inheritedSecrets: SourceAccountSecrets = shouldInheritSourceSecrets && input.id
         ? await readSourceAccountSecretsViaPaseoClient(deployOriginId, input.id, {
             kind: input.kind,
             antigravityMode: effectiveAntigravityMode,
             domesticPreset: input.domesticPreset,
             customTokenEnv: input.customTokenEnv,
-          }).catch(
-            () =>
-              ({}) as {
-                apiKey?: string;
-                claudeOauthToken?: string;
-                relayCheckinToken?: string;
-                relayCheckinUser?: string;
-                relayCheckinPath?: string;
-              },
-          )
+          }).catch((error: unknown) => {
+            if (deployMode) throw error;
+            return {};
+          })
         : {};
       const inheritedApiKey =
         !input.apiKey?.trim() &&
@@ -959,6 +958,39 @@ export function AccountsManagerView({
         input.relayCheckinUser === undefined ? inheritedSecrets.relayCheckinUser : undefined;
       const inheritedRelayCheckinPath =
         input.relayCheckinPath === undefined ? inheritedSecrets.relayCheckinPath : undefined;
+
+      let claudeAuth: ClaudeSyncedAuth | undefined;
+      if (input.kind === "claude-official" && deployTargets.length && input.id) {
+        const explicitOauth = input.claudeOauthToken?.trim();
+        const explicitKey = input.apiKey?.trim();
+        if (explicitOauth) claudeAuth = { kind: "oauth-token", token: explicitOauth };
+        else if (explicitKey) claudeAuth = { kind: "api-key", apiKey: explicitKey };
+        else if (inheritedClaudeOauthToken) claudeAuth = { kind: "oauth-token", token: inheritedClaudeOauthToken };
+        else if (inheritedApiKey) claudeAuth = { kind: "api-key", apiKey: inheritedApiKey };
+        else if (deployMode || input.mode === "edit") {
+          claudeAuth = deployOriginId === host.id
+            ? await exportClaudeAuth({ id: input.id })
+            : await exportClaudeAuthViaPaseoClient(deployOriginId, input.id);
+        }
+      }
+      const claudeOptionsFor = (targetId: string) => claudeAuth ? {
+        claudeAuth,
+        hydrateClaudeAuth: targetId === host.id && input.id
+          ? async (configDir?: string) => {
+              await importClaudeAuth({ id: input.id!, configDir, auth: claudeAuth! });
+            }
+          : undefined,
+      } : {};
+
+      const requiresSourceKey =
+        input.kind === "claude-relay" ||
+        input.kind === "codex-relay" || effectiveAntigravityMode === "api-key" ||
+        effectiveAntigravityMode === "relay";
+      if (deployMode && deployTargets.length && requiresSourceKey &&
+          !input.apiKey?.trim() && !input.claudeOauthToken?.trim() &&
+          !inheritedApiKey && !inheritedClaudeOauthToken) {
+        throw new Error(t("manager.sourceCredentialRequired"));
+      }
 
       if (
         options.deployModelKey &&
@@ -1190,6 +1222,7 @@ export function AccountsManagerView({
             }
           }
         } catch (authErr) {
+          if (deployMode) throw authErr;
           antigravityAuthSkipWarning =
             authErr instanceof Error ? authErr.message : String(authErr);
         }
@@ -1201,6 +1234,8 @@ export function AccountsManagerView({
               await importAntigravityAuth({
                 ...(input.id ? { id: input.id } : {}),
                 ...(antigravityHome ? { antigravityHome } : {}),
+                sourceServerId: deployOriginId,
+                sourceHome: exportedAntigravityAuth!.sourceHome,
                 tokenJson: exportedAntigravityAuth!.tokenJson,
               });
             }
@@ -1423,7 +1458,7 @@ export function AccountsManagerView({
         }
         if (
           input.kind === "claude-official" &&
-          (input.claudeOauthToken?.trim() ||
+          (claudeAuth || input.claudeOauthToken?.trim() ||
             inheritedClaudeOauthToken ||
             input.apiKey?.trim() ||
             inheritedApiKey)
@@ -1464,6 +1499,7 @@ export function AccountsManagerView({
                 ...(exportedAntigravityAuth
                   ? {
                       antigravityAuth: exportedAntigravityAuth,
+                      antigravityAuthSourceServerId: deployOriginId,
                       hydrateAntigravityAuth: hydrateAntigravityFor(target),
                     }
                   : {}),
@@ -1485,10 +1521,12 @@ export function AccountsManagerView({
               ? saveAccountViaPaseoClient(target, buildRemotePayload(), {
                   allowUpsert: true,
                   crossHostDeploy: true,
+                  ...claudeOptionsFor(target),
                   ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }),
                   ...(exportedAntigravityAuth
                     ? {
                         antigravityAuth: exportedAntigravityAuth,
+                        antigravityAuthSourceServerId: deployOriginId,
                         hydrateAntigravityAuth: hydrateAntigravityFor(target),
                       }
                     : {}),
@@ -1499,6 +1537,8 @@ export function AccountsManagerView({
                 })
               : saveProxySourceViaPaseoClient(target, agentId, proxySrc, {
                   enabled: input.enabled,
+                  crossHostDeploy: true,
+                  ...claudeOptionsFor(target),
                   apiKey: input.apiKey?.trim() || inheritedApiKey,
                   claudeOauthToken: input.claudeOauthToken?.trim() || inheritedClaudeOauthToken,
                   noProxy: input.noProxy,
@@ -1506,6 +1546,7 @@ export function AccountsManagerView({
                   ...(agentId === "antigravity" && exportedAntigravityAuth
                     ? {
                         antigravityAuth: exportedAntigravityAuth,
+                        antigravityAuthSourceServerId: deployOriginId,
                         hydrateAntigravityAuth: hydrateAntigravityFor(target),
                       }
                     : {}),
@@ -1547,6 +1588,7 @@ export function AccountsManagerView({
                     {
                       allowUpsert: isDeployToAnotherHost,
                       crossHostDeploy: isDeployToAnotherHost,
+                      ...(isDeployToAnotherHost ? claudeOptionsFor(onlyTarget) : {}),
                       deployModelKey: deployKeyTo(onlyTarget),
                       ensureRuntime: () => ensureRemoteRuntime(onlyTarget, { forceWhenPluginEnabled: true }),
                       ...(isDeployToAnotherHost && qoderBrowserAuth
@@ -1571,6 +1613,7 @@ export function AccountsManagerView({
                       ...(isDeployToAnotherHost && exportedAntigravityAuth
                         ? {
                             antigravityAuth: exportedAntigravityAuth,
+                            antigravityAuthSourceServerId: deployOriginId,
                             hydrateAntigravityAuth: hydrateAntigravityFor(onlyTarget),
                           }
                         : {}),
@@ -1653,6 +1696,7 @@ export function AccountsManagerView({
           const savedRemote = await saveAccountViaPaseoClient(serverId, remoteInput, {
             allowUpsert: true,
             crossHostDeploy: isDeployTarget,
+            ...(isDeployTarget ? claudeOptionsFor(serverId) : {}),
             deployModelKey: deployKeyTo(serverId),
             ensureRuntime: () => ensureRemoteRuntime(serverId, { forceWhenPluginEnabled: true }),
             ...(isDeployTarget && qoderBrowserAuth
@@ -1677,6 +1721,7 @@ export function AccountsManagerView({
             ...(isDeployTarget && exportedAntigravityAuth
               ? {
                   antigravityAuth: exportedAntigravityAuth,
+                  antigravityAuthSourceServerId: deployOriginId,
                   hydrateAntigravityAuth: hydrateAntigravityFor(serverId),
                 }
               : {}),

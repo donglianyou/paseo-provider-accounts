@@ -1,3 +1,4 @@
+import { detachSyncedAntigravity } from "./antigravity-auth-sync";
 import { randomUUID } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import { mkdir } from "node:fs/promises";
@@ -292,6 +293,7 @@ export class LoginManager {
     ) {
       const isolatedHome = childEnv.ANTIGRAVITY_HOME.trim();
       spawnEnv.HOME = isolatedHome;
+      spawnEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
       if (process.platform === "win32") {
         spawnEnv.USERPROFILE = isolatedHome;
         delete spawnEnv.HOMEDRIVE;
@@ -375,6 +377,17 @@ export class LoginManager {
           meta.kind !== "codex-official" ||
           (await inspectCodexCliLogin(binary, childEnv, true)) === "logged_in";
         if (job.status !== "running") return;
+        if (stored && meta.kind === "antigravity") {
+          try {
+            await detachSyncedAntigravity(paseo, providerId);
+          } catch {
+            job.status = "failed";
+            job.message = "Sign-in completed, but clearing the previous Antigravity sync binding failed.";
+            job.finishedAt = Date.now();
+            this.notifyWaiters(job);
+            return;
+          }
+        }
         job.status = stored ? "succeeded" : "failed";
         job.message = stored
           ? "Sign-in succeeded. Refreshing Paseo provider status..."

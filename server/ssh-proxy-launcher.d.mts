@@ -1,3 +1,4 @@
+export { ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
 import type net from "node:net";
 
 export interface HttpToSocksBridgeOptions {

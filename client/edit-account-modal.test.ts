@@ -439,6 +439,52 @@ describe("EditAccountModal save state and selection stability", () => {
     });
   });
 
+  it("requests the selected Antigravity login even when the cached provider status is unknown", async () => {
+    const onSubmit = vi.fn(async () => {});
+    const tree = renderModal(makeProps({
+      deployMode: true,
+      onSubmit,
+      editing: {
+        id: "antigravity",
+        label: "Antigravity",
+        kind: "antigravity",
+        antigravityMode: "google-oauth",
+        isBuiltin: true,
+        enabled: true,
+        authState: "unknown",
+        description: "",
+        extendsProvider: null,
+        canDelete: false,
+        canLogin: true,
+        canLogout: true,
+        supportsDeviceLogin: false,
+        authSummary: "",
+        accountEmail: null,
+        planType: null,
+        isolatedDir: null,
+        baseUrl: null,
+        hasApiKey: false,
+        maskedApiKey: null,
+        proxyUrl: null,
+        noProxy: null,
+        disableWebSearch: false,
+        models: [],
+        providerStatus: "unavailable",
+        providerError: null,
+      },
+      hosts: [
+        { serverId: "srv_idc", label: "IDC", status: "online" },
+        { serverId: "srv_mac", label: "Mac", status: "online" },
+      ] as EditAccountModalProps["hosts"],
+    }));
+    const [submit] = findAll(tree, (el) => el.type === ActionButton && el.props.variant === "primary");
+    await (submit!.props.onPress as () => Promise<void>)();
+    expect(onSubmit).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      targetServerIds: ["srv_mac"],
+      syncAntigravityAuth: true,
+    }));
+  });
+
   it("explains in deploy mode that sending to other hosts lets them directly use the current host login", () => {
     const deployProps = makeProps({
       deployMode: true,

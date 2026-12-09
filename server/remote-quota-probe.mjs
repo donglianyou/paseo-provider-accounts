@@ -1,3 +1,4 @@
+import { ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -1476,6 +1477,9 @@ async function probeAntigravity(account, config, route) {
   delete childEnv.GOOGLE_API_KEY;
   const isolatedHomeRaw =
     env.ANTIGRAVITY_HOME?.trim() || (!account.isBuiltin ? account.isolatedDir?.trim() : "");
+  if (isolatedHomeRaw || env.PASEO_ANTIGRAVITY_USE_TOKEN_FILE === "1") {
+    childEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
+  }
   if (!usesLauncher && isolatedHomeRaw) {
     const isolatedHome = expandHome(isolatedHomeRaw);
     childEnv.HOME = isolatedHome;
@@ -1500,6 +1504,7 @@ async function probeAntigravity(account, config, route) {
     os.devNull,
   ];
   try {
+    await ensureSyncedAntigravityAuth(env);
     const isWinCmd = isWin && /\.(?:cmd|bat)$/i.test(launch[0]);
     const { stdout } = await execFileAsync(
       isWinCmd && launch[0].includes(" ") ? `"${launch[0]}"` : launch[0],

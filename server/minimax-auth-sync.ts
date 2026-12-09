@@ -429,6 +429,8 @@ export async function writeLocalMiniMaxAuth(
   };
   await writeFileAtomic(paths.credentialPath, `${JSON.stringify(authDoc, null, 2)}\n`);
   await writeFileAtomic(paths.statePath, `${JSON.stringify(state, null, 2)}\n`);
+  const other = computeMiniMaxAuthPaths(dataDir, region === "cn" ? "en" : "cn");
+  await Promise.all([other.credentialPath, other.statePath].map((file) => rm(file, { force: true })));
 
   const existingRegions = await readExistingRegionsMap(paths.regionPrefPath);
   const regionPrefDoc = {

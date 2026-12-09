@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { antigravitySnapshotPath, ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
@@ -72,6 +73,48 @@ describe("antigravity-auth-sync", () => {
     const readRes = await readLocalAntigravityAuth({ homedir: () => home, antigravityHome: () => "" });
     expect(readRes.email).toBe("owner@example.com");
     expect(JSON.parse(readRes.tokenJson).token.refresh_token).toBe("1//sample-refresh");
+  });
+
+  test("restores overwritten and missing tokens and keeps newer same-account refreshes", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "paseo-agy-recover-"));
+    tempDirs.push(home);
+    const paseoHome = path.join(home, ".paseo");
+    const fakePaseo = {} as Parameters<typeof importAntigravityAuth>[0];
+    const token = (email: string, year: number) => JSON.stringify({
+      id_token_email: email,
+      token: { access_token: "test-token", expiry: `${year}-01-01T00:00:00Z` },
+    });
+    const owner = "owner@example.com";
+    await importAntigravityAuth(fakePaseo, { tokenJson: token(owner, 2028) }, {
+      homedir: () => home, paseoHome: () => paseoHome,
+    });
+    const snapshotPath = antigravitySnapshotPath("antigravity", paseoHome);
+    const tokenPath = getAntigravityTokenPath(home);
+    const snapshot = JSON.parse(await readFile(snapshotPath, "utf8"));
+    expect(snapshot.writer_id).toMatch(/^paseo-sync-[0-9a-f]+$/);
+    if (process.platform !== "win32") expect((await stat(snapshotPath)).mode & 0o777).toBe(0o600);
+    const env = {
+      PASEO_ANTIGRAVITY_PROVIDER_ID: "antigravity",
+      PASEO_ANTIGRAVITY_AUTH_SOURCE_SERVER: "srv_upstream",
+    };
+    await mkdir(path.dirname(snapshotPath), { recursive: true });
+    await writeFile(path.join(path.dirname(snapshotPath), "..", "codex-source-routes.json"),
+      JSON.stringify({ srv_upstream: { sshHost: "test-upstream" } }));
+    const opts = { home, paseoHome, platform: "freebsd" as const };
+    await writeFile(tokenPath, token("wrong@example.com", 2030));
+    await ensureSyncedAntigravityAuth(env, {
+      ...opts, execSsh: async () => token("wrong@example.com", 2030),
+    });
+    const restored = JSON.parse(await readFile(tokenPath, "utf8"));
+    expect(restored.id_token_email).toBe(owner);
+    expect(restored.writer_id).not.toBe(snapshot.writer_id);
+
+    await rm(tokenPath);
+    await ensureSyncedAntigravityAuth(env, { ...opts, execSsh: async () => token(owner, 2029) });
+    expect(JSON.parse(await readFile(tokenPath, "utf8")).token.expiry).toContain("2029");
+    await writeFile(tokenPath, token(owner.toUpperCase(), 2030));
+    await ensureSyncedAntigravityAuth(env, opts);
+    expect(JSON.parse(await readFile(snapshotPath, "utf8")).token.expiry).toContain("2030");
   });
 
   test("exportAntigravityAuth and importAntigravityAuth work locally via deps", async () => {

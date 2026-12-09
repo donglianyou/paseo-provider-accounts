@@ -1,3 +1,4 @@
+import { ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { devNull, homedir, tmpdir, userInfo } from "node:os";
@@ -318,6 +319,9 @@ async function readAntigravity(
   delete childEnv.GEMINI_API_KEY;
   delete childEnv.GOOGLE_API_KEY;
   const isolatedHomeRaw = env.ANTIGRAVITY_HOME?.trim() || (!account.isBuiltin ? account.isolatedDir?.trim() : "");
+  if (isolatedHomeRaw || env.PASEO_ANTIGRAVITY_USE_TOKEN_FILE === "1") {
+    childEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
+  }
   if (!usesLauncher && isolatedHomeRaw) {
     const isolatedHome = expandUserPath(isolatedHomeRaw);
     childEnv.HOME = isolatedHome;
@@ -331,6 +335,7 @@ async function readAntigravity(
     }
   }
   try {
+    await ensureSyncedAntigravityAuth(env);
     const args = [
       ...launch.slice(1, acp < 0 ? undefined : acp),
       "-p",

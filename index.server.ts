@@ -9,6 +9,8 @@ import {
   deleteSshRouteRpc,
   discoverModelsRpc,
   exportAntigravityAuthRpc,
+  exportClaudeAuthRpc,
+  importClaudeAuthRpc,
   exportMiniMaxAuthRpc,
   exportQoderAuthRpc,
   exportWorkBuddyAuthRpc,
@@ -58,6 +60,8 @@ import { readApiBalance, readRelayAccountQuota } from "./server/api-balance";
 import { CheckinManager } from "./server/checkin-manager";
 import { codexPoolMembers, readCodexQuota } from "./server/codex-quota";
 import { deployAcpKey } from "./server/deploy-acp-key";
+import { ensureSyncedAntigravityAuth } from "./server/antigravity-storage.mjs";
+import { exportClaudeAuth, importClaudeAuth } from "./server/claude-auth-sync";
 import { exportAntigravityAuth, importAntigravityAuth } from "./server/antigravity-auth-sync";
 import { exportMiniMaxAuth, importMiniMaxAuth } from "./server/minimax-auth-sync";
 import { exportQoderAuth, importQoderAuth } from "./server/qoder-auth-sync";
@@ -149,8 +153,12 @@ export default function contribute(server: PluginServerContext) {
   // right before any agent session opens.
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     ensureReconciledOnce(paseo);
+    const resolvedConfig = await paseo.config.get().catch(() => null);
+    const providerEnv = asStringRecord(resolvedConfig?.config.providers?.[request.provider]?.env);
+    await ensureSyncedAntigravityAuth(providerEnv);
     try {
-      const { config } = await paseo.config.get();
+      if (!resolvedConfig) return;
+      const { config } = resolvedConfig;
       const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
       if (request.provider === "antigravity") {
         await ensureAntigravityCommandHealed(paseo, rawProviders).catch(() => undefined);
@@ -283,6 +291,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(importMiniMaxAuthRpc, async (input, { paseo }) => {
     return importMiniMaxAuth(paseo, input);
   });
+
+  server.handle(exportClaudeAuthRpc, (input, { paseo }) => exportClaudeAuth(paseo, input));
+  server.handle(importClaudeAuthRpc, (input, { paseo }) => importClaudeAuth(paseo, input));
 
   server.handle(exportAntigravityAuthRpc, async (input, { paseo }) => {
     return exportAntigravityAuth(paseo, input);

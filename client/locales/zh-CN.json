@@ -349,6 +349,7 @@
     "done": "完成"
   },
   "manager": {
+    "sourceCredentialRequired": "来源账号缺少可下发的凭据。请在来源主机配置该账号的 API 密钥或可同步的登录方式，然后重新下发。",
     "signInToTheCodexAccountWith": "请先在右上角的「{{sourceLabel}}」完成对应 Codex 账号的 ChatGPT 官方登录，再下发到目标主机。",
     "isOfflineWaitForItToReconnect": "主机「{{label}}」当前离线，请等待上线后再管理。",
     "accountSignedIn": "账号登录成功",

@@ -1,3 +1,8 @@
+import { CLAUDE_AUTH_EXPORT_SCRIPT, CLAUDE_AUTH_HYDRATE_SCRIPT } from "../shared/claude-auth-scripts";
+import { ClaudeSyncedAuthSchema, type ClaudeSyncedAuth } from "../shared/contracts";
+import {
+  ANTIGRAVITY_PROVIDER_ID_ENV, ANTIGRAVITY_AUTH_SOURCE_SERVER_ENV, ANTIGRAVITY_AUTH_SOURCE_HOME_ENV,
+} from "../shared/contracts";
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import {
   ACCOUNT_EMAIL_ENV,
@@ -277,6 +282,7 @@ function stripSourceBindingEnv(env: Record<string, string>): void {
   delete env.PASEO_PROXY_SOURCE_TARGET_CMD;
   delete env.PASEO_ORIGINAL_COMMAND;
   delete env.PASEO_ANTIGRAVITY_USE_TOKEN_FILE;
+  delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
 }
 
 function stripRelayCheckinEnv(env: Record<string, string>): void {
@@ -515,6 +521,14 @@ export async function listAccountsViaPaseoClient(
   ]);
 
   let rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  const syncedAntigravity = Object.values(rawProviders)
+    .map((provider) => antigravityRepairEnv(asStringRecord(provider.env)))
+    .filter((env) => env[ANTIGRAVITY_PROVIDER_ID_ENV]);
+  if (syncedAntigravity.length) {
+    await options?.ensureRuntime?.();
+    await runRemoteAuthWrite(client, "agy-auth-verify", ANTIGRAVITY_REPAIR_SCRIPT,
+      { envs: syncedAntigravity }, await detectRemoteIsWindows(client, config));
+  }
   let snapshotMap = new Map(
     (snapshot.entries ?? []).map((entry) => [entry.provider, entry] as const),
   );
@@ -1024,7 +1038,7 @@ export async function listAccountsViaPaseoClient(
 // `.auth/machine_id` and `.auth/user` atomically on any remote host (POSIX or Windows),
 // even when `provider-accounts` is not installed on that target.
 export const QODER_AUTH_HYDRATE_SCRIPT =
-  "import { randomBytes } from 'node:crypto'; import { mkdir, rename, rm, writeFile } from 'node:fs/promises'; import { homedir } from 'node:os'; import { join } from 'node:path'; const u = (process.env.PASEO_QODER_SYNC_USER || '').trim(); const m = (process.env.PASEO_QODER_SYNC_MACHINE_ID || '').trim(); if (!u || !m) process.exit(1); const dirEnv = process.env.PASEO_QODER_SYNC_DIR_ENV || ''; const rawDir = ((dirEnv && process.env[dirEnv]) || '').trim(); const home = homedir(); const baseDir = !rawDir ? join(home, process.env.PASEO_QODER_SYNC_DIR_NAME || '.qoder') : rawDir === '~' ? home : (rawDir.startsWith('~/') || rawDir.startsWith('~\\\\')) ? join(home, rawDir.slice(2)) : rawDir; const authDir = join(baseDir, '.auth'); await mkdir(authDir, { recursive: true, mode: 0o700 }); const writeAtomic = async (name, val) => { const dest = join(authDir, name); const tmp = dest + '.' + randomBytes(6).toString('hex') + '.tmp'; try { await writeFile(tmp, val, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); await rename(tmp, dest); } finally { await rm(tmp, { force: true }).catch(() => undefined); } }; await writeAtomic('machine_id', m); await writeAtomic('user', u); const nonce = process.env.PASEO_QODER_SYNC_NONCE || ''; if (nonce) console.error('PASEO_QODER_SYNC_OK:' + nonce);";
+  "import { randomBytes } from 'node:crypto'; import { mkdir, rename, rm, writeFile } from 'node:fs/promises'; import { homedir } from 'node:os'; import { join } from 'node:path'; const u = (process.env.PASEO_QODER_SYNC_USER || '').trim(); const m = (process.env.PASEO_QODER_SYNC_MACHINE_ID || '').trim(); if (!u || !m) process.exit(1); const dirEnv = process.env.PASEO_QODER_SYNC_DIR_ENV || ''; const rawDir = ((dirEnv && process.env[dirEnv]) || '').trim(); const home = homedir(); const baseDir = !rawDir ? join(home, process.env.PASEO_QODER_SYNC_DIR_NAME || '.qoder') : rawDir === '~' ? home : (rawDir.startsWith('~/') || rawDir.startsWith('~\\\\')) ? join(home, rawDir.slice(2)) : rawDir; const authDir = join(baseDir, '.auth'); await mkdir(authDir, { recursive: true, mode: 0o700 }); const writeAtomic = async (name, val) => { const dest = join(authDir, name); const tmp = dest + '.' + randomBytes(6).toString('hex') + '.tmp'; try { await writeFile(tmp, val, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); await rename(tmp, dest); } finally { await rm(tmp, { force: true }).catch(() => undefined); } }; await writeAtomic('machine_id', m); await writeAtomic('user', u); await rm(join(authDir, 'user.json'), { force: true }); const nonce = process.env.PASEO_QODER_SYNC_NONCE || ''; if (nonce) console.error('PASEO_QODER_SYNC_OK:' + nonce);";
 
 // Single-line, double-quote-free ESM one-shot hydrator that writes WorkBuddy
 // `paseo-auth-snapshot.json` atomically on any remote host (POSIX or Windows),
@@ -1033,7 +1047,7 @@ export const WORKBUDDY_AUTH_HYDRATE_SCRIPT =
   "import { randomBytes } from 'node:crypto'; import { mkdir, rename, rm, writeFile } from 'node:fs/promises'; import { homedir } from 'node:os'; import { join } from 'node:path'; const b64 = (process.env.PASEO_WORKBUDDY_SYNC_PAYLOAD_B64 || '').trim(); if (!b64) process.exit(1); const payload = Buffer.from(b64, 'base64').toString('utf8'); const parsed = JSON.parse(payload); if (!parsed || typeof parsed !== 'object' || (!parsed.session && !parsed.authToken)) process.exit(1); const rawDir = (process.env.CODEBUDDY_CONFIG_DIR || '').trim(); const home = homedir(); const baseDir = !rawDir ? join(home, '.workbuddy') : rawDir === '~' ? home : (rawDir.startsWith('~/') || rawDir.startsWith('~\\\\')) ? join(home, rawDir.slice(2)) : rawDir; await mkdir(baseDir, { recursive: true, mode: 0o700 }); const dest = join(baseDir, 'paseo-auth-snapshot.json'); const tmp = dest + '.' + randomBytes(6).toString('hex') + '.tmp'; try { await writeFile(tmp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); await rename(tmp, dest); } finally { await rm(tmp, { force: true }).catch(() => undefined); } const nonce = process.env.PASEO_WORKBUDDY_SYNC_NONCE || ''; if (nonce) console.error('PASEO_WORKBUDDY_SYNC_OK:' + nonce);";
 
 export const MINIMAX_AUTH_HYDRATE_SCRIPT =
-  "import { createHash, randomBytes } from 'node:crypto'; import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { join, resolve } from 'node:path'; const b64 = (process.env.PASEO_MINIMAX_SYNC_PAYLOAD_B64 || '').trim(); if (!b64) process.exit(1); const parsed = JSON.parse(Buffer.from(b64, 'base64').toString('utf8')); const region = parsed && (parsed.region === 'cn' || parsed.region === 'en') ? parsed.region : null; const r = parsed && parsed.record; if (!region || !r || typeof r !== 'object' || Array.isArray(r) || !Number.isInteger(r.schemaVersion) || r.schemaVersion < 1 || typeof r.accessToken !== 'string' || !r.accessToken || typeof r.refreshToken !== 'string' || !r.refreshToken || r.tokenType !== 'Bearer' || r.clientId !== 'mcode-public' || !Array.isArray(r.scopes) || r.audience !== 'agent-backend' || typeof r.expiresAtMs !== 'number' || !Number.isFinite(r.expiresAtMs) || !Number.isSafeInteger(r.generation) || r.generation < 0) process.exit(1); const rawDir = (process.env.MINIMAX_DATA_DIR || '').trim(); const home = homedir(); const dataDir = resolve(!rawDir ? join(home, '.minimax') : rawDir === '~' ? home : (rawDir.startsWith('~/') || rawDir.startsWith('~\\\\')) ? join(home, rawDir.slice(2)) : rawDir); const authHome = join(dataDir, 'auth'); const prodDir = join(authHome, 'prod'); const regDir = join(prodDir, region); const nsDir = join(regDir, 'mcode-public'); const prefDir = join(dataDir, 'preferences'); const isWin = process.platform === 'win32'; mkdirSync(dataDir, { recursive: true, mode: 0o700 }); for (const d of [authHome, prodDir, regDir, nsDir, prefDir]) { mkdirSync(d, { recursive: true, mode: 0o700 }); if (!isWin) chmodSync(d, 0o700); } const nul = String.fromCharCode(0); const acct = createHash('sha256').update(authHome + nul + 'mcode-public').digest('base64url'); const key = 'com.minimax.mcode.oauth.prod.' + region + nul + acct; const wr = (dst, txt) => { const tmp = dst + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(tmp, txt, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); if (!isWin) chmodSync(tmp, 0o600); renameSync(tmp, dst); } finally { rmSync(tmp, { force: true }); } }; wr(join(nsDir, 'auth.json'), JSON.stringify({ schemaVersion: 1, records: { [key]: r } }, null, 2) + '\\n'); wr(join(nsDir, 'auth-state.json'), JSON.stringify({ schemaVersion: 2, status: 'authenticated', storeKind: 'file', clientId: r.clientId, scopes: r.scopes, audience: r.audience, buildEnv: 'prod', region, generation: r.generation, expiresAtMs: r.expiresAtMs }, null, 2) + '\\n'); const prefPath = join(prefDir, 'mcode-region.json'); let prev = {}; try { const p = JSON.parse(readFileSync(prefPath, 'utf8')); if (p && p.version === 1 && p.regions && typeof p.regions === 'object') { for (const [k, v] of Object.entries(p.regions)) { if ((k === 'dev' || k === 'test' || k === 'staging' || k === 'prod') && (v === 'cn' || v === 'en')) prev[k] = v; } } } catch {} wr(prefPath, JSON.stringify({ version: 1, regions: { ...prev, prod: region }, updatedAtMs: Date.now() }, null, 2) + '\\n'); console.error('PASEO_MINIMAX_SYNC_OK:' + (process.env.PASEO_MINIMAX_SYNC_NONCE || '')); process.exit(1);";
+  "import { createHash, randomBytes } from 'node:crypto'; import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { join, resolve } from 'node:path'; const b64 = (process.env.PASEO_MINIMAX_SYNC_PAYLOAD_B64 || '').trim(); if (!b64) process.exit(1); const parsed = JSON.parse(Buffer.from(b64, 'base64').toString('utf8')); const region = parsed && (parsed.region === 'cn' || parsed.region === 'en') ? parsed.region : null; const r = parsed && parsed.record; if (!region || !r || typeof r !== 'object' || Array.isArray(r) || !Number.isInteger(r.schemaVersion) || r.schemaVersion < 1 || typeof r.accessToken !== 'string' || !r.accessToken || typeof r.refreshToken !== 'string' || !r.refreshToken || r.tokenType !== 'Bearer' || r.clientId !== 'mcode-public' || !Array.isArray(r.scopes) || r.audience !== 'agent-backend' || typeof r.expiresAtMs !== 'number' || !Number.isFinite(r.expiresAtMs) || !Number.isSafeInteger(r.generation) || r.generation < 0) process.exit(1); const rawDir = (process.env.MINIMAX_DATA_DIR || '').trim(); const home = homedir(); const dataDir = resolve(!rawDir ? join(home, '.minimax') : rawDir === '~' ? home : (rawDir.startsWith('~/') || rawDir.startsWith('~\\\\')) ? join(home, rawDir.slice(2)) : rawDir); const authHome = join(dataDir, 'auth'); const prodDir = join(authHome, 'prod'); const regDir = join(prodDir, region); const nsDir = join(regDir, 'mcode-public'); const prefDir = join(dataDir, 'preferences'); const isWin = process.platform === 'win32'; mkdirSync(dataDir, { recursive: true, mode: 0o700 }); for (const d of [authHome, prodDir, regDir, nsDir, prefDir]) { mkdirSync(d, { recursive: true, mode: 0o700 }); if (!isWin) chmodSync(d, 0o700); } const nul = String.fromCharCode(0); const acct = createHash('sha256').update(authHome + nul + 'mcode-public').digest('base64url'); const key = 'com.minimax.mcode.oauth.prod.' + region + nul + acct; const wr = (dst, txt) => { const tmp = dst + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(tmp, txt, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); if (!isWin) chmodSync(tmp, 0o600); renameSync(tmp, dst); } finally { rmSync(tmp, { force: true }); } }; wr(join(nsDir, 'auth.json'), JSON.stringify({ schemaVersion: 1, records: { [key]: r } }, null, 2) + '\\n'); wr(join(nsDir, 'auth-state.json'), JSON.stringify({ schemaVersion: 2, status: 'authenticated', storeKind: 'file', clientId: r.clientId, scopes: r.scopes, audience: r.audience, buildEnv: 'prod', region, generation: r.generation, expiresAtMs: r.expiresAtMs }, null, 2) + '\\n'); const otherDir = join(prodDir, region === 'cn' ? 'en' : 'cn', 'mcode-public'); for (const f of ['auth.json', 'auth-state.json']) rmSync(join(otherDir, f), { force: true }); const prefPath = join(prefDir, 'mcode-region.json'); let prev = {}; try { const p = JSON.parse(readFileSync(prefPath, 'utf8')); if (p && p.version === 1 && p.regions && typeof p.regions === 'object') { for (const [k, v] of Object.entries(p.regions)) { if ((k === 'dev' || k === 'test' || k === 'staging' || k === 'prod') && (v === 'cn' || v === 'en')) prev[k] = v; } } } catch {} wr(prefPath, JSON.stringify({ version: 1, regions: { ...prev, prod: region }, updatedAtMs: Date.now() }, null, 2) + '\\n'); console.error('PASEO_MINIMAX_SYNC_OK:' + (process.env.PASEO_MINIMAX_SYNC_NONCE || '')); process.exit(1);";
 
 const MAX_MINIMAX_RECORD_BYTES = 32_768;
 
@@ -1079,7 +1093,7 @@ async function tryHydrateRemoteQoderViaTerminal(
     `h=os.homedir(),r=(x.d||'').trim(),bd=r?(r==='~'?h:r.startsWith('~/')||r.startsWith('~'+p.sep)?p.join(h,r.slice(2)):r):p.join(h,x.f),ad=p.join(bd,'.auth');` +
     `fs.mkdirSync(ad,{recursive:true,mode:0o700});` +
     `for(const[k,v]of[['machine_id',x.m],['user',x.u]]){const dst=p.join(ad,k),t=dst+'.'+c.randomBytes(6).toString('hex')+'.tmp';try{fs.writeFileSync(t,v,{encoding:'utf8',mode:0o600,flag:'wx'});fs.renameSync(t,dst)}finally{fs.rmSync(t,{force:true})}}` +
-    `console.log('QH_'+'O_'+n)}` +
+    `fs.rmSync(p.join(ad,'user.json'),{force:true});console.log('QH_'+'O_'+n)}` +
     `catch(z){console.log('QH_'+'E_'+n);console.log(Buffer.from(String(z&&z.message||z),'utf8').toString('base64'));console.log('QH_'+'EE_'+n)}process.exit(0)})"`;
 
   const term = await client.terminals.create({
@@ -1440,85 +1454,49 @@ export async function exportWorkBuddyAuthViaPaseoClient(
     return { kind: "auth-token", token: authToken };
   }
 
-  if (!client.terminals?.create) {
-    throw new Error(
-      "Cannot read WorkBuddy sign-in from the remote source host (terminal API unavailable).",
-    );
-  }
-  const workspaceId = await pickRemoteWorkspaceId(client);
-  if (!workspaceId) {
-    throw new Error(
-      "The selected source host has no workspace available to read WorkBuddy sign-in. Open a workspace on that host, configure an SSH route, or enter a CODEBUDDY_API_KEY.",
-    );
-  }
-
-  const nonce = randomNonce();
-  const okBegin = `__WEXP_OK_${nonce}__`;
-  const okEnd = `__WEXP_OKE_${nonce}__`;
-  const errBegin = `__WEXP_ERR_${nonce}__`;
-  const errEnd = `__WEXP_ERRE_${nonce}__`;
-  const payloadB64 = utf8ToBase64(
-    JSON.stringify({
-      dir: env.CODEBUDDY_CONFIG_DIR?.trim() || "",
-      snap: env.CODEBUDDY_AUTH_SNAPSHOT_PATH?.trim() || "",
-    }),
-  );
-  const cmd =
-    `node -e "const fs=require('fs'),os=require('os'),p=require('path'),n='${nonce}';` +
-    `const emit=(t,s)=>{console.log('__WEXP_'+t+'_'+n+'__');for(let i=0;i<s.length;i+=120)console.log(s.slice(i,i+120));console.log('__WEXP_'+t+'E_'+n+'__')};` +
-    `try{const x=JSON.parse(Buffer.from('${payloadB64}','base64').toString('utf8')),h=os.homedir();` +
-    `const exp=(v)=>!v?'':v==='~'?h:(v.startsWith('~/')||v.startsWith('~'+p.sep))?p.join(h,v.slice(2)):v;` +
-    `const bd=exp(x.dir)||p.join(h,'.workbuddy'),ok=(s)=>Boolean(s&&typeof s==='object'&&!Array.isArray(s)&&s.auth&&typeof s.auth==='object'&&typeof s.auth.accessToken==='string'&&s.auth.accessToken.trim()&&s.account&&typeof s.account==='object');` +
-    `for(const sp of [exp(x.snap),p.join(bd,'paseo-auth-snapshot.json')].filter(Boolean)){try{const j=JSON.parse(fs.readFileSync(sp,'utf8'));if(ok(j?.session)){emit('OK',Buffer.from(JSON.stringify({kind:'session',sessionJson:JSON.stringify(j.session)}),'utf8').toString('base64'));process.exit(0)}if(typeof j?.authToken==='string'&&j.authToken.trim()){emit('OK',Buffer.from(JSON.stringify({kind:'auth-token',token:j.authToken.trim()}),'utf8').toString('base64'));process.exit(0)}}catch{}}` +
-    `const base=process.platform==='darwin'?p.join(h,'Library','Application Support','CodeBuddyExtension'):process.platform==='win32'?p.join(process.env.LOCALAPPDATA||p.join(h,'AppData','Local'),'CodeBuddyExtension'):p.join(h,'.local','share','CodeBuddyExtension');` +
-    `const ad=p.join(base,'Data','Public','auth');let enc=false;` +
-    `for(const f of ['Tencent-Cloud.coding-copilot.info','workbuddy-desktop.info']){try{const j=JSON.parse(fs.readFileSync(p.join(ad,f),'utf8'));if(ok(j)){emit('OK',Buffer.from(JSON.stringify({kind:'session',sessionJson:JSON.stringify(j)}),'utf8').toString('base64'));process.exit(0)}if(j?.auth?.accessToken&&typeof j.auth.accessToken==='object'&&j.auth.accessToken.$wbEncrypted)enc=true}catch{}}` +
-    `throw new Error(enc?'WorkBuddy Desktop local session is encrypted. Sign in once with standalone codebuddy CLI on the source host, or enter a CODEBUDDY_API_KEY.':'WorkBuddy sign-in credentials not found on source host.')}` +
-    `catch(e){emit('ERR',Buffer.from(String(e&&e.message||e),'utf8').toString('base64'))}"`;
-
-  const term = await client.terminals.create({
-    workspaceId,
+  const preset = classifyProviderMeta(id, cfg ?? {}).domesticPreset;
+  const result = await runRemoteNodeJson<WorkBuddyExportedAuth>(client, {
     name: "workbuddy-auth-export",
-  });
-  try {
-    term.write(`${cmd}\r`);
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      const cap = await term.capture({ start: 0, stripAnsi: true });
-      const lines = cap.lines ?? [];
-      const parsed = extractLastFramedJson<{ kind?: unknown; sessionJson?: unknown; token?: unknown }>(
-        lines,
-        okBegin,
-        okEnd,
-      );
-      if (parsed) {
-        if (parsed.kind === "session" && typeof parsed.sessionJson === "string") {
-          const sessionJson = parsed.sessionJson.trim();
-          if (!sessionJson || sessionJson.includes("\0") || sessionJson.length > MAX_WORKBUDDY_SESSION_BYTES) {
-            throw new Error("WorkBuddy session credentials on the source host are invalid or exceed size limits.");
-          }
-          return { kind: "session", sessionJson };
-        }
-        if (parsed.kind === "auth-token" && typeof parsed.token === "string") {
-          const token = parsed.token.trim();
-          if (!token || token.includes("\0") || token.length > MAX_WORKBUDDY_TOKEN_BYTES) {
-            throw new Error("WorkBuddy auth token on the source host is invalid.");
-          }
-          return { kind: "auth-token", token };
-        }
-        throw new Error("WorkBuddy credentials on the source host are incomplete.");
-      }
-      const errB64 = extractLastFramedBase64(lines, errBegin, errEnd);
-      if (errB64 !== null) {
-        const errMsg = base64ToUtf8(errB64).trim();
-        throw new Error(errMsg || "Source host is not signed in to WorkBuddy.");
-      }
-      await delay(150);
-    }
-    throw new Error("Timed out reading WorkBuddy sign-in credentials from the source host.");
-  } finally {
-    await term.kill().catch(() => undefined);
+    payload: {
+      dir: env.CODEBUDDY_CONFIG_DIR?.trim(),
+      snapshot: env.CODEBUDDY_AUTH_SNAPSHOT_PATH?.trim(),
+      defaultDir: preset === "codebuddy" ? ".codebuddy" : ".workbuddy",
+    },
+    script: String.raw`
+const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+const home = os.homedir();
+const expand = (v) => v === '~' ? home : /^~[\\/]/.test(v || '') ? path.join(home, v.slice(2)) : v;
+const configDir = expand(payload.dir) || path.join(home, payload.defaultDir);
+const load = (file) => {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+};
+const valid = (session) => typeof session?.auth?.accessToken === 'string' &&
+  session.auth.accessToken.trim() && session.account && typeof session.account === 'object';
+for (const file of [expand(payload.snapshot), path.join(configDir, 'paseo-auth-snapshot.json')].filter(Boolean)) {
+  const doc = load(file);
+  if (valid(doc?.session)) return { kind: 'session', sessionJson: JSON.stringify(doc.session) };
+  if (typeof doc?.authToken === 'string' && doc.authToken.trim()) {
+    return { kind: 'auth-token', token: doc.authToken.trim() };
   }
+}
+const base = process.platform === 'darwin' ? path.join(home, 'Library', 'Application Support')
+  : process.platform === 'win32' ? process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
+  : path.join(home, '.local', 'share');
+const authDir = path.join(base, 'CodeBuddyExtension', 'Data', 'Public', 'auth');
+let encrypted = false;
+for (const name of ['Tencent-Cloud.coding-copilot.info', 'workbuddy-desktop.info']) {
+  const session = load(path.join(authDir, name));
+  if (valid(session)) return { kind: 'session', sessionJson: JSON.stringify(session) };
+  encrypted ||= Boolean(session?.auth?.accessToken?.$wbEncrypted);
+}
+throw new Error(encrypted
+  ? 'WorkBuddy Desktop session is encrypted. Sign in with the standalone CLI or enter a CODEBUDDY_API_KEY.'
+  : 'No portable WorkBuddy or CodeBuddy login was found.');
+`,
+  });
+  if (result.kind === "session" && result.sessionJson.length <= MAX_WORKBUDDY_SESSION_BYTES) return result;
+  if (result.kind === "auth-token" && result.token.length <= MAX_WORKBUDDY_TOKEN_BYTES) return result;
+  throw new Error("WorkBuddy or CodeBuddy credentials from the source host are invalid.");
 }
 
 async function hydrateRemoteWorkBuddyAuth(
@@ -1734,6 +1712,8 @@ writeAtomic(path.join(nsDir, 'auth-state.json'), JSON.stringify({
   generation: r.generation,
   expiresAtMs: r.expiresAtMs,
 }, null, 2) + '\\n');
+const otherDir = path.join(prodDir, region === 'cn' ? 'en' : 'cn', 'mcode-public');
+for (const name of ['auth.json', 'auth-state.json']) fs.rmSync(path.join(otherDir, name), { force: true });
 const prefPath = path.join(prefDir, 'mcode-region.json');
 let prev = {};
 try {
@@ -1983,11 +1963,7 @@ export async function saveCodexSourceViaPaseoClient(
   if (sameIdPrevious) {
     const sameIdEnv = asStringRecord(sameIdPrevious.env);
     const sameIdBinding = readCodexSourceBinding(sameIdEnv);
-    if (
-      sameIdBinding &&
-      sameIdBinding.serverId === source.serverId &&
-      sameIdBinding.providerId === source.providerId
-    ) {
+    if (sameIdBinding) {
       canRebindSameId = true;
     } else if (
       sameIdPrevious.extends === "codex" &&
@@ -2190,6 +2166,26 @@ export async function syncCodexSourceDependentsViaPaseoClient(
   return { refreshedHosts, failedHosts };
 }
 
+const ANTIGRAVITY_REPAIR_SCRIPT = `
+{
+const fs = require('node:fs');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const home = process.env.PASEO_HOME || path.join(require('node:os').homedir(), '.paseo');
+let config = {};
+try { config = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')); } catch {}
+const plugin = config.plugins?.['provider-accounts'];
+const candidates = [
+  plugin?.path && path.join(plugin.path, 'server', 'antigravity-storage.mjs'),
+  path.join(home, 'plugin-data', 'provider-accounts', 'runtime', 'antigravity-storage.mjs'),
+];
+const modulePath = candidates.find((candidate) => candidate && fs.existsSync(candidate));
+if (!modulePath) throw new Error('The Antigravity sync runtime is missing on this host.');
+const { ensureSyncedAntigravityAuth } = await import(pathToFileURL(modulePath).href);
+await Promise.all(payload.envs.map((env) => ensureSyncedAntigravityAuth(env)));
+}
+`;
+
 const MAX_ANTIGRAVITY_TOKEN_BYTES = 32_768;
 
 const ANTIGRAVITY_AUTH_EXPORT_SCRIPT = `
@@ -2205,9 +2201,18 @@ const candidates = iso
 if (!iso && (process.env.ANTIGRAVITY_HOME || '').trim()) {
   candidates.push(path.join(process.env.ANTIGRAVITY_HOME.trim(), 'antigravity-oauth-token'));
 }
+if (!iso && process.platform === 'darwin') candidates.push(null);
 for (const p of candidates) {
   try {
-    const raw = fs.readFileSync(p, 'utf8');
+    let raw;
+    if (p) raw = fs.readFileSync(p, 'utf8');
+    else {
+      raw = require('node:child_process').execFileSync('/usr/bin/security',
+        ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w'],
+        { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      const prefix = 'go-keyring-base64:';
+      if (raw.startsWith(prefix)) raw = Buffer.from(raw.slice(prefix.length), 'base64').toString('utf8');
+    }
     const parsed = JSON.parse(raw);
     const tok = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.token : null;
     if (tok && typeof tok === 'object' && !Array.isArray(tok) &&
@@ -2224,56 +2229,98 @@ for (const p of candidates) {
 throw new Error('Antigravity OAuth token file was not found on the source host (desktop hosts using OS keychain do not store a portable token file).');
 `;
 
-const ANTIGRAVITY_AUTH_HYDRATE_ONESHOT_SCRIPT =
-  "import { randomBytes } from 'node:crypto'; import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { dirname, join } from 'node:path'; const raw = Buffer.from(process.env.PASEO_AGY_SYNC_PAYLOAD_B64 || '', 'base64').toString('utf8'); const parsed = JSON.parse(raw); const tok = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.token : null; if (!tok || typeof tok !== 'object' || (!(typeof tok.refresh_token === 'string' && tok.refresh_token.trim()) && !(typeof tok.access_token === 'string' && tok.access_token.trim()))) { console.error('PASEO_AGY_SYNC_INVALID'); process.exit(1); } const h = homedir(); const rawIso = (process.env.PASEO_AGY_SYNC_HOME || '').trim(); const targetHome = !rawIso ? h : rawIso === '~' ? h : (rawIso.startsWith('~/') || rawIso.startsWith('~\\\\')) ? join(h, rawIso.slice(2)) : rawIso; const dest = join(targetHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'); mkdirSync(dirname(dest), { recursive: true, mode: 0o700 }); const tmp = dest + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(tmp, JSON.stringify(parsed) + '\\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(tmp, dest); } finally { rmSync(tmp, { force: true }); } console.error('PASEO_AGY_SYNC_OK:' + (process.env.PASEO_AGY_SYNC_NONCE || '')); process.exit(1);";
-
-const ANTIGRAVITY_AUTH_HYDRATE_TERMINAL_SCRIPT = `
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const crypto = require('crypto');
+const ANTIGRAVITY_AUTH_HYDRATE_SCRIPT = String.raw`
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const id = String(payload.providerId || '');
+if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(id)) throw new Error('Invalid Antigravity provider ID.');
+const h = os.homedir();
+const paseoHome = process.env.PASEO_HOME || path.join(h, '.paseo');
+const snapshot = path.join(paseoHome, 'plugin-data', 'provider-accounts', 'antigravity-synced', id + '.json');
+if (payload.clear) {
+  fs.rmSync(snapshot, { force: true });
+  return;
+}
 const parsed = JSON.parse(String(payload.tokenJson || ''));
-const tok = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.token : null;
-if (!tok || typeof tok !== 'object' ||
-    (!(typeof tok.refresh_token === 'string' && tok.refresh_token.trim()) &&
-     !(typeof tok.access_token === 'string' && tok.access_token.trim()))) {
+if (Buffer.byteLength(payload.tokenJson) > 32768 || typeof parsed?.id_token_email !== 'string' ||
+    !parsed.id_token_email.trim() ||
+    ![parsed?.token?.refresh_token, parsed?.token?.access_token].some(
+      (v) => typeof v === 'string' && v.trim() && !v.includes(String.fromCharCode(0)),
+    )) {
   throw new Error('Antigravity OAuth token payload is invalid.');
 }
-const h = os.homedir();
-const rawIso = typeof payload.isolatedHome === 'string' ? payload.isolatedHome.trim() : '';
-const targetHome = !rawIso ? h : rawIso === '~' ? h : (rawIso.startsWith('~/') || rawIso.startsWith('~\\\\')) ? path.join(h, rawIso.slice(2)) : rawIso;
-const dest = path.join(targetHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
-fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
-const tmp = dest + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
-try {
-  fs.writeFileSync(tmp, JSON.stringify(parsed) + '\\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-  fs.renameSync(tmp, dest);
-} finally {
-  fs.rmSync(tmp, { force: true });
+const rawIso = String(payload.isolatedHome || '').trim();
+const targetHome = !rawIso || rawIso === '~' ? h : /^~[\\/]/.test(rawIso) ? path.join(h, rawIso.slice(2)) : rawIso;
+parsed.writer_id = 'paseo-sync-' + crypto.randomBytes(16).toString('hex');
+if (id === 'antigravity') {
+  const keyring = {
+    darwin: ['/usr/bin/security', 'delete-generic-password', '-s', 'gemini', '-a', 'antigravity'],
+    linux: ['secret-tool', 'clear', 'service', 'gemini', 'username', 'antigravity'],
+    win32: ['cmdkey.exe', '/delete:gemini:antigravity'],
+  }[process.platform];
+  if (keyring) {
+    try {
+      require('node:child_process').execFileSync(keyring[0], keyring.slice(1), { stdio: 'ignore', timeout: 2000 });
+    } catch {}
+  }
 }
-return { ok: true };
+for (const dest of [path.join(targetHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), snapshot]) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+  const tmp = dest + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(parsed) + '\n', { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, dest);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
 `;
+
+async function runRemoteAuthWrite(
+  client: HostPaseoClient,
+  name: string,
+  script: string,
+  payload: unknown,
+  isWindows: boolean,
+): Promise<void> {
+  const nonce = randomNonce();
+  const encoded = utf8ToBase64(JSON.stringify(payload));
+  const chunks = chunkBase64Lines(encoded, 8192);
+  try {
+    await runRemoteOneShotProvider(client, {
+      idPrefix: name,
+      script: "import { createRequire } from 'node:module'; const require = createRequire(process.cwd() + '/package.json'); " +
+        "const data = Array.from({ length: Number(process.env.PASEO_AUTH_SYNC_COUNT) }, (_, i) => process.env['PASEO_AUTH_SYNC_DATA_' + i]).join(''); const payload = JSON.parse(Buffer.from(data, 'base64')); " +
+        "await (async () => {" + script.replaceAll('\n', ' ') + "})(); console.error('PASEO_AUTH_SYNC_OK:' + process.env.PASEO_AUTH_SYNC_NONCE); process.exit(1);",
+      env: {
+        ...Object.fromEntries(chunks.map((chunk, index) => [`PASEO_AUTH_SYNC_DATA_${index}`, chunk])),
+        PASEO_AUTH_SYNC_COUNT: String(chunks.length), PASEO_AUTH_SYNC_NONCE: nonce,
+      },
+      okMarker: `PASEO_AUTH_SYNC_OK:${nonce}`,
+      isWindows,
+    });
+  } catch {
+    await runRemoteNodeJson(client, { name, script, payload, timeoutMs: 15_000 });
+  }
+}
 
 export async function exportAntigravityAuthViaPaseoClient(
   serverId: string,
   providerId?: string,
 ): Promise<AntigravityExportedAuth> {
   const client = getPaseoClient(serverId);
-  let isolatedHome: string | undefined;
-  if (providerId && providerId !== "antigravity") {
-    try {
-      const { config } = await client.config.get();
-      const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
-      const env = asStringRecord(rawProviders[providerId]?.env);
-      isolatedHome = env.ANTIGRAVITY_HOME?.trim() || `~/.${providerId}`;
-    } catch {
-      isolatedHome = `~/.${providerId}`;
-    }
-  }
+  const id = providerId || "antigravity";
+  const { config } = await client.config.get();
+  const env = asStringRecord(config.providers?.[id]?.env);
+  const isolatedHome = id !== "antigravity" ? env.ANTIGRAVITY_HOME?.trim() || `~/.${id}` : undefined;
   const res = await runRemoteNodeJson<{ tokenJson?: unknown; email?: unknown; authMethod?: unknown }>(client, {
     name: "antigravity-auth-export",
-    script: ANTIGRAVITY_AUTH_EXPORT_SCRIPT,
-    payload: { ...(isolatedHome ? { isolatedHome } : {}) },
+    script: env[ANTIGRAVITY_PROVIDER_ID_ENV]
+      ? ANTIGRAVITY_REPAIR_SCRIPT + ANTIGRAVITY_AUTH_EXPORT_SCRIPT
+      : ANTIGRAVITY_AUTH_EXPORT_SCRIPT,
+    payload: { isolatedHome, envs: [antigravityRepairEnv(env)] },
     timeoutMs: 15_000,
   });
   if (
@@ -2288,49 +2335,38 @@ export async function exportAntigravityAuthViaPaseoClient(
     tokenJson: res.tokenJson.trim(),
     email: typeof res.email === "string" && res.email.trim() ? res.email.trim() : null,
     authMethod: typeof res.authMethod === "string" && res.authMethod.trim() ? res.authMethod.trim() : null,
+    sourceHome: isolatedHome,
   };
 }
 
 async function hydrateRemoteAntigravityAuth(
   client: HostPaseoClient,
-  opts: {
-    isWindowsTarget: boolean;
-    tokenJson: string;
-    isolatedHome?: string;
-  },
+  opts: { isWindowsTarget: boolean; tokenJson: string; isolatedHome?: string; providerId: string },
 ): Promise<void> {
-  const nonce = randomNonce();
-  const payloadB64 = utf8ToBase64(opts.tokenJson);
-  try {
-    await runRemoteOneShotProvider(client, {
-      idPrefix: "agy-auth-sync",
-      script: ANTIGRAVITY_AUTH_HYDRATE_ONESHOT_SCRIPT,
-      env: {
-        PASEO_AGY_SYNC_PAYLOAD_B64: payloadB64,
-        PASEO_AGY_SYNC_NONCE: nonce,
-        ...(opts.isolatedHome ? { PASEO_AGY_SYNC_HOME: opts.isolatedHome } : {}),
-      },
-      okMarker: `PASEO_AGY_SYNC_OK:${nonce}`,
-      isWindows: opts.isWindowsTarget,
-    });
-    return;
-  } catch (oneShotErr) {
-    const workspaceId = await pickRemoteWorkspaceId(client);
-    if (!workspaceId || typeof client.terminals?.create !== "function") {
-      throw new Error(
-        `Failed to sync Antigravity sign-in to target host: ${oneShotErr instanceof Error ? oneShotErr.message : String(oneShotErr)}`,
-      );
-    }
-    await runRemoteNodeJson(client, {
-      name: "antigravity-auth-hydrate",
-      script: ANTIGRAVITY_AUTH_HYDRATE_TERMINAL_SCRIPT,
-      payload: {
-        tokenJson: opts.tokenJson,
-        ...(opts.isolatedHome ? { isolatedHome: opts.isolatedHome } : {}),
-      },
-      timeoutMs: 15_000,
-    });
-  }
+  const { isWindowsTarget, ...payload } = opts;
+  await runRemoteAuthWrite(client, "agy-auth-sync", ANTIGRAVITY_AUTH_HYDRATE_SCRIPT, payload, isWindowsTarget);
+}
+
+const antigravitySourceEnvKeys = [
+  ANTIGRAVITY_PROVIDER_ID_ENV, ANTIGRAVITY_AUTH_SOURCE_SERVER_ENV, ANTIGRAVITY_AUTH_SOURCE_HOME_ENV,
+] as const;
+
+function antigravityRepairEnv(env: Record<string, string>): Record<string, string> {
+  return Object.fromEntries([...antigravitySourceEnvKeys, "ANTIGRAVITY_HOME"]
+    .filter((key) => env[key] !== undefined)
+    .map((key) => [key, env[key]]));
+}
+
+function applyAntigravityAuthSourceEnv(
+  env: Record<string, string>,
+  id: string,
+  auth: AntigravityExportedAuth,
+  sourceServerId?: string,
+): void {
+  for (const key of antigravitySourceEnvKeys) delete env[key];
+  env[ANTIGRAVITY_PROVIDER_ID_ENV] = id;
+  if (sourceServerId) env[ANTIGRAVITY_AUTH_SOURCE_SERVER_ENV] = sourceServerId;
+  env[ANTIGRAVITY_AUTH_SOURCE_HOME_ENV] = auth.sourceHome ?? "";
 }
 
 export const ANTIGRAVITY_APIKEY_SETTINGS_ONESHOT_SCRIPT =
@@ -2392,6 +2428,50 @@ async function hydrateRemoteAntigravityApiKeySettings(
       timeoutMs: 12_000,
     }).catch(() => undefined);
   }
+}
+
+export async function exportClaudeAuthViaPaseoClient(serverId: string, id: string): Promise<ClaudeSyncedAuth> {
+  const client = getPaseoClient(serverId);
+  const { config } = await client.config.get();
+  const provider = config.providers?.[id];
+  if (id !== "claude" && provider?.extends !== "claude") {
+    throw new Error("The selected provider is not a Claude account.");
+  }
+  const env = asStringRecord(provider?.env);
+  const auth = await runRemoteNodeJson(client, {
+    name: "claude-auth-export",
+    script: CLAUDE_AUTH_EXPORT_SCRIPT,
+    payload: {
+      builtin: id === "claude",
+      configDir: env.CLAUDE_CONFIG_DIR || (id === "claude" ? "" : `~/.${id}`),
+      env: { CLAUDE_CODE_OAUTH_TOKEN: env.CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY,
+        ANTHROPIC_BASE_URL: env.ANTHROPIC_BASE_URL },
+    },
+  });
+  return ClaudeSyncedAuthSchema.parse(auth);
+}
+
+interface ClaudeAuthDeployOptions {
+  claudeAuth?: ClaudeSyncedAuth;
+  hydrateClaudeAuth?: (configDir?: string) => Promise<void>;
+}
+
+async function applyRemoteClaudeAuth(
+  client: HostPaseoClient,
+  env: Record<string, string>,
+  options: ClaudeAuthDeployOptions,
+  configDir: string | undefined,
+  isWindows: boolean,
+): Promise<void> {
+  const auth = options.claudeAuth;
+  if (!auth) return;
+  if (options.hydrateClaudeAuth) await options.hydrateClaudeAuth(configDir);
+  else await runRemoteAuthWrite(client, "claude-auth-sync", CLAUDE_AUTH_HYDRATE_SCRIPT, { configDir, auth }, isWindows);
+  for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"]) {
+    delete env[key];
+  }
+  if (auth.kind === "api-key") env.ANTHROPIC_API_KEY = auth.apiKey;
+  if (auth.kind === "oauth-token") env.CLAUDE_CODE_OAUTH_TOKEN = auth.token;
 }
 
 export interface SourceAccountSecrets {
@@ -2475,6 +2555,26 @@ export async function readSourceAccountSecretsViaPaseoClient(
     });
     if (names.tokenEnv && env[names.tokenEnv]?.trim()) {
       out.apiKey = env[names.tokenEnv]!.trim();
+    } else if (/(?:^|[/\\])dsh(?:\.exe|\.cmd)?$/i.test(cfg.command?.[0] ?? "")) {
+      const settings = await runRemoteNodeJson<{ apiKey?: string }>(client, {
+        name: "deepseek-auth-export",
+        payload: { configDir: env.DSH_HOME, home: env.HOME },
+        script: String.raw`
+const fs = require('node:fs'), path = require('node:path');
+const home = payload.home || require('node:os').homedir();
+const dir = String(payload.configDir || '');
+const file = path.join(/^~[\/]/.test(dir) ? path.join(home, dir.slice(2)) : dir || path.join(home, '.dsh'), '.env');
+try {
+  if (fs.statSync(file).size > 65536) return {};
+  const settings = require('node:util').parseEnv(fs.readFileSync(file, 'utf8'));
+  return { apiKey: settings.DEEPSEEK_API_KEY?.trim() };
+} catch (error) {
+  if (error.code === 'ENOENT') return {};
+  throw error;
+}
+`,
+      });
+      if (settings.apiKey) out.apiKey = settings.apiKey;
     }
   }
 
@@ -2485,7 +2585,7 @@ export async function saveProxySourceViaPaseoClient(
   serverId: string,
   agentId: "antigravity" | "claude" | "codex",
   source: ProxySourceBinding,
-  options: {
+  options: ClaudeAuthDeployOptions & {
     enabled?: boolean;
     apiKey?: string;
     claudeOauthToken?: string;
@@ -2493,9 +2593,11 @@ export async function saveProxySourceViaPaseoClient(
     ensureRuntime?: () => Promise<void>;
     ensureRoute?: () => Promise<EnsureRemoteSshRouteResult>;
     antigravityAuth?: AntigravityExportedAuth;
+    antigravityAuthSourceServerId?: string;
     hydrateAntigravityAuth?: () => Promise<void>;
     antigravityAuthWarning?: string;
     syncedAccountMeta?: SyncedAccountMetadata;
+    crossHostDeploy?: boolean;
   } = {},
 ): Promise<{ id: string; label: string; warning?: string }> {
   const client = getPaseoClient(serverId);
@@ -2539,11 +2641,17 @@ export async function saveProxySourceViaPaseoClient(
       await hydrateRemoteAntigravityAuth(client, {
         isWindowsTarget,
         tokenJson: options.antigravityAuth.tokenJson,
+        providerId: agentId,
       });
     }
     hydratedAntigravityAuth = true;
   }
   if (agentId === "antigravity" && options.apiKey?.trim()) {
+    if (previousEnv[ANTIGRAVITY_PROVIDER_ID_ENV]) {
+      await runRemoteAuthWrite(client, "agy-auth-detach", ANTIGRAVITY_AUTH_HYDRATE_SCRIPT,
+        { providerId: agentId, clear: true }, isWindowsTarget);
+      for (const key of antigravitySourceEnvKeys) delete previousEnv[key];
+    }
     await hydrateRemoteAntigravityApiKeySettings(client, {
       isWindowsTarget,
       relGeminiDir: ".gemini",
@@ -2551,6 +2659,7 @@ export async function saveProxySourceViaPaseoClient(
   }
 
   const nextEnv: Record<string, string> = { ...previousEnv };
+  if (options.crossHostDeploy) stripSyncedAccountMetaEnv(nextEnv);
   stripSourceBindingEnv(nextEnv);
   stripRelayCheckinEnv(nextEnv);
   delete nextEnv.HTTP_PROXY;
@@ -2584,12 +2693,23 @@ export async function saveProxySourceViaPaseoClient(
       applySyncedAccountMetaEnv(nextEnv, options.syncedAccountMeta);
     }
   }
+  if (agentId === "antigravity" && options.antigravityAuth) {
+    delete nextEnv.ANTIGRAVITY_HOME;
+    applyAntigravityAuthSourceEnv(nextEnv, agentId, options.antigravityAuth, options.antigravityAuthSourceServerId);
+  }
   if (agentId === "claude") {
+    if (options.claudeOauthToken?.trim() || options.apiKey?.trim()) {
+      delete nextEnv.ANTHROPIC_BASE_URL;
+      delete nextEnv.ANTHROPIC_AUTH_TOKEN;
+    }
     if (options.claudeOauthToken?.trim()) {
+      delete nextEnv.ANTHROPIC_API_KEY;
       nextEnv.CLAUDE_CODE_OAUTH_TOKEN = options.claudeOauthToken.trim();
     } else if (options.apiKey?.trim()) {
+      delete nextEnv.CLAUDE_CODE_OAUTH_TOKEN;
       nextEnv.ANTHROPIC_API_KEY = options.apiKey.trim();
     }
+    await applyRemoteClaudeAuth(client, nextEnv, options, nextEnv.CLAUDE_CONFIG_DIR, isWindowsTarget);
     if (options.syncedAccountMeta) {
       applySyncedAccountMetaEnv(nextEnv, options.syncedAccountMeta);
     }
@@ -2601,6 +2721,7 @@ export async function saveProxySourceViaPaseoClient(
     (hydratedAntigravityAuth || previousEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE === "1");
   if (useTokenFile) {
     nextEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE = "1";
+    nextEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
   }
 
   if (agentId in rawProviders) {
@@ -2613,8 +2734,16 @@ export async function saveProxySourceViaPaseoClient(
     if (useTokenFile && !nextEnv.SSH_CONNECTION && !nextEnv.SSH_CLIENT && !nextEnv.SSH_TTY) {
       nextEnv.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22";
     }
-    const directCmd =
+    let directCmd =
       agentId === "antigravity" ? normalizeAntigravityDirectCommand(originalCmd) : originalCmd;
+    if (nextEnv[ANTIGRAVITY_PROVIDER_ID_ENV]) {
+      if (directCmd) {
+        nextEnv.PASEO_ORIGINAL_COMMAND = JSON.stringify(directCmd);
+        nextEnv.PASEO_PROXY_SOURCE_TARGET_CMD = JSON.stringify(directCmd);
+      }
+      directCmd = [nodeBin, "--input-type=module", "-e", LOAD_SSH_PROXY_LAUNCHER, "--",
+        "--paseo-agent=antigravity", "acp", "--disable-telemetry"];
+    }
     await client.config.patch({
       providers: {
         [agentId]: {
@@ -2700,7 +2829,7 @@ export async function saveProxySourceViaPaseoClient(
 export async function saveAccountViaPaseoClient(
   serverId: string,
   input: SaveAccountInput,
-  options: {
+  options: ClaudeAuthDeployOptions & {
     allowUpsert?: boolean;
     crossHostDeploy?: boolean;
     deployModelKey?: (id: string) => Promise<void
@@ -2715,6 +2844,7 @@ export async function saveAccountViaPaseoClient(
     minimaxAuthSource?: { serverId: string; dataDir?: string };
     hydrateMiniMaxAuth?: (configDir?: string) => Promise<void>;
     antigravityAuth?: AntigravityExportedAuth;
+    antigravityAuthSourceServerId?: string;
     hydrateAntigravityAuth?: (antigravityHome?: string) => Promise<void>;
     antigravityAuthWarning?: string;
     syncedAccountMeta?: SyncedAccountMetadata;
@@ -2825,6 +2955,7 @@ export async function saveAccountViaPaseoClient(
 
   const previous = rawProviders[id] ?? {};
   const previousEnv = asStringRecord(previous.env);
+  if (options.crossHostDeploy) stripSyncedAccountMetaEnv(previousEnv);
   const proxyUrl = normalizeProxyAddress(input.proxyUrl);
   const enabled = input.enabled ?? previous.enabled ?? true;
   let nextEntry: RawProviderConfig;
@@ -2843,6 +2974,13 @@ export async function saveAccountViaPaseoClient(
   let minimaxSyncIsWindowsTarget = false;
   let isolatedAntigravityRouteWarning: string | undefined;
   let isolatedAntigravityCheckLiveStatus = false;
+
+  if (input.kind === "antigravity" && effectiveAntigravityMode !== "google-oauth" &&
+      previousEnv[ANTIGRAVITY_PROVIDER_ID_ENV]) {
+    await runRemoteAuthWrite(client, "agy-auth-detach", ANTIGRAVITY_AUTH_HYDRATE_SCRIPT,
+      { providerId: id, clear: true }, await detectRemoteIsWindows(client, config));
+    for (const key of antigravitySourceEnvKeys) delete previousEnv[key];
+  }
 
   if (id === "codex" || id === "claude") {
     const restoredCmd = resolveRestoredCommand(previous);
@@ -2938,8 +3076,10 @@ export async function saveAccountViaPaseoClient(
       delete nextEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC;
       if (id === "claude") {
         if (input.claudeOauthToken?.trim()) {
+          delete nextEnv.ANTHROPIC_API_KEY;
           nextEnv.CLAUDE_CODE_OAUTH_TOKEN = input.claudeOauthToken.trim();
         } else if (input.apiKey?.trim()) {
+          delete nextEnv.CLAUDE_CODE_OAUTH_TOKEN;
           nextEnv.ANTHROPIC_API_KEY = input.apiKey.trim();
         }
       }
@@ -2951,10 +3091,17 @@ export async function saveAccountViaPaseoClient(
           claudeOauthToken: input.claudeOauthToken,
           noProxy: input.noProxy,
           ensureRuntime: options.ensureRuntime,
+          crossHostDeploy: options.crossHostDeploy,
+          claudeAuth: options.claudeAuth,
+          hydrateClaudeAuth: options.hydrateClaudeAuth,
           syncedAccountMeta: options.syncedAccountMeta,
         });
       }
 
+      if (id === "claude" && options.claudeAuth) {
+        await applyRemoteClaudeAuth(client, nextEnv, options, nextEnv.CLAUDE_CONFIG_DIR,
+          await detectRemoteIsWindows(client, config));
+      }
       if (options.syncedAccountMeta) {
         applySyncedAccountMetaEnv(nextEnv, options.syncedAccountMeta);
       }
@@ -2973,6 +3120,8 @@ export async function saveAccountViaPaseoClient(
           apiKey: effectiveAntigravityMode === "api-key" ? input.apiKey : undefined,
           noProxy: input.noProxy,
           ensureRuntime: options.ensureRuntime,
+          crossHostDeploy: options.crossHostDeploy,
+          antigravityAuthSourceServerId: options.antigravityAuthSourceServerId,
           antigravityAuth: effectiveAntigravityMode === "google-oauth" ? options.antigravityAuth : undefined,
           hydrateAntigravityAuth: effectiveAntigravityMode === "google-oauth" ? options.hydrateAntigravityAuth : undefined,
           antigravityAuthWarning: effectiveAntigravityMode === "google-oauth" ? options.antigravityAuthWarning : undefined,
@@ -3010,11 +3159,17 @@ export async function saveAccountViaPaseoClient(
             await hydrateRemoteAntigravityAuth(client, {
               isWindowsTarget,
               tokenJson: options.antigravityAuth.tokenJson,
+              providerId: id,
             });
           }
         }
+        if (options.antigravityAuth) {
+          delete nextEnv.ANTIGRAVITY_HOME;
+          applyAntigravityAuthSourceEnv(nextEnv, id, options.antigravityAuth, options.antigravityAuthSourceServerId);
+        }
         if (keepTokenFile) {
           nextEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE = "1";
+          nextEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
           if (!nextEnv.SSH_CONNECTION && !nextEnv.SSH_CLIENT && !nextEnv.SSH_TTY) {
             nextEnv.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22";
           }
@@ -3029,7 +3184,19 @@ export async function saveAccountViaPaseoClient(
           stripSyncedAccountMetaEnv(nextEnv);
         }
       }
-      const directCmd = normalizeAntigravityDirectCommand(restoredCmd);
+      let directCmd = normalizeAntigravityDirectCommand(restoredCmd);
+      if (nextEnv[ANTIGRAVITY_PROVIDER_ID_ENV]) {
+        await options.ensureRuntime?.();
+        if (directCmd) {
+          nextEnv.PASEO_ORIGINAL_COMMAND = JSON.stringify(directCmd);
+          nextEnv.PASEO_PROXY_SOURCE_TARGET_CMD = JSON.stringify(directCmd);
+        }
+        directCmd = [
+          (await detectRemoteIsWindows(client, config)) ? "node.exe" : "node",
+          "--input-type=module", "-e", LOAD_SSH_PROXY_LAUNCHER, "--",
+          "--paseo-agent=antigravity", "acp", "--disable-telemetry",
+        ];
+      }
       applyProxyEnvRemote(nextEnv, proxyUrl, input.noProxy);
       nextEntry = {
         ...(directCmd ? { command: directCmd } : {}),
@@ -3067,6 +3234,7 @@ export async function saveAccountViaPaseoClient(
           await hydrateRemoteAntigravityAuth(client, {
             isWindowsTarget,
             tokenJson: options.antigravityAuth.tokenJson,
+              providerId: id,
             isolatedHome: isolatedDir,
           });
         }
@@ -3083,7 +3251,11 @@ export async function saveAccountViaPaseoClient(
       nextEnv.PASEO_ACCOUNT_KIND = "antigravity-oauth";
       nextEnv.ANTIGRAVITY_HOME = isolatedDir;
       nextEnv.PASEO_ANTIGRAVITY_USE_TOKEN_FILE = "1";
+      nextEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
       nextEnv.NO_PROXY = input.noProxy?.trim() || buildDefaultNoProxy();
+      if (options.antigravityAuth) {
+        applyAntigravityAuthSourceEnv(nextEnv, id, options.antigravityAuth, options.antigravityAuthSourceServerId);
+      }
       const isolatedAgyMeta = resolveAntigravitySyncedMeta(
         options.syncedAccountMeta,
         options.antigravityAuth,
@@ -3298,8 +3470,8 @@ export async function saveAccountViaPaseoClient(
         ? rawInputDir
         : undefined;
     const dir = options.crossHostDeploy && validExistingDir ? validExistingDir : reuseDesktop || !dirEnv
-      ? effectiveDomesticPreset === "workbuddy" && inferredHome
-        ? joinRemoteHome(inferredHome, ".workbuddy")
+      ? isWorkBuddyPreset(effectiveDomesticPreset) && inferredHome
+        ? joinRemoteHome(inferredHome, DOMESTIC_ACP_PRESETS[effectiveDomesticPreset].defaultDesktopDir!)
         : ""
       : validInputDir ||
         validExistingDir ||
@@ -3373,7 +3545,7 @@ export async function saveAccountViaPaseoClient(
       qoderSyncIsWindowsTarget = isWindowsTargetForAcp || dir.includes("\\");
     }
     if (isWorkBuddyPreset(effectiveDomesticPreset)) {
-      workbuddySyncTargetDir = dir;
+      workbuddySyncTargetDir = dir || `~/${presetMeta.defaultDesktopDir}`;
       workbuddySyncIsWindowsTarget = isWindowsTargetForAcp || dir.includes("\\");
     }
     if (isMiniMaxPreset(effectiveDomesticPreset)) {
@@ -3497,6 +3669,13 @@ export async function saveAccountViaPaseoClient(
     };
     if (oauthToken) nextEnv.CLAUDE_CODE_OAUTH_TOKEN = oauthToken;
     else if (apiKey) nextEnv.ANTHROPIC_API_KEY = apiKey;
+    await applyRemoteClaudeAuth(client, nextEnv, options, dir, isWindowsTarget);
+    if (options.claudeAuth) {
+      const parentEnv = asStringRecord(rawProviders.claude?.env);
+      for (const key of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]) {
+        if (parentEnv[key] && !(key in nextEnv)) nextEnv[key] = "";
+      }
+    }
     if (options.syncedAccountMeta) {
       applySyncedAccountMetaEnv(nextEnv, options.syncedAccountMeta);
     } else if (!options.crossHostDeploy) {
@@ -3632,7 +3811,7 @@ export async function saveAccountViaPaseoClient(
 
   const needsCleanReplace =
     id in rawProviders &&
-    (Object.keys(previousEnv).some((key) => !(key in (nextEntry.env ?? {}))) ||
+    (Object.keys(asStringRecord(previous.env)).some((key) => !(key in (nextEntry.env ?? {}))) ||
       (Array.isArray(previous.disallowedTools) && !nextEntry.disallowedTools) ||
       (Array.isArray(previous.models) && !nextEntry.models) ||
       (Array.isArray(previous.command) && !nextEntry.command));
@@ -3836,7 +4015,7 @@ export async function applyLanProxyToHost(
       delete nextEntry.env;
     }
 
-    const droppedEnvKey = Object.keys(previousEnv).some((key) => !(key in (nextEntry.env ?? {})));
+    const droppedEnvKey = Object.keys(asStringRecord(previous.env)).some((key) => !(key in (nextEntry.env ?? {})));
     if (id in rawProviders && droppedEnvKey) {
       await client.config.patch({ removeProviders: [id] });
     }

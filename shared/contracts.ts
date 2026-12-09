@@ -1074,8 +1074,8 @@ export const getRuntimeBundleRpc = defineRpc({
 function buildStandaloneRuntimeLoader(filename: string): string {
   const isSshProxy = filename === "ssh-proxy-launcher.mjs";
   const pickLauncher = isSshProxy
-    ? "const needAgyHome = Boolean((process.env.ANTIGRAVITY_HOME || '').trim()); " +
-      "const supports = async (p) => { if (!p || !existsSync(p)) return false; if (!needAgyHome) return true; try { return (await readFile(p, 'utf8')).includes('ANTIGRAVITY_HOME'); } catch { return false; } }; " +
+    ? "const needSync = Boolean(process.env.PASEO_ANTIGRAVITY_PROVIDER_ID); const needAgyHome = Boolean((process.env.ANTIGRAVITY_HOME || '').trim()); " +
+      "const supports = async (p) => { if (!p || !existsSync(p)) return false; if (!needAgyHome && !needSync) return true; try { const src = await readFile(p, 'utf8'); return (!needAgyHome || src.includes('ANTIGRAVITY_HOME')) && (!needSync || src.includes('ensureSyncedAntigravityAuth')); } catch { return false; } }; " +
       "const launcher = (await supports(pluginLauncher)) ? pluginLauncher : (await supports(runtimeLauncher)) ? runtimeLauncher : ''; " +
       "if (!launcher) throw new Error(needAgyHome && ((pluginLauncher && existsSync(pluginLauncher)) || existsSync(runtimeLauncher)) ? 'Provider Accounts runtime on this host is outdated and does not support isolated ANTIGRAVITY_HOME accounts. Update Provider Accounts or re-send this account from an updated host.' : 'Provider Accounts runtime is missing on this host. Re-save or re-send this account from the host running Provider Accounts.'); "
     : "const launcher = pluginLauncher && existsSync(pluginLauncher) ? pluginLauncher : existsSync(runtimeLauncher) ? runtimeLauncher : ''; " +
@@ -1581,10 +1581,15 @@ export const importMiniMaxAuthRpc = defineRpc({
   }),
 });
 
+export const ANTIGRAVITY_AUTH_SOURCE_SERVER_ENV = "PASEO_ANTIGRAVITY_AUTH_SOURCE_SERVER";
+export const ANTIGRAVITY_AUTH_SOURCE_HOME_ENV = "PASEO_ANTIGRAVITY_AUTH_SOURCE_HOME";
+export const ANTIGRAVITY_PROVIDER_ID_ENV = "PASEO_ANTIGRAVITY_PROVIDER_ID";
+
 export const AntigravityExportedAuthSchema = z.object({
   tokenJson: z.string().min(1).max(32_768),
   email: z.string().nullable().optional(),
   authMethod: z.string().nullable().optional(),
+  sourceHome: z.string().trim().optional(),
 });
 export type AntigravityExportedAuth = z.infer<typeof AntigravityExportedAuthSchema>;
 
@@ -1603,11 +1608,51 @@ export const importAntigravityAuthRpc = defineRpc({
   input: z.object({
     id: z.string().trim().min(1).optional(),
     antigravityHome: z.string().trim().min(1).optional(),
+    sourceServerId: z.string().trim().min(1).optional(),
+    sourceHome: z.string().trim().min(1).optional(),
     tokenJson: z.string().min(1).max(32_768),
   }),
   output: z.object({
     ok: z.literal(true),
     email: z.string().nullable().optional(),
+  }),
+});
+
+export const ClaudeSyncedAuthSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("oauth-token"),
+    token: z.string().min(1).max(16_384),
+  }),
+  z.object({
+    kind: z.literal("api-key"),
+    apiKey: z.string().min(1).max(16_384),
+  }),
+  z.object({
+    kind: z.literal("credentials"),
+    credentialsJson: z.string().min(1).max(65_536),
+    accessToken: z.string().min(1).max(16_384).optional(),
+  }),
+]);
+export type ClaudeSyncedAuth = z.infer<typeof ClaudeSyncedAuthSchema>;
+
+export const exportClaudeAuthRpc = defineRpc({
+  name: "accounts.claude.export-auth",
+  input: z.object({
+    id: z.string().trim().min(1),
+    sourceServerId: z.string().trim().min(1).optional(),
+  }),
+  output: ClaudeSyncedAuthSchema,
+});
+
+export const importClaudeAuthRpc = defineRpc({
+  name: "accounts.claude.import-auth",
+  input: z.object({
+    id: z.string().trim().min(1),
+    configDir: z.string().trim().optional(),
+    auth: ClaudeSyncedAuthSchema,
+  }),
+  output: z.object({
+    ok: z.literal(true),
   }),
 });
 
@@ -1938,8 +1983,8 @@ export function isManagedDomesticPreset(preset: DomesticAcpPreset | null | undef
 
 export function isWorkBuddyPreset(
   preset: DomesticAcpPreset | null | undefined,
-): preset is "workbuddy" {
-  return preset === "workbuddy";
+): preset is "workbuddy" | "codebuddy" {
+  return preset === "workbuddy" || preset === "codebuddy";
 }
 
 export function isMiniMaxPreset(

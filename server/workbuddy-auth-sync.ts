@@ -359,7 +359,7 @@ export async function exportWorkBuddyAuth(
     const homeDir = deps?.homedir?.() ?? os.homedir();
     const configDir = env.CODEBUDDY_CONFIG_DIR?.trim()
       ? expandHomeDir(env.CODEBUDDY_CONFIG_DIR, homeDir)
-      : path.join(homeDir, ".workbuddy");
+      : path.join(homeDir, preset === "codebuddy" ? ".codebuddy" : ".workbuddy");
     return readLocalWorkBuddyAuth(configDir, {
       snapshotPath: env.CODEBUDDY_AUTH_SNAPSHOT_PATH,
       homedir: homeDir,
@@ -400,7 +400,8 @@ export async function exportWorkBuddyAuth(
   }
   return readRemoteWorkBuddyAuthViaSsh(
     route,
-    remoteEnv.CODEBUDDY_CONFIG_DIR?.trim() ?? "",
+    remoteEnv.CODEBUDDY_CONFIG_DIR?.trim() ||
+      (classifyProviderMeta(input.id, remoteCfg ?? {}).domesticPreset === "codebuddy" ? "~/.codebuddy" : ""),
     remoteEnv.CODEBUDDY_AUTH_SNAPSHOT_PATH?.trim() ?? "",
     deps,
   );
@@ -424,7 +425,7 @@ export async function importWorkBuddyAuth(
     const env = asStringRecord(cfg?.env);
     targetDir = env.CODEBUDDY_CONFIG_DIR?.trim()
       ? expandHomeDir(env.CODEBUDDY_CONFIG_DIR, homeDir)
-      : path.join(homeDir, ".workbuddy");
+      : path.join(homeDir, classifyProviderMeta(input.id, cfg ?? {}).domesticPreset === "codebuddy" ? ".codebuddy" : ".workbuddy");
   }
   const snapshotPath = await writeLocalWorkBuddyAuthSnapshot(targetDir, input.auth);
   return { ok: true, snapshotPath };

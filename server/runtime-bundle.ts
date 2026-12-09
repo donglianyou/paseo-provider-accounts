@@ -14,6 +14,7 @@ export const RUNTIME_LAUNCHER_FILES = [
   "codex-source.mjs",
   "codex-source-input.mjs",
   "codex-source-bridge.cjs",
+  "antigravity-storage.mjs",
   "ssh-proxy-launcher.mjs",
   "domestic-launcher.mjs",
   "remote-quota-probe.mjs",
