@@ -77,7 +77,11 @@
     "alsoDeleteTheIsolatedCredentialsDirectoryThe": "同时删除独立凭证目录（{{path}}，不会删默认目录）",
     "yourDefaultDesktopAccountAndOtherIsolated": "删除不会影响桌面端默认账号或其他独立账号",
     "cancel": "取消",
-    "confirmDeletion": "确认删除"
+    "confirmDeletion": "确认删除",
+    "planExpiresAt": "到期 {{time}}",
+    "planExpiringSoonAt": "即将到期 {{time}}",
+    "planExpiredAt": "已到期 {{time}}",
+    "quotaPlanExpires": "套餐到期 {{time}}"
   },
   "editor": {
     "officialCodexAccount": "Codex 官方账号",
@@ -272,7 +276,16 @@
     "relayCheckinPathHint": "留空时将自动尝试 /api/user/checkin、/api/user/sign_in 和 /api/user/self/checkin。",
     "relayCheckinInvalidPath": "签到路径必须是以 / 开头的相对路径。",
     "syncAntigravitySignIn": "同步「{{value}}」的 Antigravity 登录态（免重新登录）",
-    "syncAntigravitySignInHint": "将来源主机的 antigravity-oauth-token 文件（0600 权限，不写入 config.json）同步到目标机，实现免重新登录复用。若来源主机仅保存在系统钥匙串中，则自动跳过登录同步。"
+    "syncAntigravitySignInHint": "将来源主机的 antigravity-oauth-token 文件（0600 权限，不写入 config.json）同步到目标机，实现免重新登录复用。若来源主机仅保存在系统钥匙串中，则自动跳过登录同步。",
+    "planExpiresAtLabel": "付费套餐到期时间（选填）",
+    "planExpiresAtPlaceholder": "YYYY-MM-DD HH:mm（例如 2027-01-04 23:59）",
+    "planExpiresAtHint": "格式：YYYY-MM-DD HH:mm（包含小时和分钟），下发到其他主机时会自动同步。",
+    "planExpiresAtAutoHint": "已自动识别到期时间：{{time}}。留空沿用自动识别，或手动填写覆盖。",
+    "planExpiresAtInvalid": "请按 YYYY-MM-DD HH:mm 格式填写到期时间（需包含小时和分钟）。",
+    "planExpiresAtPlus30d": "+30 天",
+    "planExpiresAtPlus1m": "+1 个月",
+    "planExpiresAtPlus1y": "+1 年",
+    "planExpiresAtClear": "清空"
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "请先填写主代理地址再测试。",

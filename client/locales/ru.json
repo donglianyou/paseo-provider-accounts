@@ -77,7 +77,11 @@
     "alsoDeleteTheIsolatedCredentialsDirectoryThe": "Кроме того, удалите отдельный каталог учетных данных ({{path}}).",
     "yourDefaultDesktopAccountAndOtherIsolated": "Вашу учетную запись на рабочем столе и другие отдельные учетные записи хранятся.",
     "cancel": "Отмена",
-    "confirmDeletion": "Подтвердить удаление"
+    "confirmDeletion": "Подтвердить удаление",
+    "planExpiresAt": "Истекает {{time}}",
+    "planExpiringSoonAt": "Скоро истекает {{time}}",
+    "planExpiredAt": "Истекло {{time}}",
+    "quotaPlanExpires": "Подписка до {{time}}"
   },
   "editor": {
     "officialCodexAccount": "Официальный аккаунт Codex",
@@ -272,7 +276,16 @@
     "relayCheckinPathHint": "Оставьте пустым для автоматической проверки /api/user/checkin, /api/user/sign_in и /api/user/self/checkin.",
     "relayCheckinInvalidPath": "Путь чек-ина должен быть относительным и начинаться с /.",
     "syncAntigravitySignIn": "Синхронизировать вход Antigravity с {{value}} (без повторного входа)",
-    "syncAntigravitySignInHint": "Копирует файл antigravity-oauth-token с исходного хоста (права 0600, не сохраняется в config.json), чтобы целевые хосты могли сразу использовать Antigravity. Пропускается, если используется только системное хранилище ключей."
+    "syncAntigravitySignInHint": "Копирует файл antigravity-oauth-token с исходного хоста (права 0600, не сохраняется в config.json), чтобы целевые хосты могли сразу использовать Antigravity. Пропускается, если используется только системное хранилище ключей.",
+    "planExpiresAtLabel": "Срок действия платного тарифа (необязательно)",
+    "planExpiresAtPlaceholder": "YYYY-MM-DD HH:mm (напр. 2027-01-04 23:59)",
+    "planExpiresAtHint": "Формат: YYYY-MM-DD HH:mm (с часами и минутами). Синхронизируется при отправке на другие хосты.",
+    "planExpiresAtAutoHint": "Определено автоматически: {{time}}. Оставьте пустым, чтобы сохранить, или введите своё время.",
+    "planExpiresAtInvalid": "Введите время истечения в формате YYYY-MM-DD HH:mm (с часами и минутами).",
+    "planExpiresAtPlus30d": "+30 дн.",
+    "planExpiresAtPlus1m": "+1 мес.",
+    "planExpiresAtPlus1y": "+1 год",
+    "planExpiresAtClear": "Очистить"
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "Перед испытанием введите первичный прокси-адрес.",

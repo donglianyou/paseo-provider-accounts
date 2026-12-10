@@ -2247,4 +2247,27 @@ process.exit(0);
       await rm(sandbox, { recursive: true, force: true });
     }
   });
+
+  test("extractCodexAuthSummary extracts chatgpt_subscription_active_until into planExpiresAt", () => {
+    const payload = Buffer.from(
+      JSON.stringify({
+        email: "pro@example.com",
+        "https://api.openai.com/auth": {
+          chatgpt_plan_type: "pro",
+          chatgpt_subscription_active_until: "2027-01-04T03:30:42+00:00",
+        },
+      }),
+    ).toString("base64url");
+    const summary = extractCodexAuthSummary({
+      auth_mode: "chatgpt",
+      tokens: {
+        access_token: "tok_access",
+        id_token: `hdr.${payload}.sig`,
+      },
+    });
+    expect(summary.loggedIn).toBe(true);
+    expect(summary.email).toBe("pro@example.com");
+    expect(summary.planType).toBe("pro");
+    expect(summary.planExpiresAt).toBe("2027-01-04T03:30:42.000Z");
+  });
 });

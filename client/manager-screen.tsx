@@ -13,6 +13,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
   ACCOUNT_EMAIL_ENV,
   ACCOUNT_PLAN_ENV,
+  ACCOUNT_PLAN_EXPIRES_AT_ENV,
   LanProxyProfileSchema,
   cancelLoginRpc,
   accountQuotaRpc,
@@ -868,6 +869,13 @@ export function AccountsManagerView({
               if (editing.planType?.trim()) {
                 nextEnv[ACCOUNT_PLAN_ENV] = editing.planType.trim();
               }
+              const portablePlanExpiresAt =
+                input.planExpiresAt !== undefined
+                  ? input.planExpiresAt
+                  : editing.planExpiresAt;
+              if (portablePlanExpiresAt?.trim()) {
+                nextEnv[ACCOUNT_PLAN_EXPIRES_AT_ENV] = portablePlanExpiresAt.trim();
+              }
               const entry = {
                 ...baseEntry,
                 env: nextEnv,
@@ -1430,18 +1438,26 @@ export function AccountsManagerView({
         };
       };
 
+      const deployPlanExpiresAt =
+        input.planExpiresAt !== undefined
+          ? input.planExpiresAt
+          : editing?.planExpiresAt ?? undefined;
       const syncedAccountMeta: SyncedAccountMetadata | undefined = (() => {
         if (
           input.kind === "antigravity" &&
           (input.antigravityMode ?? "google-oauth") === "google-oauth"
         ) {
-          if (!exportedAntigravityAuth) return undefined;
+          if (!exportedAntigravityAuth) {
+            return deployPlanExpiresAt ? { planExpiresAt: deployPlanExpiresAt } : undefined;
+          }
           const email = exportedAntigravityAuth.email ?? editing?.accountEmail ?? null;
           const planType =
             formatAntigravityPlanType(exportedAntigravityAuth.authMethod) ??
             editing?.planType ??
             null;
-          return email || planType ? { email, planType } : undefined;
+          return email || planType || deployPlanExpiresAt
+            ? { email, planType, ...(deployPlanExpiresAt ? { planExpiresAt: deployPlanExpiresAt } : {}) }
+            : undefined;
         }
         if (
           input.kind === "domestic-acp" &&
@@ -1454,7 +1470,9 @@ export function AccountsManagerView({
         ) {
           const email = editing?.accountEmail ?? null;
           const planType = editing?.planType ?? null;
-          return email || planType ? { email, planType } : undefined;
+          return email || planType || deployPlanExpiresAt
+            ? { email, planType, ...(deployPlanExpiresAt ? { planExpiresAt: deployPlanExpiresAt } : {}) }
+            : undefined;
         }
         if (
           input.kind === "claude-official" &&
@@ -1465,9 +1483,11 @@ export function AccountsManagerView({
         ) {
           const email = editing?.accountEmail ?? null;
           const planType = editing?.planType ?? null;
-          return email || planType ? { email, planType } : undefined;
+          return email || planType || deployPlanExpiresAt
+            ? { email, planType, ...(deployPlanExpiresAt ? { planExpiresAt: deployPlanExpiresAt } : {}) }
+            : undefined;
         }
-        return undefined;
+        return deployPlanExpiresAt ? { planExpiresAt: deployPlanExpiresAt } : undefined;
       })();
 
       const isBuiltinDeployTarget = Boolean(

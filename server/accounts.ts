@@ -13,6 +13,7 @@ type PaseoApi = PluginHandlerContext["paseo"];
 import {
   ACCOUNT_EMAIL_ENV,
   ACCOUNT_PLAN_ENV,
+  ACCOUNT_PLAN_EXPIRES_AT_ENV,
   ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES,
   ANTIGRAVITY_DEFAULT_ACP_MODELS,
   DEFAULT_LAN_NO_PROXY,
@@ -39,10 +40,12 @@ import {
   isQoderEntryDispatcherPath,
   isQoderPreset,
   isRelayAccountKind,
+  normalizePlanExpiresAt,
   normalizePortableAcpCommand,
   normalizeRelayCheckinPath,
   parseDiscoveredModelsPayload,
   resolveAcpEnvironment,
+  tryNormalizePlanExpiresAt,
   isManagedDomesticPreset,
   domesticLaunchCommand,
   writeAcpEnvironment,
@@ -119,6 +122,7 @@ export interface DecodedCodexAuth {
   authMode: "chatgpt" | "apikey" | null;
   email: string | null;
   planType: string | null;
+  planExpiresAt: string | null;
   apiKey: string | null;
   configBaseUrl: string | null;
 }
@@ -266,6 +270,7 @@ export function extractCodexAuthSummary(rawJson: unknown): DecodedCodexAuth {
       authMode: null,
       email: null,
       planType: null,
+      planExpiresAt: null,
       apiKey: null,
       configBaseUrl: null,
     };
@@ -288,6 +293,7 @@ export function extractCodexAuthSummary(rawJson: unknown): DecodedCodexAuth {
       authMode: null,
       email: null,
       planType: null,
+      planExpiresAt: null,
       apiKey: null,
       configBaseUrl: null,
     };
@@ -298,6 +304,7 @@ export function extractCodexAuthSummary(rawJson: unknown): DecodedCodexAuth {
 
   let email: string | null = null;
   let planType: string | null = null;
+  let planExpiresAt: string | null = null;
   if (typeof tokens?.id_token === "string") {
     const claims = decodeJwtPayload(tokens.id_token);
     if (claims) {
@@ -306,9 +313,14 @@ export function extractCodexAuthSummary(rawJson: unknown): DecodedCodexAuth {
       }
       const authClaim = claims["https://api.openai.com/auth"];
       if (authClaim && typeof authClaim === "object" && !Array.isArray(authClaim)) {
-        const plan = (authClaim as Record<string, unknown>).chatgpt_plan_type;
+        const authRecord = authClaim as Record<string, unknown>;
+        const plan = authRecord.chatgpt_plan_type;
         if (typeof plan === "string" && plan.trim()) {
           planType = plan.trim();
+        }
+        const activeUntil = authRecord.chatgpt_subscription_active_until;
+        if (typeof activeUntil === "string" && activeUntil.trim()) {
+          planExpiresAt = tryNormalizePlanExpiresAt(activeUntil);
         }
       }
     }
@@ -318,6 +330,7 @@ export function extractCodexAuthSummary(rawJson: unknown): DecodedCodexAuth {
     authMode,
     email,
     planType,
+    planExpiresAt,
     apiKey,
     configBaseUrl: null,
   };
@@ -405,6 +418,7 @@ export async function inspectCodexAuth(codexHome: string): Promise<DecodedCodexA
       authMode: null,
       email: null,
       planType: null,
+      planExpiresAt: null,
       apiKey: null,
       configBaseUrl,
       modelProvider,
@@ -2212,6 +2226,7 @@ async function buildManagedAccount(
   let accountEmail: string | null = null;
   let antigravityPortableOAuth = false;
   let planType: string | null = null;
+  let detectedPlanExpiresAt: string | null = null;
   let isolatedDir: string | null = null;
   let baseUrl: string | null = null;
   let rawKey: string | undefined;
@@ -2273,6 +2288,7 @@ async function buildManagedAccount(
       authState = "logged_in";
       accountEmail = auth.email;
       planType = formatPlanLabel(auth.planType);
+      detectedPlanExpiresAt = auth.planExpiresAt;
       authSummary = accountEmail
         ? planType
           ? `${accountEmail} · ${planType}`
@@ -2545,6 +2561,13 @@ async function buildManagedAccount(
       : null;
   const finalAccountEmail = accountEmail ?? syncedEmailFallback;
   const finalPlanType = planType ?? syncedPlanFallback;
+  const manualPlanExpiresAt = tryNormalizePlanExpiresAt(env[ACCOUNT_PLAN_EXPIRES_AT_ENV]);
+  const finalPlanExpiresAt = manualPlanExpiresAt ?? detectedPlanExpiresAt;
+  const planExpiresAtSource: "manual" | "auto" | null = manualPlanExpiresAt
+    ? "manual"
+    : detectedPlanExpiresAt
+      ? "auto"
+      : null;
 
   return {
     id,
@@ -2572,6 +2595,8 @@ async function buildManagedAccount(
     authSummary,
     accountEmail: finalAccountEmail,
     planType: finalPlanType,
+    planExpiresAt: finalPlanExpiresAt,
+    planExpiresAtSource,
     isolatedDir,
     baseUrl,
     hasApiKey: Boolean(rawKey && rawKey.trim()),
@@ -3444,6 +3469,24 @@ export async function saveAccount(
       delete nextEntry.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
       delete nextEntry.env[ACCOUNT_EMAIL_ENV];
       delete nextEntry.env[ACCOUNT_PLAN_ENV];
+    }
+  }
+
+  const resolvedPlanExpiresAt =
+    input.planExpiresAt === undefined
+      ? tryNormalizePlanExpiresAt(previousEnv[ACCOUNT_PLAN_EXPIRES_AT_ENV])
+      : input.planExpiresAt === null || !input.planExpiresAt.trim()
+        ? null
+        : normalizePlanExpiresAt(input.planExpiresAt);
+  if (resolvedPlanExpiresAt) {
+    nextEntry.env = {
+      ...(nextEntry.env ?? {}),
+      [ACCOUNT_PLAN_EXPIRES_AT_ENV]: resolvedPlanExpiresAt,
+    };
+  } else if (nextEntry.env && ACCOUNT_PLAN_EXPIRES_AT_ENV in nextEntry.env) {
+    delete nextEntry.env[ACCOUNT_PLAN_EXPIRES_AT_ENV];
+    if (Object.keys(nextEntry.env).length === 0) {
+      delete nextEntry.env;
     }
   }
 

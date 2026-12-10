@@ -77,7 +77,11 @@
     "alsoDeleteTheIsolatedCredentialsDirectoryThe": "또한 분리된 인증서 디렉토리를 삭제 ({{path}}). 기본 디렉토리는 유지됩니다.",
     "yourDefaultDesktopAccountAndOtherIsolated": "기본 데스크톱 계정 및 다른 격리된 계정들은 보관됩니다.",
     "cancel": "취소",
-    "confirmDeletion": "삭제 확인"
+    "confirmDeletion": "삭제 확인",
+    "planExpiresAt": "만료 {{time}}",
+    "planExpiringSoonAt": "곧 만료 {{time}}",
+    "planExpiredAt": "만료됨 {{time}}",
+    "quotaPlanExpires": "플랜 만료 {{time}}"
   },
   "editor": {
     "officialCodexAccount": "공식 Codex 계정",
@@ -272,7 +276,16 @@
     "relayCheckinPathHint": "비워 두면 /api/user/checkin, /api/user/sign_in, /api/user/self/checkin을 자동으로 시도합니다.",
     "relayCheckinInvalidPath": "출석 경로는 /로 시작하는 상대 경로여야 합니다.",
     "syncAntigravitySignIn": "{{value}}의 Antigravity 로그인 상태 동기화 (재로그인 불필요)",
-    "syncAntigravitySignInHint": "원본 호스트의 antigravity-oauth-token 파일(0600, config.json에 저장되지 않음)을 복사해 대상 호스트에서 바로 사용할 수 있게 합니다. 원본이 OS 키체인만 사용하는 경우 동기화를 건너뜁니다."
+    "syncAntigravitySignInHint": "원본 호스트의 antigravity-oauth-token 파일(0600, config.json에 저장되지 않음)을 복사해 대상 호스트에서 바로 사용할 수 있게 합니다. 원본이 OS 키체인만 사용하는 경우 동기화를 건너뜁니다.",
+    "planExpiresAtLabel": "유료 플랜 만료 시간(선택)",
+    "planExpiresAtPlaceholder": "YYYY-MM-DD HH:mm (예: 2027-01-04 23:59)",
+    "planExpiresAtHint": "형식: YYYY-MM-DD HH:mm(시·분 포함). 다른 호스트로 배포 시 함께 동기화됩니다.",
+    "planExpiresAtAutoHint": "자동 감지됨: {{time}}. 비워 두면 자동 감지를 유지하며, 입력 시 덮어씁니다.",
+    "planExpiresAtInvalid": "만료 시간은 YYYY-MM-DD HH:mm 형식(시·분 포함)으로 입력하세요.",
+    "planExpiresAtPlus30d": "+30일",
+    "planExpiresAtPlus1m": "+1개월",
+    "planExpiresAtPlus1y": "+1년",
+    "planExpiresAtClear": "지우기"
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "테스트 전에 주요 프록시 주소를 입력하십시오.",

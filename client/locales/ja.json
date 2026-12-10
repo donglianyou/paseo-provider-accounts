@@ -77,7 +77,11 @@
     "alsoDeleteTheIsolatedCredentialsDirectoryThe": "また,分離された認証ディレクトリ ({{path}}) を削除します.",
     "yourDefaultDesktopAccountAndOtherIsolated": "デスクトップのデフォルトアカウントおよび他の孤立したアカウントは保存されます.",
     "cancel": "キャンセル",
-    "confirmDeletion": "削除を確定"
+    "confirmDeletion": "削除を確定",
+    "planExpiresAt": "有効期限 {{time}}",
+    "planExpiringSoonAt": "まもなく期限切れ {{time}}",
+    "planExpiredAt": "期限切れ {{time}}",
+    "quotaPlanExpires": "プラン有効期限 {{time}}"
   },
   "editor": {
     "officialCodexAccount": "公式 Codex アカウント",
@@ -272,7 +276,16 @@
     "relayCheckinPathHint": "空欄の場合、/api/user/checkin、/api/user/sign_in、/api/user/self/checkin を順に試行します。",
     "relayCheckinInvalidPath": "チェックインパスは / で始まる相対パスにしてください。",
     "syncAntigravitySignIn": "{{value}} の Antigravity ログイン状態を同期（再ログイン不要）",
-    "syncAntigravitySignInHint": "送信元ホストの antigravity-oauth-token ファイル（0600、config.json には保存しません）を同期し、対象ホストで再ログインせずにすぐ使えるようにします。デスクトップのキーチェーンのみの場合は同期をスキップします。"
+    "syncAntigravitySignInHint": "送信元ホストの antigravity-oauth-token ファイル（0600、config.json には保存しません）を同期し、対象ホストで再ログインせずにすぐ使えるようにします。デスクトップのキーチェーンのみの場合は同期をスキップします。",
+    "planExpiresAtLabel": "有料プランの有効期限（任意）",
+    "planExpiresAtPlaceholder": "YYYY-MM-DD HH:mm（例: 2027-01-04 23:59）",
+    "planExpiresAtHint": "形式: YYYY-MM-DD HH:mm（時・分を含む）。他ホストへ配布すると自動同期されます。",
+    "planExpiresAtAutoHint": "自動検出: {{time}}。空欄のままにすると自動検出を維持し、入力すると上書きします。",
+    "planExpiresAtInvalid": "有効期限は YYYY-MM-DD HH:mm（時・分を含む）形式で入力してください。",
+    "planExpiresAtPlus30d": "+30日",
+    "planExpiresAtPlus1m": "+1か月",
+    "planExpiresAtPlus1y": "+1年",
+    "planExpiresAtClear": "クリア"
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "テスト前に,主要代理アドレスを入力します.",

@@ -1340,4 +1340,47 @@ describe("single-host remote pluginless operations", () => {
       providers: ["codex", "codex-official-2"],
     });
   });
+
+  test("persists, reads, and syncs PASEO_ACCOUNT_PLAN_EXPIRES_AT across remote hosts and codex-source deploys", async () => {
+    const expiryIso = "2027-01-04T03:30:00.000Z";
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        providers: {
+          "claude-relay-1": {
+            extends: "claude",
+            label: "Relay Pro",
+            enabled: true,
+            env: {
+              ANTHROPIC_BASE_URL: "https://relay.example.com",
+              ANTHROPIC_AUTH_TOKEN: "sk-relay-secret",
+              PASEO_ACCOUNT_PLAN_EXPIRES_AT: expiryIso,
+            },
+          },
+        },
+      },
+    });
+    mockClient.providers.snapshot.mockResolvedValue({
+      entries: [{ provider: "claude-relay-1", status: "ready", models: [] }],
+    });
+
+    const listed = await listAccountsViaPaseoClient("srv_remote");
+    const relayAccount = listed.accounts.find((a) => a.id === "claude-relay-1");
+    expect(relayAccount?.planExpiresAt).toBe(expiryIso);
+    expect(relayAccount?.planExpiresAtSource).toBe("manual");
+
+    await saveAccountViaPaseoClient("srv_remote", {
+      mode: "edit",
+      id: "claude-relay-1",
+      kind: "claude-relay",
+      label: "Relay Pro",
+      baseUrl: "https://relay.example.com",
+      planExpiresAt: "2027-02-10T08:45:00.000Z",
+    });
+    const savedPatch = mockClient.config.patch.mock.calls.at(-1)?.[0] as {
+      providers: Record<string, { env: Record<string, string> }>;
+    };
+    expect(savedPatch.providers["claude-relay-1"]?.env.PASEO_ACCOUNT_PLAN_EXPIRES_AT).toBe(
+      "2027-02-10T08:45:00.000Z",
+    );
+  });
 });

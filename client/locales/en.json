@@ -77,7 +77,11 @@
     "alsoDeleteTheIsolatedCredentialsDirectoryThe": "Also delete the isolated credentials directory ({{path}}). The default directory is kept.",
     "yourDefaultDesktopAccountAndOtherIsolated": "Your default desktop account and other isolated accounts are kept.",
     "cancel": "Cancel",
-    "confirmDeletion": "Confirm deletion"
+    "confirmDeletion": "Confirm deletion",
+    "planExpiresAt": "Expires {{time}}",
+    "planExpiringSoonAt": "Expires soon {{time}}",
+    "planExpiredAt": "Expired {{time}}",
+    "quotaPlanExpires": "Plan expires {{time}}"
   },
   "editor": {
     "officialCodexAccount": "Official Codex account",
@@ -272,7 +276,16 @@
     "relayCheckinPathHint": "Leave blank to auto-try /api/user/checkin, /api/user/sign_in, and /api/user/self/checkin.",
     "relayCheckinInvalidPath": "Check-in path must be a relative path starting with /.",
     "syncAntigravitySignIn": "Sync Antigravity sign-in from {{value}} (no re-login)",
-    "syncAntigravitySignInHint": "Copies the source host’s antigravity-oauth-token file (0600, never stored in config.json) so target hosts can use Antigravity immediately. If the source uses a desktop OS keychain without a token file, sign-in sync is skipped."
+    "syncAntigravitySignInHint": "Copies the source host’s antigravity-oauth-token file (0600, never stored in config.json) so target hosts can use Antigravity immediately. If the source uses a desktop OS keychain without a token file, sign-in sync is skipped.",
+    "planExpiresAtLabel": "Paid plan expiration (optional)",
+    "planExpiresAtPlaceholder": "YYYY-MM-DD HH:mm (e.g. 2027-01-04 23:59)",
+    "planExpiresAtHint": "Format: YYYY-MM-DD HH:mm (with hours and minutes). Synced across hosts when deploying.",
+    "planExpiresAtAutoHint": "Auto-detected: {{time}}. Leave blank to keep auto-detection, or enter a custom time to override.",
+    "planExpiresAtInvalid": "Enter expiration time as YYYY-MM-DD HH:mm (with hours and minutes).",
+    "planExpiresAtPlus30d": "+30d",
+    "planExpiresAtPlus1m": "+1 month",
+    "planExpiresAtPlus1y": "+1 year",
+    "planExpiresAtClear": "Clear"
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "Enter the primary proxy address before testing.",

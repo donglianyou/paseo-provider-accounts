@@ -10,11 +10,13 @@ import {
   DOMESTIC_ACP_PRESETS,
   domesticAccountDirectory,
   enrichModelsWithThinkingOptions,
+  formatPlanExpiresAt,
   inferModelThinkingOptions,
   isMiniMaxPreset,
   isQoderPreset,
   isRelayAccountKind,
   isWorkBuddyPreset,
+  normalizePlanExpiresAt,
   normalizeRelayCheckinPath,
   resolveAcpEnvironment,
   tokenizeCommandString,
@@ -451,6 +453,7 @@ export function EditAccountModal({
   const [customTokenEnv, setCustomTokenEnv] = useState("");
   const [customDirEnv, setCustomDirEnv] = useState("");
   const [label, setLabel] = useState("");
+  const [planExpiresAtInput, setPlanExpiresAtInput] = useState("");
   const [providerId, setProviderId] = useState("");
   const [isolatedDir, setIsolatedDir] = useState("");
   const [proxyUrl, setProxyUrl] = useState("");
@@ -620,6 +623,11 @@ export function EditAccountModal({
       setCustomDirEnv(editing.customDirEnv ?? "");
       setCustomCommand(editing.commandPreview ?? "");
       setLabel(editing.label);
+      setPlanExpiresAtInput(
+        editing.planExpiresAtSource === "auto"
+          ? ""
+          : formatPlanExpiresAt(editing.planExpiresAt) ?? "",
+      );
       setProviderId(editing.id);
       setIsolatedDir(editing.isolatedDir ?? "");
       setProxyUrl(editing.proxyUrl ?? "");
@@ -727,6 +735,7 @@ export function EditAccountModal({
                 : "",
       );
       setIsolatedDir("");
+      setPlanExpiresAtInput("");
       setProxyUrl(
         initialKind === "codex-official" ||
           initialKind === "claude-official" ||
@@ -1170,6 +1179,21 @@ export function EditAccountModal({
       }
     }
 
+    let normalizedPlanExpiresAt: string | undefined;
+    if (!deployMode) {
+      const trimmedExpiry = planExpiresAtInput.trim();
+      if (trimmedExpiry) {
+        try {
+          normalizedPlanExpiresAt = normalizePlanExpiresAt(trimmedExpiry) ?? undefined;
+        } catch {
+          setError(t("editor.planExpiresAtInvalid"));
+          return;
+        }
+      } else if (isEdit && editing?.planExpiresAt && editing.planExpiresAtSource !== "auto") {
+        normalizedPlanExpiresAt = "";
+      }
+    }
+
     let resolvedLocalProxySource: ProxySourceBinding | null = null;
     if (useLocalProxySource) {
       const pickedHost = hosts.find((h) => h.serverId === localProxySourceServerId);
@@ -1208,6 +1232,7 @@ export function EditAccountModal({
       reuseDesktopDir: isDomestic ? reuseDesktopDir : undefined,
       customCommand: isDomestic && customCommand.trim() ? customCommand.trim() : undefined,
       label: trimmedLabel,
+      planExpiresAt: normalizedPlanExpiresAt,
       isolatedDir: !isEditingBuiltin && isolatedDir.trim() ? isolatedDir.trim() : undefined,
       proxyUrl: useLocalProxySource ? "" : proxyUrl.trim(),
       noProxy: noProxy.trim() || undefined,
@@ -2754,6 +2779,103 @@ export function EditAccountModal({
                   </Text>
                 </Pressable>
               </View>
+            </View>
+          ) : null}
+
+          {!deployMode ? (
+            <View style={modalStyles.field}>
+              <Text style={[modalStyles.fieldLabel, { color: theme.colors.foreground }]}>
+                {t("editor.planExpiresAtLabel")}
+              </Text>
+              <TextInput
+                value={planExpiresAtInput}
+                onChangeText={setPlanExpiresAtInput}
+                placeholder={
+                  isEdit && editing?.planExpiresAtSource === "auto" && editing.planExpiresAt
+                    ? formatPlanExpiresAt(editing.planExpiresAt) ?? t("editor.planExpiresAtPlaceholder")
+                    : t("editor.planExpiresAtPlaceholder")
+                }
+                placeholderTextColor={theme.colors.foregroundMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={inputStyle}
+                editable={!isSaving}
+              />
+              <View style={modalStyles.quickChips}>
+                {[
+                  {
+                    key: "30d",
+                    label: t("editor.planExpiresAtPlus30d"),
+                    compute: () => {
+                      const d = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+                      d.setHours(23, 59, 0, 0);
+                      return formatPlanExpiresAt(d.toISOString()) ?? "";
+                    },
+                  },
+                  {
+                    key: "1m",
+                    label: t("editor.planExpiresAtPlus1m"),
+                    compute: () => {
+                      const d = new Date();
+                      d.setMonth(d.getMonth() + 1);
+                      return formatPlanExpiresAt(d.toISOString()) ?? "";
+                    },
+                  },
+                  {
+                    key: "1y",
+                    label: t("editor.planExpiresAtPlus1y"),
+                    compute: () => {
+                      const d = new Date();
+                      d.setFullYear(d.getFullYear() + 1);
+                      d.setHours(23, 59, 0, 0);
+                      return formatPlanExpiresAt(d.toISOString()) ?? "";
+                    },
+                  },
+                ].map((preset) => (
+                  <Pressable
+                    key={preset.key}
+                    accessibilityRole="button"
+                    disabled={isSaving}
+                    onPress={() => setPlanExpiresAtInput(preset.compute())}
+                    style={[
+                      modalStyles.quickChip,
+                      {
+                        backgroundColor: theme.colors.surface2,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                      {preset.label}
+                    </Text>
+                  </Pressable>
+                ))}
+                {planExpiresAtInput.trim() ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={isSaving}
+                    onPress={() => setPlanExpiresAtInput("")}
+                    style={[
+                      modalStyles.quickChip,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                      {t("editor.planExpiresAtClear")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+              <Text style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}>
+                {isEdit && editing?.planExpiresAtSource === "auto" && editing.planExpiresAt
+                  ? t("editor.planExpiresAtAutoHint", {
+                      time: formatPlanExpiresAt(editing.planExpiresAt) ?? editing.planExpiresAt,
+                    })
+                  : t("editor.planExpiresAtHint")}
+              </Text>
             </View>
           ) : null}
 

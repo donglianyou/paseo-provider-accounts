@@ -77,7 +77,11 @@
     "alsoDeleteTheIsolatedCredentialsDirectoryThe": "Supprimez également le répertoire des identifiants isolés ({{path}}). Le répertoire par défaut est conservé.",
     "yourDefaultDesktopAccountAndOtherIsolated": "Votre compte de bureau par défaut et autres comptes isolés sont conservés.",
     "cancel": "Annuler",
-    "confirmDeletion": "Confirmer la suppression"
+    "confirmDeletion": "Confirmer la suppression",
+    "planExpiresAt": "Expire le {{time}}",
+    "planExpiringSoonAt": "Expire bientôt {{time}}",
+    "planExpiredAt": "Expiré le {{time}}",
+    "quotaPlanExpires": "Expiration du forfait {{time}}"
   },
   "editor": {
     "officialCodexAccount": "Compte Codex officiel",
@@ -272,7 +276,16 @@
     "relayCheckinPathHint": "Laissez vide pour essayer /api/user/checkin, /api/user/sign_in et /api/user/self/checkin.",
     "relayCheckinInvalidPath": "Le chemin d'enregistrement doit être un chemin relatif commençant par /.",
     "syncAntigravitySignIn": "Synchroniser la session Antigravity depuis {{value}} (sans reconnexion)",
-    "syncAntigravitySignInHint": "Copie le fichier antigravity-oauth-token de l’hôte source (0600, jamais enregistré dans config.json) afin que les hôtes cibles utilisent Antigravity immédiatement. Ignoré si la source utilise uniquement le trousseau du système."
+    "syncAntigravitySignInHint": "Copie le fichier antigravity-oauth-token de l’hôte source (0600, jamais enregistré dans config.json) afin que les hôtes cibles utilisent Antigravity immédiatement. Ignoré si la source utilise uniquement le trousseau du système.",
+    "planExpiresAtLabel": "Expiration du forfait payant (facultatif)",
+    "planExpiresAtPlaceholder": "YYYY-MM-DD HH:mm (ex. 2027-01-04 23:59)",
+    "planExpiresAtHint": "Format : YYYY-MM-DD HH:mm (avec heures et minutes). Synchronisé lors du déploiement vers d'autres hôtes.",
+    "planExpiresAtAutoHint": "Détecté automatiquement : {{time}}. Laissez vide pour conserver la détection automatique ou saisissez une date personnalisée.",
+    "planExpiresAtInvalid": "Saisissez la date d'expiration au format YYYY-MM-DD HH:mm (avec heures et minutes).",
+    "planExpiresAtPlus30d": "+30j",
+    "planExpiresAtPlus1m": "+1 mois",
+    "planExpiresAtPlus1y": "+1 an",
+    "planExpiresAtClear": "Effacer"
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "Entrez l'adresse de proxy primaire avant le test.",

@@ -221,25 +221,38 @@ export function StatusPill({
 export function MetaChip({
   icon,
   text,
+  tone = "muted",
   theme,
 }: {
   icon: string;
   text: string;
+  tone?: PillTone;
   theme: PluginTheme;
 }) {
   const { locale } = useTranslation(messages);
+  const color =
+    tone === "danger"
+      ? theme.colors.statusDanger
+      : tone === "warning"
+        ? theme.colors.statusWarning
+        : tone === "success"
+          ? theme.colors.statusSuccess
+          : tone === "accent"
+            ? theme.colors.accent
+            : theme.colors.foregroundMuted;
+  const borderColor = tone === "muted" ? theme.colors.border : color;
   return (
     <View
       style={[
         uiStyles.chip,
         {
           backgroundColor: theme.colors.surface0,
-          borderColor: theme.colors.border,
+          borderColor,
         },
       ]}
     >
-      <Icon name={icon} size={12} color={theme.colors.foregroundMuted} />
-      <Text accessibilityLanguage={locale} numberOfLines={1} style={[uiStyles.chipText, { color: theme.colors.foregroundMuted }]}>
+      <Icon name={icon} size={12} color={color} />
+      <Text accessibilityLanguage={locale} numberOfLines={1} style={[uiStyles.chipText, { color }]}>
         {text}
       </Text>
     </View>

@@ -1010,6 +1010,8 @@ export const ManagedAccountSchema = z.object({
   authSummary: z.string(),
   accountEmail: z.string().nullable(),
   planType: z.string().nullable(),
+  planExpiresAt: z.string().nullable().optional(),
+  planExpiresAtSource: z.enum(["manual", "auto"]).nullable().optional(),
   isolatedDir: z.string().nullable(),
   baseUrl: z.string().nullable(),
   hasApiKey: z.boolean(),
@@ -1136,6 +1138,7 @@ export const SaveAccountInputSchema = z.object({
   customCommand: z.string().trim().optional(),
   label: z.string().trim().min(1, "Display name cannot be empty"),
   description: z.string().trim().optional(),
+  planExpiresAt: z.string().trim().nullable().optional(),
   isolatedDir: z.string().trim().optional(),
   proxyUrl: z.string().trim().optional(),
   noProxy: z.string().trim().optional(),
@@ -1219,6 +1222,7 @@ export const AccountQuotaResultSchema = CodexQuotaSchema.extend({
     resetsAt: z.string().datetime().optional(),
   })).optional(),
   usageUrl: z.string().url().optional(),
+  planExpiresAt: z.string().datetime().optional(),
 });
 export type AccountQuotaResult = z.infer<typeof AccountQuotaResultSchema>;
 
@@ -1256,6 +1260,126 @@ export const RELAY_CHECKIN_USER_ENV = "PASEO_RELAY_CHECKIN_USER";
 export const RELAY_CHECKIN_PATH_ENV = "PASEO_RELAY_CHECKIN_PATH";
 export const ACCOUNT_EMAIL_ENV = "PASEO_ACCOUNT_EMAIL";
 export const ACCOUNT_PLAN_ENV = "PASEO_ACCOUNT_PLAN";
+export const ACCOUNT_PLAN_EXPIRES_AT_ENV = "PASEO_ACCOUNT_PLAN_EXPIRES_AT";
+
+const NAIVE_PLAN_EXPIRES_AT_REGEX =
+  /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$/;
+const ZONED_PLAN_EXPIRES_AT_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function isValidCalendarParts(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+): boolean {
+  if (
+    year < 2000 ||
+    year > 2100 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    return false;
+  }
+  const check = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day &&
+    check.getUTCHours() === hour &&
+    check.getUTCMinutes() === minute &&
+    check.getUTCSeconds() === second
+  );
+}
+
+export function normalizePlanExpiresAt(raw: string | null | undefined): string | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return null;
+
+  const naive = NAIVE_PLAN_EXPIRES_AT_REGEX.exec(trimmed);
+  if (naive) {
+    const year = Number(naive[1]);
+    const month = Number(naive[2]);
+    const day = Number(naive[3]);
+    const hour = Number(naive[4]);
+    const minute = Number(naive[5]);
+    const second = naive[6] ? Number(naive[6]) : 0;
+    if (!isValidCalendarParts(year, month, day, hour, minute, second)) {
+      throw new Error("Enter expiration time as YYYY-MM-DD HH:mm (with hours and minutes).");
+    }
+    const localDate = new Date(year, month - 1, day, hour, minute, second, 0);
+    if (
+      localDate.getFullYear() !== year ||
+      localDate.getMonth() !== month - 1 ||
+      localDate.getDate() !== day ||
+      localDate.getHours() !== hour ||
+      localDate.getMinutes() !== minute
+    ) {
+      throw new Error("Enter expiration time as YYYY-MM-DD HH:mm (with hours and minutes).");
+    }
+    return localDate.toISOString();
+  }
+
+  const zoned = ZONED_PLAN_EXPIRES_AT_REGEX.exec(trimmed);
+  if (zoned) {
+    const year = Number(zoned[1]);
+    const month = Number(zoned[2]);
+    const day = Number(zoned[3]);
+    const hour = Number(zoned[4]);
+    const minute = Number(zoned[5]);
+    const second = zoned[6] ? Number(zoned[6]) : 0;
+    if (!isValidCalendarParts(year, month, day, hour, minute, second)) {
+      throw new Error("Enter expiration time as YYYY-MM-DD HH:mm (with hours and minutes).");
+    }
+    const ms = Date.parse(trimmed.replace(" ", "T"));
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  }
+
+  throw new Error("Enter expiration time as YYYY-MM-DD HH:mm (with hours and minutes).");
+}
+
+export function tryNormalizePlanExpiresAt(raw: string | null | undefined): string | null {
+  try {
+    return normalizePlanExpiresAt(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function formatPlanExpiresAt(raw: string | null | undefined): string | null {
+  const normalized = tryNormalizePlanExpiresAt(raw);
+  if (!normalized) return null;
+  const date = new Date(normalized);
+  if (!Number.isFinite(date.getTime())) return null;
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+export function classifyPlanExpiration(
+  raw: string | null | undefined,
+  nowMs = Date.now(),
+): "expired" | "soon" | "active" | null {
+  const normalized = tryNormalizePlanExpiresAt(raw);
+  if (!normalized) return null;
+  const diff = Date.parse(normalized) - nowMs;
+  if (!Number.isFinite(diff)) return null;
+  if (diff <= 0) return "expired";
+  if (diff <= 7 * 24 * 60 * 60 * 1000) return "soon";
+  return "active";
+}
 
 export function formatAntigravityPlanType(authMethod: string | null | undefined): string | null {
   const trimmed = authMethod?.trim() ?? "";

@@ -7,6 +7,7 @@ import { getPaseoClient } from "@getpaseo/plugin/client";
 import {
   ACCOUNT_EMAIL_ENV,
   ACCOUNT_PLAN_ENV,
+  ACCOUNT_PLAN_EXPIRES_AT_ENV,
   ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES,
   ANTIGRAVITY_DEFAULT_ACP_MODELS,
   DEFAULT_LAN_NO_PROXY,
@@ -14,7 +15,9 @@ import {
   deploymentCommand,
   isDomesticBootstrapCommand,
   isManagedDomesticPreset,
+  normalizePlanExpiresAt,
   normalizePortableAcpCommand,
+  tryNormalizePlanExpiresAt,
   DOMESTIC_ACP_PRESETS,
   domesticAccountDirectory,
   ISOLATED_DIR_ENV_KEYS,
@@ -294,6 +297,7 @@ function stripRelayCheckinEnv(env: Record<string, string>): void {
 export interface SyncedAccountMetadata {
   email?: string | null;
   planType?: string | null;
+  planExpiresAt?: string | null;
 }
 
 function stripSyncedAccountMetaEnv(env: Record<string, string>): void {
@@ -308,6 +312,7 @@ function applySyncedAccountMetaEnv(
   if (!meta) return;
   const email = meta.email?.trim() ?? "";
   const planType = meta.planType?.trim() ?? "";
+  const planExpiresAt = tryNormalizePlanExpiresAt(meta.planExpiresAt);
   if (email) {
     env[ACCOUNT_EMAIL_ENV] = email;
   } else if (meta.email === null) {
@@ -318,6 +323,11 @@ function applySyncedAccountMetaEnv(
   } else if (meta.planType === null) {
     delete env[ACCOUNT_PLAN_ENV];
   }
+  if (planExpiresAt) {
+    env[ACCOUNT_PLAN_EXPIRES_AT_ENV] = planExpiresAt;
+  } else if (meta.planExpiresAt === null) {
+    delete env[ACCOUNT_PLAN_EXPIRES_AT_ENV];
+  }
 }
 
 function resolveAntigravitySyncedMeta(
@@ -327,10 +337,12 @@ function resolveAntigravitySyncedMeta(
   const email = explicit?.email?.trim() || auth?.email?.trim() || "";
   const planType =
     explicit?.planType?.trim() || formatAntigravityPlanType(auth?.authMethod) || "";
-  if (!email && !planType) return null;
+  const planExpiresAt = explicit?.planExpiresAt;
+  if (!email && !planType && planExpiresAt === undefined) return null;
   return {
     ...(email ? { email } : {}),
     ...(planType ? { planType } : {}),
+    ...(planExpiresAt !== undefined ? { planExpiresAt } : {}),
   };
 }
 
@@ -758,6 +770,7 @@ export async function listAccountsViaPaseoClient(
     let oauthTokenConfigured = false;
     const syncedEmail = env[ACCOUNT_EMAIL_ENV]?.trim() || null;
     const syncedPlan = env[ACCOUNT_PLAN_ENV]?.trim() || null;
+    const storedPlanExpiresAt = tryNormalizePlanExpiresAt(env[ACCOUNT_PLAN_EXPIRES_AT_ENV]);
 
     const codexSource =
       id === "codex" || kind === "codex-official" ? readCodexSourceBinding(env) : null;
@@ -973,6 +986,8 @@ export async function listAccountsViaPaseoClient(
       authSummary,
       accountEmail: syncedEmail,
       planType: syncedPlan,
+      planExpiresAt: storedPlanExpiresAt,
+      planExpiresAtSource: storedPlanExpiresAt ? "manual" : null,
       isolatedDir,
       baseUrl,
       hasApiKey: Boolean(rawKey && rawKey.trim()),
@@ -2002,9 +2017,16 @@ export async function saveCodexSourceViaPaseoClient(
     PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
     PASEO_CODEX_SOURCE_FOR_BUILTIN: "0",
   };
+  const syncedPlanExpiresAt =
+    input.planExpiresAt !== undefined
+      ? input.planExpiresAt === null || !input.planExpiresAt.trim()
+        ? null
+        : normalizePlanExpiresAt(input.planExpiresAt)
+      : tryNormalizePlanExpiresAt(account.planExpiresAt);
   applySyncedAccountMetaEnv(derivedCodexSourceEnv, {
     email: account.accountEmail,
     planType: account.planType,
+    ...(syncedPlanExpiresAt ? { planExpiresAt: syncedPlanExpiresAt } : {}),
   });
 
   const providersToRefresh: string[] = [];
@@ -2021,6 +2043,7 @@ export async function saveCodexSourceViaPaseoClient(
     applySyncedAccountMetaEnv(nextEnv, {
       email: account.accountEmail,
       planType: account.planType,
+      ...(syncedPlanExpiresAt ? { planExpiresAt: syncedPlanExpiresAt } : {}),
     });
     if (originalCmd && originalCmd.length > 0) {
       nextEnv.PASEO_ORIGINAL_COMMAND = JSON.stringify(originalCmd);
@@ -2136,12 +2159,20 @@ export async function syncCodexSourceDependentsViaPaseoClient(
           if (binding.serverId !== originServerId || binding.providerId !== originProviderId) continue;
 
           matchedIds.push(providerId);
-          if (options.meta && (options.meta.email || options.meta.planType)) {
+          if (
+            options.meta &&
+            (options.meta.email || options.meta.planType || options.meta.planExpiresAt !== undefined)
+          ) {
             const nextEnv = { ...env };
             const prevEmail = nextEnv[ACCOUNT_EMAIL_ENV];
             const prevPlan = nextEnv[ACCOUNT_PLAN_ENV];
+            const prevExpiresAt = nextEnv[ACCOUNT_PLAN_EXPIRES_AT_ENV];
             applySyncedAccountMetaEnv(nextEnv, options.meta);
-            if (nextEnv[ACCOUNT_EMAIL_ENV] !== prevEmail || nextEnv[ACCOUNT_PLAN_ENV] !== prevPlan) {
+            if (
+              nextEnv[ACCOUNT_EMAIL_ENV] !== prevEmail ||
+              nextEnv[ACCOUNT_PLAN_ENV] !== prevPlan ||
+              nextEnv[ACCOUNT_PLAN_EXPIRES_AT_ENV] !== prevExpiresAt
+            ) {
               metadataPatches[providerId] = {
                 ...rawCfg,
                 env: nextEnv,
@@ -3806,6 +3837,25 @@ export async function saveAccountViaPaseoClient(
         isWindowsTarget: minimaxSyncIsWindowsTarget,
         auth: options.minimaxAuth,
       });
+    }
+  }
+
+  const resolvedPlanExpiresAt =
+    input.planExpiresAt === undefined
+      ? tryNormalizePlanExpiresAt(nextEntry.env?.[ACCOUNT_PLAN_EXPIRES_AT_ENV]) ??
+        tryNormalizePlanExpiresAt(previousEnv[ACCOUNT_PLAN_EXPIRES_AT_ENV])
+      : input.planExpiresAt === null || !input.planExpiresAt.trim()
+        ? null
+        : normalizePlanExpiresAt(input.planExpiresAt);
+  if (resolvedPlanExpiresAt) {
+    nextEntry.env = {
+      ...(nextEntry.env ?? {}),
+      [ACCOUNT_PLAN_EXPIRES_AT_ENV]: resolvedPlanExpiresAt,
+    };
+  } else if (nextEntry.env && ACCOUNT_PLAN_EXPIRES_AT_ENV in nextEntry.env) {
+    delete nextEntry.env[ACCOUNT_PLAN_EXPIRES_AT_ENV];
+    if (Object.keys(nextEntry.env).length === 0) {
+      delete nextEntry.env;
     }
   }
 

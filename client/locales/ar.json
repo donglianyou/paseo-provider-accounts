@@ -77,7 +77,11 @@
     "alsoDeleteTheIsolatedCredentialsDirectoryThe": "إزالة أيضاً دليل الإثباتات المعزولة ({{path}}). يتم الحفاظ على دليل الافتراض.",
     "yourDefaultDesktopAccountAndOtherIsolated": "يتم حفظ حساب سطح المكتب الخاص بك الافتراضي وغيره من الحسابات المعزولة.",
     "cancel": "إلغاء",
-    "confirmDeletion": "تأكيد الحذف"
+    "confirmDeletion": "تأكيد الحذف",
+    "planExpiresAt": "تنتهي {{time}}",
+    "planExpiringSoonAt": "تنتهي قريبًا {{time}}",
+    "planExpiredAt": "منتهية {{time}}",
+    "quotaPlanExpires": "انتهاء الباقة {{time}}"
   },
   "editor": {
     "officialCodexAccount": "حساب Codex رسمي",
@@ -272,7 +276,16 @@
     "relayCheckinPathHint": "اتركه فارغاً لتجربة /api/user/checkin و /api/user/sign_in و /api/user/self/checkin تلقائياً.",
     "relayCheckinInvalidPath": "يجب أن يكون مسار تسجيل الحضور مساراً نسبياً يبدأ بـ /.",
     "syncAntigravitySignIn": "مزامنة تسجيل دخول Antigravity من {{value}} (دون إعادة تسجيل)",
-    "syncAntigravitySignInHint": "ينسخ ملف antigravity-oauth-token من المضيف المصدر (بصلاحية 0600 دون حفظه في config.json) لتشغيل Antigravity فوراً على المضيفات المستهدفة. يتم التخطي إذا كان المصدر يعتمد على سلسلة مفاتيح النظام فقط."
+    "syncAntigravitySignInHint": "ينسخ ملف antigravity-oauth-token من المضيف المصدر (بصلاحية 0600 دون حفظه في config.json) لتشغيل Antigravity فوراً على المضيفات المستهدفة. يتم التخطي إذا كان المصدر يعتمد على سلسلة مفاتيح النظام فقط.",
+    "planExpiresAtLabel": "وقت انتهاء الباقة المدفوعة (اختياري)",
+    "planExpiresAtPlaceholder": "YYYY-MM-DD HH:mm (مثال: 2027-01-04 23:59)",
+    "planExpiresAtHint": "التنسيق: YYYY-MM-DD HH:mm (مع الساعات والدقائق). تتم مزامنته تلقائيًا عند الإرسال إلى مضيفين آخرين.",
+    "planExpiresAtAutoHint": "تم الاكتشاف تلقائيًا: {{time}}. اتركه فارغًا للاحتفاظ به أو أدخل وقتًا مخصصًا للاستبدال.",
+    "planExpiresAtInvalid": "أدخل وقت الانتهاء بالتنسيق YYYY-MM-DD HH:mm (مع الساعات والدقائق).",
+    "planExpiresAtPlus30d": "+30 يومًا",
+    "planExpiresAtPlus1m": "+1 شهر",
+    "planExpiresAtPlus1y": "+1 سنة",
+    "planExpiresAtClear": "مسح"
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "أدخل عنوان الوكيل الأول قبل الاختبار.",

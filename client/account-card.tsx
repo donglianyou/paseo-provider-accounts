@@ -8,6 +8,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import {
   DOMESTIC_ACP_PRESETS,
+  classifyPlanExpiration,
+  formatPlanExpiresAt,
   getAccountCheckinCapability,
   isAccountQuotaEligible,
   type AccountCheckinRecord,
@@ -547,6 +549,25 @@ export function AccountCard({
           (isAntigravity || Boolean(account.codexSource) || Boolean(account.proxySource)) ? (
             <MetaChip icon="Sparkles" text={translateDiagnostic(t, account.planType)} theme={theme} />
           ) : null}
+          {(() => {
+            const effectiveExpiry = account.planExpiresAt ?? quota?.planExpiresAt ?? null;
+            const formattedExpiry = formatPlanExpiresAt(effectiveExpiry);
+            if (!formattedExpiry) return null;
+            const expiryState = classifyPlanExpiration(effectiveExpiry);
+            const expiryTone: PillTone =
+              expiryState === "expired"
+                ? "danger"
+                : expiryState === "soon"
+                  ? "warning"
+                  : "muted";
+            const expiryText =
+              expiryState === "expired"
+                ? t("account.planExpiredAt", { time: formattedExpiry })
+                : expiryState === "soon"
+                  ? t("account.planExpiringSoonAt", { time: formattedExpiry })
+                  : t("account.planExpiresAt", { time: formattedExpiry });
+            return <MetaChip icon="Clock" text={expiryText} tone={expiryTone} theme={theme} />;
+          })()}
           {account.isolatedDir ? (
             <MetaChip
               icon="FolderLock"

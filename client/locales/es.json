@@ -77,7 +77,11 @@
     "alsoDeleteTheIsolatedCredentialsDirectoryThe": "También borrar el directorio de credenciales aisladas ({{path}}). El directorio predeterminado se mantiene.",
     "yourDefaultDesktopAccountAndOtherIsolated": "Se mantiene su cuenta de escritorio por defecto y otras cuentas aisladas.",
     "cancel": "Cancelar",
-    "confirmDeletion": "Confirmar eliminación"
+    "confirmDeletion": "Confirmar eliminación",
+    "planExpiresAt": "Vence {{time}}",
+    "planExpiringSoonAt": "Vence pronto {{time}}",
+    "planExpiredAt": "Vencido {{time}}",
+    "quotaPlanExpires": "El plan vence {{time}}"
   },
   "editor": {
     "officialCodexAccount": "Cuenta oficial de Codex",
@@ -272,7 +276,16 @@
     "relayCheckinPathHint": "Déjalo vacío para probar /api/user/checkin, /api/user/sign_in y /api/user/self/checkin.",
     "relayCheckinInvalidPath": "La ruta de registro debe ser una ruta relativa que empiece por /.",
     "syncAntigravitySignIn": "Sincronizar sesión de Antigravity desde {{value}} (sin volver a iniciar sesión)",
-    "syncAntigravitySignInHint": "Copia el archivo antigravity-oauth-token del host de origen (0600, nunca guardado en config.json) para que los hosts de destino usen Antigravity de inmediato. Si el origen solo usa el llavero del sistema, se omite."
+    "syncAntigravitySignInHint": "Copia el archivo antigravity-oauth-token del host de origen (0600, nunca guardado en config.json) para que los hosts de destino usen Antigravity de inmediato. Si el origen solo usa el llavero del sistema, se omite.",
+    "planExpiresAtLabel": "Vencimiento del plan de pago (opcional)",
+    "planExpiresAtPlaceholder": "YYYY-MM-DD HH:mm (ej. 2027-01-04 23:59)",
+    "planExpiresAtHint": "Formato: YYYY-MM-DD HH:mm (con horas y minutos). Se sincroniza al enviar a otros hosts.",
+    "planExpiresAtAutoHint": "Detectado automáticamente: {{time}}. Déjalo vacío para mantenerlo o introduce una fecha personalizada.",
+    "planExpiresAtInvalid": "Introduce la fecha de vencimiento como YYYY-MM-DD HH:mm (con horas y minutos).",
+    "planExpiresAtPlus30d": "+30d",
+    "planExpiresAtPlus1m": "+1 mes",
+    "planExpiresAtPlus1y": "+1 año",
+    "planExpiresAtClear": "Limpiar"
   },
   "lanProxy": {
     "enterThePrimaryProxyAddressBeforeTesting": "Introduzca la dirección de proxy principal antes de la prueba.",

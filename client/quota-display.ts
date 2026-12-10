@@ -1,4 +1,4 @@
-import type { AccountQuotaResult } from "../shared/contracts";
+import { formatPlanExpiresAt, type AccountQuotaResult } from "../shared/contracts";
 import type { Translate } from "./messages";
 
 export function quotaLines(quota: AccountQuotaResult, locale: string, t: Translate): string[] {
@@ -22,7 +22,13 @@ export function quotaLines(quota: AccountQuotaResult, locale: string, t: Transla
   } else if (!lines.length && !quota.windows?.length) {
     lines.push(t("account.quotaAvailable"));
   }
-  if (quota.resetsAt) lines.push(formatReset(quota.resetsAt));
+  const formattedPlanExpiry = formatPlanExpiresAt(quota.planExpiresAt);
+  if (formattedPlanExpiry) {
+    lines.push(t("account.quotaPlanExpires", { time: formattedPlanExpiry }));
+  }
+  if (quota.resetsAt && quota.resetsAt !== quota.planExpiresAt) {
+    lines.push(formatReset(quota.resetsAt));
+  }
   for (const window of quota.windows ?? []) {
     const values: string[] = [];
     if (window.remaining !== undefined) {

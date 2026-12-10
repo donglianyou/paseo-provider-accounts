@@ -1,4 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
+import {
+  classifyPlanExpiration,
+  formatPlanExpiresAt,
+  normalizePlanExpiresAt,
+} from "../shared/contracts";
 import { quotaLines, safeUsageUrl } from "./quota-display";
 import { openBrowserHostAccounts } from "./web";
 import en from "./locales/en.json";
@@ -48,4 +53,31 @@ it("routes the requested account to the selected installation and does not route
   config.mockResolvedValue({ config: { pluginsEnabled: true, plugins: {} } });
   expect(await openBrowserHostAccounts("target", "qoder")).toBe(false);
   expect(openURL).toHaveBeenCalledTimes(1);
+});
+
+it("parses, formats (with hours and minutes), classifies, and displays paid plan expiration", () => {
+  const iso = normalizePlanExpiresAt("2027-01-04 11:30");
+  expect(iso).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00\.000Z$/);
+  expect(formatPlanExpiresAt(iso)).toBe("2027-01-04 11:30");
+  expect(formatPlanExpiresAt("2027-01-04T03:30:42+00:00")).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  expect(() => normalizePlanExpiresAt("2027-01-04")).toThrow();
+  expect(() => normalizePlanExpiresAt("2026-02-30 12:00")).toThrow();
+
+  const baseNow = Date.parse("2027-01-01T00:00:00.000Z");
+  expect(classifyPlanExpiration("2026-12-31T23:59:00.000Z", baseNow)).toBe("expired");
+  expect(classifyPlanExpiration("2027-01-05T12:00:00.000Z", baseNow)).toBe("soon");
+  expect(classifyPlanExpiration("2027-02-01T12:00:00.000Z", baseNow)).toBe("active");
+
+  expect(
+    quotaLines(
+      {
+        status: "available",
+        remainingPct: 80,
+        resetsAt: null,
+        planExpiresAt: iso!,
+      },
+      "en",
+      t,
+    ),
+  ).toEqual(["80% quota remaining", "Plan expires 2027-01-04 11:30"]);
 });

@@ -189,7 +189,19 @@ export async function readGlmOrZaiQuota(
         if (!sub) return { ...emptyResult, status: "unavailable" };
         const statusText = typeof sub.status === "string" ? sub.status.toUpperCase() : "";
         const expired = statusText === "EXPIRED" || statusText === "INVALID";
-        return { ...emptyResult, status: expired ? "exhausted" : "available" };
+        const planExpiresAt = parseIsoDate(
+          sub.endTime ??
+            sub.expireTime ??
+            sub.validUntil ??
+            sub.end_time ??
+            sub.expires_at ??
+            sub.expire_at,
+        );
+        return {
+          ...emptyResult,
+          status: expired ? "exhausted" : "available",
+          ...(planExpiresAt ? { planExpiresAt } : {}),
+        };
       }
     } catch {
       return { ...emptyResult, status: "unknown" };
@@ -509,6 +521,7 @@ function parseRelayTokenUsage(body: unknown, usageUrl: string): AccountQuotaResu
     resetsAt,
     balances: [{ currency: "USD", amount: usd }],
     usageUrl,
+    ...(resetsAt ? { planExpiresAt: resetsAt } : {}),
   };
 }
 
@@ -617,6 +630,14 @@ function parseSub2ApiUsage(body: unknown, usageUrl: string): AccountQuotaResult 
   const exhausted =
     (remaining !== undefined && remaining <= 0) ||
     (remaining === undefined && remainingPct === 0);
+  const planExpiresAt = parseIsoDate(
+    sub.expires_at ??
+      sub.expire_at ??
+      sub.end_time ??
+      sub.valid_until ??
+      data.expires_at ??
+      data.expire_at,
+  );
   return {
     status: exhausted ? "exhausted" : "available",
     remainingPct,
@@ -624,6 +645,7 @@ function parseSub2ApiUsage(body: unknown, usageUrl: string): AccountQuotaResult 
     ...(balances ? { balances } : {}),
     ...(windows.length ? { windows } : {}),
     usageUrl,
+    ...(planExpiresAt ? { planExpiresAt } : {}),
   };
 }
 
