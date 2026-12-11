@@ -275,6 +275,10 @@ export function createCodexSourceIdleTracker({
   };
 }
 
+export function isTransientSshDisconnect(code, stderr) {
+  return code === 255 && /(?:Connection (?:closed|reset) by [^\r\n]+ port [0-9]+|mux_client_request_session: read from master failed: (?:Broken pipe|Connection reset by peer))\s*$/m.test(stderr);
+}
+
 export async function runSourceSshCommand({ home, sshHost, versionKey }, run) {
   const state = path.join(home, "plugin-data", "provider-accounts", "codex-ssh-runtime");
   await mkdir(state, { mode: 0o700, recursive: true });
@@ -319,13 +323,9 @@ export async function runSourceSshCommand({ home, sshHost, versionKey }, run) {
       const socket = path.join(directory, digest(home + "\0" + sshHost));
       control = ["-oControlMaster=auto", "-oControlPersist=45s", "-oControlPath=" + socket];
     }
-    const result = await run(control).catch((error) => {
-      const droppedMaster =
-        error.code === 255 &&
-        /^mux_client_request_session: read from master failed: (Broken pipe|Connection reset by peer)\s*$/m.test(
-          error.stderr,
-        );
-      if (control === direct || !droppedMaster) throw error;
+    const result = await run(control).catch(async (error) => {
+      if (!isTransientSshDisconnect(error.code, error.stderr)) throw error;
+      await delay(350 + Math.random() * 350);
       return run(direct);
     });
     if (version && result.trim()) {

@@ -177,6 +177,8 @@ test.skipIf(process.platform === "win32")(
 
 test.skipIf(process.platform === "win32").each([
   ["mux_client_request_session: read from master failed: Broken pipe", 2],
+  ["Connection closed by 192.0.2.10 port 22", 2],
+  ["kex_exchange_identification: read: Connection reset by peer\nConnection reset by 192.0.2.10 port 22", 2],
   ["Permission denied (publickey).", 1],
   ["Host key verification failed.", 1],
 ])("bounds attempts when SSH reports %s", async (stderr, expectedAttempts) => {

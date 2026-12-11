@@ -6,10 +6,12 @@ import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/p
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
   CREATE_SOURCE_DIRECTORY,
   createCodexSourceIdleTracker,
+  isTransientSshDisconnect,
   prepareCodexSourceRequest,
   removeSourceDirectory,
   resolveCodexSourceIdleTimeoutMs,
@@ -169,12 +171,12 @@ if (shouldPassthroughToLocalCodex()) {
         clearTimeout(timeout);
         lines.off("line", onLine);
         childProc.off("error", complete);
-        childProc.off("exit", onExit);
+        childProc.off("close", onExit);
         if (error) reject(error);
         else resolve(value);
       }
       lines.on("line", onLine);
-      childProc.once("exit", onExit);
+      childProc.once("close", onExit);
       childProc.once("error", complete);
     });
   }
@@ -342,11 +344,6 @@ if (shouldPassthroughToLocalCodex()) {
       throw new Error("Invalid Codex source host and execution host configuration.");
     }
 
-    const suffix = `codex-link-${randomBytes(8).toString("hex")}`;
-    const sourceDirectory = `${sourceHome}/${suffix}`;
-    const absoluteRemoteDirectory = `${settings.volumeHome}/.paseo/${suffix}`;
-    const remoteSocket = `${absoluteRemoteDirectory}/s`;
-    if (Buffer.byteLength(remoteSocket) >= 108) throw new Error("Codex SSH socket path is too long.");
     const authToken = randomBytes(32).toString("base64url");
     const digest = createHash("sha256").update(authToken).digest("hex");
     if (stopping) return;
@@ -370,50 +367,79 @@ if (shouldPassthroughToLocalCodex()) {
     const executorLines = createInterface({ input: executor.stdout });
     const port = await waitForLine(executorLines, executor, "ws://127.0.0.1:");
     if (!/^\d+$/.test(port)) throw new Error("Codex executor did not return a valid port.");
-    const makeDirectory = shell([...containerExec, "node", "-e", CREATE_SOURCE_DIRECTORY, sourceDirectory]);
-    if (stopping) return;
-    creatingSourceDirectory = runSsh(makeDirectory, "Creating the private Codex socket directory");
-    await creatingSourceDirectory;
-    pendingSourceDirectory = absoluteRemoteDirectory;
-    if (stopping) return;
+    async function startBridgeConnection(retry) {
+      const suffix = `codex-link-${randomBytes(8).toString("hex")}`;
+      const sourceDirectory = `${sourceHome}/${suffix}`;
+      const absoluteRemoteDirectory = `${settings.volumeHome}/.paseo/${suffix}`;
+      const remoteSocket = `${absoluteRemoteDirectory}/s`;
+      if (Buffer.byteLength(remoteSocket) >= 108) throw new Error("Codex SSH socket path is too long.");
+      const makeDirectory = shell([...containerExec, "node", "-e", CREATE_SOURCE_DIRECTORY, sourceDirectory]);
+      if (stopping) return;
+      creatingSourceDirectory = runSsh(makeDirectory, "Creating the private Codex socket directory");
+      await creatingSourceDirectory;
+      pendingSourceDirectory = absoluteRemoteDirectory;
+      if (stopping) return;
 
-    const bridge = await readFile(new URL("./codex-source-bridge.cjs", import.meta.url), "utf8");
-    if (stopping) return;
-    const startBridge = shell([
-      ...containerExec,
-      "node",
-      "-e",
-      bridge,
-      "--",
-      `${sourceDirectory}/s`,
-      sourceHome,
-      sourceServer,
-      provider,
-      ...args,
-    ]);
-    const command = [
-      shell(["chmod", "600", remoteSocket]),
-      shell(["chown", settings.owner, remoteSocket]),
-      startBridge,
-    ].join(" && ");
-    app = spawn(
-      sshBin,
-      [
-        ...sshOptions,
-        "-oControlMaster=no",
-        "-oControlPath=none",
-        "-oClearAllForwardings=no",
-        "-R",
-        `${remoteSocket}:127.0.0.1:${port}`,
-        sshHost,
-        withSourceDirectoryCleanup(absoluteRemoteDirectory, command),
-      ],
-      { env: isolatedEnv, stdio: ["pipe", "pipe", "inherit"] },
-    );
-    const upstream = createInterface({ input: app.stdout, crlfDelay: Infinity });
-    const bridgePort = await waitForLine(upstream, app, "paseo-exec-port:");
-    if (!/^\d+$/.test(bridgePort)) throw new Error("The selected source host did not return a valid port.");
-    pendingSourceDirectory = undefined;
+      const bridge = await readFile(new URL("./codex-source-bridge.cjs", import.meta.url), "utf8");
+      if (stopping) return;
+      const startBridge = shell([
+        ...containerExec,
+        "node",
+        "-e",
+        bridge,
+        "--",
+        `${sourceDirectory}/s`,
+        sourceHome,
+        sourceServer,
+        provider,
+        ...args,
+      ]);
+      const command = [
+        shell(["chmod", "600", remoteSocket]),
+        shell(["chown", settings.owner, remoteSocket]),
+        startBridge,
+      ].join(" && ");
+      app = spawn(
+        sshBin,
+        [
+          ...sshOptions,
+          "-oControlMaster=no",
+          "-oControlPath=none",
+          "-oClearAllForwardings=no",
+          "-R",
+          `${remoteSocket}:127.0.0.1:${port}`,
+          sshHost,
+          withSourceDirectoryCleanup(absoluteRemoteDirectory, command),
+        ],
+        { env: isolatedEnv, stdio: ["pipe", "pipe", "pipe"] },
+      );
+      const upstream = createInterface({ input: app.stdout, crlfDelay: Infinity });
+      const child = app;
+      let bridgePort;
+      let stderr = "";
+      const capture = (chunk) => { stderr = (stderr + chunk).slice(-2048); };
+      app.stderr.on("data", capture);
+      app.stderr.pipe(process.stderr, { end: false });
+      try {
+        bridgePort = await waitForLine(upstream, app, "paseo-exec-port:");
+      } catch (error) {
+        if (!retry || stopping || !isTransientSshDisconnect(app.exitCode, stderr)) throw error;
+        upstream.close();
+        await runSsh(removeSourceDirectory(absoluteRemoteDirectory), "Removing the Codex socket directory").catch(() => {});
+        pendingSourceDirectory = undefined;
+        await delay(350 + Math.random() * 350);
+        if (stopping) return;
+        return await startBridgeConnection(false);
+      } finally {
+        child.stderr.off("data", capture);
+      }
+      if (!/^\d+$/.test(bridgePort)) throw new Error("The selected source host did not return a valid port.");
+      pendingSourceDirectory = undefined;
+      return { upstream, bridgePort };
+    }
+    const connection = await startBridgeConnection(true);
+    if (!connection || stopping) return;
+    const { upstream, bridgePort } = connection;
 
     const requests = new Map();
     const listingRequests = new Set();
