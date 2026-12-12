@@ -35,6 +35,7 @@ import {
   miniMaxLoginCommand,
   usesCopiedMiniMaxLogin,
   deriveCodeBuddyRegion,
+  enabledCodexProviders,
   enrichModelsWithThinkingOptions,
   formatCommandString,
   isLegacyNpxQoderCommand,
@@ -522,14 +523,32 @@ function buildAntigravityBuiltinAdditionalModels(existing: unknown): ModelEntry[
   ];
 }
 
+export function withNewRemoteModels(
+  previous: ListAccountsOutput,
+  result: ListAccountsOutput,
+): ListAccountsOutput {
+  const byId = new Map(previous.accounts.map((account) => [account.id, account]));
+  const accounts = result.accounts.map((account) => {
+    const before = byId.get(account.id);
+    if (
+      account.kind !== "codex-official" ||
+      account.providerStatus !== "ready" ||
+      before?.kind !== account.kind ||
+      !before.models.length ||
+      account.hasConfiguredModels
+    )
+      return account;
+    const known = new Set(before.models.map((model) => model.id));
+    const added = account.models.filter((model) => !known.has(model.id)).map((model) => model.id);
+    return added.length ? { ...account, newModelIds: added } : account;
+  });
+  return { ...result, accounts };
+}
+
 export async function refreshCodexAccountModels(serverId: string): Promise<void> {
   const client = getPaseoClient(serverId);
   const { config } = await client.config.get();
-  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
-  const codexProviders: Record<string, RawProviderConfig> = { codex: {}, ...rawProviders };
-  const providers = Object.entries(codexProviders)
-    .filter(([id, cfg]) => (id === "codex" || cfg.extends === "codex") && cfg.enabled !== false)
-    .map(([id]) => id);
+  const providers = enabledCodexProviders(config.providers ?? {});
   if (providers.length > 0) {
     await client.providers.refresh({ providers });
   }

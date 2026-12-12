@@ -52,6 +52,7 @@
     "terminalSignInCommandCopiedRunIt": "Comando copiado. Ejecútalo en una terminal del host de destino.",
     "copyFailedOpenEditToViewThe": "La copia falló. Abre Editar para ver los detalles.",
     "pinnedModels": "Modelos fijados ({{length}})",
+    "newModels": "Modelos nuevos · {{models}}",
     "modelCount": "Modelos ({{length}})",
     "selectInTheHostMenuToSign": "Seleccione {{targetHostLabel}} en el menú host para iniciar sesión",
     "switchAccountsWithADeviceCode": "Cambiar cuentas con un código de dispositivo",

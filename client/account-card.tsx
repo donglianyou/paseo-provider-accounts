@@ -614,6 +614,11 @@ export function AccountCard({
             />
           ) : null}
         </View>
+        {account.newModelIds?.length ? (
+          <Text style={[cardStyles.modelList, { color: theme.colors.accent }]}>
+            {t("account.newModels", { models: account.newModelIds.join(", ") })}
+          </Text>
+        ) : null}
         {canExpandModels && modelsExpanded && account.models.length > 0 ? (
           <Text style={[cardStyles.modelList, { color: theme.colors.foregroundMuted }]}>
             {account.models.map((model) => model.id).join("\n")}

@@ -1,5 +1,5 @@
-import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { readProvidersFromDisk, writeFileAtomic } from "./account-storage";
 import os from "node:os";
 import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -209,17 +209,6 @@ function defaultState(): PersistedCheckinState {
   };
 }
 
-async function writeFileAtomic(filePath: string, content: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const tempPath = `${filePath}.${randomBytes(6).toString("hex")}.tmp`;
-  try {
-    await writeFile(tempPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
-    await rename(tempPath, filePath);
-  } finally {
-    await rm(tempPath, { force: true }).catch(() => undefined);
-  }
-}
-
 function isDoneForToday(
   record: AccountCheckinRecord | undefined,
   todayKey: string,
@@ -241,11 +230,7 @@ function createDiskFallbackPaseo(paseoHome: string): PaseoApi {
     config: {
       get: async () => {
         try {
-          const raw = await readFile(path.join(paseoHome, "config.json"), "utf8");
-          const parsed = JSON.parse(raw) as {
-            agents?: { providers?: Record<string, RawProviderConfig> };
-          };
-          return { config: { providers: parsed?.agents?.providers ?? {} } };
+          return { config: { providers: await readProvidersFromDisk(paseoHome) } };
         } catch {
           return { config: { providers: {} } };
         }

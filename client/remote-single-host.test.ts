@@ -44,6 +44,7 @@ import {
   listAccountsViaPaseoClient,
   readSourceAccountSecretsViaPaseoClient,
   refreshCodexAccountModels,
+  withNewRemoteModels,
   saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
   saveProxySourceViaPaseoClient,
@@ -117,15 +118,27 @@ describe("single-host remote pluginless operations", () => {
       });
     });
 
+    mockClient.providers.snapshot.mockResolvedValue({
+      entries: [{ provider: "codex", status: "ready", models: [{ id: "gpt-old", label: "Old" }] }],
+    });
+    const before = await listAccountsViaPaseoClient("srv_remote");
     await refreshCodexAccountModels("srv_remote");
-    const result = await listAccountsViaPaseoClient("srv_remote");
+    const result = withNewRemoteModels(before, await listAccountsViaPaseoClient("srv_remote"));
+    expect(result.accounts.find((account) => account.id === "codex")?.newModelIds).toEqual([
+      "gpt-new-model",
+    ]);
+    expect(
+      result.accounts.find((account) => account.id === "codex-linked")?.newModelIds,
+    ).toBeUndefined();
 
     expect(getPaseoClientMock).toHaveBeenCalledWith("srv_remote");
     expect(mockClient.providers.refresh).toHaveBeenCalledExactlyOnceWith({
       providers: ["codex", "codex-linked"],
     });
     expect(result.accounts.find((account) => account.id === "codex")?.models).toEqual(models);
-    expect(result.accounts.find((account) => account.id === "codex-linked")?.models).toEqual(models);
+    expect(result.accounts.find((account) => account.id === "codex-linked")?.models).toEqual(
+      models,
+    );
   });
 
   test.each([

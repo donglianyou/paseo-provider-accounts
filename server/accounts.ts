@@ -1,6 +1,7 @@
 import { ANTIGRAVITY_SYNC_ENV_KEYS, clearAntigravitySnapshot, readLocalAntigravityAuth } from "./antigravity-auth-sync";
 import { clearAntigravityKeyring, ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
 import { inspectDeepSeekHarness } from "./deepseek-account";
+import { readProvidersFromDisk } from "./account-storage";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -1078,13 +1079,8 @@ export async function ensureProviderIsolatedDirsOnDisk(
 
 export async function bootstrapHealIsolatedDirsFromDisk(): Promise<void> {
   const paseoHome = process.env.PASEO_HOME?.trim() || path.join(os.homedir(), ".paseo");
-  const configPath = path.join(paseoHome, "config.json");
   try {
-    const raw = await readFile(configPath, "utf8");
-    const parsed = JSON.parse(raw) as {
-      agents?: { providers?: Record<string, RawProviderConfig> };
-    };
-    const providers = parsed?.agents?.providers ?? {};
+    const providers = await readProvidersFromDisk(paseoHome);
     await Promise.all(
       Object.entries(providers).map(([id, cfg]) =>
         ensureProviderIsolatedDirsOnDisk(id, cfg).catch(() => undefined),
@@ -1614,6 +1610,15 @@ export async function discoverRelayModels(
     }
   }
 
+  return queryRelayModels(parsedBase, input.kind, apiKey, input.proxyUrl);
+}
+
+export async function queryRelayModels(
+  parsedBase: URL,
+  kind: DiscoverModelsInput["kind"],
+  apiKey: string,
+  proxy?: string,
+): Promise<DiscoverModelsOutput> {
   const cleanBase = `${parsedBase.origin}${parsedBase.pathname.replace(/\/+$/, "")}`;
   const candidates = /\/v1$/i.test(cleanBase)
     ? [`${cleanBase}/models`]
@@ -1628,7 +1633,7 @@ export async function discoverRelayModels(
     headers["x-api-key"] = apiKey;
   }
 
-  const proxyUrl = normalizeProxyAddress(input.proxyUrl);
+  const proxyUrl = normalizeProxyAddress(proxy);
   let lastError = "Unable to retrieve model list";
 
   for (const url of candidates) {
@@ -1649,7 +1654,7 @@ export async function discoverRelayModels(
         lastError = `Endpoint ${url} did not return valid JSON (verify this is an API Base URL rather than a web page).`;
         continue;
       }
-      const models = parseDiscoveredModelsPayload(parsed, input.kind);
+      const models = parseDiscoveredModelsPayload(parsed, kind);
       if (models.length === 0) {
         lastError = `Connected to ${url}, but the returned model list was empty.`;
         continue;

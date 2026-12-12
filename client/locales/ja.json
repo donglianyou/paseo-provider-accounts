@@ -52,6 +52,7 @@
     "terminalSignInCommandCopiedRunIt": "ログインコマンドをコピーしました。対象ホストのターミナルで実行してください。",
     "copyFailedOpenEditToViewThe": "コピーは失敗しました 詳細を見るために編集を開きます.",
     "pinnedModels": "固定モデル ({{length}})",
+    "newModels": "新しいモデル · {{models}}",
     "modelCount": "モデル ({{length}})",
     "selectInTheHostMenuToSign": "ホストメニューから {{targetHostLabel}} を選択してログインします",
     "switchAccountsWithADeviceCode": "デバイスコードでアカウントを切り替える",

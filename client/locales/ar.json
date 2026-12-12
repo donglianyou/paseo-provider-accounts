@@ -52,6 +52,7 @@
     "terminalSignInCommandCopiedRunIt": "نُسخ أمر تسجيل الدخول. شغّله في طرفية المضيف الهدف.",
     "copyFailedOpenEditToViewThe": "النسخة فشلت، افتح التحرير لرؤية التفاصيل.",
     "pinnedModels": "النماذج المثبّتة ({{length}})",
+    "newModels": "نماذج جديدة · {{models}}",
     "modelCount": "النماذج ({{length}})",
     "selectInTheHostMenuToSign": "اختر {{targetHostLabel}} في قائمة المضيف للدخول",
     "switchAccountsWithADeviceCode": "تبديل الحسابات مع رمز الجهاز",

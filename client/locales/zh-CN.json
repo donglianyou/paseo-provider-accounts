@@ -52,6 +52,7 @@
     "terminalSignInCommandCopiedRunIt": "已复制终端登录命令，请在目标主机终端粘贴执行",
     "copyFailedOpenEditToViewThe": "复制失败，请点击编辑查看详情。",
     "pinnedModels": "{{length}} 个模型 (固定)",
+    "newModels": "新模型 · {{models}}",
     "modelCount": "{{length}} 个模型",
     "selectInTheHostMenuToSign": "在右上角选「{{targetHostLabel}}」登录",
     "switchAccountsWithADeviceCode": "设备码换号",

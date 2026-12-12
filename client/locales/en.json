@@ -52,6 +52,7 @@
     "terminalSignInCommandCopiedRunIt": "Terminal sign-in command copied. Run it in a terminal on the target host.",
     "copyFailedOpenEditToViewThe": "Copy failed. Open Edit to view the details.",
     "pinnedModels": "Pinned models ({{length}})",
+    "newModels": "New models · {{models}}",
     "modelCount": "Models ({{length}})",
     "selectInTheHostMenuToSign": "Select {{targetHostLabel}} in the host menu to sign in",
     "switchAccountsWithADeviceCode": "Switch accounts with a device code",
