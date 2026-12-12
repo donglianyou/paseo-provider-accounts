@@ -403,6 +403,10 @@ describe("EditAccountModal save state and selection stability", () => {
 
     let tree = renderModal(multiHostProps);
 
+    const windowsTarget = () =>
+      findAll(tree, (el) => el.type === Pressable && collectText(el) === "windows-dev")[0];
+    expect(windowsTarget()?.props.accessibilityState).toMatchObject({ selected: false });
+
     // Fill account label.
     const labelInput = findAll(
       tree,
@@ -420,6 +424,8 @@ describe("EditAccountModal save state and selection stability", () => {
     expect(selectAllBtn).toBeDefined();
     (selectAllBtn!.props.onPress as () => void)();
     tree = renderModal(multiHostProps);
+
+    expect(windowsTarget()?.props.accessibilityState).toMatchObject({ selected: true });
 
     // Modal should show cross-host Codex sharing banner for IDC美国服务器.
     expect(collectText(tree)).toContain("Codex 免 VPN 跨主机下发（模型来源：IDC美国服务器）");

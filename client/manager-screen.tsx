@@ -129,7 +129,7 @@ import {
 } from "./remote-routes";
 import { HelpGuideModal, type HelpGuideTab } from "./help-guide-modal";
 import { SshRouteModal } from "./ssh-route-modal";
-import { ActionButton, EmptyCard, FilterTabs, StatusPill } from "./ui-kit";
+import { ActionButton, CompactLayout, EmptyCard, FilterTabs, StatusPill } from "./ui-kit";
 
 const DEFAULT_LAN_PROXY_PROFILE: LanProxyProfile = LanProxyProfileSchema.parse({});
 const SELECTED_HOST_STATE = { selected: true };
@@ -167,11 +167,14 @@ const screenStyles = StyleSheet.create({
     gap: 8,
   },
   hostBarMeta: {
+    flexWrap: "wrap",
+    maxWidth: "100%",
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
   },
   hostBarHelpButton: {
+    maxWidth: "100%",
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
@@ -181,6 +184,8 @@ const screenStyles = StyleSheet.create({
     borderWidth: 1,
   },
   hostBarHelpText: {
+    minWidth: 0,
+    flexShrink: 1,
     fontSize: 11,
     fontWeight: "500",
   },
@@ -194,6 +199,7 @@ const screenStyles = StyleSheet.create({
     gap: 8,
   },
   hostPill: {
+    maxWidth: "100%",
     flexDirection: "row",
     alignItems: "center",
     gap: 7,
@@ -208,8 +214,19 @@ const screenStyles = StyleSheet.create({
     borderRadius: 999,
   },
   hostPillText: {
+    minWidth: 0,
+    flexShrink: 1,
     fontSize: 12,
     fontWeight: "500",
+  },
+  touchTarget: {
+    minHeight: 44,
+    justifyContent: "center",
+  },
+  stacked: {
+    flexDirection: "column",
+    alignItems: "stretch",
+    flexWrap: "nowrap",
   },
   heroCard: {
     borderRadius: 12,
@@ -230,11 +247,14 @@ const screenStyles = StyleSheet.create({
     gap: 4,
   },
   heroTitleRow: {
+    flexWrap: "wrap",
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
   },
   heroTitle: {
+    minWidth: 0,
+    flexShrink: 1,
     fontSize: 16,
     fontWeight: "600",
   },
@@ -243,6 +263,7 @@ const screenStyles = StyleSheet.create({
     lineHeight: 18,
   },
   heroActions: {
+    maxWidth: "100%",
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
@@ -254,6 +275,7 @@ const screenStyles = StyleSheet.create({
     gap: 8,
   },
   statPill: {
+    maxWidth: "100%",
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
@@ -263,6 +285,8 @@ const screenStyles = StyleSheet.create({
     borderWidth: 1,
   },
   statText: {
+    minWidth: 0,
+    flexShrink: 1,
     fontSize: 12,
   },
   noticeCard: {
@@ -287,16 +311,20 @@ const screenStyles = StyleSheet.create({
     gap: 10,
   },
   lanTitleRow: {
+    maxWidth: "100%",
     flexDirection: "row",
     alignItems: "center",
     gap: 7,
     flexWrap: "wrap",
   },
   lanTitle: {
+    minWidth: 0,
+    flexShrink: 1,
     fontSize: 13,
     fontWeight: "600",
   },
   lanActions: {
+    maxWidth: "100%",
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
@@ -2217,14 +2245,18 @@ export function AccountsManagerView({
             ? "claude-relay"
             : "codex-official";
 
+  const [narrow, setNarrow] = useState(false);
+  const compact = layout.compact || narrow;
   const content = (
     <View
+      onLayout={({ nativeEvent }) => setNarrow(nativeEvent.layout.width < 500)}
       style={[
         embeddedInSettings ? screenStyles.embeddedColumn : screenStyles.column,
+        compact && { gap: 12 },
         !embeddedInSettings
           ? {
-              paddingHorizontal: layout.compact ? 14 : 24,
-              paddingVertical: layout.compact ? 14 : 20,
+              paddingHorizontal: compact ? 10 : 24,
+              paddingVertical: compact ? 10 : 20,
             }
           : null,
       ]}
@@ -2240,9 +2272,16 @@ export function AccountsManagerView({
           ]}
         >
           <View style={screenStyles.hostBarHeader}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, maxWidth: "100%" }}>
               <Icon name="Server" size={14} color={theme.colors.foregroundMuted} />
-              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+              <Text
+                style={{
+                  flexShrink: 1,
+                  color: theme.colors.foreground,
+                  fontSize: 13,
+                  fontWeight: "600",
+                }}
+              >
                 {t("manager.selectAHostToManage")}
               </Text>
             </View>
@@ -2255,6 +2294,7 @@ export function AccountsManagerView({
                 onPress={() => openGuide("hosts")}
                 style={({ pressed }) => [
                   screenStyles.hostBarHelpButton,
+                  compact && screenStyles.touchTarget,
                   {
                     backgroundColor: theme.colors.surface0,
                     borderColor: theme.colors.border,
@@ -2281,6 +2321,7 @@ export function AccountsManagerView({
                   onPress={() => setSelectedServerId(item.serverId)}
                   style={({ pressed }) => [
                     screenStyles.hostPill,
+                    compact && screenStyles.touchTarget,
                     {
                       backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface0,
                       borderColor: selected ? theme.colors.accent : theme.colors.border,
@@ -2320,14 +2361,15 @@ export function AccountsManagerView({
       <View
         style={[
           screenStyles.heroCard,
+          compact && { padding: 12 },
           {
             backgroundColor: theme.colors.surface1,
             borderColor: theme.colors.border,
           },
         ]}
       >
-        <View style={screenStyles.heroTop}>
-          <View style={screenStyles.heroText}>
+        <View style={[screenStyles.heroTop, compact && screenStyles.stacked]}>
+          <View style={[screenStyles.heroText, compact && { flex: 0, minWidth: 0 }]}>
             <View style={screenStyles.heroTitleRow}>
               <Icon name="KeyRound" size={18} color={theme.colors.accent} />
               <Text style={[screenStyles.heroTitle, { color: theme.colors.foreground }]}>
@@ -2349,6 +2391,7 @@ export function AccountsManagerView({
           </View>
           <View style={screenStyles.heroActions}>
             <ActionButton
+              grid
               label={t("manager.refresh")}
               icon="RefreshCw"
               variant="outline"
@@ -2359,6 +2402,7 @@ export function AccountsManagerView({
               onPress={() => void load(true, "manual")}
             />
             <ActionButton
+              grid
               label={t("manager.guide")}
               icon="BookOpen"
               variant="outline"
@@ -2367,6 +2411,7 @@ export function AccountsManagerView({
               onPress={() => openGuide(hostEntries.length > 1 ? "hosts" : "workflow")}
             />
             <ActionButton
+              grid
               label={t("manager.sshRoutes")}
               icon="Terminal"
               variant="secondary"
@@ -2376,6 +2421,7 @@ export function AccountsManagerView({
               onPress={() => setSshRouteModalOpen(true)}
             />
             <ActionButton
+              grid
               label={t("manager.lanProxy")}
               icon="Network"
               variant="secondary"
@@ -2385,6 +2431,7 @@ export function AccountsManagerView({
               onPress={() => setLanModalOpen(true)}
             />
             <ActionButton
+              grid
               label={t("manager.addAccountOrRelay")}
               icon="Plus"
               variant="primary"
@@ -2509,6 +2556,7 @@ export function AccountsManagerView({
             {lanProxyProfile.primaryProxy && lanProxyProfile.backupProxy ? (
               <>
                 <ActionButton
+                  grid
                   label={t("manager.usePrimaryProxy")}
                   variant={lanProxyProfile.activeSlot === "primary" ? "secondary" : "outline"}
                   size="sm"
@@ -2517,6 +2565,7 @@ export function AccountsManagerView({
                   onPress={() => void handleQuickSwitchLanSlot("primary")}
                 />
                 <ActionButton
+                  grid
                   label={t("manager.useBackupProxy")}
                   variant={lanProxyProfile.activeSlot === "backup" ? "secondary" : "outline"}
                   size="sm"
@@ -2527,6 +2576,7 @@ export function AccountsManagerView({
               </>
             ) : null}
             <ActionButton
+              grid
               label={t("manager.configureAndSync")}
               icon="SlidersHorizontal"
               variant="outline"
@@ -2570,7 +2620,7 @@ export function AccountsManagerView({
           loading={checkinLoading}
           savingSettings={savingCheckinSettings}
           runningAll={runningAllCheckin}
-          compact={layout.compact}
+          compact={compact}
           theme={theme}
           onToggleGlobal={(enabled) => void handleUpdateCheckinSettings({ enabled })}
           onSaveScheduleTime={(scheduleTime) => void handleUpdateCheckinSettings({ scheduleTime })}
@@ -2826,7 +2876,7 @@ export function AccountsManagerView({
   );
 
   if (embeddedInSettings) {
-    return content;
+    return <CompactLayout.Provider value={compact}>{content}</CompactLayout.Provider>;
   }
 
   return (
@@ -2835,7 +2885,7 @@ export function AccountsManagerView({
         contentContainerStyle={screenStyles.scrollContent}
         keyboardShouldPersistTaps="handled"
       >
-        {content}
+        <CompactLayout.Provider value={compact}>{content}</CompactLayout.Provider>
       </ScrollView>
     </View>
   );

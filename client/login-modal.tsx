@@ -14,6 +14,7 @@ const loginStyles = StyleSheet.create({
     gap: 16,
   },
   statusHeader: {
+    flexWrap: "wrap",
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -60,6 +61,7 @@ const loginStyles = StyleSheet.create({
     lineHeight: 16,
   },
   footer: {
+    flexWrap: "wrap",
     flexDirection: "row",
     justifyContent: "flex-end",
     gap: 8,
@@ -185,8 +187,18 @@ export function LoginModal({
                     : theme.colors.accent
                 }
               />
-              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-                {t("login.credentialsAreSavedOn", { targetHostLabel, value: isolatedDir ? ` (${isolatedDir})` : "" })}
+              <Text
+                style={{
+                  flexShrink: 1,
+                  color: theme.colors.foreground,
+                  fontSize: 13,
+                  fontWeight: "600",
+                }}
+              >
+                {t("login.credentialsAreSavedOn", {
+                  targetHostLabel,
+                  value: isolatedDir ? ` (${isolatedDir})` : "",
+                })}
               </Text>
             </View>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
@@ -326,6 +338,7 @@ export function LoginModal({
                 style={{
                   color: theme.colors.foreground,
                   borderWidth: 1,
+                  minHeight: 44,
                   borderRadius: 6,
                   padding: 8,
                   borderColor: theme.colors.border,

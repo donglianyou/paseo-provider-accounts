@@ -40,6 +40,7 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   bannerTitle: {
+    flexShrink: 1,
     fontSize: 13,
     fontWeight: "600",
   },
@@ -59,12 +60,19 @@ const styles = StyleSheet.create({
     lineHeight: 16,
   },
   inputRow: {
+    flexWrap: "wrap",
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
   },
+  addressInput: {
+    flexGrow: 1,
+    flexBasis: 210,
+    maxWidth: "100%",
+  },
   input: {
-    flex: 1,
+    minHeight: 44,
+    minWidth: 0,
     borderWidth: 1,
     borderRadius: 8,
     paddingHorizontal: 12,
@@ -77,6 +85,8 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   chip: {
+    minHeight: 44,
+    maxWidth: "100%",
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
@@ -91,6 +101,8 @@ const styles = StyleSheet.create({
     borderRadius: 999,
   },
   chipText: {
+    minWidth: 0,
+    flexShrink: 1,
     fontSize: 12,
     fontWeight: "500",
   },
@@ -386,7 +398,7 @@ export function LanProxyModal({
                 autoCapitalize="none"
                 autoCorrect={false}
                 editable={!applying}
-                style={inputStyle}
+                style={[...inputStyle, styles.addressInput]}
               />
               {canTestConnectivity ? (
                 <ActionButton
@@ -409,6 +421,7 @@ export function LanProxyModal({
                 <View style={styles.chipsRow}>
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityState={{ selected: !primaryHostId }}
                     onPress={() => setPrimaryHostId("")}
                     style={[
                       styles.chip,
@@ -433,6 +446,7 @@ export function LanProxyModal({
                       <Pressable
                         key={`p-${h.serverId}`}
                         accessibilityRole="button"
+                        accessibilityState={{ selected }}
                         onPress={() => setPrimaryHostId(h.serverId)}
                         style={[
                           styles.chip,
@@ -471,7 +485,7 @@ export function LanProxyModal({
                 autoCapitalize="none"
                 autoCorrect={false}
                 editable={!applying}
-                style={inputStyle}
+                style={[...inputStyle, styles.addressInput]}
               />
               {canTestConnectivity && backupProxy.trim().length > 0 ? (
                 <ActionButton
@@ -552,6 +566,7 @@ export function LanProxyModal({
                   <Pressable
                     key={`t-${h.serverId}`}
                     accessibilityRole="button"
+                    accessibilityState={{ selected: checked }}
                     disabled={!online || applying}
                     onPress={() => toggleTargetHost(h.serverId)}
                     style={[

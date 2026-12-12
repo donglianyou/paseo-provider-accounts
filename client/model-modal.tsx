@@ -25,9 +25,11 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     maxWidth: "100%",
   },
-  input: { padding: 10, borderRadius: 8, borderWidth: 1, fontSize: 13 },
+  input: { minHeight: 44, minWidth: 0, padding: 10, borderRadius: 8, borderWidth: 1, fontSize: 13 },
+  customInput: { flexGrow: 1, flexBasis: 180, maxWidth: "100%" },
   list: { maxHeight: 190 },
-  item: { padding: 9, fontSize: 13 },
+  remove: { minWidth: 44, alignItems: "center" },
+  item: { minHeight: 44, padding: 12, fontSize: 13 },
 });
 
 interface Props {
@@ -144,7 +146,7 @@ export function ModelModal({
       hint: { color: foregroundMuted },
       error: { color: statusDanger },
       input: [styles.input, { color, borderColor }],
-      custom: [styles.input, { color, borderColor, flex: 1 }],
+      custom: [styles.input, styles.customInput, { color, borderColor }],
       chip: [styles.chip, { borderColor }],
       defaultChip: [styles.chip, { borderColor: accent }],
       label: [styles.item, { color }],
@@ -185,6 +187,7 @@ export function ModelModal({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={"× " + model.id}
+              style={styles.remove}
               onPress={remove}
             >
               <Text style={view.label}>×</Text>

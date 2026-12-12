@@ -29,6 +29,8 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   tabButton: {
+    minHeight: 44,
+    maxWidth: "100%",
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
@@ -38,6 +40,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   tabText: {
+    flexShrink: 1,
     fontSize: 12,
     fontWeight: "600",
   },

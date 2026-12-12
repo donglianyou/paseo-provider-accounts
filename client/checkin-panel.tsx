@@ -68,6 +68,7 @@ const panelStyles = StyleSheet.create({
     fontWeight: "500",
   },
   timeInput: {
+    minHeight: 44,
     borderWidth: 1,
     borderRadius: 8,
     paddingHorizontal: 10,
@@ -86,6 +87,7 @@ const panelStyles = StyleSheet.create({
     lineHeight: 16,
   },
   runActionWrap: {
+    maxWidth: "100%",
     flexDirection: "row",
     alignItems: "center",
     gap: 8,

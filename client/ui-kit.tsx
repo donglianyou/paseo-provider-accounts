@@ -2,8 +2,11 @@ import { useTranslation } from "@getpaseo/plugin/client";
 import { messages } from "./messages";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import type { ReactNode } from "react";
+import { createContext, useContext, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
+
+// Compact sheets can render outside the screen provider through a native portal.
+export const CompactLayout = createContext(true);
 
 export type ButtonVariant = "primary" | "secondary" | "outline" | "ghost" | "danger";
 
@@ -13,6 +16,7 @@ export interface ActionButtonProps {
   icon?: string;
   variant?: ButtonVariant;
   size?: "sm" | "md";
+  grid?: boolean;
   disabled?: boolean;
   loading?: boolean;
   theme: PluginTheme;
@@ -21,12 +25,23 @@ export interface ActionButtonProps {
 
 const uiStyles = StyleSheet.create({
   buttonBase: {
+    maxWidth: "100%",
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 6,
     borderRadius: 999,
     borderWidth: 1,
+  },
+  touchButton: {
+    minHeight: 44,
+    paddingHorizontal: 10,
+    borderRadius: 12,
+  },
+  gridButton: {
+    flexBasis: "47%",
+    flexGrow: 1,
+    alignSelf: "stretch",
   },
   buttonSm: {
     paddingHorizontal: 11,
@@ -39,14 +54,21 @@ const uiStyles = StyleSheet.create({
     minHeight: 36,
   },
   buttonTextSm: {
+    minWidth: 0,
+    flexShrink: 1,
+    textAlign: "center",
     fontSize: 12,
     fontWeight: "500",
   },
   buttonTextMd: {
+    minWidth: 0,
+    flexShrink: 1,
+    textAlign: "center",
     fontSize: 13,
     fontWeight: "500",
   },
   pill: {
+    maxWidth: "100%",
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
@@ -61,6 +83,8 @@ const uiStyles = StyleSheet.create({
     borderRadius: 999,
   },
   pillText: {
+    minWidth: 0,
+    flexShrink: 1,
     fontSize: 11,
     fontWeight: "500",
   },
@@ -75,6 +99,8 @@ const uiStyles = StyleSheet.create({
     maxWidth: "100%",
   },
   chipText: {
+    minWidth: 0,
+    flexShrink: 1,
     fontSize: 11,
   },
   filterBar: {
@@ -83,6 +109,7 @@ const uiStyles = StyleSheet.create({
     gap: 6,
   },
   filterItem: {
+    maxWidth: "100%",
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
@@ -92,6 +119,8 @@ const uiStyles = StyleSheet.create({
     borderWidth: 1,
   },
   filterText: {
+    minWidth: 0,
+    flexShrink: 1,
     fontSize: 12,
     fontWeight: "500",
   },
@@ -118,12 +147,14 @@ export function ActionButton({
   icon,
   variant = "secondary",
   size = "sm",
+  grid = false,
   disabled = false,
   loading = false,
   theme,
   onPress,
 }: ActionButtonProps) {
   const { locale } = useTranslation(messages);
+  const compact = useContext(CompactLayout);
   const isDisabled = disabled || loading;
   let backgroundColor = theme.colors.surface2;
   let borderColor = theme.colors.border;
@@ -150,11 +181,14 @@ export function ActionButton({
   return (
     <Pressable
       accessibilityRole="button"
+      accessibilityState={{ disabled: isDisabled, busy: loading }}
       disabled={isDisabled}
       onPress={onPress}
       style={({ pressed }) => [
         uiStyles.buttonBase,
         size === "sm" ? uiStyles.buttonSm : uiStyles.buttonMd,
+        compact && uiStyles.touchButton,
+        compact && grid && uiStyles.gridButton,
         {
           backgroundColor,
           borderColor,
@@ -167,9 +201,12 @@ export function ActionButton({
       ) : icon ? (
         <Icon name={icon} size={size === "sm" ? 13 : 15} color={textColor} />
       ) : null}
-      <Text accessibilityLanguage={locale}
-        numberOfLines={1}
-        style={[size === "sm" ? uiStyles.buttonTextSm : uiStyles.buttonTextMd, { color: textColor }]}
+      <Text
+        accessibilityLanguage={locale}
+        style={[
+          size === "sm" ? uiStyles.buttonTextSm : uiStyles.buttonTextMd,
+          { color: textColor },
+        ]}
       >
         {loading ? (loadingLabel ?? `${label}...`) : label}
       </Text>
@@ -211,7 +248,7 @@ export function StatusPill({
       ]}
     >
       <View style={[uiStyles.pillDot, { backgroundColor: toneColor }]} />
-      <Text accessibilityLanguage={locale} numberOfLines={1} style={[uiStyles.pillText, { color: toneColor }]}>
+      <Text accessibilityLanguage={locale} style={[uiStyles.pillText, { color: toneColor }]}>
         {label}
       </Text>
     </View>
@@ -271,6 +308,7 @@ export function FilterTabs<Value extends string>({
   theme: PluginTheme;
 }) {
   const { locale } = useTranslation(messages);
+  const compact = useContext(CompactLayout);
   return (
     <View style={uiStyles.filterBar}>
       {options.map((option) => {
@@ -279,9 +317,11 @@ export function FilterTabs<Value extends string>({
           <Pressable
             key={option.value}
             accessibilityRole="button"
+            accessibilityState={{ selected: active }}
             onPress={() => onChange(option.value)}
             style={({ pressed }) => [
               uiStyles.filterItem,
+              compact && uiStyles.touchButton,
               {
                 backgroundColor: active ? theme.colors.surface2 : "transparent",
                 borderColor: active ? theme.colors.foregroundMuted : theme.colors.border,

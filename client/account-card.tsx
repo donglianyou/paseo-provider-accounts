@@ -5,7 +5,7 @@ import { messages, type Translate } from "./messages";
 import { openExternalUrl, useTranslation } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useContext, useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import {
   DOMESTIC_ACP_PRESETS,
@@ -22,6 +22,7 @@ import {
 import { quotaLines, safeUsageUrl } from "./quota-display";
 import {
   ActionButton,
+  CompactLayout,
   MetaChip,
   StatusPill,
   SurfaceCard,
@@ -30,6 +31,10 @@ import {
 } from "./ui-kit";
 
 const cardStyles = StyleSheet.create({
+  compactGroup: {
+    width: "100%",
+    alignItems: "stretch",
+  },
   body: {
     padding: 16,
     gap: 12,
@@ -68,6 +73,9 @@ const cardStyles = StyleSheet.create({
     gap: 8,
   },
   title: {
+    minWidth: 0,
+    maxWidth: "100%",
+    flexShrink: 1,
     fontSize: 15,
     fontWeight: "600",
   },
@@ -99,6 +107,7 @@ const cardStyles = StyleSheet.create({
     borderTopWidth: 1,
   },
   actionGroup: {
+    maxWidth: "100%",
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
@@ -134,6 +143,7 @@ const cardStyles = StyleSheet.create({
     flexShrink: 1,
   },
   checkinSwitchWrap: {
+    maxWidth: "100%",
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
@@ -143,6 +153,7 @@ const cardStyles = StyleSheet.create({
     borderWidth: 1,
   },
   checkinSwitchLabel: {
+    flexShrink: 1,
     fontSize: 11,
     fontWeight: "500",
   },
@@ -394,6 +405,7 @@ export function AccountCard({
 }: AccountCardProps) {
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
+  const compact = useContext(CompactLayout);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleteDir, setDeleteDir] = useState(false);
   const manageModels = useCallback(() => onModels(account), [onModels, account]);
@@ -494,7 +506,7 @@ export function AccountCard({
 
   return (
     <SurfaceCard theme={theme}>
-      <View style={cardStyles.body}>
+      <View style={[cardStyles.body, compact && { padding: 12 }]}>
         <View style={cardStyles.topRow}>
           <View style={cardStyles.identity}>
             <View
@@ -521,7 +533,7 @@ export function AccountCard({
             <View style={cardStyles.titleCol}>
               <View style={cardStyles.titleLine}>
                 <Text
-                  numberOfLines={1}
+                  numberOfLines={compact ? 2 : 1}
                   style={[
                     cardStyles.title,
                     {
@@ -605,6 +617,7 @@ export function AccountCard({
             <Pressable
               accessibilityRole="button"
               accessibilityState={{ expanded: modelsExpanded }}
+              style={{ maxWidth: "100%", justifyContent: "center", minHeight: compact ? 44 : 0 }}
               onPress={() => setModelsExpanded((expanded) => !expanded)}
             >
               <MetaChip
@@ -680,19 +693,27 @@ export function AccountCard({
       <View
         style={[
           cardStyles.actionsBar,
+          compact && { paddingHorizontal: 12 },
           {
             backgroundColor: theme.colors.surface0,
             borderTopColor: theme.colors.border,
           },
         ]}
       >
-        <View style={cardStyles.actionGroup}>
+        <View style={[cardStyles.actionGroup, compact && cardStyles.compactGroup]}>
           {eligible ? (
-            <ActionButton label={t("account.checkQuota")} icon="Activity" loading={checkingQuota}
-              theme={theme} onPress={checkQuota} />
+            <ActionButton
+              grid
+              label={t("account.checkQuota")}
+              icon="Activity"
+              loading={checkingQuota}
+              theme={theme}
+              onPress={checkQuota}
+            />
           ) : null}
           {eligible && usageUrl ? (
             <ActionButton
+              grid
               label={t("account.quotaUsagePage")}
               icon="ExternalLink"
               theme={theme}
@@ -703,6 +724,7 @@ export function AccountCard({
             <>
               {onRunCheckin ? (
                 <ActionButton
+                  grid
                   label={t("checkin.checkInNow")}
                   icon="CalendarCheck"
                   variant="outline"
@@ -716,6 +738,7 @@ export function AccountCard({
                 <View
                   style={[
                     cardStyles.checkinSwitchWrap,
+                    compact && { flexBasis: "47%", flexGrow: 1, minHeight: 44 },
                     {
                       backgroundColor: theme.colors.surface1,
                       borderColor: theme.colors.border,
@@ -745,6 +768,7 @@ export function AccountCard({
           {isOfficialCodex && !account.codexSource ? (
             !account.canLogin ? (
               <ActionButton
+                grid
                 label={t("account.selectInTheHostMenuToSign", { targetHostLabel })}
                 icon="Smartphone"
                 variant="outline"
@@ -755,6 +779,7 @@ export function AccountCard({
             ) : account.authState === "logged_in" ? (
               <>
                 <ActionButton
+                  grid
                   label={t("account.switchAccountsWithADeviceCode")}
                   icon="Smartphone"
                   variant={preferDeviceLogin ? "secondary" : "outline"}
@@ -763,6 +788,7 @@ export function AccountCard({
                   onPress={() => onLogin(account, "relogin-device")}
                 />
                 <ActionButton
+                  grid
                   label={t("account.switchAccountsInABrowser")}
                   icon="RefreshCw"
                   variant={preferDeviceLogin ? "outline" : "secondary"}
@@ -771,6 +797,7 @@ export function AccountCard({
                   onPress={() => onLogin(account, "relogin")}
                 />
                 <ActionButton
+                  grid
                   label={t("account.signOut")}
                   icon="LogOut"
                   variant="ghost"
@@ -782,6 +809,7 @@ export function AccountCard({
             ) : (
               <>
                 <ActionButton
+                  grid
                   label={t("account.signInWithADeviceCode")}
                   icon="Smartphone"
                   variant={preferDeviceLogin ? "primary" : "secondary"}
@@ -790,6 +818,7 @@ export function AccountCard({
                   onPress={() => onLogin(account, "device")}
                 />
                 <ActionButton
+                  grid
                   label={t("account.signInInABrowser")}
                   icon="LogIn"
                   variant={preferDeviceLogin ? "outline" : "primary"}
@@ -804,6 +833,7 @@ export function AccountCard({
           {isOfficialClaude ? (
             !account.canLogin ? (
               <ActionButton
+                grid
                 label={t("account.switchToToSignIn", { targetHostLabel })}
                 icon="LogIn"
                 variant="outline"
@@ -814,6 +844,7 @@ export function AccountCard({
             ) : (
               <>
                 <ActionButton
+                  grid
                   label={account.authState === "logged_in" ? t("account.signInAgainOrSwitchAccounts") : t("account.signInInABrowser")}
                   icon="LogIn"
                   variant={account.authState === "logged_in" ? "secondary" : "primary"}
@@ -823,6 +854,7 @@ export function AccountCard({
                 />
                 {account.authState === "logged_in" ? (
                   <ActionButton
+                    grid
                     label={t("account.signOut")}
                     icon="LogOut"
                     variant="ghost"
@@ -839,6 +871,7 @@ export function AccountCard({
             <>
               {account.antigravityMode === "google-oauth" && account.canLogin ? (
                 <ActionButton
+                  grid
                   label={account.authState === "logged_in" ? t("account.switchAccountsOrSignInAgain") : t("account.signInWithGoogle")}
                   icon="LogIn"
                   variant={account.authState === "logged_in" ? "secondary" : "primary"}
@@ -851,6 +884,7 @@ export function AccountCard({
               account.canLogout &&
               account.authState === "logged_in" ? (
                 <ActionButton
+                  grid
                   label={t("account.signOut")}
                   icon="LogOut"
                   variant="ghost"
@@ -866,6 +900,7 @@ export function AccountCard({
             <>
               {account.canLogin ? (
                 <ActionButton
+                  grid
                   label={
                     account.domesticPreset === "trae" && account.hasApiKey
                       ? t("account.signInWithAPat")
@@ -889,6 +924,7 @@ export function AccountCard({
               ) : null}
               {account.terminalLoginCommand ? (
                 <ActionButton
+                  grid
                   label={t("account.copyTerminalSignInCommand")}
                   icon="Terminal"
                   variant="outline"
@@ -902,6 +938,7 @@ export function AccountCard({
                 ((account.domesticPreset === "qoder" || account.domesticPreset === "qoder-cn") &&
                   Boolean(account.accountEmail))) ? (
                 <ActionButton
+                  grid
                   label={t("account.signOut")}
                   icon="LogOut"
                   variant="ghost"
@@ -915,6 +952,7 @@ export function AccountCard({
 
           {showDeploy && onDeploy ? (
             <ActionButton
+              grid
               label={t("account.sendToOtherHosts")}
               icon="Send"
               variant="secondary"
@@ -925,6 +963,7 @@ export function AccountCard({
           ) : null}
 
           <ActionButton
+            grid
             label={t("account.manageModels")}
             icon="Cpu"
             variant="outline"
@@ -934,6 +973,7 @@ export function AccountCard({
           />
           {isEditable ? (
             <ActionButton
+              grid
               label={
                 account.isBuiltin
                   ? account.codexSource || account.proxySource
@@ -952,6 +992,7 @@ export function AccountCard({
           {onCloneNew &&
           ((account.isBuiltin && isEditable) || isDomesticAcp) ? (
             <ActionButton
+              grid
               label={isBuiltinAntigravity ? t("account.addIsolatedAccountOrPool") : t("account.addAnotherIsolatedAccount")}
               icon="Plus"
               variant="ghost"
@@ -991,14 +1032,15 @@ export function AccountCard({
             <Pressable
               accessibilityRole="checkbox"
               onPress={() => setDeleteDir((prev) => !prev)}
-              style={cardStyles.checkboxRow}
+              accessibilityState={{ checked: deleteDir }}
+              style={[cardStyles.checkboxRow, compact && { minHeight: 44 }]}
             >
               <Icon
                 name={deleteDir ? "CheckSquare" : "Square"}
                 size={16}
                 color={deleteDir ? theme.colors.statusDanger : theme.colors.foregroundMuted}
               />
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              <Text style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 12 }}>
                 {t("account.alsoDeleteTheIsolatedCredentialsDirectoryThe", { path: shortenHomePath(account.isolatedDir, hostHome) })}
               </Text>
             </Pressable>
@@ -1007,8 +1049,9 @@ export function AccountCard({
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
               {t("account.yourDefaultDesktopAccountAndOtherIsolated")}
             </Text>
-            <View style={cardStyles.actionGroup}>
+            <View style={[cardStyles.actionGroup, compact && cardStyles.compactGroup]}>
               <ActionButton
+                grid
                 label={t("account.cancel")}
                 variant="outline"
                 theme={theme}
@@ -1018,6 +1061,7 @@ export function AccountCard({
                 }}
               />
               <ActionButton
+                grid
                 label={t("account.confirmDeletion")}
                 icon="Trash2"
                 variant="danger"

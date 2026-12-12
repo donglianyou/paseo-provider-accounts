@@ -61,6 +61,8 @@ const modalStyles = StyleSheet.create({
     gap: 6,
   },
   typeTitle: {
+    minWidth: 0,
+    flexShrink: 1,
     fontSize: 13,
     fontWeight: "600",
   },
@@ -80,6 +82,7 @@ const modalStyles = StyleSheet.create({
     lineHeight: 16,
   },
   input: {
+    minHeight: 44,
     borderWidth: 1,
     borderRadius: 8,
     paddingHorizontal: 12,
@@ -87,12 +90,16 @@ const modalStyles = StyleSheet.create({
     fontSize: 13,
   },
   quickChips: {
+    maxWidth: "100%",
     flexDirection: "row",
     flexWrap: "wrap",
     gap: 6,
     marginTop: 2,
   },
   quickChip: {
+    justifyContent: "center",
+    maxWidth: "100%",
+    minHeight: 44,
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 999,
@@ -106,6 +113,8 @@ const modalStyles = StyleSheet.create({
     paddingVertical: 4,
   },
   advancedToggle: {
+    flexWrap: "wrap",
+    minHeight: 44,
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
@@ -122,7 +131,14 @@ const modalStyles = StyleSheet.create({
     flexWrap: "wrap",
     gap: 8,
   },
+  radioLabel: {
+    minWidth: 0,
+    flexShrink: 1,
+    fontSize: 12,
+  },
   radioPill: {
+    maxWidth: "100%",
+    minHeight: 44,
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
@@ -150,7 +166,7 @@ const modalStyles = StyleSheet.create({
     padding: 10,
     gap: 10,
   },
-  modelHeader: {
+  wrappingHeader: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -166,6 +182,7 @@ const modalStyles = StyleSheet.create({
     gap: 6,
   },
   modelOptionPill: {
+    minHeight: 44,
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
@@ -175,12 +192,20 @@ const modalStyles = StyleSheet.create({
     borderWidth: 1,
     maxWidth: "100%",
   },
+  inlineInput: {
+    flexGrow: 1,
+    flexBasis: 200,
+    minWidth: 0,
+    maxWidth: "100%",
+  },
   inlineAddRow: {
+    flexWrap: "wrap",
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
   },
   footer: {
+    flexWrap: "wrap",
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "flex-end",
@@ -1411,7 +1436,7 @@ export function EditAccountModal({
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               <Icon name="Server" size={13} color={theme.colors.accent} />
-              <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+              <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
                 {t("editor.targetHosts", { targetSummaryNames })}
               </Text>
             </View>
@@ -1485,10 +1510,10 @@ export function EditAccountModal({
                         color={active ? theme.colors.accent : theme.colors.foregroundMuted}
                       />
                       <Text
-                        style={{
-                          fontSize: 12,
-                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        }}
+                        style={[
+                          modalStyles.radioLabel,
+                          { color: active ? theme.colors.foreground : theme.colors.foregroundMuted },
+                        ]}
                       >
                         {opt.label}
                       </Text>
@@ -1545,10 +1570,10 @@ export function EditAccountModal({
                         color={active ? theme.colors.accent : theme.colors.foregroundMuted}
                       />
                       <Text
-                        style={{
-                          fontSize: 12,
-                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        }}
+                        style={[
+                          modalStyles.radioLabel,
+                          { color: active ? theme.colors.foreground : theme.colors.foregroundMuted },
+                        ]}
                       >
                         {opt.label}
                       </Text>
@@ -1623,10 +1648,10 @@ export function EditAccountModal({
                         color={active ? theme.colors.accent : theme.colors.foregroundMuted}
                       />
                       <Text
-                        style={{
-                          fontSize: 12,
-                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        }}
+                        style={[
+                          modalStyles.radioLabel,
+                          { color: active ? theme.colors.foreground : theme.colors.foregroundMuted },
+                        ]}
                       >
                         {opt.label}
                       </Text>
@@ -1734,10 +1759,10 @@ export function EditAccountModal({
                         color={active ? theme.colors.accent : theme.colors.foregroundMuted}
                       />
                       <Text
-                        style={{
-                          fontSize: 12,
-                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        }}
+                        style={[
+                          modalStyles.radioLabel,
+                          { color: active ? theme.colors.foreground : theme.colors.foregroundMuted },
+                        ]}
                       >
                         {opt.label}
                       </Text>
@@ -1788,10 +1813,10 @@ export function EditAccountModal({
                         color={active ? theme.colors.accent : theme.colors.foregroundMuted}
                       />
                       <Text
-                        style={{
-                          fontSize: 12,
-                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        }}
+                        style={[
+                          modalStyles.radioLabel,
+                          { color: active ? theme.colors.foreground : theme.colors.foregroundMuted },
+                        ]}
                       >
                         {h.label}
                       </Text>
@@ -2021,12 +2046,10 @@ export function EditAccountModal({
                           ]}
                         >
                           <Text
-                            style={{
-                              fontSize: 12,
-                              color: active
-                                ? theme.colors.foreground
-                                : theme.colors.foregroundMuted,
-                            }}
+                            style={[
+                          modalStyles.radioLabel,
+                          { color: active ? theme.colors.foreground : theme.colors.foregroundMuted },
+                        ]}
                           >
                             {opt.label}
                           </Text>
@@ -2075,7 +2098,7 @@ export function EditAccountModal({
               ) : null}
 
               <View style={modalStyles.field}>
-                <View style={modalStyles.modelHeader}>
+                <View style={modalStyles.wrappingHeader}>
                   <Text style={[modalStyles.fieldLabel, { color: theme.colors.foreground }]}>
                     {t("editor.customModelListOptionalLeaveBlankFor")}
                   </Text>
@@ -2171,7 +2194,7 @@ export function EditAccountModal({
                       autoCapitalize="none"
                       autoCorrect={false}
                       editable={!isSaving}
-                      style={[...inputStyle, { flex: 1 }]}
+                      style={[...inputStyle, modalStyles.inlineInput]}
                     />
                     <ActionButton
                       label={t("editor.add")}
@@ -2244,7 +2267,7 @@ export function EditAccountModal({
               </View>
 
               <View style={modalStyles.field}>
-                <View style={modalStyles.modelHeader}>
+                <View style={modalStyles.wrappingHeader}>
                   <Text style={[modalStyles.fieldLabel, { color: theme.colors.foreground }]}>
                     {t("editor.availableModelsSelectedFirstIsTheDefault", { count: selectedModels.length })}
                   </Text>
@@ -2563,7 +2586,7 @@ export function EditAccountModal({
                       autoCapitalize="none"
                       autoCorrect={false}
                       editable={!isSaving}
-                      style={[...inputStyle, { flex: 1 }]}
+                      style={[...inputStyle, modalStyles.inlineInput]}
                     />
                     <ActionButton
                       label={t("editor.add")}
@@ -2910,11 +2933,11 @@ export function EditAccountModal({
 
           {canMultiHost ? (
             <View style={modalStyles.field}>
-              <View style={modalStyles.switchRow}>
+              <View style={modalStyles.wrappingHeader}>
                 <Text style={[modalStyles.fieldLabel, { color: theme.colors.foreground }]}>
                   {t("editor.targetHostsOnlineHostsSelected", { count: effectiveTargetIds.length, count2: availableTargets.length })}
                 </Text>
-                <View style={{ flexDirection: "row", gap: 6 }}>
+                <View style={modalStyles.quickChips}>
                   {!deployMode && otherOnlineHosts.length > 0 ? (
                     <Pressable
                       accessibilityRole="button"
@@ -2969,6 +2992,7 @@ export function EditAccountModal({
                     <Pressable
                       key={item.serverId}
                       accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
                       disabled={!online || isSaving}
                       onPress={() => toggleHostSelection(item.serverId)}
                       style={[
@@ -2986,10 +3010,10 @@ export function EditAccountModal({
                         color={active ? theme.colors.accent : theme.colors.foregroundMuted}
                       />
                       <Text
-                        style={{
-                          fontSize: 12,
-                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        }}
+                        style={[
+                          modalStyles.radioLabel,
+                          { color: active ? theme.colors.foreground : theme.colors.foregroundMuted },
+                        ]}
                       >
                         {item.label}
                         {online ? "" : t("editor.offline")}
@@ -3235,10 +3259,10 @@ export function EditAccountModal({
                         color={active ? theme.colors.accent : theme.colors.foregroundMuted}
                       />
                       <Text
-                        style={{
-                          fontSize: 12,
-                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        }}
+                        style={[
+                          modalStyles.radioLabel,
+                          { color: active ? theme.colors.foreground : theme.colors.foregroundMuted },
+                        ]}
                       >
                         {opt.text}
                       </Text>
@@ -3282,10 +3306,10 @@ export function EditAccountModal({
                         color={active ? theme.colors.accent : theme.colors.foregroundMuted}
                       />
                       <Text
-                        style={{
-                          fontSize: 12,
-                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        }}
+                        style={[
+                          modalStyles.radioLabel,
+                          { color: active ? theme.colors.foreground : theme.colors.foregroundMuted },
+                        ]}
                       >
                         {opt.text}
                       </Text>
