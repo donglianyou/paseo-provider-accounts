@@ -52,6 +52,7 @@
     "terminalSignInCommandCopiedRunIt": "Commande copiée. Exécutez-la dans un terminal sur l’hôte cible.",
     "copyFailedOpenEditToViewThe": "La copie a échoué. Ouvrez Modifier pour voir les détails.",
     "pinnedModels": "Modèles épinglés ({{length}})",
+    "newModels": "Nouveaux modèles · {{models}}",
     "modelCount": "Modèles ({{length}})",
     "selectInTheHostMenuToSign": "Sélectionnez {{targetHostLabel}} dans le menu hôte pour vous connecter",
     "switchAccountsWithADeviceCode": "Transférez des comptes avec un code de l'appareil",

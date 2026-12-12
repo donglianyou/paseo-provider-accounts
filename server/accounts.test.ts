@@ -68,8 +68,132 @@ import {
   stripAnsi,
 } from "./login-manager";
 import { deleteSshRoute, listSshRoutes, saveSshRoute } from "./ssh-routes";
+import { CodexModelMonitor } from "./codex-model-monitor";
 
 const execFileAsync = promisify(execFile);
+
+describe("scheduled Codex model checks", () => {
+  test("compares successful catalogs every five hours, retains the baseline on failure and stops on unload", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "paseo-models-"));
+    const config = {
+      providers: {
+        codex: { enabled: false },
+        isolated: { extends: "codex" },
+        disabled: { extends: "codex", enabled: false },
+        claude: {},
+      },
+    };
+    const refresh = vi.fn().mockResolvedValue({ acknowledged: true });
+    const snapshot = vi.fn().mockResolvedValue({
+      entries: [{ provider: "isolated", status: "ready", models: [{ id: "gpt-existing" }] }],
+    });
+    const patch = vi.fn();
+    const paseo = {
+      config: { get: async () => ({ config }), patch },
+      providers: { refresh, snapshot },
+    } as unknown as PluginHandlerContext["paseo"];
+    const fiveHours = 5 * 60 * 60 * 1000;
+    const monitor = new CodexModelMonitor(home);
+    vi.useFakeTimers();
+    try {
+      monitor.attachPaseo(paseo);
+      await monitor.start();
+      await vi.advanceTimersToNextTimerAsync();
+      await monitor.check();
+      expect(monitor.newModels("isolated")).toEqual([]);
+      expect(refresh).toHaveBeenCalledExactlyOnceWith({ providers: ["isolated"] });
+
+      await vi.advanceTimersByTimeAsync(fiveHours - 1);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      snapshot.mockResolvedValueOnce({ entries: [{ provider: "isolated", status: "error" }] });
+      await vi.advanceTimersByTimeAsync(1);
+      await monitor.check();
+      expect(refresh).toHaveBeenCalledTimes(2);
+
+      snapshot.mockResolvedValue({
+        entries: [
+          {
+            provider: "isolated",
+            status: "ready",
+            models: [{ id: "gpt-new" }, { id: "gpt-existing" }],
+          },
+        ],
+      });
+      await vi.advanceTimersByTimeAsync(fiveHours);
+      await monitor.check();
+      expect(monitor.newModels("isolated")).toEqual(["gpt-new"]);
+      expect(patch).not.toHaveBeenCalled();
+      monitor.dispose();
+      await vi.advanceTimersByTimeAsync(fiveHours);
+      expect(refresh).toHaveBeenCalledTimes(3);
+    } finally {
+      monitor.dispose();
+      vi.useRealTimers();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("resumes the five-hour schedule without an open UI and reports new relay models separately from pinned models", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "paseo-models-"));
+    const config = {
+      agents: {
+        providers: {
+          codex: { enabled: false },
+          relay: {
+            extends: "codex",
+            env: { OPENAI_BASE_URL: "https://relay.example/v1", OPENAI_API_KEY: "test-only" },
+            models: [{ id: "gpt-old", label: "Old", isDefault: true }],
+          },
+        },
+      },
+    };
+    const file = path.join(home, "config.json");
+    await writeFile(file, JSON.stringify(config));
+    let models = ["gpt-old"];
+    const fetchModels = vi.fn(async () => Response.json({ data: models.map((id) => ({ id })) }));
+    vi.stubGlobal("fetch", fetchModels);
+    vi.useFakeTimers();
+    const first = new CodexModelMonitor(home);
+    const restarted = new CodexModelMonitor(home);
+    try {
+      await first.start();
+      await vi.advanceTimersToNextTimerAsync();
+      await first.check();
+      first.dispose();
+      expect(fetchModels).toHaveBeenCalledExactlyOnceWith(
+        "https://relay.example/v1/models",
+        expect.anything(),
+      );
+
+      const hour = 60 * 60 * 1000;
+      await vi.advanceTimersByTimeAsync(2 * hour);
+      await restarted.start();
+      models = ["gpt-old", "gpt-next", "claude-other"];
+      await vi.advanceTimersByTimeAsync(3 * hour - 1);
+      expect(fetchModels).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await restarted.check();
+      expect(fetchModels).toHaveBeenCalledTimes(2);
+      expect(restarted.newModels("relay")).toEqual(["gpt-next"]);
+      const stored = await readFile(
+        path.join(home, "plugin-data", "provider-accounts", "codex-models.json"),
+        "utf8",
+      );
+      expect(stored).not.toContain("test-only");
+      expect(JSON.parse(await readFile(file, "utf8"))).toEqual(config);
+
+      await vi.advanceTimersByTimeAsync(5 * hour);
+      await restarted.check();
+      expect(restarted.newModels("relay")).toEqual([]);
+    } finally {
+      first.dispose();
+      restarted.dispose();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+});
 
 test("discovers Windows launchers from the app directory, a sibling of PASEO_HOME, and vendor directories", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "paseo-win-discovery-"));
@@ -449,6 +573,7 @@ describe("account classification and built-in/antigravity/domestic presets", () 
       authMode: "chatgpt",
       email: "dev@example.com",
       planType: "pro",
+      planExpiresAt: null,
       apiKey: null,
       configBaseUrl: null,
     });
@@ -463,6 +588,7 @@ describe("account classification and built-in/antigravity/domestic presets", () 
       authMode: "apikey",
       email: null,
       planType: null,
+      planExpiresAt: null,
       apiKey: "sk-relay-1234567890",
       configBaseUrl: null,
     });
@@ -472,6 +598,7 @@ describe("account classification and built-in/antigravity/domestic presets", () 
       authMode: null,
       email: null,
       planType: null,
+      planExpiresAt: null,
       apiKey: null,
       configBaseUrl: null,
     });

@@ -4,6 +4,8 @@
 
 插件读取所选主机的服务提供方配置和登录状态，目标主机无需重复安装本插件。它支持更新启动助手的配置项和 CLI 设置，按需将独立跨主机运行脚本部署至目标主机的 `$PASEO_HOME/plugin-data/provider-accounts/runtime/`，并在所选主机上管理 SSH 路由、代理连通性测试及交互式 CLI 登录或退出。独立账号可以使用单独的配置目录。不同 CLI 支持的操作有所不同，包括通过浏览器或设备码登录、设置 API 密钥或个人访问令牌，以及在终端运行 CLI 登录命令。
 
+插件在安装它的主机上每 5 小时检查一次已启用的 Codex 账号。首次检查记录模型列表，之后新增的模型会在账号卡片上标注到下次成功检查。中转账号可在 **编辑** 中选择要启用的模型。插件将模型 ID 和检查时间保存在 `$PASEO_HOME/plugin-data/provider-accounts/codex-models.json`。
+
 在已登录或已配置 API 密钥的账号卡片上选择 **查询额度**。订阅账号按服务商返回的内容显示剩余比例、点数或恢复时间。支持余额接口的 API 账号按币种显示剩余金额，例如 DeepSeek 可分别返回人民币和美元。需要到服务商控制台查询时，可从结果打开用量页面。查询由所选主机使用该账号的凭证执行。
 
 守护进程支持为兼容账号执行每日自动签到，覆盖 WorkBuddy 与 CodeBuddy 国内版个人 OAuth 账号、MiniMax Code OAuth 账号、Qoder 与 Qoder CN、TRAE CN 桌面端登录态，以及配置了签到令牌或会话 Cookie 的 New API / One API 类中转站。可在账号管理页面设置每日签到时间、按全局或单账号开关自动签到，或手动立即签到。签到记录保存在 `$PASEO_HOME/plugin-data/provider-accounts/checkin-state.json`，同日自动按账号身份去重并在休眠唤醒后补签，遇到人机验证或风控拦截时停止并报告状态。

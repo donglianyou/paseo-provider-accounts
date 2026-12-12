@@ -3,6 +3,22 @@ import { z } from "zod";
 
 export const PROVIDER_ID_REGEX = /^[a-z][a-z0-9-]*$/;
 
+export const CODEX_MODEL_CHECK_INTERVAL_MS = 5 * 60 * 60 * 1000;
+
+export function enabledCodexProviders(
+  configured: Record<string, { extends?: string; enabled?: boolean }>,
+): string[] {
+  const providers: typeof configured = { codex: {}, ...configured };
+  return Object.entries(providers)
+    .filter(([id, cfg]) => (id === "codex" || cfg.extends === "codex") && cfg.enabled !== false)
+    .map(([id]) => id);
+}
+
+export function isCodexModelId(modelId: string): boolean {
+  const lower = modelId.toLowerCase();
+  return lower.includes("codex") || lower.startsWith("gpt-") || /^o[1-9]/.test(lower);
+}
+
 export const MANAGED_BUILTIN_IDS = ["codex", "claude", "antigravity"] as const;
 export type ManagedBuiltinId = (typeof MANAGED_BUILTIN_IDS)[number];
 
@@ -1026,6 +1042,7 @@ export const ManagedAccountSchema = z.object({
   disableWebSearch: z.boolean(),
   models: z.array(ModelEntrySchema),
   hasConfiguredModels: z.boolean().optional(),
+  newModelIds: z.array(z.string()).optional(),
   providerStatus: ProviderHealthSchema,
   providerError: z.string().nullable(),
 });
@@ -1055,6 +1072,7 @@ export const ListAccountsOutputSchema = z.object({
   remoteCapability: z.enum(["full", "config-only"]).optional(),
   network: HostNetworkInfoSchema.optional(),
   accounts: z.array(ManagedAccountSchema),
+  modelCheckInMs: z.number().nonnegative().optional(),
 });
 export type ListAccountsOutput = z.infer<typeof ListAccountsOutputSchema>;
 

@@ -52,6 +52,7 @@
     "terminalSignInCommandCopiedRunIt": "Команда скопирована. Выполните её в терминале на целевом хосте.",
     "copyFailedOpenEditToViewThe": "Копия не удалась. Откройте Редактирование, чтобы просмотреть детали.",
     "pinnedModels": "Закреплённые модели ({{length}})",
+    "newModels": "Новые модели · {{models}}",
     "modelCount": "Модели ({{length}})",
     "selectInTheHostMenuToSign": "Выберите {{targetHostLabel}} в меню хоста для входа",
     "switchAccountsWithADeviceCode": "Перейти на учетную запись с кодом устройства",

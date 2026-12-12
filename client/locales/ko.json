@@ -52,6 +52,7 @@
     "terminalSignInCommandCopiedRunIt": "로그인 명령을 복사했습니다. 대상 호스트의 터미널에서 실행하세요.",
     "copyFailedOpenEditToViewThe": "복사 실패. 자세한 내용을 보기 위해 편집을 열십시오.",
     "pinnedModels": "고정 모델 ({{length}})",
+    "newModels": "새 모델 · {{models}}",
     "modelCount": "모델 ({{length}})",
     "selectInTheHostMenuToSign": "로그인하려면 호스트 메뉴에서 {{targetHostLabel}}를 선택하세요",
     "switchAccountsWithADeviceCode": "기기 코드를 사용하여 계정을 전환",

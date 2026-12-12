@@ -58,6 +58,7 @@ import {
 import { readAccountQuota } from "./server/account-quota";
 import { readApiBalance, readRelayAccountQuota } from "./server/api-balance";
 import { CheckinManager } from "./server/checkin-manager";
+import { CodexModelMonitor } from "./server/codex-model-monitor";
 import { codexPoolMembers, readCodexQuota } from "./server/codex-quota";
 import { deployAcpKey } from "./server/deploy-acp-key";
 import { ensureSyncedAntigravityAuth } from "./server/antigravity-storage.mjs";
@@ -75,10 +76,13 @@ export default function contribute(server: PluginServerContext) {
   const loginManager = new LoginManager();
   const tunnelManager = new SshTunnelManager();
   const checkinManager = new CheckinManager();
+  const modelMonitor = new CodexModelMonitor();
+  void modelMonitor.start();
   let reconciledOnce = false;
 
   const ensureReconciledOnce = (paseo: PluginHandlerContext["paseo"]) => {
     checkinManager.attachPaseo(paseo);
+    modelMonitor.attachPaseo(paseo);
     if (reconciledOnce) return;
     reconciledOnce = true;
     void ensureLocalStandaloneRuntime(paseo).catch(() => undefined);
@@ -241,8 +245,9 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(listAccountsRpc, async (_input, { paseo }) => {
     checkinManager.attachPaseo(paseo);
+    modelMonitor.attachPaseo(paseo);
     reconciledOnce = true;
-    return listAccounts(paseo);
+    return modelMonitor.withUpdates(await listAccounts(paseo));
   });
 
   server.handle(getCheckinStateRpc, async (_input, { paseo }) => {
@@ -382,6 +387,7 @@ export default function contribute(server: PluginServerContext) {
   return async () => {
     removeCreateHook();
     removeOpenHook();
+    modelMonitor.dispose();
     await Promise.all([
       loginManager.disposeAll(),
       tunnelManager.disposeAll(),

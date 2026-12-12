@@ -12,6 +12,7 @@ import {
   enrichModelsWithThinkingOptions,
   formatPlanExpiresAt,
   inferModelThinkingOptions,
+  isCodexModelId,
   isMiniMaxPreset,
   isQoderPreset,
   isRelayAccountKind,
@@ -325,7 +326,7 @@ function isRecommendedRelayModel(
       lower.includes("haiku")
     );
   }
-  return lower.includes("codex") || lower.startsWith("gpt-") || /^o[1-9]/.test(lower);
+  return isCodexModelId(modelId);
 }
 
 function normalizeModelSelection(

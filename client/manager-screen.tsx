@@ -14,6 +14,7 @@ import {
   ACCOUNT_EMAIL_ENV,
   ACCOUNT_PLAN_ENV,
   ACCOUNT_PLAN_EXPIRES_AT_ENV,
+  CODEX_MODEL_CHECK_INTERVAL_MS,
   LanProxyProfileSchema,
   cancelLoginRpc,
   accountQuotaRpc,
@@ -91,12 +92,14 @@ import {
   exportClaudeAuthViaPaseoClient,
   listAccountsViaPaseoClient,
   readSourceAccountSecretsViaPaseoClient,
+  refreshCodexAccountModels,
   type SourceAccountSecrets,
   saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
   saveProxySourceViaPaseoClient,
   syncCodexSourceDependentsViaPaseoClient,
   toggleAccountViaPaseoClient,
+  withNewRemoteModels,
   type SyncedAccountMetadata,
 } from "./remote-host-adapter";
 import { detectRemoteIsWindows, stageRuntimeBundleViaPaseoClient } from "./remote-exec";
@@ -507,7 +510,7 @@ export function AccountsManagerView({
   );
 
   const load = useCallback(
-    async (silent = false) => {
+    async (silent = false, modelCheck?: "manual" | "scheduled") => {
       const generation = ++loadGeneration.current;
       if (!isTargetOnline) {
         setLoadedAccounts(null);
@@ -528,6 +531,9 @@ export function AccountsManagerView({
       }
       setLoadError(null);
       try {
+        if (modelCheck === "manual" || (modelCheck === "scheduled" && !isLocalPluginHost)) {
+          await refreshCodexAccountModels(activeHost.serverId);
+        }
         if (isLocalPluginHost) {
           const [result, nextCheckin] = await Promise.all([
             listAccounts({}),
@@ -542,11 +548,16 @@ export function AccountsManagerView({
             ensureRuntime: () => ensureRemoteRuntime(activeHost.serverId),
           });
           if (generation === loadGeneration.current) {
-            setLoadedAccounts({ serverId: activeHost.serverId, generation, data: result });
+            setLoadedAccounts((previous) => {
+              const sameHost = previous?.serverId === activeHost.serverId;
+              const nextData =
+                sameHost && modelCheck ? withNewRemoteModels(previous.data, result) : result;
+              return { serverId: activeHost.serverId, generation, data: nextData };
+            });
           }
         }
       } catch (err) {
-        if (generation === loadGeneration.current) {
+        if (generation === loadGeneration.current && modelCheck !== "scheduled") {
           setLoadError(err instanceof Error ? err.message : String(err));
         }
       } finally {
@@ -571,6 +582,14 @@ export function AccountsManagerView({
   useEffect(() => {
     void load(false);
   }, [load]);
+
+  useEffect(() => {
+    if (!isTargetOnline || !data || loading || refreshing) return;
+    const timer = setTimeout(() => {
+      void load(true, "scheduled");
+    }, data.modelCheckInMs ?? CODEX_MODEL_CHECK_INTERVAL_MS);
+    return () => clearTimeout(timer);
+  }, [data, isTargetOnline, loading, refreshing, load]);
 
   const currentLogin = useRef<LoginJobSnapshot | null>(null);
   const loginContextRef = useRef<{ serverId: string; accountId: string } | null>(null);
@@ -2255,7 +2274,7 @@ export function AccountsManagerView({
               loading={refreshing}
               disabled={!isTargetOnline}
               theme={theme}
-              onPress={() => void load(true)}
+              onPress={() => void load(true, "manual")}
             />
             <ActionButton
               label={t("manager.guide")}
