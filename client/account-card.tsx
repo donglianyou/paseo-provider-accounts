@@ -83,6 +83,10 @@ const cardStyles = StyleSheet.create({
     flexWrap: "wrap",
     gap: 6,
   },
+  modelList: {
+    fontSize: 12,
+    lineHeight: 18,
+  },
   actionsBar: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -383,6 +387,8 @@ export function AccountCard({
   const toast = useToast();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleteDir, setDeleteDir] = useState(false);
+  const [modelsExpanded, setModelsExpanded] = useState(false);
+  const canExpandModels = account.kind === "codex-official" || account.kind === "codex-relay";
 
   const [quota, setQuota] = useState<AccountQuotaResult | null>(null);
   const [checkingQuota, setCheckingQuota] = useState(false);
@@ -584,7 +590,19 @@ export function AccountCard({
             text={connectionLabel}
             theme={theme}
           />
-          {account.models.length > 0 ? (
+          {account.models.length > 0 && canExpandModels ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: modelsExpanded }}
+              onPress={() => setModelsExpanded((expanded) => !expanded)}
+            >
+              <MetaChip
+                icon={modelsExpanded ? "ChevronUp" : "ChevronDown"}
+                text={t("account.modelCount", { length: account.models.length })}
+                theme={theme}
+              />
+            </Pressable>
+          ) : account.models.length > 0 ? (
             <MetaChip
               icon="Cpu"
               text={
@@ -596,6 +614,11 @@ export function AccountCard({
             />
           ) : null}
         </View>
+        {canExpandModels && modelsExpanded && account.models.length > 0 ? (
+          <Text style={[cardStyles.modelList, { color: theme.colors.foregroundMuted }]}>
+            {account.models.map((model) => model.id).join("\n")}
+          </Text>
+        ) : null}
         {checkinVisual ? (
           <View style={cardStyles.checkinRow}>
             <StatusPill label={checkinVisual.label} tone={checkinVisual.tone} theme={theme} />

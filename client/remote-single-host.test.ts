@@ -43,6 +43,7 @@ import {
 import {
   listAccountsViaPaseoClient,
   readSourceAccountSecretsViaPaseoClient,
+  refreshCodexAccountModels,
   saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
   saveProxySourceViaPaseoClient,
@@ -94,6 +95,37 @@ describe("single-host remote pluginless operations", () => {
     expect(isWindowsRemoteConfig({}, ["E:\\www\\project"])).toBe(true);
     expect(isWindowsRemoteConfig({ providers: { x: { command: ["node.exe", "-v"] } } })).toBe(true);
     expect(isWindowsRemoteConfig({ providers: { x: { command: ["node", "-v"] } } }, ["/home/paseo/app"])).toBe(false);
+  });
+
+  test("refreshes the selected host's Codex model catalogs before reading its accounts", async () => {
+    const models = [{ id: "gpt-new-model", label: "New GPT model" }];
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        providers: {
+          "codex-linked": { extends: "codex" },
+          "codex-disabled": { extends: "codex", enabled: false },
+          claude: { enabled: true },
+        },
+      },
+    });
+    mockClient.providers.refresh.mockImplementationOnce(async () => {
+      mockClient.providers.snapshot.mockResolvedValue({
+        entries: [
+          { provider: "codex", status: "ready", models },
+          { provider: "codex-linked", status: "ready", models },
+        ],
+      });
+    });
+
+    await refreshCodexAccountModels("srv_remote");
+    const result = await listAccountsViaPaseoClient("srv_remote");
+
+    expect(getPaseoClientMock).toHaveBeenCalledWith("srv_remote");
+    expect(mockClient.providers.refresh).toHaveBeenCalledExactlyOnceWith({
+      providers: ["codex", "codex-linked"],
+    });
+    expect(result.accounts.find((account) => account.id === "codex")?.models).toEqual(models);
+    expect(result.accounts.find((account) => account.id === "codex-linked")?.models).toEqual(models);
   });
 
   test.each([

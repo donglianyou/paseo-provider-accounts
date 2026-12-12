@@ -522,6 +522,19 @@ function buildAntigravityBuiltinAdditionalModels(existing: unknown): ModelEntry[
   ];
 }
 
+export async function refreshCodexAccountModels(serverId: string): Promise<void> {
+  const client = getPaseoClient(serverId);
+  const { config } = await client.config.get();
+  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  const codexProviders: Record<string, RawProviderConfig> = { codex: {}, ...rawProviders };
+  const providers = Object.entries(codexProviders)
+    .filter(([id, cfg]) => (id === "codex" || cfg.extends === "codex") && cfg.enabled !== false)
+    .map(([id]) => id);
+  if (providers.length > 0) {
+    await client.providers.refresh({ providers });
+  }
+}
+
 export async function listAccountsViaPaseoClient(
   serverId: string,
   options?: { ensureRuntime?: () => Promise<void> },

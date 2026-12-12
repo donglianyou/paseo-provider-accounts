@@ -91,6 +91,7 @@ import {
   exportClaudeAuthViaPaseoClient,
   listAccountsViaPaseoClient,
   readSourceAccountSecretsViaPaseoClient,
+  refreshCodexAccountModels,
   type SourceAccountSecrets,
   saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
@@ -507,7 +508,7 @@ export function AccountsManagerView({
   );
 
   const load = useCallback(
-    async (silent = false) => {
+    async (silent = false, refreshModels = false) => {
       const generation = ++loadGeneration.current;
       if (!isTargetOnline) {
         setLoadedAccounts(null);
@@ -528,6 +529,7 @@ export function AccountsManagerView({
       }
       setLoadError(null);
       try {
+        if (refreshModels) await refreshCodexAccountModels(activeHost.serverId);
         if (isLocalPluginHost) {
           const [result, nextCheckin] = await Promise.all([
             listAccounts({}),
@@ -2255,7 +2257,7 @@ export function AccountsManagerView({
               loading={refreshing}
               disabled={!isTargetOnline}
               theme={theme}
-              onPress={() => void load(true)}
+              onPress={() => void load(true, true)}
             />
             <ActionButton
               label={t("manager.guide")}
