@@ -1,3 +1,9 @@
+import { createRequire } from "node:module";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { discoverOnHost, fetchAccountModels, REMOTE_MODELS, saveAccountModels } from "./model-management";
+import { modelEndpoint } from "../shared/model-catalog";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 const { mockClient, getPaseoClientMock } = vi.hoisted(() => {
@@ -43,7 +49,7 @@ import {
 import {
   listAccountsViaPaseoClient,
   readSourceAccountSecretsViaPaseoClient,
-  refreshCodexAccountModels,
+  refreshAccountModels,
   withNewRemoteModels,
   saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
@@ -92,13 +98,102 @@ describe("single-host remote pluginless operations", () => {
     mockClient.workspaces.list.mockResolvedValue({ entries: [] });
   });
 
+  test("lists selectable models from built-ins and plugins and persists only the chosen host and model fields", async () => {
+    const old = { id: "old", label: "Old" };
+    const next = { id: "next", label: "Next", thinkingOptions: [{ id: "low", label: "Low" }] };
+    mockClient.providers.snapshot.mockResolvedValue({ entries: [
+      { provider: "opencode", status: "ready", models: [old, next, { ...old, id: "hidden", isSelectable: false }] },
+      { provider: "plugin-provider", status: "ready", models: [old] },
+      { provider: "registration.only", status: "ready", models: [old] },
+    ] });
+    const { accounts } = await listAccountsViaPaseoClient("target");
+    expect(accounts.map(a => a.id).sort()).toEqual(["opencode", "plugin-provider"]);
+    const account = accounts.find(a => a.id === "opencode")!;
+    expect(account.models).toEqual([old, next]);
+    const local = vi.fn();
+    const result = await fetchAccountModels("target", "home", local, account);
+    expect(result.models.map(m => m.id)).toEqual(["old", "next"]);
+    expect(local).not.toHaveBeenCalled();
+    await saveAccountModels("target", account, [next, next, { id: "custom", label: "Custom" }]);
+    expect(mockClient.config.patch).toHaveBeenCalledWith({ providers: { opencode: { models: [
+      { ...next, isDefault: true }, { id: "custom", label: "Custom", isDefault: false },
+    ] } } });
+    await saveAccountModels("target", account, []);
+    expect(mockClient.config.patch).toHaveBeenLastCalledWith({ providers: { opencode: { models: [] } } });
+    expect(getPaseoClientMock.mock.calls.every(([host]) => host === "target")).toBe(true);
+    expect(mockClient.providers.refresh).toHaveBeenLastCalledWith({ providers: ["opencode"] });
+  });
+
+  test("reads linked Codex models on the origin but saves on the target", async () => {
+    const account = { ...baseCodexAccount, codexSource: { serverId: "origin", providerId: "src", hostLabel: "Origin" } };
+    mockClient.providers.snapshot.mockResolvedValue({ entries: [
+      { provider: "src", status: "ready", models: [{ id: "gpt-x", label: "X" }] },
+    ] });
+    const { models } = await fetchAccountModels("target", "home", vi.fn(), account);
+    expect(getPaseoClientMock).toHaveBeenCalledWith("origin");
+    expect(mockClient.providers.refresh).toHaveBeenCalledWith({ providers: ["src"] });
+    await saveAccountModels("target", account, models);
+    expect(getPaseoClientMock).toHaveBeenLastCalledWith("target");
+    expect(mockClient.providers.refresh).toHaveBeenLastCalledWith({ providers: [account.id] });
+    await expect(saveAccountModels("target", { ...account, kind: "codex-relay" }, [])).rejects.toThrow("at least one");
+    expect(mockClient.config.patch).toHaveBeenCalledTimes(1);
+  });
+
+  test("remote discovery uses the target credential, rejects changed endpoints and strips unrelated fields", async () => {
+    const env = { KIMI_BASE_URL: "https://example.test/v1", KIMI_API_KEY: "target-key" };
+    const config = { providers: { kimi: { env } } };
+    mockClient.config.get.mockResolvedValue({ config });
+    const local = vi.fn();
+    await expect(discoverOnHost("remote", "plugin", local, {
+      baseUrl: "https://different.test", existingProviderId: "kimi", kind: "codex-relay",
+    })).rejects.toThrow("new Base URL");
+    expect(local).not.toHaveBeenCalled();
+    const home = await mkdtemp(join(tmpdir(), "model-remote-"));
+    try {
+      await writeFile(join(home, "config.json"), JSON.stringify({ agents: config }));
+      const fetch = vi.fn(async () => Response.json({ data: [{ id: "new", private: "ignored" }] }));
+      const probe = new Function("require", "process", "fetch", "payload", "return (async () => {" + REMOTE_MODELS + "})()");
+      const url = env.KIMI_BASE_URL + "/models";
+      const response = await probe(createRequire(import.meta.url), { env: { PASEO_HOME: home } }, fetch,
+        { endpoint: modelEndpoint(env), id: "kimi", urls: [url] });
+      expect(response).toEqual({ url, models: [{ id: "new" }] });
+      expect(fetch).toHaveBeenCalledWith(url, expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: "Bearer target-key" }), redirect: "error",
+      }));
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("reads built-in relay settings on the remote host without returning its API key", async () => {
+    const home = await mkdtemp(join(tmpdir(), "model-builtin-"));
+    try {
+      const probe = new Function("require", "process", "fetch", "payload", "return (async () => {" + REMOTE_MODELS + "})()");
+      const fetch = vi.fn(async () => Response.json({ models: ["model-1"] }));
+      await writeFile(join(home, "config.toml"), 'model_provider = "relay"\n[model_providers.relay]\nbase_url = "https://relay.example/v1"');
+      await writeFile(join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "on-host" }));
+      await writeFile(join(home, "settings.json"), JSON.stringify({ env: {
+        ANTHROPIC_BASE_URL: "https://relay.example", ANTHROPIC_AUTH_TOKEN: "on-host",
+      } }));
+      for (const builtin of ["codex", "claude"]) {
+        const result = await probe(createRequire(import.meta.url), {}, fetch, { builtin, dir: home });
+        expect(result).toEqual({ models: ["model-1"], url: "https://relay.example/v1/models" });
+        expect(fetch).toHaveBeenLastCalledWith(result.url, expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: "Bearer on-host" }),
+        }));
+      }
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   test("detects Windows remote hosts from workspaces or provider config without plugin path", () => {
     expect(isWindowsRemoteConfig({}, ["E:\\www\\project"])).toBe(true);
     expect(isWindowsRemoteConfig({ providers: { x: { command: ["node.exe", "-v"] } } })).toBe(true);
     expect(isWindowsRemoteConfig({ providers: { x: { command: ["node", "-v"] } } }, ["/home/paseo/app"])).toBe(false);
   });
 
-  test("refreshes the selected host's Codex model catalogs before reading its accounts", async () => {
+  test("refreshes the selected host's enabled model catalogs before reading its accounts", async () => {
     const models = [{ id: "gpt-new-model", label: "New GPT model" }];
     mockClient.config.get.mockResolvedValue({
       config: {
@@ -122,7 +217,7 @@ describe("single-host remote pluginless operations", () => {
       entries: [{ provider: "codex", status: "ready", models: [{ id: "gpt-old", label: "Old" }] }],
     });
     const before = await listAccountsViaPaseoClient("srv_remote");
-    await refreshCodexAccountModels("srv_remote");
+    await refreshAccountModels("srv_remote");
     const result = withNewRemoteModels(before, await listAccountsViaPaseoClient("srv_remote"));
     expect(result.accounts.find((account) => account.id === "codex")?.newModelIds).toEqual([
       "gpt-new-model",
@@ -133,7 +228,7 @@ describe("single-host remote pluginless operations", () => {
 
     expect(getPaseoClientMock).toHaveBeenCalledWith("srv_remote");
     expect(mockClient.providers.refresh).toHaveBeenCalledExactlyOnceWith({
-      providers: ["codex", "codex-linked"],
+      providers: ["codex-linked", "claude", "codex"],
     });
     expect(result.accounts.find((account) => account.id === "codex")?.models).toEqual(models);
     expect(result.accounts.find((account) => account.id === "codex-linked")?.models).toEqual(

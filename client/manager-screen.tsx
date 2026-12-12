@@ -78,6 +78,8 @@ import {
   type WorkBuddyExportedAuth,
   type WorkBuddySyncedAuth,
 } from "../shared/contracts";
+import { ModelModal } from "./model-modal";
+import { discoverOnHost } from "./model-management";
 import { AccountCard } from "./account-card";
 import { CheckinPanel } from "./checkin-panel";
 import {
@@ -98,7 +100,7 @@ import {
   exportClaudeAuthViaPaseoClient,
   listAccountsViaPaseoClient,
   readSourceAccountSecretsViaPaseoClient,
-  refreshCodexAccountModels,
+  refreshAccountModels,
   type SourceAccountSecrets,
   saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
@@ -403,6 +405,7 @@ export function AccountsManagerView({
   const [runningCheckinIds, setRunningCheckinIds] = useState<Record<string, boolean>>({});
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [modelTarget, setModelTarget] = useState<{ serverId: string; account: ManagedAccount } | null>(null);
   const [editing, setEditing] = useState<ManagedAccount | null>(null);
   const [deployMode, setDeployMode] = useState(false);
   const [initialKind, setInitialKind] = useState<EditableAccountKind>("codex-official");
@@ -537,8 +540,8 @@ export function AccountsManagerView({
       }
       setLoadError(null);
       try {
-        if (modelCheck === "manual" || (modelCheck === "scheduled" && !isLocalPluginHost)) {
-          await refreshCodexAccountModels(activeHost.serverId);
+        if (modelCheck) {
+          await refreshAccountModels(activeHost.serverId);
         }
         if (isLocalPluginHost) {
           const [result, nextCheckin] = await Promise.all([
@@ -546,7 +549,11 @@ export function AccountsManagerView({
             getCheckinState({}).catch(() => null),
           ]);
           if (generation === loadGeneration.current) {
-            setLoadedAccounts({ serverId: activeHost.serverId, generation, data: result });
+            setLoadedAccounts(previous => ({
+              serverId: activeHost.serverId, generation,
+              data: modelCheck && previous?.serverId === activeHost.serverId
+                ? withNewRemoteModels(previous.data, result) : result,
+            }));
             setCheckinState(nextCheckin);
           }
         } else {
@@ -584,6 +591,10 @@ export function AccountsManagerView({
       getCheckinState,
     ],
   );
+
+  useEffect(() => {
+    setModelTarget(null);
+  }, [activeHost.serverId]);
 
   useEffect(() => {
     void load(false);
@@ -1969,6 +1980,20 @@ export function AccountsManagerView({
     });
   };
 
+  const openModels = useCallback((target: ManagedAccount) => {
+    setModelTarget({ serverId: activeHost.serverId, account: target });
+  }, [activeHost.serverId]);
+  const closeModels = useCallback(() => setModelTarget(null), []);
+  const modelsSaved = useCallback(() => {
+    setModelTarget(null);
+    void load(true);
+  }, [load]);
+  const discoverForHost = useCallback(
+    (input: Parameters<typeof discoverModels>[0]) =>
+      discoverOnHost(activeHost.serverId, host.id, discoverModels, input),
+    [activeHost.serverId, host.id, discoverModels],
+  );
+
   const handleToggle = async (account: ManagedAccount, enabled: boolean) => {
     setBusyId(account.id);
     try {
@@ -2646,6 +2671,7 @@ export function AccountsManagerView({
               }
               onRunCheckin={(acc) => void handleRunAccountCheckin(acc)}
               onToggle={(acc, enabled) => void handleToggle(acc, enabled)}
+              onModels={openModels}
               onEdit={openEdit}
               onDeploy={openDeploy}
               onCloneNew={handleCloneNew}
@@ -2672,6 +2698,18 @@ export function AccountsManagerView({
         </Text>
       </View>
 
+      {modelTarget?.serverId === activeHost.serverId ? (
+        <ModelModal
+          account={modelTarget.account}
+          serverId={activeHost.serverId}
+          hostLabel={activeHost.label}
+          pluginHostId={host.id}
+          discover={discoverModels}
+          theme={theme}
+          onClose={closeModels}
+          onSaved={modelsSaved}
+        />
+      ) : null}
       <EditAccountModal
         open={modalOpen}
         editing={editing}
@@ -2693,7 +2731,7 @@ export function AccountsManagerView({
         hostHome={data?.hostHome ?? ""}
         saving={saving}
         theme={theme}
-        onDiscoverModels={discoverModels}
+        onDiscoverModels={discoverForHost}
         onClose={() => {
           if (saving) return;
           setModalOpen(false);

@@ -1,3 +1,4 @@
+import { matchModelEndpoint, asModels, mergeCatalog, modelProviderIds, modelUrls } from "../shared/model-catalog";
 import { ANTIGRAVITY_SYNC_ENV_KEYS, clearAntigravitySnapshot, readLocalAntigravityAuth } from "./antigravity-auth-sync";
 import { clearAntigravityKeyring, ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
 import { inspectDeepSeekHarness } from "./deepseek-account";
@@ -22,7 +23,6 @@ import {
   domesticAccountDirectory,
   ISOLATED_DIR_ENV_KEYS,
   LOAD_SSH_PROXY_LAUNCHER,
-  MANAGED_BUILTIN_IDS,
   MINIMAX_ACP_PACKAGE_VERSION,
   MINIMAX_AUTH_SOURCE_DIR_ENV,
   MINIMAX_AUTH_SOURCE_SERVER_ENV,
@@ -747,47 +747,6 @@ export function asStringRecord(value: unknown): Record<string, string> {
   return out;
 }
 
-function asThinkingOptions(value: unknown): ModelThinkingOption[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const out: ModelThinkingOption[] = [];
-  for (const item of value) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.id !== "string" || !rec.id.trim()) continue;
-    const id = rec.id.trim();
-    out.push({
-      id,
-      label: typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : id,
-      ...(typeof rec.description === "string" && rec.description.trim()
-        ? { description: rec.description.trim() }
-        : {}),
-      ...(rec.isDefault === true ? { isDefault: true } : {}),
-    });
-  }
-  return out;
-}
-
-function asModels(value: unknown): ModelEntry[] {
-  if (!Array.isArray(value)) return [];
-  const models: ModelEntry[] = [];
-  for (const item of value) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.id !== "string" || !rec.id.trim()) continue;
-    const thinkingOptions = asThinkingOptions(rec.thinkingOptions);
-    models.push({
-      id: rec.id.trim(),
-      label: typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : rec.id.trim(),
-      ...(typeof rec.description === "string" && rec.description.trim()
-        ? { description: rec.description.trim() }
-        : {}),
-      ...(rec.isDefault === true ? { isDefault: true } : {}),
-      ...(thinkingOptions !== undefined ? { thinkingOptions } : {}),
-    });
-  }
-  return models;
-}
-
 function buildAntigravityBuiltinAdditionalModels(existing: unknown): ModelEntry[] {
   const builtinIds = new Set(ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES.map((m) => m.id));
   const preservedCustom = asModels(existing).filter((m) => !builtinIds.has(m.id));
@@ -1176,7 +1135,7 @@ export async function healMissingAccountDirs(paseo: PaseoApi): Promise<string[]>
       const baseCfg = nextCfg ?? cfg;
       const prevModels = asModels(baseCfg.models);
       const desiredModels = enrichModelsWithThinkingOptions(
-        prevModels.length > 0 ? prevModels : ANTIGRAVITY_DEFAULT_ACP_MODELS,
+        baseCfg.models ? prevModels : ANTIGRAVITY_DEFAULT_ACP_MODELS,
         "antigravity",
       );
       if (JSON.stringify(prevModels) !== JSON.stringify(desiredModels)) {
@@ -1247,7 +1206,7 @@ export async function healMissingAccountDirs(paseo: PaseoApi): Promise<string[]>
       const desiredAdditional = buildAntigravityBuiltinAdditionalModels(
         currentAgy.additionalModels,
       );
-      if (JSON.stringify(prevAdditional) !== JSON.stringify(desiredAdditional)) {
+      if (!currentAgy.models?.length && JSON.stringify(prevAdditional) !== JSON.stringify(desiredAdditional)) {
         nextAgy = { ...nextAgy, additionalModels: desiredAdditional };
         agyChanged = true;
       }
@@ -1552,6 +1511,7 @@ async function fetchModelsJson(
     const response = await fetch(url, {
       method: "GET",
       headers,
+      redirect: "error",
       signal: controller.signal,
     });
     const bodyText = await response.text();
@@ -1588,26 +1548,21 @@ export async function discoverRelayModels(
     const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
     const existing = rawProviders[input.existingProviderId];
     const env = asStringRecord(existing?.env);
-    apiKey =
-      env.ANTHROPIC_AUTH_TOKEN ||
-      env.ANTHROPIC_API_KEY ||
-      env.OPENAI_API_KEY ||
-      env.GEMINI_API_KEY ||
-      "";
-    if (!apiKey && input.existingProviderId === "codex") {
-      const codexAuth = await inspectCodexAuth(
+    let credentials = env;
+    if (input.existingProviderId === "codex" && !env.OPENAI_BASE_URL) {
+      const auth = await inspectCodexAuth(
         env.CODEX_HOME ? expandUserPath(env.CODEX_HOME) : path.join(os.homedir(), ".codex"),
       );
-      apiKey = codexAuth.apiKey ?? "";
-    }
-    if (!apiKey && input.existingProviderId === "claude") {
-      const settingsEnv = await readClaudeSettingsEnv(
+      credentials = { OPENAI_BASE_URL: auth.configBaseUrl ?? "", OPENAI_API_KEY: auth.apiKey ?? "" };
+    } else if (input.existingProviderId === "claude" && !env.ANTHROPIC_BASE_URL) {
+      credentials = await readClaudeSettingsEnv(
         env.CLAUDE_CONFIG_DIR
           ? expandUserPath(env.CLAUDE_CONFIG_DIR)
           : path.join(os.homedir(), ".claude"),
       );
-      apiKey = settingsEnv.ANTHROPIC_AUTH_TOKEN || settingsEnv.ANTHROPIC_API_KEY || "";
     }
+    const endpoint = matchModelEndpoint(credentials, input);
+    apiKey = endpoint.keys.map(key => credentials[key]?.trim()).find(Boolean) ?? "";
   }
 
   return queryRelayModels(parsedBase, input.kind, apiKey, input.proxyUrl);
@@ -1619,10 +1574,7 @@ export async function queryRelayModels(
   apiKey: string,
   proxy?: string,
 ): Promise<DiscoverModelsOutput> {
-  const cleanBase = `${parsedBase.origin}${parsedBase.pathname.replace(/\/+$/, "")}`;
-  const candidates = /\/v1$/i.test(cleanBase)
-    ? [`${cleanBase}/models`]
-    : [`${cleanBase}/v1/models`, `${cleanBase}/models`];
+  const candidates = modelUrls(parsedBase.href);
 
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -2179,6 +2131,7 @@ async function buildManagedAccount(
       id: string;
       label: string;
       isDefault?: boolean;
+      isSelectable?: boolean;
       thinkingOptions?: unknown;
     }>;
   },
@@ -2247,18 +2200,10 @@ async function buildManagedAccount(
   const proxySource = readProxySourceBinding(env);
 
   const configuredModels = asModels(cfg.models);
-  const discoveredModels =
-    configuredModels.length > 0
-      ? configuredModels
-      : (snapshotEntry?.models ?? []).map((m) => {
-          const thinkingOptions = asThinkingOptions(m.thinkingOptions);
-          return {
-            id: m.id,
-            label: m.label,
-            ...(m.isDefault ? { isDefault: true } : {}),
-            ...(thinkingOptions !== undefined ? { thinkingOptions } : {}),
-          };
-        });
+  const discoveredModels = mergeCatalog(
+    configuredModels.length ? configuredModels : asModels(snapshotEntry?.models),
+    asModels(cfg.additionalModels),
+  );
 
   let providerErrorOverride: string | null = null;
 
@@ -2659,19 +2604,7 @@ export async function listAccounts(paseo: PaseoApi): Promise<ListAccountsOutput>
     (snapshot.entries ?? []).map((entry) => [entry.provider, entry] as const),
   );
 
-  const ids = new Set<string>(Object.keys(rawProviders));
-  for (const builtinId of MANAGED_BUILTIN_IDS) {
-    if (snapshotMap.has(builtinId) || builtinId in rawProviders) {
-      ids.add(builtinId);
-    }
-  }
-
-  const managedIds = [...ids].filter((id) => {
-    if (isManagedBuiltinId(id)) return true;
-    const cfg = rawProviders[id];
-    if (!cfg) return false;
-    return Boolean(cfg.extends);
-  });
+  const managedIds = modelProviderIds(rawProviders, snapshot.entries ?? []);
 
   const accounts = await Promise.all(
     managedIds.map((id) => buildManagedAccount(id, rawProviders[id] ?? {}, snapshotMap.get(id))),
@@ -3034,7 +2967,9 @@ export async function saveAccount(
         }
       }
 
-      const additionalModels = buildAntigravityBuiltinAdditionalModels(previous.additionalModels);
+      const builtinModels = input.models?.length
+        ? { models: input.models, additionalModels: [] }
+        : { additionalModels: buildAntigravityBuiltinAdditionalModels(previous.additionalModels) };
       if (input.proxySource && !input.clearSourceBinding) {
         const wrapped = buildProxySourceWrappedEntry(
           "antigravity",
@@ -3046,7 +2981,7 @@ export async function saveAccount(
           command: wrapped.command,
           enabled,
           env: wrapped.env,
-          additionalModels,
+          ...builtinModels,
         };
       } else {
         if (
@@ -3064,7 +2999,7 @@ export async function saveAccount(
           ...(directCmd ? { command: directCmd } : {}),
           enabled,
           ...(Object.keys(nextEnv).length > 0 ? { env: nextEnv } : {}),
-          additionalModels,
+          ...builtinModels,
         };
       }
     } else if (effectiveAntigravityMode === "google-oauth") {

@@ -489,6 +489,7 @@ export function EditAccountModal({
   const [localSubmitting, setLocalSubmitting] = useState(false);
   const isSaving = saving || localSubmitting;
   const initializedSessionKeyRef = useRef<string | null>(null);
+  const discoveryRevision = useRef(0);
   const onDiscoverModelsRef = useRef(onDiscoverModels);
   onDiscoverModelsRef.current = onDiscoverModels;
 
@@ -532,6 +533,7 @@ export function EditAccountModal({
         if (!opts.silent) setDiscoverError(t("editor.enterARelayOrReverseProxyBase"));
         return;
       }
+      const revision = ++discoveryRevision.current;
       setDiscoveringModels(true);
       setDiscoverError(null);
       if (!opts.silent) setDiscoverNote(null);
@@ -543,16 +545,17 @@ export function EditAccountModal({
           existingProviderId: opts.existingId,
           proxyUrl: opts.proxy?.trim() || undefined,
         });
+        if (revision !== discoveryRevision.current) return;
         setDiscoveredModels(res.models);
         setDiscoverNote(res.note);
         const hasRec = res.models.some((m) => isRecommendedRelayModel(m.id, opts.relayKind));
         setOnlyRecommended(hasRec);
       } catch (err) {
-        if (!opts.silent) {
+        if (revision === discoveryRevision.current && !opts.silent) {
           setDiscoverError(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        setDiscoveringModels(false);
+        if (revision === discoveryRevision.current) setDiscoveringModels(false);
       }
     },
     [t],
@@ -560,6 +563,7 @@ export function EditAccountModal({
 
   useEffect(() => {
     if (!open) {
+      discoveryRevision.current++;
       initializedSessionKeyRef.current = null;
       setLocalSubmitting(false);
       return;
@@ -568,6 +572,8 @@ export function EditAccountModal({
       ? `edit:${editing.id}:${deployMode ? "deploy" : "edit"}:${activeHostId}`
       : `create:${initialKind}:${initialAntigravityMode}:${initialDomesticPreset}:${activeHostId}`;
     if (initializedSessionKeyRef.current === sessionKey) return;
+    discoveryRevision.current++;
+    setDiscoveringModels(false);
     initializedSessionKeyRef.current = sessionKey;
     setError(null);
     setShowAdvanced(false);

@@ -1,3 +1,4 @@
+import { asModels, mergeCatalog, modelProviderIds } from "../shared/model-catalog";
 import { CLAUDE_AUTH_EXPORT_SCRIPT, CLAUDE_AUTH_HYDRATE_SCRIPT } from "../shared/claude-auth-scripts";
 import { ClaudeSyncedAuthSchema, type ClaudeSyncedAuth } from "../shared/contracts";
 import {
@@ -23,7 +24,6 @@ import {
   ISOLATED_DIR_ENV_KEYS,
   LOAD_CODEX_SOURCE,
   LOAD_SSH_PROXY_LAUNCHER,
-  MANAGED_BUILTIN_IDS,
   MINIMAX_AUTH_SOURCE_DIR_ENV,
   MINIMAX_AUTH_SOURCE_SERVER_ENV,
   PROVIDER_ID_REGEX,
@@ -35,7 +35,6 @@ import {
   miniMaxLoginCommand,
   usesCopiedMiniMaxLogin,
   deriveCodeBuddyRegion,
-  enabledCodexProviders,
   enrichModelsWithThinkingOptions,
   formatCommandString,
   isLegacyNpxQoderCommand,
@@ -70,7 +69,6 @@ import {
   type MiniMaxRegion,
   type MiniMaxSyncedAuth,
   type ModelEntry,
-  type ModelThinkingOption,
   type ProviderHealth,
   type ProxySourceBinding,
   type QoderBrowserAuth,
@@ -136,47 +134,6 @@ function asStringRecord(value: unknown): Record<string, string> {
     if (typeof val === "string") out[key] = val;
   }
   return out;
-}
-
-function asThinkingOptions(value: unknown): ModelThinkingOption[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const out: ModelThinkingOption[] = [];
-  for (const item of value) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.id !== "string" || !rec.id.trim()) continue;
-    const id = rec.id.trim();
-    out.push({
-      id,
-      label: typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : id,
-      ...(typeof rec.description === "string" && rec.description.trim()
-        ? { description: rec.description.trim() }
-        : {}),
-      ...(rec.isDefault === true ? { isDefault: true } : {}),
-    });
-  }
-  return out;
-}
-
-function asModels(value: unknown): ModelEntry[] {
-  if (!Array.isArray(value)) return [];
-  const models: ModelEntry[] = [];
-  for (const item of value) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.id !== "string" || !rec.id.trim()) continue;
-    const thinkingOptions = asThinkingOptions(rec.thinkingOptions);
-    models.push({
-      id: rec.id.trim(),
-      label: typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : rec.id.trim(),
-      ...(typeof rec.description === "string" && rec.description.trim()
-        ? { description: rec.description.trim() }
-        : {}),
-      ...(rec.isDefault === true ? { isDefault: true } : {}),
-      ...(thinkingOptions !== undefined ? { thinkingOptions } : {}),
-    });
-  }
-  return models;
 }
 
 function extractHostLabel(urlString: string | null): string {
@@ -533,7 +490,7 @@ export function withNewRemoteModels(
   const accounts = result.accounts.map((account) => {
     const before = byId.get(account.id);
     if (
-      account.kind !== "codex-official" ||
+      !account.enabled ||
       account.providerStatus !== "ready" ||
       before?.kind !== account.kind ||
       !before.models.length ||
@@ -547,10 +504,14 @@ export function withNewRemoteModels(
   return { ...result, accounts };
 }
 
-export async function refreshCodexAccountModels(serverId: string): Promise<void> {
+export async function refreshAccountModels(serverId: string): Promise<void> {
   const client = getPaseoClient(serverId);
   const { config } = await client.config.get();
-  const providers = enabledCodexProviders(config.providers ?? {});
+  const { entries } = await client.providers.snapshot();
+  const configured = config.providers ?? {};
+  const providers = modelProviderIds(configured, entries).filter(id =>
+    (configured[id]?.enabled ?? entries.find(entry => entry.provider === id)?.enabled) !== false,
+  );
   if (providers.length > 0) {
     await client.providers.refresh({ providers });
   }
@@ -644,7 +605,7 @@ export async function listAccountsViaPaseoClient(
     if (meta.kind === "antigravity" && meta.antigravityMode === "api-key" && workingCfg.extends === "acp") {
       const prevModels = asModels(workingCfg.models);
       const desiredModels = enrichModelsWithThinkingOptions(
-        prevModels.length > 0 ? prevModels : ANTIGRAVITY_DEFAULT_ACP_MODELS,
+        workingCfg.models ? prevModels : ANTIGRAVITY_DEFAULT_ACP_MODELS,
         "antigravity",
       );
       if (JSON.stringify(prevModels) !== JSON.stringify(desiredModels)) {
@@ -682,7 +643,7 @@ export async function listAccountsViaPaseoClient(
       const prevAdditional = asModels(currentAgy.additionalModels);
       const desiredAdditional = buildAntigravityBuiltinAdditionalModels(currentAgy.additionalModels);
       let nextAgy: RawProviderConfig | null = null;
-      if (JSON.stringify(prevAdditional) !== JSON.stringify(desiredAdditional)) {
+      if (!currentAgy.models?.length && JSON.stringify(prevAdditional) !== JSON.stringify(desiredAdditional)) {
         nextAgy = { ...(nextAgy ?? currentAgy), additionalModels: desiredAdditional };
       }
       if (
@@ -734,18 +695,7 @@ export async function listAccountsViaPaseoClient(
     inferredHome = inferRemoteHome(rawProviders, hintPaths);
   }
 
-  const ids = new Set<string
->(Object.keys(rawProviders));
-  for (const builtinId of MANAGED_BUILTIN_IDS) {
-    if (snapshotMap.has(builtinId) || builtinId in rawProviders) {
-      ids.add(builtinId);
-    }
-  }
-
-  const managedIds = [...ids].filter((id) => {
-    if (isManagedBuiltinId(id)) return true;
-    return Boolean(rawProviders[id]?.extends);
-  });
+  const managedIds = modelProviderIds(rawProviders, snapshot.entries ?? []);
 
   const defaultBuiltinLabels: Record<string, string> = {
     codex: "Codex (built-in)",
@@ -925,18 +875,10 @@ export async function listAccountsViaPaseoClient(
     }
 
     const configuredModels = asModels(cfg.models);
-    const models =
-      configuredModels.length > 0
-        ? configuredModels
-        : (entry?.models ?? []).map((m) => {
-            const thinkingOptions = asThinkingOptions(m.thinkingOptions);
-            return {
-              id: m.id,
-              label: m.label,
-              ...(m.isDefault ? { isDefault: true } : {}),
-              ...(thinkingOptions !== undefined ? { thinkingOptions } : {}),
-            };
-          });
+    const models = mergeCatalog(
+      configuredModels.length ? configuredModels : asModels(entry?.models),
+      asModels(cfg.additionalModels),
+    );
 
     let providerErrorOverride: string | null = null;
     if (
@@ -3332,7 +3274,9 @@ export async function saveAccountViaPaseoClient(
         ...(directCmd ? { command: directCmd } : {}),
         enabled,
         ...(Object.keys(nextEnv).length > 0 ? { env: nextEnv } : {}),
-        additionalModels: [...ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES],
+        ...(input.models?.length
+          ? { models: input.models, additionalModels: [] }
+          : { additionalModels: buildAntigravityBuiltinAdditionalModels(previous.additionalModels) }),
       };
     } else if (effectiveAntigravityMode === "google-oauth") {
       await options.ensureRuntime?.().catch(() => undefined);

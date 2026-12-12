@@ -6,7 +6,9 @@ The plugin reads the selected host's provider configuration and login status, in
 
 Choose **Send to other hosts** on the source account and select online targets. If some hosts fail, the dialog shows their errors and keeps only those hosts selected for retry. Sign in on each target if the account only supports copying settings.
 
-Each host running the plugin checks enabled Codex accounts every five hours. The first check records the model list. Account cards highlight additions until the next successful check. For relays, select the models to enable under **Edit**. The plugin stores model IDs and the check time in `$PASEO_HOME/plugin-data/provider-accounts/codex-models.json`.
+Select a host and choose **Manage models** on an account. The plugin loads selectable models from the agent or queries a configured compatible model endpoint on that host. Remote endpoint checks need a workspace and Node.js. **Fetch upstream models** refreshes the choices. Add IDs, remove models with ×, or select a default. Saving pins the list for that account on that host. For agents that only report pinned models, clear the list and save to resume discovery. Codex relays require at least one model.
+
+While the manager is open it periodically refreshes enabled agents on the selected host. Each host running the plugin also checks enabled Codex accounts every five hours in the background. The first check records the model list. Account cards highlight additions until the next successful check. The plugin stores model IDs and the check time in `$PASEO_HOME/plugin-data/provider-accounts/codex-models.json`.
 
 On a signed-in or API-key account card, choose **Check quota**. Subscriptions can report a remaining percentage, credits, or a reset time. Supported billing APIs show the available balance in each currency. For example, DeepSeek can return both CNY and USD. When a provider requires its billing console, open the usage page from the result. The selected host runs the query using that account’s credentials.
 

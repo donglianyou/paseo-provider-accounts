@@ -354,6 +354,7 @@ export interface AccountCardProps {
   onToggleCheckin?: (account: ManagedAccount, enabled: boolean) => void;
   onRunCheckin?: (account: ManagedAccount) => void;
   onToggle: (account: ManagedAccount, enabled: boolean) => void;
+  onModels: (account: ManagedAccount) => void;
   onEdit: (account: ManagedAccount) => void;
   onDeploy?: (account: ManagedAccount) => void;
   onCloneNew?: (account: ManagedAccount) => void;
@@ -383,6 +384,7 @@ export function AccountCard({
   onToggleCheckin,
   onRunCheckin,
   onToggle,
+  onModels,
   onEdit,
   onDeploy,
   onCloneNew,
@@ -394,8 +396,8 @@ export function AccountCard({
   const toast = useToast();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleteDir, setDeleteDir] = useState(false);
+  const manageModels = useCallback(() => onModels(account), [onModels, account]);
   const [modelsExpanded, setModelsExpanded] = useState(false);
-  const canExpandModels = account.kind === "codex-official" || account.kind === "codex-relay";
 
   const [quota, setQuota] = useState<AccountQuotaResult | null>(null);
   const [quotaRevision, setQuotaRevision] = useState(0);
@@ -549,13 +551,13 @@ export function AccountCard({
               ) : null}
             </View>
           </View>
-          <Switch
+          {account.kind !== "other-custom" || account.extendsProvider ? <Switch
             value={account.enabled}
             disabled={busy}
             trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
             thumbColor="#ffffff"
             onValueChange={(next) => onToggle(account, next)}
-          />
+          /> : null}
         </View>
 
         <View style={cardStyles.metaRow}>
@@ -599,7 +601,7 @@ export function AccountCard({
             text={connectionLabel}
             theme={theme}
           />
-          {account.models.length > 0 && canExpandModels ? (
+          {account.models.length > 0 ? (
             <Pressable
               accessibilityRole="button"
               accessibilityState={{ expanded: modelsExpanded }}
@@ -607,20 +609,12 @@ export function AccountCard({
             >
               <MetaChip
                 icon={modelsExpanded ? "ChevronUp" : "ChevronDown"}
-                text={t("account.modelCount", { length: account.models.length })}
+                text={account.hasConfiguredModels
+                  ? t("account.pinnedModels", { length: account.models.length })
+                  : t("account.modelCount", { length: account.models.length })}
                 theme={theme}
               />
             </Pressable>
-          ) : account.models.length > 0 ? (
-            <MetaChip
-              icon="Cpu"
-              text={
-                account.kind === "domestic-acp" && account.hasConfiguredModels
-                  ? t("account.pinnedModels", { length: account.models.length })
-                  : t("account.modelCount", { length: account.models.length })
-              }
-              theme={theme}
-            />
           ) : null}
         </View>
         {account.newModelIds?.length ? (
@@ -628,7 +622,7 @@ export function AccountCard({
             {t("account.newModels", { models: account.newModelIds.join(", ") })}
           </Text>
         ) : null}
-        {canExpandModels && modelsExpanded && account.models.length > 0 ? (
+        {modelsExpanded && account.models.length > 0 ? (
           <Text style={[cardStyles.modelList, { color: theme.colors.foregroundMuted }]}>
             {account.models.map((model) => model.id).join("\n")}
           </Text>
@@ -930,6 +924,14 @@ export function AccountCard({
             />
           ) : null}
 
+          <ActionButton
+            label={t("account.manageModels")}
+            icon="Cpu"
+            variant="outline"
+            disabled={busy}
+            theme={theme}
+            onPress={manageModels}
+          />
           {isEditable ? (
             <ActionButton
               label={
@@ -948,7 +950,7 @@ export function AccountCard({
           ) : null}
 
           {onCloneNew &&
-          (account.isBuiltin || isDomesticAcp) ? (
+          ((account.isBuiltin && isEditable) || isDomesticAcp) ? (
             <ActionButton
               label={isBuiltinAntigravity ? t("account.addIsolatedAccountOrPool") : t("account.addAnotherIsolatedAccount")}
               icon="Plus"

@@ -145,6 +145,9 @@ import {
   EditAccountModal,
   type EditAccountModalProps,
 } from "./edit-account-modal";
+import { ModelModal } from "./model-modal";
+import { fetchAccountModels, saveAccountModels } from "./model-management";
+vi.mock("./model-management", () => ({ fetchAccountModels: vi.fn(), saveAccountModels: vi.fn() }));
 import { ActionButton } from "./ui-kit";
 
 const theme = {
@@ -560,5 +563,51 @@ describe("EditAccountModal save state and selection stability", () => {
     );
     await (submit!.props.onPress as () => Promise<void>)();
     expect(deployProps.onSubmit).not.toHaveBeenCalled();
+  });
+});
+
+describe("ModelModal", () => {
+  it("discovers without saving, removes one model, adds upstream and manual IDs, and sets a default", async () => {
+    const account = {
+      id: "custom", label: "Custom", enabled: true, kind: "other-custom",
+      models: [{ id: "old", label: "Old" }, { id: "keep", label: "Keep" }],
+    } as NonNullable<EditAccountModalProps["editing"]>;
+    vi.mocked(fetchAccountModels).mockResolvedValue({
+      models: [{ id: "new", label: "New" }], pinned: false,
+    });
+    const props = {
+      theme, account, serverId: "target", pluginHostId: "home", hostLabel: "Target",
+      discover: vi.fn(), onClose: vi.fn(), onSaved: vi.fn(),
+    };
+    function render() {
+      hookState.cursor = 0;
+      const tree = ModelModal(props);
+      for (const effect of hookState.pendingEffects.splice(0)) effect();
+      return tree;
+    }
+    function press(label: string) {
+      const [match] = findAll(render(), el =>
+        el.props.accessibilityLabel === label || el.props.label === label ||
+        (el.type === Pressable && collectText(el) === label));
+      expect(match, label).toBeDefined();
+      (match.props.onPress as () => void)();
+    }
+    render();
+    await Promise.resolve();
+    expect(fetchAccountModels).toHaveBeenCalledTimes(1);
+    expect(saveAccountModels).not.toHaveBeenCalled();
+    press("× old");
+    press("＋ new · New");
+    const input = findAll(render(), el => el.type === TextInput).at(-1)!;
+    (input.props.onChangeText as (s: string) => void)("manual | Manual");
+    press(zhCN.editor.add);
+    press("manual");
+    press(zhCN.editor.saveChanges);
+    await Promise.resolve();
+    expect(saveAccountModels).toHaveBeenCalledWith("target", account, [
+      expect.objectContaining({ id: "manual", label: "Manual" }),
+      expect.objectContaining({ id: "keep" }), expect.objectContaining({ id: "new" }),
+    ]);
+    expect(props.onSaved).toHaveBeenCalledOnce();
   });
 });

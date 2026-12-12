@@ -36,6 +36,7 @@ import {
   antigravityCommandNeedsAcpHeal,
   applyProxyEnv,
   classifyProvider,
+  discoverRelayModels,
   detectLanIps,
   ensureAntigravityCommandHealed,
   ensureProviderIsolatedDirsOnDisk,
@@ -71,6 +72,27 @@ import { deleteSshRoute, listSshRoutes, saveSshRoute } from "./ssh-routes";
 import { CodexModelMonitor } from "./codex-model-monitor";
 
 const execFileAsync = promisify(execFile);
+
+describe("account model catalogs", () => {
+  test("uses the matching local API credential and never forwards it to a new endpoint", async () => {
+    const env = { OPENAI_BASE_URL: "https://relay.example/v1", OPENAI_API_KEY: "saved-key" };
+    const config = { providers: { custom: { env } } };
+    const paseo = { config: { get: async () => ({ config }) } } as unknown as PluginHandlerContext["paseo"];
+    const fetch = vi.fn(async () => Response.json({ data: [{ id: "alpha" }, { id: "alpha" }, "beta"] }));
+    vi.stubGlobal("fetch", fetch);
+    const input = { existingProviderId: "custom", kind: "codex-relay" as const, baseUrl: env.OPENAI_BASE_URL };
+    try {
+      await expect(discoverRelayModels(paseo, { ...input, baseUrl: "https://wrong.example" })).rejects.toThrow("new Base URL");
+      const result = await discoverRelayModels(paseo, input);
+      expect(result.models.map(m => m.id)).toEqual(["alpha", "beta"]);
+      expect(fetch).toHaveBeenCalledExactlyOnceWith("https://relay.example/v1/models", expect.objectContaining({
+        redirect: "error", headers: expect.objectContaining({ Authorization: "Bearer saved-key" }),
+      }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe("scheduled Codex model checks", () => {
   test("compares successful catalogs every five hours, retains the baseline on failure and stops on unload", async () => {
