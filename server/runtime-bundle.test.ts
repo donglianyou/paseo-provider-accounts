@@ -1,6 +1,8 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { remoteReset } from "../shared/remote-node";
 import { gunzipSync } from "node:zlib";
 import { beforeEach, describe, expect, test } from "vitest";
 import {
@@ -59,6 +61,74 @@ describe("buildRuntimeBundle", () => {
       expect(second.staged).toBe(false);
       expect(second.version).toBe(first.version);
     } finally {
+      await rm(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test("runs the packaged card query through the terminal protocol without exposing login data", async () => {
+    const tmpHome = await mkdtemp(path.join(os.tmpdir(), "paseo-card-runtime-"));
+    const paseo = { config: { get: async () => ({ config: {} }) } } as Parameters<
+      typeof buildRuntimeBundle
+    >[0];
+    let child: ChildProcessWithoutNullStreams | undefined;
+    let stdout = "";
+    try {
+      await ensureLocalStandaloneRuntime(paseo, { paseoHome: tmpHome });
+      await writeFile(
+        path.join(tmpHome, "config.json"),
+        JSON.stringify({ agents: { providers: { codex: { env: { CODEX_HOME: tmpHome } } } } }),
+      );
+      await writeFile(
+        path.join(tmpHome, "auth.json"),
+        JSON.stringify({ tokens: { access_token: "test-token", account_id: "test-account" } }),
+      );
+      const mockFetch =
+        "globalThis.fetch=async()=>Response.json({credits:[{id:'test-credit',reset_type:'codex_rate_limits',status:'available'}]});";
+      const result = await remoteReset(
+        {
+          workspaces: {
+            list: async () => ({ entries: [{ id: "old", archivedAt: "2026" }, { id: "active" }] }),
+          },
+          terminals: {
+            create: async ({ workspaceId }) => {
+              expect(workspaceId).toBe("active");
+              return {
+                write(data) {
+                  if (child) {
+                    child.stdin.write(data);
+                    return;
+                  }
+                  const bootstrap = data.trim().match(/^node -e "(.*)"$/)?.[1];
+                  if (!bootstrap) throw new Error("Missing bootstrap");
+                  child = spawn(process.execPath, ["-e", mockFetch + bootstrap], {
+                    cwd: tmpHome,
+                    env: { ...process.env, PASEO_HOME: tmpHome },
+                  });
+                  child.stdout.on("data", (chunk) => {
+                    stdout += String(chunk);
+                  });
+                },
+                async capture() {
+                  return { lines: stdout.split(/\r?\n/) };
+                },
+                async kill() {
+                  child?.kill();
+                },
+              };
+            },
+          },
+        },
+        { provider: "codex", action: "read" },
+      );
+      expect(result).toMatchObject({
+        count: 1,
+        used: false,
+        card: expect.stringMatching(/^[0-9a-f]{64}$/),
+      });
+      expect(JSON.stringify(result)).not.toMatch(/test-(token|account|credit)/);
+      expect(child?.killed).toBe(true);
+    } finally {
+      child?.kill();
       await rm(tmpHome, { recursive: true, force: true });
     }
   });

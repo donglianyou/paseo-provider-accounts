@@ -1429,3 +1429,21 @@ describe("single-host remote pluginless operations", () => {
     );
   });
 });
+
+test("ignores archived workspaces and stale source paths for deployment", async () => {
+  const { detectRemoteIsWindows } = await import("./remote-exec");
+  mockClient.workspaces.list.mockResolvedValue({
+    entries: [
+      { id: "old", workspaceDirectory: "C:/removed", archivedAt: "2025-01-01" },
+      { id: "active", workspaceDirectory: "/home/dev" },
+    ],
+  });
+  expect(await listRemoteWorkspaces(mockClient as never)).toEqual([
+    { id: "active", cwd: "/home/dev" },
+  ]);
+  expect(
+    await detectRemoteIsWindows(mockClient as never, {
+      providers: { old: { command: ["node.exe"] } },
+    }),
+  ).toBe(false);
+});

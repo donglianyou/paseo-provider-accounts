@@ -5,6 +5,17 @@
     "command": "Cuentas y servicios de retransmisión"
   },
   "account": {
+    "resetCards": "Tarjetas de reinicio · {{count}}",
+    "resetExpiry": "Caduca el {{time}}",
+    "resetUse": "Usar una tarjeta",
+    "resetEnable": "Activar reinicio automático",
+    "resetDisable": "Desactivar reinicio automático",
+    "resetConfirm": "¿Usar una tarjeta para {{label}} ahora?",
+    "resetAutoConfirm": "¿Comprobar {{label}} cada 5 minutos y usar una tarjeta al alcanzar el límite confirmado?",
+    "resetDone": "Cuota restablecida",
+    "resetUnavailable": "Tarjetas no disponibles. Consulta la cuota más tarde.",
+    "resetAutoFailed": "Comprueba el inicio de sesión y la conexión del reinicio automático.",
+    "resetUnconfirmed": "Reinicio sin confirmar. Consulta la cuota antes de reintentar.",
     "checkQuota": "Consultar cuota",
     "quotaAvailable": "Cuota disponible",
     "quotaRemaining": "Queda el {{percent}} % de la cuota",

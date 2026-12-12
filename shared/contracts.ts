@@ -1137,7 +1137,7 @@ export function upgradeStaleWrapperCommand(command: unknown): string[] | null {
     desiredScript = domesticBootstrap;
   }
   if (!desiredScript || currentScript === desiredScript) return null;
-  const next = [...command.map(String)];
+  const next = command.map(String);
   next[evalIdx + 1] = desiredScript;
   return next;
 }
@@ -1248,6 +1248,47 @@ export function isAccountQuotaEligible(account: Pick<ManagedAccount, "authState"
   return account.authState === "logged_in" || account.authState === "api_key" ||
     (account.authState === "unknown" && account.providerStatus === "ready");
 }
+
+const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
+export const ResetViewSchema = z.object({
+  identity: fingerprint,
+  count: z.number().int().nonnegative(),
+  card: fingerprint.nullable(),
+  expiresAt: z.string().datetime().nullable(),
+  used: z.boolean(),
+});
+export type ResetView = z.infer<typeof ResetViewSchema>;
+const resetProvider = z.string().regex(PROVIDER_ID_REGEX);
+const resetRequest = z.discriminatedUnion("action", [
+  z.object({ provider: resetProvider, action: z.literal("read") }),
+  z.object({
+    provider: resetProvider,
+    action: z.literal("use"),
+    identity: fingerprint,
+    card: fingerprint,
+  }),
+]);
+export type ResetRequest =
+  | z.infer<typeof resetRequest>
+  | { provider: string; action: "auto"; identity: string };
+export const resetCardsRpc = defineRpc({
+  name: "accounts.reset-cards",
+  input: resetRequest,
+  output: ResetViewSchema.nullable(),
+});
+export const ResetTargetSchema = z.object({
+  provider: resetProvider,
+  serverId: z.string().min(1).max(256).nullable(),
+});
+export type ResetTarget = z.infer<typeof ResetTargetSchema>;
+export const resetScheduleRpc = defineRpc({
+  name: "accounts.reset-schedule",
+  input: ResetTargetSchema.extend({
+    enabled: z.boolean().optional(),
+    identity: fingerprint.optional(),
+  }),
+  output: z.object({ identity: fingerprint.nullable(), failed: z.boolean() }),
+});
 
 export const accountQuotaRpc = defineRpc({
   name: "accounts.quota",
@@ -1408,7 +1449,12 @@ export function formatAntigravityPlanType(authMethod: string | null | undefined)
 export function normalizeRelayCheckinPath(rawPath: string | undefined | null): string | null {
   const trimmed = (rawPath ?? "").trim();
   if (!trimmed) return null;
-  if (trimmed.includes("://") || trimmed.startsWith("//") || /[\r\n\0\\]/.test(trimmed)) {
+  if (
+    trimmed.includes("://") ||
+    trimmed.startsWith("//") ||
+    trimmed.includes("\0") ||
+    /[\r\n\\]/.test(trimmed)
+  ) {
     throw new Error("Check-in path must be a relative path starting with /");
   }
   const normalized = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;

@@ -5,6 +5,17 @@
     "command": "프로바이더 계정 및 릴레이"
   },
   "account": {
+    "resetCards": "재설정 카드 {{count}}장",
+    "resetExpiry": "만료 {{time}}",
+    "resetUse": "한 장 사용",
+    "resetEnable": "자동 재설정 켜기",
+    "resetDisable": "자동 재설정 끄기",
+    "resetConfirm": "지금 {{label}}에 한 장을 사용하시겠습니까?",
+    "resetAutoConfirm": "5분마다 {{label}}을 확인하고 한도에 도달하면 한 장을 사용하시겠습니까?",
+    "resetDone": "한도 재설정 완료",
+    "resetUnavailable": "카드를 확인할 수 없습니다. 나중에 한도를 확인하세요.",
+    "resetAutoFailed": "자동 재설정 로그인 및 연결을 확인하세요.",
+    "resetUnconfirmed": "재설정 미확인. 재시도 전에 한도를 확인하세요.",
     "checkQuota": "할당량 확인",
     "quotaAvailable": "할당량 사용 가능",
     "quotaRemaining": "할당량 {{percent}}% 남음",

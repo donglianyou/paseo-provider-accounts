@@ -5,6 +5,17 @@
     "command": "プロバイダーのアカウントと中継"
   },
   "account": {
+    "resetCards": "リセットカード {{count}} 枚",
+    "resetExpiry": "期限 {{time}}",
+    "resetUse": "1 枚使用",
+    "resetEnable": "自動リセットを有効化",
+    "resetDisable": "自動リセットを無効化",
+    "resetConfirm": "{{label}} で今すぐ 1 枚使用しますか？",
+    "resetAutoConfirm": "{{label}} を 5 分ごとに確認し、利用上限到達時に 1 枚使用しますか？",
+    "resetDone": "利用枠をリセットしました",
+    "resetUnavailable": "カードを確認できません。後で利用枠を確認してください。",
+    "resetAutoFailed": "自動リセットのログインと接続を確認してください。",
+    "resetUnconfirmed": "リセットを確認できません。再試行前に利用枠を確認してください。",
     "checkQuota": "利用枠を確認",
     "quotaAvailable": "利用枠あり",
     "quotaRemaining": "利用枠残り {{percent}}%",

@@ -1340,3 +1340,68 @@ test("deploys bare Qoder / Qoder CN with domestic bootstrap, filters cross-host 
   );
   expect(host.providers.refresh).toHaveBeenCalledWith({ providers: ["qoder", "qoder-cn"] });
 });
+
+test("restores the target provider if a clean replacement is rejected", async () => {
+  const previous = { extends: "acp", models: [{ id: "old" }], enabled: false };
+  const providers = { [id]: previous };
+  host.config.get.mockResolvedValueOnce({ config: { providers } });
+  host.config.patch.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("invalid config"));
+  await expect(
+    saveAccountViaPaseoClient("target", { ...input, models: [] }, deploy),
+  ).rejects.toThrow("invalid config");
+  expect(host.config.patch).toHaveBeenLastCalledWith({ providers });
+});
+
+test("refuses to replace an unrelated provider when IDs collide", async () => {
+  host.config.get.mockResolvedValue({ config: { providers: { [id]: { extends: "claude" } } } });
+  await expect(saveAccountViaPaseoClient("target", input, deploy)).rejects.toThrow(
+    /already in use/,
+  );
+  expect(host.config.patch).not.toHaveBeenCalled();
+});
+
+test("redeploys Antigravity relay without retaining the previous account's check-in token", async () => {
+  const id = "antigravity-relay";
+  const prev = {
+    extends: "claude",
+    env: {
+      PASEO_ACCOUNT_KIND: "antigravity-relay",
+      ANTHROPIC_BASE_URL: "https://old.example",
+      [RELAY_CHECKIN_TOKEN_ENV]: "old",
+      PASEO_ACCOUNT_PLAN_EXPIRES_AT: "2030-01-01 00:00",
+    },
+  };
+  host.config.get.mockResolvedValue({ config: { providers: { [id]: prev } } });
+  await saveAccountViaPaseoClient(
+    "target",
+    {
+      mode: "edit",
+      id,
+      label: "Relay",
+      kind: "antigravity",
+      antigravityMode: "relay",
+      baseUrl: "https://new.example",
+      apiKey: "new",
+    },
+    deploy,
+  );
+  const env = host.config.patch.mock.lastCall?.[0].providers[id].env;
+  expect(env.ANTHROPIC_AUTH_TOKEN).toBe("new");
+  expect(env[RELAY_CHECKIN_TOKEN_ENV]).toBeUndefined();
+  expect(env.PASEO_ACCOUNT_PLAN_EXPIRES_AT).toBeUndefined();
+});
+
+test.each([
+  ["/root/project", "/root/.claude-extra"],
+  ["C:/Users/dev/project", "C:\\Users\\dev\\.claude-extra"],
+])("resolves an isolated target home from %s", async (workspaceDirectory, dir) => {
+  host.workspaces.list.mockResolvedValue({ entries: [{ id: "active", workspaceDirectory }] });
+  await saveAccountViaPaseoClient(
+    "target",
+    { mode: "edit", id: "claude-extra", kind: "claude-official", label: "Claude" },
+    deploy,
+  );
+  expect(host.config.patch.mock.lastCall?.[0].providers["claude-extra"].env.CLAUDE_CONFIG_DIR).toBe(
+    dir,
+  );
+});

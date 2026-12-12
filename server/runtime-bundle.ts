@@ -18,6 +18,7 @@ export const RUNTIME_LAUNCHER_FILES = [
   "ssh-proxy-launcher.mjs",
   "domestic-launcher.mjs",
   "remote-quota-probe.mjs",
+  "reset-cards.mjs",
 ] as const;
 
 export interface BuildRuntimeBundleOptions {

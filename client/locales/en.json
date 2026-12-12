@@ -5,6 +5,17 @@
     "command": "Provider accounts and relays"
   },
   "account": {
+    "resetCards": "Reset cards · {{count}}",
+    "resetExpiry": "Expires {{time}}",
+    "resetUse": "Use one reset",
+    "resetEnable": "Enable auto-reset",
+    "resetDisable": "Disable auto-reset",
+    "resetConfirm": "Spend one reset for {{label}} now?",
+    "resetAutoConfirm": "Check {{label}} every 5 minutes and use one card when the provider confirms the limit has been reached?",
+    "resetDone": "Quota reset",
+    "resetUnavailable": "Reset cards unavailable. Check quota again later.",
+    "resetAutoFailed": "Check the login and host connection for auto-reset.",
+    "resetUnconfirmed": "Reset unconfirmed. Check quota before retrying.",
     "checkQuota": "Check quota",
     "quotaAvailable": "Quota available",
     "quotaRemaining": "{{percent}}% quota remaining",

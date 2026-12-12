@@ -140,7 +140,11 @@ vi.mock("react-native", () => ({
   },
 }));
 
-import { EditAccountModal, type EditAccountModalProps } from "./edit-account-modal";
+import {
+  DeploymentError,
+  EditAccountModal,
+  type EditAccountModalProps,
+} from "./edit-account-modal";
 import { ActionButton } from "./ui-kit";
 
 const theme = {
@@ -221,8 +225,6 @@ function makeProps(overrides: Partial<EditAccountModalProps> = {}): EditAccountM
         status: "online",
       } as EditAccountModalProps["hosts"][number],
     ],
-    sourceHostId: "srv_local",
-    sourceHostLabel: "Local Mac",
     activeHostId: "srv_idc",
     targetHostLabel: "IDC美国服务器",
     supportsDirectLogin: true,
@@ -485,7 +487,7 @@ describe("EditAccountModal save state and selection stability", () => {
     }));
   });
 
-  it("explains in deploy mode that sending to other hosts lets them directly use the current host login", () => {
+  it("keeps the source out of deploy targets even if every other host disconnects", async () => {
     const deployProps = makeProps({
       deployMode: true,
       editing: {
@@ -524,9 +526,39 @@ describe("EditAccountModal save state and selection stability", () => {
       targetHostLabel: "IDC美国服务器",
     });
 
+    const onSubmit = vi
+      .fn<EditAccountModalProps["onSubmit"]>()
+      .mockRejectedValueOnce(new DeploymentError("windows-dev offline", ["srv_win"]))
+      .mockResolvedValue(undefined);
+    deployProps.onSubmit = onSubmit;
     const tree = renderModal(deployProps);
     const text = collectText(tree);
     expect(text).toContain("下发到其他主机是让别的主机直接使用当前主机「IDC美国服务器」的登录信息");
     expect(text).toContain("Codex 免 VPN 跨主机下发（模型来源：IDC美国服务器）");
+
+    expect(
+      findAll(tree, (el) => el.type === Pressable && collectText(el) === "IDC美国服务器"),
+    ).toHaveLength(0);
+    const send = async (modal: ReturnType<typeof renderModal>) => {
+      const [button] = findAll(
+        modal,
+        (el) => el.type === ActionButton && el.props.variant === "primary",
+      );
+      await (button!.props.onPress as () => Promise<void>)();
+    };
+    await send(tree);
+    expect(onSubmit.mock.calls[0]?.[1].targetServerIds).toEqual(["srv_mac", "srv_win"]);
+    const retry = renderModal(deployProps);
+    expect(collectText(retry)).toContain("windows-dev offline");
+    await send(retry);
+    expect(onSubmit.mock.calls[1]?.[1].targetServerIds).toEqual(["srv_win"]);
+    onSubmit.mockClear();
+    const disconnected = renderModal({ ...deployProps, hosts: deployProps.hosts.slice(0, 1) });
+    const [submit] = findAll(
+      disconnected,
+      (el) => el.type === ActionButton && el.props.variant === "primary",
+    );
+    await (submit!.props.onPress as () => Promise<void>)();
+    expect(deployProps.onSubmit).not.toHaveBeenCalled();
   });
 });

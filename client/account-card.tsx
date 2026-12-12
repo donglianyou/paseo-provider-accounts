@@ -1,3 +1,4 @@
+import { ResetControls } from "./reset-controls";
 import zhCN from "./locales/zh-CN.json";
 import { translateDiagnostic } from "./diagnostics";
 import { messages, type Translate } from "./messages";
@@ -335,6 +336,9 @@ function resolveStatusPill(account: ManagedAccount, t: Translate): { label: stri
 export interface AccountCardProps {
   account: ManagedAccount;
   hostHome: string;
+  pluginHostId: string;
+  activeHostId: string;
+  ensureRuntime: (id: string) => Promise<void>;
   targetHostLabel: string;
   readQuota: (input: { provider: string }) => Promise<AccountQuotaResult>;
   openQuotaOnHost?: (provider: string) => Promise<void>;
@@ -361,6 +365,9 @@ export interface AccountCardProps {
 export function AccountCard({
   account,
   hostHome,
+  pluginHostId,
+  activeHostId,
+  ensureRuntime,
   targetHostLabel,
   readQuota,
   openQuotaOnHost,
@@ -391,6 +398,7 @@ export function AccountCard({
   const canExpandModels = account.kind === "codex-official" || account.kind === "codex-relay";
 
   const [quota, setQuota] = useState<AccountQuotaResult | null>(null);
+  const [quotaRevision, setQuotaRevision] = useState(0);
   const [checkingQuota, setCheckingQuota] = useState(false);
   const requestPending = useRef(false);
   const eligible = isAccountQuotaEligible(account);
@@ -410,6 +418,7 @@ export function AccountCard({
     } finally {
       requestPending.current = false;
       setCheckingQuota(false);
+      setQuotaRevision((n) => n + 1);
     }
   }, [eligible, openQuotaOnHost, account.id, readQuota, toast, t, targetHostLabel]);
 
@@ -652,6 +661,25 @@ export function AccountCard({
           <Text accessibilityLiveRegion="polite" style={[cardStyles.subtitle, { color: theme.colors.foreground }]}>
             {quotaLines(quota, locale, t).join("\n")}
           </Text>
+        ) : null}
+        {quotaRevision > 0 &&
+        (isOfficialCodex || isOfficialClaude) &&
+        account.authState !== "api_key" ? (
+          <ResetControls
+            key={quotaRevision}
+            theme={theme}
+            target={{
+              provider: account.codexSource?.providerId ?? account.id,
+              serverId:
+                (account.codexSource?.serverId ?? activeHostId) === pluginHostId
+                  ? null
+                  : (account.codexSource?.serverId ?? activeHostId),
+            }}
+            label={account.label + " · " + (account.codexSource?.hostLabel ?? targetHostLabel)}
+            ensureRuntime={ensureRuntime}
+            refresh={checkQuota}
+            disabled={checkingQuota || busy}
+          />
         ) : null}
       </View>
 

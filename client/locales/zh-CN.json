@@ -5,6 +5,17 @@
     "command": "账号与中转管理"
   },
   "account": {
+    "resetCards": "重置卡 {{count}} 张",
+    "resetExpiry": "到期时间 {{time}}",
+    "resetUse": "使用一张重置卡",
+    "resetEnable": "开启自动重置",
+    "resetDisable": "关闭自动重置",
+    "resetConfirm": "确认立即为「{{label}}」消耗一张重置卡？",
+    "resetAutoConfirm": "每 5 分钟检查一次「{{label}}」，服务商确认额度耗尽时自动消耗一张重置卡，是否开启？",
+    "resetDone": "额度已重置",
+    "resetUnavailable": "暂时无法查询重置卡，请稍后重新查询额度。",
+    "resetAutoFailed": "自动重置异常，请检查登录状态和主机连接。",
+    "resetUnconfirmed": "未确认重置结果，请重新查询额度后再试。",
     "checkQuota": "查询额度",
     "quotaAvailable": "额度可用",
     "quotaRemaining": "剩余额度 {{percent}}%",

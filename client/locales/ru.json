@@ -5,6 +5,17 @@
     "command": "Аккаунты провайдеров и шлюзы"
   },
   "account": {
+    "resetCards": "Карты сброса · {{count}}",
+    "resetExpiry": "Истекает {{time}}",
+    "resetUse": "Использовать карту",
+    "resetEnable": "Включить автосброс",
+    "resetDisable": "Выключить автосброс",
+    "resetConfirm": "Использовать карту для {{label}} сейчас?",
+    "resetAutoConfirm": "Проверять {{label}} каждые 5 минут и тратить карту при подтверждении лимита?",
+    "resetDone": "Квота сброшена",
+    "resetUnavailable": "Карты недоступны. Проверьте квоту позже.",
+    "resetAutoFailed": "Проверьте вход и подключение для автосброса.",
+    "resetUnconfirmed": "Сброс не подтверждён. Проверьте квоту перед повтором.",
     "checkQuota": "Проверить квоту",
     "quotaAvailable": "Квота доступна",
     "quotaRemaining": "Остаток квоты {{percent}}%",

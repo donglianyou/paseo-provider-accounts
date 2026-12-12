@@ -248,6 +248,15 @@ const DOMESTIC_PRESET_ORDER: readonly DomesticAcpPreset[] = [
 
 type PostCreateLogin = "browser" | "device" | "none";
 
+export class DeploymentError extends Error {
+  constructor(
+    message: string,
+    readonly failedIds: string[],
+  ) {
+    super(message);
+  }
+}
+
 export interface SaveAccountSubmitOptions {
   postCreateLogin: LoginMethod | null;
   targetServerIds: string[];
@@ -266,8 +275,6 @@ export interface EditAccountModalProps {
   existingAccountIds?: ReadonlySet<string
 >;
   hosts: readonly PluginHostSummary[];
-  sourceHostId: string;
-  sourceHostLabel: string;
   activeHostId: string;
   targetHostLabel: string;
   supportsDirectLogin: boolean;
@@ -419,8 +426,6 @@ export function EditAccountModal({
   initialDomesticPreset = "trae",
   existingAccountIds,
   hosts,
-  sourceHostId,
-  sourceHostLabel,
   activeHostId,
   targetHostLabel,
   supportsDirectLogin,
@@ -661,7 +666,7 @@ export function EditAccountModal({
       setLocalProxySourceFixedUrl(existingProxySrc?.fixedProxyUrl ?? "");
       setDeployFixedTunnelUrl(existingProxySrc?.fixedProxyUrl ?? "");
 
-      if (deployMode && otherOnlineHosts.length > 0) {
+      if (deployMode) {
         setTargetServerIds(otherOnlineHosts.map((h) => h.serverId));
       } else {
         setTargetServerIds([activeHostId]);
@@ -1018,6 +1023,14 @@ export function EditAccountModal({
     setCustomModelId("");
   };
 
+  useEffect(() => {
+    if (!open) return;
+    setTargetServerIds((prev) => {
+      const next = prev.filter((id) => onlineHosts.some((h) => h.serverId === id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [open, onlineHosts]);
+
   const toggleHostSelection = (serverId: string) => {
     if (isSaving) return;
     setTargetServerIds((prev) =>
@@ -1077,8 +1090,13 @@ export function EditAccountModal({
   const defaultNames = resolveAcpEnvironment(domesticPreset, tokenizeCommandString(customCommand), {});
   const activeDirEnv = isCustomAcp ? customDirEnv.trim() || defaultNames.isolatedDirEnv : activeDomesticMeta.isolatedDirEnv;
 
-  const canMultiHost = hosts.length > 1;
-  const effectiveTargetIds = canMultiHost ? targetServerIds : [activeHostId];
+  const canMultiHost = deployMode || hosts.length > 1;
+  const targetHosts = deployMode ? otherHosts : hosts;
+  const availableTargets = deployMode ? otherOnlineHosts : onlineHosts;
+  const effectiveTargetIds = targetServerIds.filter((id) =>
+    availableTargets.some((host) => host.serverId === id),
+  );
+  const allSelected = effectiveTargetIds.length === availableTargets.length;
   const isMultiTarget = effectiveTargetIds.length > 1;
   const pushesToOtherHosts = effectiveTargetIds.some((id) => id !== activeHostId);
 
@@ -1138,7 +1156,7 @@ export function EditAccountModal({
   const handleSave = async () => {
     if (isSaving) return;
     setError(null);
-    if (effectiveTargetIds.length === 0) {
+    if (effectiveTargetIds.length === 0 || effectiveTargetIds.length !== targetServerIds.length) {
       setError(t("editor.selectAtLeastOneOnlineTargetHost"));
       return;
     }
@@ -1310,13 +1328,15 @@ export function EditAccountModal({
         ),
         deployModelKey: Boolean(
           isEdit &&
-            isDomestic &&
-            pushesToOtherHosts &&
-            (deployMode || (sourceCanShareModelKey && shareModelKey)) &&
-            !apiKey.trim(),
+          isDomestic &&
+          pushesToOtherHosts &&
+          sourceCanShareModelKey &&
+          (deployMode || shareModelKey) &&
+          !apiKey.trim(),
         ),
       });
     } catch (err) {
+      if (err instanceof DeploymentError) setTargetServerIds(err.failedIds);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLocalSubmitting(false);
@@ -1391,7 +1411,9 @@ export function EditAccountModal({
             </View>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
               {deployMode || pushesToOtherHosts
-                ? t("editor.sendToOtherHostsUsesCurrentHostLogin", { targetHostLabel })
+                ? isDomestic && !apiKey.trim() && (!sourceCanShareModelKey || (!deployMode && !shareModelKey))
+                  ? t("editor.settingsAndIsolatedCredentialDirectoriesAreCreated")
+                  : t("editor.sendToOtherHostsUsesCurrentHostLogin", { targetHostLabel })
                 : isEditingBuiltin
                   ? t("editor.builtInCodexAndClaudeStoreRelay")
                   : t("editor.settingsAndIsolatedCredentialDirectoriesAreCreated")}
@@ -2884,10 +2906,10 @@ export function EditAccountModal({
             <View style={modalStyles.field}>
               <View style={modalStyles.switchRow}>
                 <Text style={[modalStyles.fieldLabel, { color: theme.colors.foreground }]}>
-                  {t("editor.targetHostsOnlineHostsSelected", { count: targetServerIds.length, count2: onlineHosts.length })}
+                  {t("editor.targetHostsOnlineHostsSelected", { count: effectiveTargetIds.length, count2: availableTargets.length })}
                 </Text>
                 <View style={{ flexDirection: "row", gap: 6 }}>
-                  {otherOnlineHosts.length > 0 ? (
+                  {!deployMode && otherOnlineHosts.length > 0 ? (
                     <Pressable
                       accessibilityRole="button"
                       disabled={isSaving}
@@ -2912,9 +2934,9 @@ export function EditAccountModal({
                     disabled={isSaving}
                     onPress={() =>
                       setTargetServerIds(
-                        targetServerIds.length === onlineHosts.length
-                          ? [activeHostId]
-                          : onlineHosts.map((h) => h.serverId),
+                        allSelected
+                          ? deployMode ? [] : [activeHostId]
+                          : availableTargets.map((h) => h.serverId),
                       )
                     }
                     style={[
@@ -2926,17 +2948,17 @@ export function EditAccountModal({
                     ]}
                   >
                     <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-                      {targetServerIds.length === onlineHosts.length
-                        ? t("editor.currentHostOnly")
-                        : t("editor.selectAll", { count: onlineHosts.length })}
+                      {allSelected
+                        ? deployMode ? t("lanProxy.deselectAll") : t("editor.currentHostOnly")
+                        : t("editor.selectAll", { count: availableTargets.length })}
                     </Text>
                   </Pressable>
                 </View>
               </View>
               <View style={modalStyles.radioRow}>
-                {hosts.map((item) => {
+                {targetHosts.map((item) => {
                   const online = item.status === "online";
-                  const active = targetServerIds.includes(item.serverId);
+                  const active = effectiveTargetIds.includes(item.serverId);
                   return (
                     <Pressable
                       key={item.serverId}
@@ -2989,14 +3011,14 @@ export function EditAccountModal({
                 </View>
               ) : null}
 
-              {deployMode && isDomestic && activeDomesticMeta.tokenEnv ? (
+              {deployMode && isDomestic && (activeDomesticMeta.tokenEnv || (isCustomAcp && (customTokenEnv.trim() || defaultNames.tokenEnv))) ? (
                 <View
                   style={[
                     modalStyles.advancedBox,
                     { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
                   ]}
                 >
-                  {!sourceCanShareModelKey && !apiKey.trim() && !deployMode ? (
+                  {!sourceCanShareModelKey && !apiKey.trim() ? (
                     <Text style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}>
                       {isSessionSyncForm
                         ? t("editor.theSourceHostIsSignedOutSign", { value: qoderPatGuideUrl ? t("editor.createOneAt", { qoderPatGuideUrl }) : "" })

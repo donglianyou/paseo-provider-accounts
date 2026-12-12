@@ -5,6 +5,17 @@
     "command": "Contas e serviços de retransmissão"
   },
   "account": {
+    "resetCards": "Cartões de redefinição · {{count}}",
+    "resetExpiry": "Expira em {{time}}",
+    "resetUse": "Usar um cartão",
+    "resetEnable": "Ativar redefinição automática",
+    "resetDisable": "Desativar redefinição automática",
+    "resetConfirm": "Usar um cartão para {{label}} agora?",
+    "resetAutoConfirm": "Verificar {{label}} a cada 5 minutos e usar um cartão ao confirmar o limite?",
+    "resetDone": "Cota redefinida",
+    "resetUnavailable": "Cartões indisponíveis. Consulte a cota mais tarde.",
+    "resetAutoFailed": "Verifique o login e a conexão para a redefinição automática.",
+    "resetUnconfirmed": "Redefinição não confirmada. Confira a cota antes de tentar novamente.",
     "checkQuota": "Consultar cota",
     "quotaAvailable": "Cota disponível",
     "quotaRemaining": "{{percent}}% de cota restante",

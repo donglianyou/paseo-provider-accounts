@@ -5,6 +5,17 @@
     "command": "Comptes et relais des fournisseurs"
   },
   "account": {
+    "resetCards": "Cartes de réinitialisation · {{count}}",
+    "resetExpiry": "Expire le {{time}}",
+    "resetUse": "Utiliser une carte",
+    "resetEnable": "Activer la réinitialisation automatique",
+    "resetDisable": "Désactiver la réinitialisation automatique",
+    "resetConfirm": "Utiliser une carte pour {{label}} maintenant ?",
+    "resetAutoConfirm": "Vérifier {{label}} toutes les 5 minutes et utiliser une carte si la limite est confirmée ?",
+    "resetDone": "Quota réinitialisé",
+    "resetUnavailable": "Cartes indisponibles. Vérifiez le quota plus tard.",
+    "resetAutoFailed": "Vérifiez la session et la connexion pour la réinitialisation automatique.",
+    "resetUnconfirmed": "Réinitialisation non confirmée. Vérifiez le quota avant de réessayer.",
     "checkQuota": "Vérifier le quota",
     "quotaAvailable": "Quota disponible",
     "quotaRemaining": "Quota restant {{percent}} %",

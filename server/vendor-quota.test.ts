@@ -1,3 +1,5 @@
+import { runReset } from "./reset-cards.mjs";
+import { ResetMonitor } from "./reset-monitor";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -198,4 +200,167 @@ it("reports Antigravity auth errors as unavailable rather than unknown", async (
     status: "unavailable",
     usageUrl: "https://antigravity.google/docs/cli/commands/usage",
   });
+});
+
+async function configureResetAccount(provider: "codex" | "claude") {
+  vi.stubEnv("PASEO_HOME", dir);
+  const env = provider === "codex" ? { CODEX_HOME: dir } : { CLAUDE_CODE_OAUTH_TOKEN: "oauth" };
+  await writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ agents: { providers: { [provider]: { env } } } }),
+  );
+  await writeFile(
+    path.join(dir, "auth.json"),
+    JSON.stringify({ tokens: { access_token: "token", account_id: "account-a" } }),
+  );
+}
+
+it("uses the soonest valid Codex card once per confirmed exhaustion, never on a rounded percentage", async () => {
+  await configureResetAccount("codex");
+  let allowed = true;
+  const claims: unknown[] = [];
+  const card = { status: "available", reset_type: "codex_rate_limits" };
+  vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+    if (url.endsWith("/consume")) {
+      claims.push(JSON.parse(String(options.body)));
+      return Response.json({ code: "reset" });
+    }
+    if (url.endsWith("/usage"))
+      return Response.json({
+        rate_limit: { allowed, limit_reached: !allowed, primary_window: { used_percent: 100 } },
+      });
+    return Response.json({
+      credits: [
+        { ...card, id: "later", expires_at: null },
+        { ...card, id: "expired", expires_at: "2000-01-01T00:00:00Z" },
+        { ...card, id: "first", expires_at: "2099-01-01T00:00:00Z" },
+        { ...card, id: "used", status: "redeemed" },
+      ],
+    });
+  });
+  const state = await runReset({ provider: "codex", action: "read" });
+  expect(state!.count).toBe(2);
+  const auto = { provider: "codex", action: "auto" as const, identity: state!.identity };
+  await runReset(auto);
+  expect(claims).toEqual([]);
+  allowed = false;
+  await expect(runReset({ ...auto, identity: "changed" })).rejects.toThrow();
+  await runReset(auto);
+  await runReset(auto);
+  expect(claims).toEqual([{ credit_id: "first", redeem_request_id: expect.any(String) }]);
+});
+
+it("binds a Claude confirmation to the displayed grant and identity", async () => {
+  await configureResetAccount("claude");
+  let remaining = 2;
+  const claim = vi.fn();
+  vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+    if (url.endsWith("/profile"))
+      return Response.json({ organization: { uuid: "org-123" }, account: { uuid: "user-123" } });
+    if (url.endsWith("/reset_rate_limits")) {
+      claim(url, JSON.parse(String(options.body)));
+      return Response.json({ result: "reset" });
+    }
+    return Response.json({
+      cedar_ember: {
+        eligible: true,
+        next_grant_id: "g",
+        grants: [
+          { id: "paused", resets_left: 5, paused: true },
+          { id: "g", resets_left: remaining, usable_now: true },
+        ],
+      },
+    });
+  });
+  const state = await runReset({ provider: "claude", action: "read" });
+  expect(state!.count).toBe(2);
+  const request = {
+    provider: "claude",
+    action: "use" as const,
+    identity: state!.identity,
+    card: state!.card!,
+  };
+  remaining = 1;
+  await expect(runReset(request)).rejects.toThrow();
+  expect(claim).not.toHaveBeenCalled();
+  remaining = 2;
+  expect((await runReset(request))?.used).toBe(true);
+  expect(claim).toHaveBeenCalledWith(
+    "https://api.anthropic.com/api/organizations/org-123/reset_rate_limits",
+    { program: "cedar_ember", grant_id: "g", request_id: expect.any(String) },
+  );
+});
+
+it("persists opt-in, checks on the daemon and stops after disabling the schedule", async () => {
+  await configureResetAccount("codex");
+  const post = vi.fn();
+  vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
+    if (options.method === "POST") {
+      post();
+      return Response.json({ code: "reset" });
+    }
+    if (url.endsWith("/usage"))
+      return Response.json({ rate_limit: { allowed: false, limit_reached: true } });
+    return Response.json({
+      credits: [{ id: "first", status: "available", reset_type: "codex_rate_limits" }],
+    });
+  });
+  const target = { provider: "codex", serverId: null };
+  const manager = new ResetMonitor();
+  expect((await manager.settings(target)).identity).toBeNull();
+  const state = await runReset({ provider: "codex", action: "read" });
+  await manager.settings({ ...target, enabled: true, identity: state!.identity });
+  expect(post).not.toHaveBeenCalled();
+  const restarted = new ResetMonitor();
+  restarted.start();
+  try {
+    await restarted.tick();
+    expect(post).toHaveBeenCalledOnce();
+    await restarted.settings({ ...target, enabled: false });
+    expect((await manager.settings(target)).identity).toBeNull();
+    await restarted.tick();
+    expect(post).toHaveBeenCalledOnce();
+  } finally {
+    restarted.dispose();
+  }
+});
+
+it("does not spend a second card after a lost response, or when the account becomes a relay", async () => {
+  await configureResetAccount("codex");
+  let attempts = 0;
+  const fetcher = vi.fn(async (url: string, options: RequestInit) => {
+    if (options.method === "POST") {
+      attempts++;
+      throw new Error("timeout");
+    }
+    if (url.endsWith("/usage"))
+      return Response.json({ rate_limit: { allowed: false, limit_reached: true } });
+    return Response.json({
+      credits: [{ id: "card-" + attempts, status: "available", reset_type: "codex_rate_limits" }],
+    });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const info = await runReset({ provider: "codex", action: "read" });
+  const auto = { provider: "codex", action: "auto" as const, identity: info!.identity };
+  await expect(runReset(auto)).rejects.toThrow("timeout");
+  await expect(runReset(auto)).rejects.toThrow("unconfirmed");
+  expect(attempts).toBe(1);
+  fetcher.mockClear();
+  await writeFile(path.join(dir, "config.toml"), 'model_provider = "relay"');
+  await expect(runReset(auto)).rejects.toThrow("official");
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it("hides reset controls for Claude accounts without the program and refuses opt-in", async () => {
+  await configureResetAccount("claude");
+  const fetcher = vi.fn(async () => Response.json({ cedar_ember: { eligible: false } }));
+  vi.stubGlobal("fetch", fetcher);
+  expect(await runReset({ provider: "claude", action: "read" })).toBeNull();
+  const monitor = new ResetMonitor();
+  const target = { provider: "claude", serverId: null };
+  await expect(
+    monitor.settings({ ...target, enabled: true, identity: "0".repeat(64) }),
+  ).rejects.toThrow();
+  expect((await monitor.settings(target)).identity).toBeNull();
+  expect(fetcher).toHaveBeenCalledTimes(2);
 });

@@ -15,6 +15,7 @@ import {
   ACCOUNT_PLAN_ENV,
   ACCOUNT_PLAN_EXPIRES_AT_ENV,
   CODEX_MODEL_CHECK_INTERVAL_MS,
+  classifyProviderMeta,
   LanProxyProfileSchema,
   cancelLoginRpc,
   accountQuotaRpc,
@@ -79,10 +80,15 @@ import {
 } from "../shared/contracts";
 import { AccountCard } from "./account-card";
 import { CheckinPanel } from "./checkin-panel";
-import { EditAccountModal, type SaveAccountSubmitOptions } from "./edit-account-modal";
+import {
+  DeploymentError,
+  EditAccountModal,
+  type SaveAccountSubmitOptions,
+} from "./edit-account-modal";
 import { LanProxyModal, type LanProxyApplyRequest } from "./lan-proxy-modal";
 import { LoginModal } from "./login-modal";
 import {
+  replaceProviders,
   applyLanProxyToHost,
   deleteAccountViaPaseoClient,
   exportAntigravityAuthViaPaseoClient,
@@ -321,11 +327,7 @@ function selectCodexSourceAccount(
   const eligible = accounts.filter(
     (account) => account.kind === "codex-official" && !account.codexSource && account.enabled,
   );
-  const sameLabel = eligible.filter((account) => account.label === input.label);
-  const selected =
-    eligible.find((account) => account.id === input.id) ??
-    (sameLabel.length === 1 ? sameLabel[0] : undefined) ??
-    (input.id === "codex" ? eligible.find((account) => account.id === "codex") : undefined);
+  const selected = eligible.find((account) => account.id === input.id);
   if (!selected || selected.authState !== "logged_in") {
     throw new Error(
       t("manager.signInToTheCodexAccountWith", { sourceLabel }),
@@ -480,6 +482,10 @@ export function AccountsManagerView({
     [host.id, getRuntimeBundle],
   );
 
+  const ensureResetRuntime = useCallback(
+    (id: string) => ensureRemoteRuntime(id, { forceWhenPluginEnabled: true }),
+    [ensureRemoteRuntime],
+  );
   const readQuotaForActiveHost = useCallback(
     async ({ provider }: { provider: string }) => {
       if (isLocalPluginHost) {
@@ -762,6 +768,13 @@ export function AccountsManagerView({
     setModalOpen(true);
   };
 
+  useEffect(() => {
+    if (modalOpen && (!isTargetOnline || activeHost.serverId !== selectedServerId)) {
+      setModalOpen(false);
+      setEditing(null);
+    }
+  }, [modalOpen, isTargetOnline, activeHost.serverId, selectedServerId]);
+
   const openDeploy = (account: ManagedAccount) => {
     setEditing(account);
     setDeployMode(true);
@@ -848,8 +861,15 @@ export function AccountsManagerView({
   const handleSave = async (input: SaveAccountInput, options: SaveAccountSubmitOptions) => {
     setSaving(true);
     try {
-      const uniqueTargets = [...new Set(options.targetServerIds)];
-      const targets = uniqueTargets.length > 0 ? uniqueTargets : [activeHost.serverId];
+      const targets = [...new Set(options.targetServerIds)];
+      if (
+        !isTargetOnline ||
+        !targets.length ||
+        targets.some((id) => !onlineHosts.some((h) => h.serverId === id)) ||
+        (deployMode && (targets.includes(activeHost.serverId) || editing?.id !== input.id))
+      ) {
+        throw new Error(t("editor.selectAtLeastOneOnlineTargetHost"));
+      }
       const deployOriginId = activeHost.serverId;
       const deployOriginLabel = activeHost.label;
       const deployTargets = targets.filter((target) => target !== deployOriginId);
@@ -877,6 +897,13 @@ export function AccountsManagerView({
             try {
               const target = getPaseoClient(targetId);
               const { config: targetConfig } = await target.config.get();
+              const previous = targetConfig.providers?.[id];
+              if (
+                previous &&
+                classifyProviderMeta(id, previous).domesticPreset !== input.domesticPreset
+              ) {
+                throw new Error(`Provider ID ${id} is already in use on the target host.`);
+              }
               const isWindowsTarget = await detectRemoteIsWindows(target, targetConfig);
               const baseEntry = portableLoginEntry(id, input.label, login, {
                 isWindows: isWindowsTarget,
@@ -900,7 +927,15 @@ export function AccountsManagerView({
                 env: nextEnv,
                 ...(input.models && input.models.length > 0 ? { models: input.models } : {}),
               };
-              await target.config.patch({ providers: { [id]: entry } });
+              await replaceProviders(
+                target,
+                targetConfig,
+                targetConfig.providers?.[id] ? [id] : [],
+                {
+                  [id]: { ...entry, enabled: targetConfig.providers?.[id]?.enabled ?? true },
+                },
+              );
+              if (targetConfig.providers?.[id]?.enabled === false) return;
               await target.providers.refresh({ providers: [id] });
               const live = (await target.providers.snapshot()).entries.find((p) => p.provider === id);
               if (live?.status !== "ready" || !live.models?.length) {
@@ -913,8 +948,18 @@ export function AccountsManagerView({
             }
           }),
         );
-        const failures = results.flatMap((r) => (r.status === "rejected" ? [String(r.reason)] : []));
-        if (failures.length) throw new Error(failures.join("\n"));
+        const failures = results.flatMap((r) =>
+          r.status === "rejected" ? [String(r.reason)] : [],
+        );
+        if (failures.length)
+          throw new DeploymentError(
+            t("manager.hostsUpdatedFailed", {
+              succeeded: results.length - failures.length,
+              count: failures.length,
+              value: failures.join("\n"),
+            }),
+            deployTargets.filter((_, index) => results[index].status === "rejected"),
+          );
         setModalOpen(false);
         toast.show(t("manager.saved", { label: input.label }), { variant: "success" });
         await load(true);
@@ -1013,9 +1058,14 @@ export function AccountsManagerView({
         input.kind === "claude-relay" ||
         input.kind === "codex-relay" || effectiveAntigravityMode === "api-key" ||
         effectiveAntigravityMode === "relay";
-      if (deployMode && deployTargets.length && requiresSourceKey &&
-          !input.apiKey?.trim() && !input.claudeOauthToken?.trim() &&
-          !inheritedApiKey && !inheritedClaudeOauthToken) {
+      if (
+        deployTargets.length &&
+        requiresSourceKey &&
+        !input.apiKey?.trim() &&
+        !input.claudeOauthToken?.trim() &&
+        !inheritedApiKey &&
+        !inheritedClaudeOauthToken
+      ) {
         throw new Error(t("manager.sourceCredentialRequired"));
       }
 
@@ -1285,23 +1335,13 @@ export function AccountsManagerView({
         deployTargets.length > 0 &&
         !input.proxySource
       ) {
-        let sourceAccount: ManagedAccount;
-        if (deployOriginId === host.id) {
-          const { accounts: sourceAccounts } = await listAccounts({});
-          sourceAccount = selectCodexSourceAccount(sourceAccounts, input, deployOriginLabel, t);
-        } else if (
-          editing &&
-          editing.kind === "codex-official" &&
-          !editing.codexSource &&
-          editing.enabled &&
-          editing.authState === "logged_in"
-        ) {
-          sourceAccount = editing;
-        } else {
-          throw new Error(
-            t("manager.signInToTheCodexAccountWith2", { deployOriginLabel }),
-          );
-        }
+        const { accounts: sourceAccounts } =
+          deployOriginId === host.id
+            ? await listAccounts({})
+            : await listAccountsViaPaseoClient(deployOriginId, {
+                ensureRuntime: () => ensureRemoteRuntime(deployOriginId),
+              });
+        const sourceAccount = selectCodexSourceAccount(sourceAccounts, input, deployOriginLabel, t);
         pushCodexSource = (target) =>
           saveCodexSourceViaPaseoClient(
             target,
@@ -1799,21 +1839,38 @@ export function AccountsManagerView({
         )
         .filter((msg): msg is string => msg !== null);
 
+      if (deployMode && failed.length) {
+        throw new DeploymentError(
+          t("manager.hostsUpdatedFailed", {
+            succeeded,
+            count: failed.length,
+            value: [...failed, warnedSummary].filter(Boolean).join("\n"),
+          }),
+          targets.filter((_, index) => results[index].status === "rejected"),
+        );
+      }
       setModalOpen(false);
       if (failed.length === 0) {
         const proxyOriginLabel = options.deployProxySource?.hostLabel ?? deployOriginLabel;
         toast.show(
-          warnedHosts.length > 0 && (pushCodexSource || pushProxySource || exportedAntigravityAuth || antigravityAuthSkipWarning)
+          warnedHosts.length > 0
             ? t("manager.hostsUpdatedWithWarnings", { succeeded, value: warnedSummary })
             : pushCodexSource
               ? t("manager.hostsUpdatedModelsUseTheCodexSign", { succeeded, deployOriginLabel })
               : pushProxySource
-                ? t("manager.hostsUpdatedProviderTrafficUsesTheSsh", { succeeded, proxyOriginLabel })
-                : warnedHosts.length > 0
-                  ? t("manager.hostsUpdatedSignInRequiredOnEnter", { succeeded, value: warnedHosts.join("、") })
-                  : qoderBrowserAuth || syncedQoderPat || workbuddyAuth || syncedWorkBuddyApiKey || exportedAntigravityAuth
-                    ? t("manager.hostsUpdatedSignInSyncedFrom", { succeeded, deployOriginLabel })
-                    : t("manager.syncedToAllSelectedHosts", { succeeded }),
+                ? t("manager.hostsUpdatedProviderTrafficUsesTheSsh", {
+                    succeeded,
+                    proxyOriginLabel,
+                  })
+                : qoderBrowserAuth ||
+                    syncedQoderPat ||
+                    workbuddyAuth ||
+                    syncedWorkBuddyApiKey ||
+                    minimaxAuth ||
+                    syncedMiniMaxApiKey ||
+                    exportedAntigravityAuth
+                  ? t("manager.hostsUpdatedSignInSyncedFrom", { succeeded, deployOriginLabel })
+                  : t("manager.syncedToAllSelectedHosts", { succeeded }),
           { variant: warnedHosts.length > 0 ? "warning" : "success" },
         );
       } else {
@@ -2565,6 +2622,9 @@ export function AccountsManagerView({
               key={`${activeHost.serverId}:${account.id}:${loadedAccounts?.generation}`}
               account={account}
               hostHome={data?.hostHome ?? ""}
+              pluginHostId={host.id}
+              activeHostId={activeHost.serverId}
+              ensureRuntime={ensureResetRuntime}
               readQuota={readQuotaForActiveHost}
               openQuotaOnHost={undefined}
               initialQuota={isLocalPluginHost && account.id === pendingQuotaProvider}
@@ -2621,8 +2681,6 @@ export function AccountsManagerView({
         initialDomesticPreset={initialDomesticPreset}
         existingAccountIds={existingAccountIds}
         hosts={hostEntries}
-        sourceHostId={host.id}
-        sourceHostLabel={host.label}
         activeHostId={activeHost.serverId}
         targetHostLabel={activeHost.label}
         supportsDirectLogin={isTargetOnline}

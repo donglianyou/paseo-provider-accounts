@@ -5,6 +5,17 @@
     "command": "حسابات المزودين وخدمات الترحيل"
   },
   "account": {
+    "resetCards": "بطاقات إعادة الضبط · {{count}}",
+    "resetExpiry": "تنتهي في {{time}}",
+    "resetUse": "استخدام بطاقة",
+    "resetEnable": "تفعيل إعادة الضبط التلقائية",
+    "resetDisable": "إيقاف إعادة الضبط التلقائية",
+    "resetConfirm": "استخدام بطاقة الآن لحساب {{label}}؟",
+    "resetAutoConfirm": "فحص {{label}} كل 5 دقائق واستخدام بطاقة عند تأكيد بلوغ الحد؟",
+    "resetDone": "تمت إعادة ضبط الحصة",
+    "resetUnavailable": "البطاقات غير متاحة. تحقق من الحصة لاحقًا.",
+    "resetAutoFailed": "تحقق من تسجيل الدخول والاتصال لإعادة الضبط التلقائية.",
+    "resetUnconfirmed": "لم تتأكد إعادة الضبط. تحقق من الحصة قبل المحاولة مجددًا.",
     "checkQuota": "التحقق من الحصة",
     "quotaAvailable": "الحصة متاحة",
     "quotaRemaining": "يتبقى {{percent}}٪ من الحصة",

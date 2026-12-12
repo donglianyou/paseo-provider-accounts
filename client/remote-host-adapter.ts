@@ -416,13 +416,14 @@ function inferRemoteHome(
   }
   for (const raw of candidates) {
     if (options?.isWindows !== true) {
+      if (/^\/root(?:\/|$)/.test(raw)) return "/root";
       const macMatch = raw.match(/^(\/Users\/[^/]+)/);
       if (macMatch?.[1]) return macMatch[1];
       const linuxMatch = raw.match(/^(\/home\/[^/]+)/);
       if (linuxMatch?.[1]) return linuxMatch[1];
     }
     if (options?.isWindows !== false) {
-      const winMatch = raw.match(/^([A-Za-z]:\\Users\\[^\\]+)/);
+      const winMatch = raw.replaceAll("/", "\\").match(/^([A-Za-z]:\\Users\\[^\\]+)/i);
       if (winMatch?.[1]) return winMatch[1];
     }
   }
@@ -449,7 +450,8 @@ async function collectRemoteHintPaths(client: HostPaseoClient): Promise<string[]
     return [];
   };
 
-  for (const item of [...extractList(projectsRes), ...extractList(workspacesRes)]) {
+  for (const item of [...extractList(workspacesRes), ...extractList(projectsRes)]) {
+    if (item.archivedAt || item.archivingAt) continue;
     for (const key of ["workspaceDirectory", "projectRootPath", "rootPath", "path", "cwd"]) {
       const val = item[key];
       if (typeof val === "string" && val.trim()) paths.push(val.trim());
@@ -1957,6 +1959,60 @@ export async function inspectRemoteCodexLocalAuthViaPaseoClient(
   }
 }
 
+type TargetConfig = Awaited<ReturnType<HostPaseoClient["config"]["get"]>>["config"];
+
+// The daemon deep-merges env and applies removals last. A clean replacement needs
+// two writes. After an ambiguous failure, restore only entries still absent.
+export async function replaceProviders(
+  client: HostPaseoClient,
+  config: TargetConfig,
+  removeProviders: string[],
+  providers: Record<string, RawProviderConfig>,
+) {
+  if (!removeProviders.length) {
+    await client.config.patch({ providers });
+    return;
+  }
+  const metadata = config.metadataGeneration?.providers;
+  const restoreMetadata = metadata?.some(
+    ({ provider: id }) => removeProviders.includes(id) && id in providers,
+  )
+    ? {
+        metadataGeneration: {
+          providers: metadata.filter(
+            ({ provider: id }) => !removeProviders.includes(id) || id in providers,
+          ),
+        },
+      }
+    : {};
+  try {
+    await client.config.patch({ removeProviders });
+    await client.config.patch({ providers, ...restoreMetadata });
+  } catch (error) {
+    try {
+      const { config: current } = await client.config.get();
+      const missing = removeProviders.filter(
+        (id) => config.providers?.[id] && !current.providers?.[id],
+      );
+      if (missing.length) {
+        const previous = Object.fromEntries(missing.map((id) => [id, config.providers![id]]));
+        await client.config.patch({
+          providers: previous,
+          ...(metadata?.some(({ provider: id }) => missing.includes(id))
+            ? { metadataGeneration: { providers: metadata } }
+            : {}),
+        });
+      }
+    } catch {
+      throw new Error(
+        "Could not verify or restore the previous configuration. Check the target host before retrying.",
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+}
+
 export async function saveCodexSourceViaPaseoClient(
   serverId: string,
   source: CodexSourceBinding,
@@ -2011,7 +2067,9 @@ export async function saveCodexSourceViaPaseoClient(
     const sameIdEnv = asStringRecord(sameIdPrevious.env);
     const sameIdBinding = readCodexSourceBinding(sameIdEnv);
     if (sameIdBinding) {
-      canRebindSameId = true;
+      canRebindSameId =
+        sameIdBinding.serverId === source.serverId &&
+        sameIdBinding.providerId === source.providerId;
     } else if (
       sameIdPrevious.extends === "codex" &&
       !sameIdBinding &&
@@ -2090,31 +2148,26 @@ export async function saveCodexSourceViaPaseoClient(
         idsToRemove.push(suffixedId);
       }
     }
-    if (idsToRemove.length > 0) {
-      await client.config.patch({ removeProviders: idsToRemove });
-    }
-    await client.config.patch({
-      providers: {
-        codex: {
-          enabled: input.enabled ?? previous.enabled ?? true,
-          command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
-          env: nextEnv,
-          ...(explicitModels ? { models: explicitModels } : {}),
-        },
-        ...(canRebindSameId
-          ? {
-              [source.providerId]: {
-                extends: "codex",
-                label: derivedLabel,
-                description: `Model source ${source.hostLabel} · ${source.providerId}`,
-                enabled: input.enabled ?? sameIdPrevious?.enabled ?? true,
-                command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
-                env: derivedCodexSourceEnv,
-                ...(explicitModels ? { models: explicitModels } : {}),
-              },
-            }
-          : {}),
+    await replaceProviders(client, config, idsToRemove, {
+      codex: {
+        enabled: input.enabled ?? previous.enabled ?? true,
+        command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
+        env: nextEnv,
+        ...(explicitModels ? { models: explicitModels } : {}),
       },
+      ...(canRebindSameId
+        ? {
+            [source.providerId]: {
+              extends: "codex",
+              label: derivedLabel,
+              description: `Model source ${source.hostLabel} · ${source.providerId}`,
+              enabled: input.enabled ?? sameIdPrevious?.enabled ?? true,
+              command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
+              env: derivedCodexSourceEnv,
+              ...(explicitModels ? { models: explicitModels } : {}),
+            },
+          }
+        : {}),
     });
     providersToRefresh.push("codex");
     if (canRebindSameId) providersToRefresh.push(source.providerId);
@@ -2136,27 +2189,29 @@ export async function saveCodexSourceViaPaseoClient(
     if (canRebindSameId && suffixedId !== id && suffixedMatchesSameSource) {
       idsToRemove.push(suffixedId);
     }
-    if (idsToRemove.length > 0) {
-      await client.config.patch({ removeProviders: idsToRemove });
-    }
-    await client.config.patch({
-      providers: {
-        [id]: {
-          extends: "codex",
-          label: savedLabel,
-          description: `Model source ${source.hostLabel} · ${source.providerId}`,
-          enabled: input.enabled ?? previous?.enabled ?? true,
-          command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
-          env: derivedCodexSourceEnv,
-          ...(explicitModels ? { models: explicitModels } : {}),
-        },
+    await replaceProviders(client, config, idsToRemove, {
+      [id]: {
+        extends: "codex",
+        label: savedLabel,
+        description: `Model source ${source.hostLabel} · ${source.providerId}`,
+        enabled: input.enabled ?? previous?.enabled ?? true,
+        command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
+        env: derivedCodexSourceEnv,
+        ...(explicitModels ? { models: explicitModels } : {}),
       },
     });
     providersToRefresh.push(id);
   }
 
   if (!options.skipRefresh && providersToRefresh.length > 0) {
-    await client.providers.refresh({ providers: providersToRefresh }).catch(() => undefined);
+    await client.providers.refresh({ providers: providersToRefresh });
+    const result = await client.providers.snapshot();
+    const failed = result.entries.find(
+      (entry) =>
+        providersToRefresh.includes(entry.provider) &&
+        (entry.status === "error" || entry.status === "unavailable"),
+    );
+    if (failed) return { id: savedId, label: savedLabel, warning: failed.error || failed.status };
   }
 
   return { id: savedId, label: savedLabel };
@@ -2481,15 +2536,15 @@ async function hydrateRemoteAntigravityApiKeySettings(
       okMarker: `PASEO_AGY_SET_OK:${nonce}`,
       isWindows: opts.isWindowsTarget,
     });
-  } catch {
+  } catch (error) {
     const workspaceId = await pickRemoteWorkspaceId(client);
-    if (!workspaceId || typeof client.terminals?.create !== "function") return;
+    if (!workspaceId || typeof client.terminals?.create !== "function") throw error;
     await runRemoteNodeJson(client, {
       name: "antigravity-key-settings",
       script: ANTIGRAVITY_APIKEY_SETTINGS_TERMINAL_SCRIPT,
       payload: { relGeminiDir: opts.relGeminiDir },
       timeoutMs: 12_000,
-    }).catch(() => undefined);
+    });
   }
 }
 
@@ -2722,7 +2777,10 @@ export async function saveProxySourceViaPaseoClient(
   }
 
   const nextEnv: Record<string, string> = { ...previousEnv };
-  if (options.crossHostDeploy) stripSyncedAccountMetaEnv(nextEnv);
+  if (options.crossHostDeploy) {
+    stripSyncedAccountMetaEnv(nextEnv);
+    delete nextEnv[ACCOUNT_PLAN_EXPIRES_AT_ENV];
+  }
   stripSourceBindingEnv(nextEnv);
   stripRelayCheckinEnv(nextEnv);
   delete nextEnv.HTTP_PROXY;
@@ -2787,9 +2845,7 @@ export async function saveProxySourceViaPaseoClient(
     nextEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
   }
 
-  if (agentId in rawProviders) {
-    await client.config.patch({ removeProviders: [agentId] });
-  }
+  const replaced = agentId in rawProviders ? [agentId] : [];
 
   const nameMap = { antigravity: "Antigravity (built-in)", claude: "Claude (built-in)", codex: "Codex (built-in)" };
 
@@ -2807,19 +2863,17 @@ export async function saveProxySourceViaPaseoClient(
       directCmd = [nodeBin, "--input-type=module", "-e", LOAD_SSH_PROXY_LAUNCHER, "--",
         "--paseo-agent=antigravity", "acp", "--disable-telemetry"];
     }
-    await client.config.patch({
-      providers: {
-        [agentId]: {
-          ...(directCmd ? { command: directCmd } : {}),
-          enabled: options.enabled ?? previous.enabled ?? true,
-          env: nextEnv,
-          ...(agentId === "antigravity"
-            ? { additionalModels: buildAntigravityBuiltinAdditionalModels(previous.additionalModels) }
-            : {}),
-        },
+    await replaceProviders(client, config, replaced, {
+      [agentId]: {
+        ...(directCmd ? { command: directCmd } : {}),
+        enabled: options.enabled ?? previous.enabled ?? true,
+        env: nextEnv,
+        ...(agentId === "antigravity"
+          ? { additionalModels: buildAntigravityBuiltinAdditionalModels(previous.additionalModels) }
+          : {}),
       },
     });
-    await client.providers.refresh({ providers: [agentId] }).catch(() => undefined);
+    await client.providers.refresh({ providers: [agentId] });
     const snap = await client.providers.snapshot().catch(() => null);
     const liveEntry = snap?.entries.find((e) => e.provider === agentId);
     if (liveEntry && (liveEntry.status === "error" || liveEntry.status === "unavailable")) {
@@ -2847,27 +2901,25 @@ export async function saveProxySourceViaPaseoClient(
     nextEnv.PASEO_PROXY_SOURCE_TARGET_CMD = JSON.stringify(originalCmd);
   }
 
-  await client.config.patch({
-    providers: {
-      [agentId]: {
-        enabled: options.enabled ?? previous.enabled ?? true,
-        command: [
-          nodeBin,
-          "--input-type=module",
-          "-e",
-          LOAD_SSH_PROXY_LAUNCHER,
-          "--",
-          `--paseo-agent=${agentId}`,
-          ...(agentId === "antigravity" ? ["acp", "--disable-telemetry"] : []),
-        ],
-        env: nextEnv,
-        ...(agentId === "antigravity"
-          ? { additionalModels: buildAntigravityBuiltinAdditionalModels(previous.additionalModels) }
-          : {}),
-      },
+  await replaceProviders(client, config, replaced, {
+    [agentId]: {
+      enabled: options.enabled ?? previous.enabled ?? true,
+      command: [
+        nodeBin,
+        "--input-type=module",
+        "-e",
+        LOAD_SSH_PROXY_LAUNCHER,
+        "--",
+        `--paseo-agent=${agentId}`,
+        ...(agentId === "antigravity" ? ["acp", "--disable-telemetry"] : []),
+      ],
+      env: nextEnv,
+      ...(agentId === "antigravity"
+        ? { additionalModels: buildAntigravityBuiltinAdditionalModels(previous.additionalModels) }
+        : {}),
     },
   });
-  await client.providers.refresh({ providers: [agentId] }).catch(() => undefined);
+  await client.providers.refresh({ providers: [agentId] });
 
   const snap = await client.providers.snapshot().catch(() => null);
   const liveEntry = snap?.entries.find((e) => e.provider === agentId);
@@ -3017,8 +3069,23 @@ export async function saveAccountViaPaseoClient(
   }
 
   const previous = rawProviders[id] ?? {};
+  if (options.crossHostDeploy && previous.extends && !editingBuiltin) {
+    const existing = classifyProviderMeta(id, previous);
+    if (
+      existing.kind !== input.kind ||
+      (input.kind === "domestic-acp" &&
+        previous.env?.PASEO_ACP_PRESET &&
+        existing.domesticPreset !== effectiveDomesticPreset)
+    ) {
+      throw new Error(`Provider ID ${id} is already in use on the target host.`);
+    }
+  }
   const previousEnv = asStringRecord(previous.env);
-  if (options.crossHostDeploy) stripSyncedAccountMetaEnv(previousEnv);
+  if (options.crossHostDeploy) {
+    stripSyncedAccountMetaEnv(previousEnv);
+    delete previousEnv[ACCOUNT_PLAN_EXPIRES_AT_ENV];
+    stripRelayCheckinEnv(previousEnv);
+  }
   const proxyUrl = normalizeProxyAddress(input.proxyUrl);
   const enabled = input.enabled ?? previous.enabled ?? true;
   let nextEntry: RawProviderConfig;
@@ -3496,12 +3563,7 @@ export async function saveAccountViaPaseoClient(
     const names = resolveAcpEnvironment(effectiveDomesticPreset, command, previousEnv, input);
     const dirEnv = names.isolatedDirEnv;
     const existingDir = dirEnv ? previousEnv[dirEnv] : undefined;
-    const isWindowsTargetForAcp =
-      (typeof pluginPath === "string" && pluginPath.trim()
-        ? isWindowsPath(pluginPath) || pluginPath.includes("\\")
-        : inferredHome
-          ? isWindowsPath(inferredHome) || inferredHome.includes("\\")
-          : false) || (await detectRemoteIsWindows(client, config));
+    const isWindowsTargetForAcp = await detectRemoteIsWindows(client, config);
     inferredHome = await resolveCompatibleInferredHome(isWindowsTargetForAcp);
     const validExistingDir = isCompatibleTargetDir(
       existingDir,
@@ -3584,7 +3646,8 @@ export async function saveAccountViaPaseoClient(
       delete nextEnv.CODEBUDDY_AUTH_SNAPSHOT_PATH;
       delete nextEnv.CODEBUDDY_CREDENTIALS_IN_MEMORY;
     }
-    if (copiedMiniMaxLogin) delete nextEnv.PASEO_ACCOUNT_LOGIN;
+    if (copiedMiniMaxLogin || (options.crossHostDeploy && hasDeployedAcpKey))
+      delete nextEnv.PASEO_ACCOUNT_LOGIN;
     if (options.minimaxAuth && !input.apiKey?.trim() && isMiniMaxPreset(effectiveDomesticPreset)) {
       delete nextEnv.MINIMAX_API_KEY;
       const sourceServerId = options.minimaxAuthSource?.serverId?.trim();
@@ -3881,7 +3944,7 @@ export async function saveAccountViaPaseoClient(
         : normalizePlanExpiresAt(input.planExpiresAt);
   if (resolvedPlanExpiresAt) {
     nextEntry.env = {
-      ...(nextEntry.env ?? {}),
+      ...nextEntry.env,
       [ACCOUNT_PLAN_EXPIRES_AT_ENV]: resolvedPlanExpiresAt,
     };
   } else if (nextEntry.env && ACCOUNT_PLAN_EXPIRES_AT_ENV in nextEntry.env) {
@@ -3898,12 +3961,7 @@ export async function saveAccountViaPaseoClient(
       (Array.isArray(previous.models) && !nextEntry.models) ||
       (Array.isArray(previous.command) && !nextEntry.command));
 
-  if (needsCleanReplace) {
-    await client.config.patch({ removeProviders: [id] });
-  }
-  if (Object.keys(nextEntry).length > 0) {
-    await client.config.patch({ providers: { [id]: nextEntry } });
-  }
+  await replaceProviders(client, config, needsCleanReplace ? [id] : [], { [id]: nextEntry });
   if (options.deployModelKey) {
     await options.deployModelKey(id);
     hasDeployedAcpKey = true;
@@ -3958,8 +4016,14 @@ export async function saveAccountViaPaseoClient(
       }
     }
   } else {
-    await client.providers.refresh({ providers: [id] }).catch(() => undefined);
-    if (isolatedAntigravityCheckLiveStatus && enabled && !isolatedAntigravityRouteWarning) {
+    await client.providers.refresh({ providers: [id] }).catch((error) => {
+      if (options.crossHostDeploy) throw error;
+    });
+    if (
+      (options.crossHostDeploy || isolatedAntigravityCheckLiveStatus) &&
+      enabled &&
+      !isolatedAntigravityRouteWarning
+    ) {
       const snap = await client.providers.snapshot().catch(() => null);
       const liveEntry = snap?.entries.find((candidate) => candidate.provider === id);
       if (liveEntry && (liveEntry.status === "error" || liveEntry.status === "unavailable")) {

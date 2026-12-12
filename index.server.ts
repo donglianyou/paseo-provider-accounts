@@ -1,6 +1,8 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
   accountQuotaRpc,
+  resetCardsRpc,
+  resetScheduleRpc,
   cancelLoginRpc,
   codexPoolMembersRpc,
   codexQuotaRpc,
@@ -55,6 +57,8 @@ import {
   toggleAccount,
   type RawProviderConfig,
 } from "./server/accounts";
+import { runReset } from "./server/reset-cards.mjs";
+import { ResetMonitor } from "./server/reset-monitor";
 import { readAccountQuota } from "./server/account-quota";
 import { readApiBalance, readRelayAccountQuota } from "./server/api-balance";
 import { CheckinManager } from "./server/checkin-manager";
@@ -76,11 +80,13 @@ export default function contribute(server: PluginServerContext) {
   const loginManager = new LoginManager();
   const tunnelManager = new SshTunnelManager();
   const checkinManager = new CheckinManager();
+  const resets = new ResetMonitor();
   const modelMonitor = new CodexModelMonitor();
   void modelMonitor.start();
   let reconciledOnce = false;
 
   const ensureReconciledOnce = (paseo: PluginHandlerContext["paseo"]) => {
+    resets.start(paseo);
     checkinManager.attachPaseo(paseo);
     modelMonitor.attachPaseo(paseo);
     if (reconciledOnce) return;
@@ -102,6 +108,12 @@ export default function contribute(server: PluginServerContext) {
     ensureReconciledOnce(startupPaseo);
   }
   checkinManager.start(startupPaseo);
+  resets.start(startupPaseo);
+  server.handle(resetCardsRpc, (input) => runReset(input));
+  server.handle(resetScheduleRpc, (input, { paseo }) => {
+    resets.start(paseo);
+    return resets.settings(input);
+  });
 
   // Guard sessions against unsupported client-remembered `service_tier: "flex"` on ChatGPT OAuth Codex
   // and unsupported `thinkingOptionId` (e.g. `xhigh` remembered from Gemini 4 Neon when opening Carbon).
@@ -244,9 +256,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(listAccountsRpc, async (_input, { paseo }) => {
-    checkinManager.attachPaseo(paseo);
-    modelMonitor.attachPaseo(paseo);
-    reconciledOnce = true;
+    ensureReconciledOnce(paseo);
     return modelMonitor.withUpdates(await listAccounts(paseo));
   });
 
@@ -265,6 +275,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(getRuntimeBundleRpc, async (_input, { paseo }) => {
+    ensureReconciledOnce(paseo);
     return buildRuntimeBundle(paseo);
   });
 
@@ -387,6 +398,7 @@ export default function contribute(server: PluginServerContext) {
   return async () => {
     removeCreateHook();
     removeOpenHook();
+    resets.dispose();
     modelMonitor.dispose();
     await Promise.all([
       loginManager.disposeAll(),
