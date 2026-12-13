@@ -1475,6 +1475,7 @@ export const CheckinProviderKindSchema = z.enum([
 export type CheckinProviderKind = z.infer<typeof CheckinProviderKindSchema>;
 
 export const CheckinStatusSchema = z.enum([
+  "pending",
   "claimed",
   "already_checked_in",
   "no_campaign",
@@ -1485,6 +1486,9 @@ export const CheckinStatusSchema = z.enum([
 ]);
 export type CheckinStatus = z.infer<typeof CheckinStatusSchema>;
 
+export const CheckinModeSchema = z.enum(["claim", "inspect"]);
+export type CheckinMode = z.infer<typeof CheckinModeSchema>;
+
 export const AccountCheckinRecordSchema = z.object({
   providerId: z.string(),
   providerKind: CheckinProviderKindSchema.nullable().optional(),
@@ -1493,11 +1497,31 @@ export const AccountCheckinRecordSchema = z.object({
   dayKey: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   rewardAmount: z.number().finite().optional(),
   rewardUnit: z.string().optional(),
+  balanceBefore: z.number().finite().optional(),
+  balanceAfter: z.number().finite().optional(),
+  balanceUnit: z.string().optional(),
   streakDays: z.number().int().min(0).optional(),
   message: z.string().optional(),
   dedupKey: z.string().optional(),
 });
 export type AccountCheckinRecord = z.infer<typeof AccountCheckinRecordSchema>;
+
+export const FleetAccountCheckinEntrySchema = AccountCheckinRecordSchema.extend({
+  label: z.string().optional(),
+  sharedWithHostLabel: z.string().optional(),
+});
+export type FleetAccountCheckinEntry = z.infer<typeof FleetAccountCheckinEntrySchema>;
+
+export const FleetHostCheckinSnapshotSchema = z.object({
+  serverId: z.string().min(1),
+  hostLabel: z.string().min(1),
+  status: z.enum(["ok", "offline", "error"]),
+  checkedAt: z.string().datetime(),
+  dayKey: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  error: z.string().optional(),
+  records: z.array(FleetAccountCheckinEntrySchema),
+});
+export type FleetHostCheckinSnapshot = z.infer<typeof FleetHostCheckinSnapshotSchema>;
 
 export const CheckinStateOutputSchema = z.object({
   enabled: z.boolean(),
@@ -1508,6 +1532,8 @@ export const CheckinStateOutputSchema = z.object({
   nextRunAt: z.string().datetime().nullable(),
   disabledAccountIds: z.array(z.string()),
   records: z.record(z.string(), AccountCheckinRecordSchema),
+  fleetLastRunAt: z.string().datetime().nullable().optional(),
+  fleetHosts: z.record(z.string(), FleetHostCheckinSnapshotSchema).optional(),
 });
 export type CheckinStateOutput = z.infer<typeof CheckinStateOutputSchema>;
 
@@ -1526,6 +1552,16 @@ export function isRelayAccountKind(
   );
 }
 
+export function isTraeCheckinProviderId(id: string | undefined | null): boolean {
+  const normalized = (id ?? "").trim().toLowerCase();
+  return (
+    normalized === "trae" ||
+    normalized === "trae-cn" ||
+    normalized === "traecli" ||
+    normalized.startsWith("trae-")
+  );
+}
+
 export function getAccountCheckinCapability(
   account: Pick<
     ManagedAccount,
@@ -1535,7 +1571,7 @@ export function getAccountCheckinCapability(
     | "codebuddyRegion"
     | "baseUrl"
     | "hasRelayCheckinConfig"
-  >,
+  > & { id?: string },
 ): AccountCheckinCapability {
   if (account.kind === "domestic-acp") {
     const preset = account.domesticPreset;
@@ -1559,6 +1595,28 @@ export function getAccountCheckinCapability(
       return { supported: true, kind: "trae-cn" };
     }
     return { supported: false, kind: null };
+  }
+  if (account.kind === "other-custom") {
+    const id = (account.id ?? "").trim().toLowerCase();
+    if (isTraeCheckinProviderId(id)) {
+      return { supported: true, kind: "trae-cn" };
+    }
+    if (id === "codebuddy-code" || id.startsWith("codebuddy-") || id === "workbuddy" || id.startsWith("workbuddy-")) {
+      const region = account.codebuddyRegion;
+      if (region === "ioa" || region === "self_hosted") {
+        return { supported: false, kind: null };
+      }
+      return { supported: true, kind: "codebuddy" };
+    }
+    if (id === "minimax-code" || id.startsWith("minimax-code-")) {
+      return { supported: true, kind: "minimax" };
+    }
+    if (id === "qoder-cn" || id.startsWith("qoder-cn-") || id === "qodercn") {
+      return { supported: true, kind: "qoder-cn" };
+    }
+    if (id === "qoder" || id.startsWith("qoder-")) {
+      return { supported: true, kind: "qoder" };
+    }
   }
   if (isRelayAccountKind(account) && account.baseUrl && account.hasRelayCheckinConfig) {
     return { supported: true, kind: "relay" };
@@ -1589,11 +1647,21 @@ export const runCheckinRpc = defineRpc({
   input: z.object({
     provider: z.string().regex(PROVIDER_ID_REGEX).optional(),
     force: z.boolean().optional(),
+    mode: CheckinModeSchema.optional(),
   }),
   output: z.object({
     results: z.array(AccountCheckinRecordSchema),
     state: CheckinStateOutputSchema,
   }),
+});
+
+export const saveFleetCheckinRpc = defineRpc({
+  name: "accounts.checkin.fleet.save",
+  input: z.object({
+    checkedAt: z.string().datetime().optional(),
+    hosts: z.array(FleetHostCheckinSnapshotSchema),
+  }),
+  output: CheckinStateOutputSchema,
 });
 
 export const codexQuotaRpc = defineRpc({

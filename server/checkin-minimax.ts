@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { execCommand } from "@getpaseo/plugin/server";
 import { parseSimpleYaml } from "./simple-yaml";
 import type { AccountCheckinRecord } from "../shared/contracts";
 import { asStringRecord } from "./accounts";
@@ -13,11 +15,14 @@ import {
   expandHomeWithBase,
   makeRecord,
   parseTimestampMs,
+  readBalanceAfterClaim,
   readJsonFile,
   resolveHomeDir,
   resolveHttpRequest,
   resolveNow,
+  resolvePlatform,
   reuseDedupRecord,
+  roundBalance,
   sanitizeMessage,
   sha256Short,
   type CheckinExecutionContext,
@@ -86,7 +91,7 @@ function extractTokenEntry(
   );
   const rawRegion = asString(row.region)?.toLowerCase();
   const region: MiniMaxRegion =
-    rawRegion === "global" || rawRegion === "io"
+    rawRegion === "global" || rawRegion === "en" || rawRegion === "io"
       ? "global"
       : rawRegion === "cn"
         ? "cn"
@@ -102,15 +107,48 @@ function extractFromAuthJson(
   const records = asRow(json.records);
   for (const [key, value] of Object.entries(records)) {
     const entry = asRow(value);
-    const keyRegion: MiniMaxRegion | null = key.toLowerCase().includes("global")
-      ? "global"
-      : key.toLowerCase().includes(".cn")
-        ? "cn"
-        : null;
+    const keyLower = key.toLowerCase();
+    const keyRegion: MiniMaxRegion | null =
+      keyLower.includes(".en") || keyLower.includes("global")
+        ? "global"
+        : keyLower.includes(".cn")
+          ? "cn"
+          : null;
     const creds = extractTokenEntry(entry, keyRegion ?? pathRegion ?? defaultRegion);
     if (creds) return creds;
   }
   return extractTokenEntry(json, pathRegion ?? defaultRegion);
+}
+
+async function readPreferredRegion(dir: string): Promise<MiniMaxRegion | null> {
+  const pref = await readJsonFile(path.join(dir, "preferences", "mcode-region.json"));
+  const prod = asString(asRow(pref?.regions).prod)?.toLowerCase();
+  if (prod === "en" || prod === "global") return "global";
+  if (prod === "cn") return "cn";
+  return null;
+}
+
+async function readMiniMaxKeychainOAuth(
+  dir: string,
+  sub: string,
+  reg: MiniMaxRegion,
+  ctx: CheckinExecutionContext,
+): Promise<MiniMaxOAuthCredentials | null> {
+  if (resolvePlatform(ctx.deps) !== "darwin") return null;
+  const resolvedAuthHome = path.join(path.resolve(dir), "auth");
+  const service = `com.minimax.mcode.oauth.prod.${sub}`;
+  const account = createHash("sha256").update(`${resolvedAuthHome}\0mcode-public`).digest("base64url");
+  try {
+    const { stdout } = await execCommand(
+      "/usr/bin/security",
+      ["find-generic-password", "-s", service, "-a", account, "-w"],
+      { timeout: 2500, maxBuffer: 64 * 1024 },
+    );
+    const parsed = JSON.parse(stdout.trim());
+    return extractFromAuthJson(asRow(parsed), reg, reg);
+  } catch {
+    return null;
+  }
 }
 
 async function resolveMiniMaxCredentials(
@@ -134,16 +172,19 @@ async function resolveMiniMaxCredentials(
 
   let yamlBaseUrl: string | undefined;
   let yamlApiKey: string | undefined;
+  let preferredRegion: MiniMaxRegion | null = null;
   for (const dir of dataDirs) {
     const cfg = await readMiniMaxConfigYaml(dir);
     if (cfg?.baseURL && !yamlBaseUrl) yamlBaseUrl = cfg.baseURL;
     if (cfg?.apiKey && !yamlApiKey) yamlApiKey = cfg.apiKey;
+    if (!preferredRegion) preferredRegion = await readPreferredRegion(dir);
   }
 
   const configuredRegion: MiniMaxRegion =
     inferRegionFromUrl(env.MINIMAX_BASE_URL) ??
     inferRegionFromUrl(ctx.account.baseUrl ?? undefined) ??
     inferRegionFromUrl(yamlBaseUrl) ??
+    preferredRegion ??
     "cn";
 
   // 1) Portable login payload via PASEO_ACCOUNT_LOGIN
@@ -155,18 +196,33 @@ async function resolveMiniMaxCredentials(
     if (fromRoot) return { creds: fromRoot, hasApiKeyOnly: false };
   }
 
-  // 2) Auth files under dataDirs
-  const regionOrder: MiniMaxRegion[] =
-    configuredRegion === "global" ? ["global", "cn"] : ["cn", "global"];
+  // 2) Auth files and macOS Keychain under dataDirs
+  const regionDirs: Array<readonly [string, MiniMaxRegion]> =
+    configuredRegion === "global"
+      ? [
+          ["en", "global"],
+          ["global", "global"],
+          ["cn", "cn"],
+        ]
+      : [
+          ["cn", "cn"],
+          ["en", "global"],
+          ["global", "global"],
+        ];
 
   for (const dir of dataDirs) {
-    for (const region of regionOrder) {
-      const filePath = path.join(dir, "auth", "prod", region, "mcode-public", "auth.json");
+    for (const [sub, reg] of regionDirs) {
+      const filePath = path.join(dir, "auth", "prod", sub, "mcode-public", "auth.json");
       const json = await readJsonFile(filePath);
       if (json) {
-        const creds = extractFromAuthJson(json, region, configuredRegion);
+        const creds = extractFromAuthJson(json, reg, configuredRegion);
         if (creds) return { creds, hasApiKeyOnly: false };
       }
+    }
+    for (const [sub, reg] of regionDirs) {
+      if (sub === "global") continue;
+      const kc = await readMiniMaxKeychainOAuth(dir, sub, reg, ctx);
+      if (kc) return { creds: kc, hasApiKeyOnly: false };
     }
     const directJson = await readJsonFile(path.join(dir, "auth.json"));
     if (directJson) {
@@ -177,6 +233,124 @@ async function resolveMiniMaxCredentials(
 
   const apiKey = asString(env.MINIMAX_API_KEY) || yamlApiKey;
   return { creds: null, hasApiKeyOnly: Boolean(apiKey && apiKey.startsWith("sk-cp-")) };
+}
+
+function md5Hex(value: string): string {
+  return createHash("md5").update(value).digest("hex");
+}
+
+function buildMiniMaxAgentUrl(
+  region: MiniMaxRegion,
+  pathname: string,
+  nowMs: number,
+  platform: NodeJS.Platform,
+  userId = "0",
+): URL {
+  const agentApi = region === "global" ? "https://agent.minimax.io" : "https://agent.minimaxi.com";
+  const url = new URL(pathname, agentApi);
+  const lang = region === "cn" ? "zh" : "en";
+  const tzOffset = String(new Date(nowMs).getTimezoneOffset() * -60);
+  url.search = new URLSearchParams({
+    device_platform: "mcode",
+    biz_id: "3",
+    app_id: "3001",
+    version_code: "22201",
+    unix: String(nowMs),
+    timezone_offset: tzOffset,
+    sys_language: lang,
+    lang,
+    device_id: "0",
+    os_name: platform,
+    browser_name: "mcode",
+    user_id: userId,
+    client: "mcode",
+  }).toString();
+  return url;
+}
+
+function miniMaxSignedHeaders(
+  url: URL,
+  nowMs: number,
+  bodyStr = "{}",
+  includeBodyInSig = false,
+): Record<string, string> {
+  const unixSec = Math.floor(nowMs / 1000);
+  const pathWithSearch = `${url.pathname}${url.search}`;
+  const sigSeed = includeBodyInSig
+    ? `${unixSec}I*7Cf%WZ#S&%1RlZJ&C2${bodyStr}`
+    : `${unixSec}I*7Cf%WZ#S&%1RlZJ&C2`;
+  return {
+    "User-Agent": "MiniMaxCode",
+    yy: md5Hex(`${encodeURIComponent(pathWithSearch)}_${bodyStr}${md5Hex(String(nowMs))}ooui`),
+    "x-timestamp": String(unixSec),
+    "x-signature": md5Hex(sigSeed),
+  };
+}
+
+async function fetchMiniMaxCreditsBalance(
+  ctx: CheckinExecutionContext,
+  creds: MiniMaxOAuthCredentials,
+): Promise<number | undefined> {
+  const httpRequest = resolveHttpRequest(ctx.deps);
+  const route = accountHttpRoute(ctx.account);
+  const platform = resolvePlatform(ctx.deps);
+  const nowMs = resolveNow(ctx.deps).getTime();
+  try {
+    const infoUrl = buildMiniMaxAgentUrl(creds.region, "/v1/api/user/info", nowMs, platform);
+    const infoRes = await httpRequest({
+      url: infoUrl.href,
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${creds.accessToken}`,
+        ...miniMaxSignedHeaders(infoUrl, nowMs, "{}", false),
+      },
+      route,
+    });
+    if (infoRes.status < 200 || infoRes.status >= 300) return undefined;
+    const infoBody = asRow(infoRes.body);
+    if (asRow(infoBody.statusInfo).code === 1000048) return undefined;
+    const infoData = asRow(infoBody.data);
+    const userInfo = asRow(
+      infoData.userInfo ?? infoData.user_info ?? infoBody.userInfo ?? infoBody.user_info,
+    );
+    const realUserId = asString(userInfo.realUserID) || asString(userInfo.real_user_id);
+    if (!realUserId) return undefined;
+
+    const extraNow = resolveNow(ctx.deps).getTime();
+    const extraUrl = buildMiniMaxAgentUrl(
+      creds.region,
+      "/matrix/api/v1/user/get_user_extra_info",
+      extraNow,
+      platform,
+      realUserId,
+    );
+    const extraRes = await httpRequest({
+      url: extraUrl.href,
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${creds.accessToken}`,
+        ...miniMaxSignedHeaders(extraUrl, extraNow, "{}", true),
+      },
+      body: {},
+      route,
+    });
+    if (extraRes.status < 200 || extraRes.status >= 300) return undefined;
+    const extraBody = asRow(extraRes.body);
+    const extraData = asRow(extraBody.data);
+    const workspaces = Array.isArray(extraBody.workspaces)
+      ? extraBody.workspaces
+      : Array.isArray(extraData.workspaces)
+        ? extraData.workspaces
+        : [];
+    const personal = workspaces.map(asRow).find((ws) => Number(ws.workspace_type) === 0);
+    if (!personal) return undefined;
+    const creditNum = asNumber(
+      asRow(personal.op_credit_summary).total_remaining_amount ?? personal.opcredit_balance,
+    );
+    return creditNum !== undefined && creditNum >= 0 ? roundBalance(creditNum, 2) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function executeMiniMaxCheckin(
@@ -210,18 +384,28 @@ export async function executeMiniMaxCheckin(
   const httpRequest = resolveHttpRequest(ctx.deps);
   const route = accountHttpRoute(ctx.account);
   const headers = { Authorization: `Bearer ${creds.accessToken}` };
+  const inspectOnly = ctx.mode === "inspect";
 
   try {
-    // 1) Check status
-    const statusRes = await httpRequest({
-      url: `${origin}/minimax-cloud/api/v1/signin/status?timezone_id=${tz}`,
-      method: "GET",
-      headers,
-      route,
-    });
+    // 1) Check status and capture pre-claim credits balance
+    const [statusRes, balanceBefore] = await Promise.all([
+      httpRequest({
+        url: `${origin}/minimax-cloud/api/v1/signin/status?timezone_id=${tz}`,
+        method: "GET",
+        headers,
+        route,
+      }),
+      fetchMiniMaxCreditsBalance(ctx, creds),
+    ]);
+    const balanceSameFields =
+      balanceBefore !== undefined
+        ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" }
+        : {};
+
     if (statusRes.isChallenge) {
       return makeRecord(ctx, "minimax", "blocked", {
         dedupKey,
+        ...balanceSameFields,
         message: "MiniMax check-in blocked by anti-bot challenge.",
       });
     }
@@ -247,6 +431,7 @@ export async function executeMiniMaxCheckin(
     ) {
       return makeRecord(ctx, "minimax", "error", {
         dedupKey,
+        ...balanceSameFields,
         message:
           sanitizeMessage(statusMsg) ??
           `MiniMax status check failed (HTTP ${statusRes.status}${statusRespCode !== undefined ? `, code ${statusRespCode}` : ""}).`,
@@ -270,6 +455,7 @@ export async function executeMiniMaxCheckin(
         const streakDays = asNonNegativeInt(alreadyDay.day_no);
         return makeRecord(ctx, "minimax", "already_checked_in", {
           dedupKey,
+          ...balanceSameFields,
           ...(total !== undefined ? { rewardAmount: total, rewardUnit: "credits" } : {}),
           ...(streakDays !== undefined ? { streakDays } : {}),
           message: "Already checked in today.",
@@ -277,7 +463,23 @@ export async function executeMiniMaxCheckin(
       }
       return makeRecord(ctx, "minimax", "no_campaign", {
         dedupKey,
+        ...balanceSameFields,
         message: "No claimable MiniMax check-in campaign today.",
+      });
+    }
+
+    if (inspectOnly) {
+      const points = asNumber(claimableDay.points);
+      const bonus = asNumber(claimableDay.bonus_points);
+      const expectedReward =
+        points !== undefined || bonus !== undefined ? (points ?? 0) + (bonus ?? 0) : undefined;
+      const streakDays = asNonNegativeInt(claimableDay.day_no);
+      return makeRecord(ctx, "minimax", "pending", {
+        dedupKey,
+        ...balanceSameFields,
+        ...(expectedReward !== undefined ? { rewardAmount: expectedReward, rewardUnit: "credits" } : {}),
+        ...(streakDays !== undefined ? { streakDays } : {}),
+        message: "Ready to claim today's check-in.",
       });
     }
 
@@ -292,6 +494,7 @@ export async function executeMiniMaxCheckin(
     if (claimRes.isChallenge) {
       return makeRecord(ctx, "minimax", "blocked", {
         dedupKey,
+        ...balanceSameFields,
         message: "MiniMax check-in blocked by anti-bot challenge.",
       });
     }
@@ -317,6 +520,7 @@ export async function executeMiniMaxCheckin(
     ) {
       return makeRecord(ctx, "minimax", "error", {
         dedupKey,
+        ...balanceSameFields,
         message:
           sanitizeMessage(claimMsg) ??
           `MiniMax check-in failed (HTTP ${claimRes.status}${claimRespCode !== undefined ? `, code ${claimRespCode}` : ""}).`,
@@ -336,15 +540,30 @@ export async function executeMiniMaxCheckin(
     if (claimResult === 2) {
       return makeRecord(ctx, "minimax", "already_checked_in", {
         dedupKey,
+        ...balanceSameFields,
         ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
         ...(streakDays !== undefined ? { streakDays } : {}),
         message: "Already checked in today.",
       });
     }
 
+    const balanceAfter = await readBalanceAfterClaim(
+      () => fetchMiniMaxCreditsBalance(ctx, creds),
+      balanceBefore,
+      ctx.deps,
+    );
+    const derivedReward =
+      rewardAmount ??
+      (balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore
+        ? roundBalance(balanceAfter - balanceBefore, 2)
+        : undefined);
+
     return makeRecord(ctx, "minimax", "claimed", {
       dedupKey,
-      ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
+      ...(balanceBefore !== undefined ? { balanceBefore } : {}),
+      ...(balanceAfter !== undefined ? { balanceAfter } : {}),
+      ...(balanceBefore !== undefined || balanceAfter !== undefined ? { balanceUnit: "credits" } : {}),
+      ...(derivedReward !== undefined ? { rewardAmount: derivedReward, rewardUnit: "credits" } : {}),
       ...(streakDays !== undefined ? { streakDays } : {}),
       message: "Daily check-in claimed.",
     });

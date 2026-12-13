@@ -845,6 +845,24 @@
     "toastAccountAuthExpired": "{{label}} : session expirée. {{detail}}",
     "toastAccountBlocked": "{{label}} : bloqué par contrôle de risque. {{detail}}",
     "toastAccountUnsupported": "{{label}} : enregistrement non pris en charge. {{detail}}",
-    "toastAccountError": "{{label}} : échec de l'enregistrement. {{detail}}"
+    "toastAccountError": "{{label}} : échec de l'enregistrement. {{detail}}",
+    "remoteReady": "Prêt à distance",
+    "hostOffline": "Hôte hors ligne",
+    "remoteHint": "L'enregistrement en un clic et la réclamation des points s'exécutent directement sur {{host}}. La planification quotidienne automatique tourne sur {{pluginHost}}.",
+    "inspectAll": "Vérifier les points",
+    "runFleetAll": "Enregistrer tous les hôtes",
+    "claimPointsNow": "Réclamer les points",
+    "statusPending": "Prêt à réclamer",
+    "pendingSummary": "{{count}} en attente",
+    "pointsGainedToday": "Reçu {{reward}} aujourd'hui",
+    "balanceLabel": "Solde {{balance}}",
+    "sharedWithHost": "Partagé avec {{host}}",
+    "fleetTitle": "Résumé multi-hôtes",
+    "fleetHostOffline": "Hors ligne",
+    "fleetHostError": "Erreur",
+    "fleetHostSummary": "{{done}}/{{total}} faits",
+    "toastInspectSummary": "Vérification terminée : {{pending}} à réclamer, {{done}} déjà fait(s), {{failed}} échec(s).",
+    "toastFleetSummary": "Enregistrement global terminé ({{ok}}/{{total}} hôtes) : {{claimed}} réclamé(s), {{already}} déjà fait(s), {{failed}} échec(s).",
+    "toastAccountPending": "{{label}} peut réclamer les points du jour{{detail}}."
   }
 }

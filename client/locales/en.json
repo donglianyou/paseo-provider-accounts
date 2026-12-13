@@ -845,6 +845,24 @@
     "toastAccountAuthExpired": "{{label}}: check-in auth expired. {{detail}}",
     "toastAccountBlocked": "{{label}}: check-in blocked by risk control. {{detail}}",
     "toastAccountUnsupported": "{{label}}: check-in not supported. {{detail}}",
-    "toastAccountError": "{{label}}: check-in failed. {{detail}}"
+    "toastAccountError": "{{label}}: check-in failed. {{detail}}",
+    "remoteReady": "Remote ready",
+    "hostOffline": "Host offline",
+    "remoteHint": "One-click check-in and points claiming run directly on {{host}}. Daily automatic scheduling runs on {{pluginHost}}.",
+    "inspectAll": "Check points",
+    "runFleetAll": "Check in all hosts",
+    "claimPointsNow": "Claim points",
+    "statusPending": "Ready to claim",
+    "pendingSummary": "{{count}} ready",
+    "pointsGainedToday": "Claimed {{reward}} today",
+    "balanceLabel": "Balance {{balance}}",
+    "sharedWithHost": "Shared with {{host}}",
+    "fleetTitle": "Multi-host check-in summary",
+    "fleetHostOffline": "Offline",
+    "fleetHostError": "Error",
+    "fleetHostSummary": "{{done}}/{{total}} done",
+    "toastInspectSummary": "Points check done: {{pending}} ready to claim, {{done}} already done, {{failed}} failed.",
+    "toastFleetSummary": "Fleet check-in finished ({{ok}}/{{total}} hosts): {{claimed}} claimed, {{already}} already done, {{failed}} failed.",
+    "toastAccountPending": "{{label}} is ready to claim today's check-in{{detail}}."
   }
 }

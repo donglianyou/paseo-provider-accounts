@@ -11,12 +11,14 @@ import {
   decodePortableLoginPayload,
   expandHomeWithBase,
   makeRecord,
+  readBalanceAfterClaim,
   readJsonFile,
   resolveHomeDir,
   resolveHttpRequest,
   resolvePlatform,
   resolveProcessEnv,
   reuseDedupRecord,
+  roundBalance,
   sanitizeMessage,
   sha256Short,
   type CheckinExecutionContext,
@@ -64,7 +66,11 @@ async function resolveCodeBuddySession(
   const platform = resolvePlatform(ctx.deps);
   const procEnv = resolveProcessEnv(ctx.deps);
 
-  const isWorkBuddy = ctx.account.domesticPreset === "workbuddy";
+  const idLower = ctx.account.id.toLowerCase();
+  const isWorkBuddy =
+    ctx.account.domesticPreset === "workbuddy" ||
+    idLower === "workbuddy" ||
+    idLower.startsWith("workbuddy-");
   const defaultDir = path.resolve(homeDir, isWorkBuddy ? ".workbuddy" : ".codebuddy");
   const configuredDir = env.CODEBUDDY_CONFIG_DIR || ctx.account.isolatedDir || defaultDir;
   const dir = path.resolve(expandHomeWithBase(configuredDir, homeDir));
@@ -144,6 +150,41 @@ async function postCodeBuddyWithFallback(
   });
 }
 
+async function fetchCodeBuddyCreditsBalance(
+  ctx: CheckinExecutionContext,
+  accessToken: string,
+): Promise<number | undefined> {
+  const httpRequest = resolveHttpRequest(ctx.deps);
+  const route = accountHttpRoute(ctx.account);
+  try {
+    const res = await httpRequest({
+      url: `${CODEBUDDY_ORIGIN}/billing/meter/get-user-resource-summary`,
+      method: "POST",
+      headers: { Authorization: `Bearer ${accessToken}` },
+      body: {},
+      route,
+    });
+    if (res.status < 200 || res.status >= 300) return undefined;
+    const body = asRow(res.body);
+    if (body.code !== 0) return undefined;
+    const data = asRow(body.data);
+    if (!Array.isArray(data.Packages)) return undefined;
+    let totalRemain = 0;
+    let found = false;
+    for (const entry of data.Packages) {
+      const pack = asRow(entry);
+      const remain = asNumber(pack.CycleRemainCapacity);
+      if (remain !== undefined && remain >= 0) {
+        totalRemain += remain;
+        found = true;
+      }
+    }
+    return found ? roundBalance(totalRemain, 2) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function executeCodeBuddyCheckin(
   ctx: CheckinExecutionContext,
 ): Promise<AccountCheckinRecord> {
@@ -199,17 +240,28 @@ export async function executeCodeBuddyCheckin(
   const reused = reuseDedupRecord(ctx, "codebuddy", dedupKey);
   if (reused) return reused;
 
+  const inspectOnly = ctx.mode === "inspect";
+
   try {
-    // 1) Check status
-    const statusRes = await postCodeBuddyWithFallback(
-      ctx,
-      accessToken,
-      "/v2/billing/meter/checkin-activity-status",
-      "/billing/meter/checkin-activity-status",
-    );
+    // 1) Check status and capture pre-claim credits balance
+    const [statusRes, balanceBefore] = await Promise.all([
+      postCodeBuddyWithFallback(
+        ctx,
+        accessToken,
+        "/v2/billing/meter/checkin-activity-status",
+        "/billing/meter/checkin-activity-status",
+      ),
+      fetchCodeBuddyCreditsBalance(ctx, accessToken),
+    ]);
+    const balanceSameFields =
+      balanceBefore !== undefined
+        ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" }
+        : {};
+
     if (statusRes.isChallenge) {
       return makeRecord(ctx, "codebuddy", "blocked", {
         dedupKey,
+        ...balanceSameFields,
         message: "Check-in blocked by anti-bot challenge.",
       });
     }
@@ -228,6 +280,7 @@ export async function executeCodeBuddyCheckin(
     if (statusRes.status < 200 || statusRes.status >= 300) {
       return makeRecord(ctx, "codebuddy", "error", {
         dedupKey,
+        ...balanceSameFields,
         message: sanitizeMessage(statusMsg) ?? `Status check failed (HTTP ${statusRes.status}).`,
       });
     }
@@ -236,6 +289,7 @@ export async function executeCodeBuddyCheckin(
       if (statusData.active === false) {
         return makeRecord(ctx, "codebuddy", "no_campaign", {
           dedupKey,
+          ...balanceSameFields,
           message: "No active check-in campaign.",
         });
       }
@@ -246,29 +300,45 @@ export async function executeCodeBuddyCheckin(
         const streakDays = asNonNegativeInt(statusData.streak_days);
         return makeRecord(ctx, "codebuddy", "already_checked_in", {
           dedupKey,
+          ...balanceSameFields,
           ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
           ...(streakDays !== undefined ? { streakDays } : {}),
           message: "Already checked in today.",
         });
       }
+      if (inspectOnly) {
+        const rewardAmount = asNumber(statusData.daily_credit ?? statusData.today_credit);
+        const streakDays = asNonNegativeInt(statusData.streak_days);
+        return makeRecord(ctx, "codebuddy", "pending", {
+          dedupKey,
+          ...balanceSameFields,
+          ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
+          ...(streakDays !== undefined ? { streakDays } : {}),
+          message: "Ready to claim today's check-in.",
+        });
+      }
     } else if (statusCode === 1003) {
       return makeRecord(ctx, "codebuddy", "no_campaign", {
         dedupKey,
+        ...balanceSameFields,
         message: statusMsg ?? "No active check-in campaign.",
       });
     } else if (statusCode === 1002 || (statusMsg && RISK_BLOCK_PATTERN.test(statusMsg))) {
       return makeRecord(ctx, "codebuddy", "blocked", {
         dedupKey,
+        ...balanceSameFields,
         message: statusMsg ?? "Check-in blocked by risk control.",
       });
     } else if (statusCode === 1001) {
       return makeRecord(ctx, "codebuddy", "already_checked_in", {
         dedupKey,
+        ...balanceSameFields,
         message: statusMsg ?? "Already checked in today.",
       });
     } else {
       return makeRecord(ctx, "codebuddy", "error", {
         dedupKey,
+        ...balanceSameFields,
         message: statusMsg ?? `Unexpected status code (${statusCode}).`,
       });
     }
@@ -283,6 +353,7 @@ export async function executeCodeBuddyCheckin(
     if (claimRes.isChallenge) {
       return makeRecord(ctx, "codebuddy", "blocked", {
         dedupKey,
+        ...balanceSameFields,
         message: "Check-in blocked by anti-bot challenge.",
       });
     }
@@ -305,6 +376,7 @@ export async function executeCodeBuddyCheckin(
       const streakDays = asNonNegativeInt(claimData.streak_days ?? statusData.streak_days);
       return makeRecord(ctx, "codebuddy", "already_checked_in", {
         dedupKey,
+        ...balanceSameFields,
         ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
         ...(streakDays !== undefined ? { streakDays } : {}),
         message: claimMsg ?? "Already checked in today.",
@@ -313,22 +385,37 @@ export async function executeCodeBuddyCheckin(
     if (claimCode === 1002 || (claimMsg && RISK_BLOCK_PATTERN.test(claimMsg))) {
       return makeRecord(ctx, "codebuddy", "blocked", {
         dedupKey,
+        ...balanceSameFields,
         message: claimMsg ?? "Check-in blocked by risk control.",
       });
     }
     if (claimCode === 1003) {
       return makeRecord(ctx, "codebuddy", "no_campaign", {
         dedupKey,
+        ...balanceSameFields,
         message: claimMsg ?? "No active check-in campaign.",
       });
     }
 
     if (claimRes.status >= 200 && claimRes.status < 300 && (claimCode === 0 || claimCode === undefined)) {
-      const rewardAmount = asNumber(claimData.credit ?? claimData.today_credit ?? claimBody.credit);
+      const balanceAfter = await readBalanceAfterClaim(
+        () => fetchCodeBuddyCreditsBalance(ctx, accessToken),
+        balanceBefore,
+        ctx.deps,
+      );
+      const rawReward = asNumber(claimData.credit ?? claimData.today_credit ?? claimBody.credit);
+      const derivedReward =
+        rawReward ??
+        (balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore
+          ? roundBalance(balanceAfter - balanceBefore, 2)
+          : undefined);
       const streakDays = asNonNegativeInt(claimData.streak_days ?? claimBody.streak_days);
       return makeRecord(ctx, "codebuddy", "claimed", {
         dedupKey,
-        ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
+        ...(balanceBefore !== undefined ? { balanceBefore } : {}),
+        ...(balanceAfter !== undefined ? { balanceAfter } : {}),
+        ...(balanceBefore !== undefined || balanceAfter !== undefined ? { balanceUnit: "credits" } : {}),
+        ...(derivedReward !== undefined ? { rewardAmount: derivedReward, rewardUnit: "credits" } : {}),
         ...(streakDays !== undefined ? { streakDays } : {}),
         message: "Daily check-in claimed.",
       });
@@ -336,6 +423,7 @@ export async function executeCodeBuddyCheckin(
 
     return makeRecord(ctx, "codebuddy", "error", {
       dedupKey,
+      ...balanceSameFields,
       message:
         sanitizeMessage(claimMsg) ??
         `Check-in failed (HTTP ${claimRes.status}${claimCode !== undefined ? `, code ${claimCode}` : ""}).`,

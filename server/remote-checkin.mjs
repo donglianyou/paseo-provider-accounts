@@ -1,0 +1,2505 @@
+import { execFile } from "node:child_process";
+import { createDecipheriv, createHash, timingSafeEqual } from "node:crypto";
+import { existsSync } from "node:fs";
+import { readdir, readFile, stat } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+const RELAY_CHECKIN_TOKEN_ENV = "PASEO_RELAY_CHECKIN_TOKEN";
+const RELAY_CHECKIN_USER_ENV = "PASEO_RELAY_CHECKIN_USER";
+const RELAY_CHECKIN_PATH_ENV = "PASEO_RELAY_CHECKIN_PATH";
+const ONE_API_QUOTA_PER_USD = 500_000;
+
+const CODEBUDDY_ORIGIN = "https://www.codebuddy.cn";
+const CODEBUDDY_ACCEPTED_DOMAINS = new Set([
+  "www.codebuddy.cn",
+  "https://www.codebuddy.cn",
+  "https://www.codebuddy.cn/",
+  "www.workbuddy.cn",
+  "https://www.workbuddy.cn",
+  "https://www.workbuddy.cn/",
+]);
+const CODEBUDDY_RISK_PATTERN = /risk|device|turing|风控|设备|风险/i;
+
+const QODER_ALREADY_PATTERN = /already\s*(?:claimed|checked|signed|completed)|已领取|已签到|重复领取/i;
+
+const TRAE_CN_API_ORIGIN = "https://api.trae.cn";
+const TRAE_HEADER_LEN = 6;
+const TRAE_KEY_LEN = 32;
+const TRAE_SHA512_LEN = 64;
+const TRAE_AES_PRIVATE_A = [
+  191, 192, 216, 250, 122, 246, 220, 97, 31, 254, 98, 27, 8, 72, 71, 176,
+  135, 99, 96, 18, 127, 101, 203, 104, 211, 102, 191, 125, 37, 72, 150, 156,
+  51, 229, 121, 35, 17, 153, 141, 177, 110, 131, 150, 128, 172, 255, 254, 6,
+  18, 140, 55, 62, 236, 249, 135, 64, 135, 12, 117, 4, 89, 149, 168, 209,
+];
+const TRAE_AES_PRIVATE_B = [
+  246, 204, 26, 232, 232, 70, 129, 109, 223, 146, 169, 242, 23, 241, 105, 145,
+  50, 196, 165, 42, 254, 120, 3, 54, 244, 207, 209, 85, 53, 6, 138, 106,
+  175, 148, 31, 204, 186, 186, 165, 182, 87, 142, 49, 10, 39, 110, 26, 154,
+  86, 56, 173, 125, 18, 64, 198, 225, 99, 99, 83, 82, 191, 134, 76, 170,
+];
+const TRAE_AES_PUBLIC_A = [
+  82, 9, 106, 213, 48, 54, 165, 56, 191, 64, 163, 158, 129, 243, 215, 251,
+  124, 227, 57, 130, 155, 47, 255, 135, 52, 142, 67, 68, 196, 222, 233, 203,
+  84, 123, 148, 50, 166, 194, 35, 61, 238, 76, 149, 11, 66, 250, 195, 78,
+  8, 46, 161, 102, 40, 217, 36, 178, 118, 91, 162, 73, 109, 139, 209, 37,
+];
+const TRAE_AES_PUBLIC_B = [
+  31, 221, 168, 51, 136, 7, 199, 49, 177, 18, 16, 89, 39, 128, 236, 95,
+  96, 81, 127, 169, 25, 181, 74, 13, 45, 229, 122, 159, 147, 201, 156, 239,
+  160, 224, 59, 77, 174, 42, 245, 176, 200, 235, 187, 60, 131, 83, 153, 97,
+  23, 43, 4, 126, 186, 119, 214, 38, 225, 105, 20, 99, 85, 33, 12, 125,
+];
+const TRAE_AES_PUBLIC_SECRET = Buffer.from(TRAE_AES_PUBLIC_A.map((v, i) => v ^ TRAE_AES_PUBLIC_B[i]));
+const TRAE_AES_PRIVATE_SECRET = Buffer.from(TRAE_AES_PRIVATE_A.map((v, i) => v ^ TRAE_AES_PRIVATE_B[i]));
+
+const DEFAULT_RELAY_CHECKIN_PATHS = [
+  "/api/user/checkin",
+  "/api/user/sign_in",
+  "/api/user/self/checkin",
+];
+const RELAY_ALREADY_PATTERN =
+  /already\s*(?:checked|signed|check[\s-]?in|claimed)|checked\s*in\s*today|已签到|已经签到|重复签到|今日已签|今天已签/i;
+const RELAY_AUTH_EXPIRED_PATTERN =
+  /unauthorized|invalid\s*(?:token|session|cookie)|token\s*expired|not\s*logged\s*in|未登录|登录已过期|无权访问|无效的?\s*(?:令牌|token)/i;
+
+const CHALLENGE_PATTERN =
+  /cf-turnstile|just a moment|attention required|cloudflare|captcha|verify you are human|challenge-platform/i;
+
+function asRow(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+function asStringRecord(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+function asString(value) {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function asNumber(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
+
+function asNonNegativeInt(value) {
+  const n = asNumber(value);
+  if (n === undefined || n < 0) return undefined;
+  return Math.trunc(n);
+}
+
+function roundBalance(value, decimals = 2) {
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+
+function sha256Short(value) {
+  return createHash("sha256").update(value).digest("hex").slice(0, 16);
+}
+
+function md5Hex(value) {
+  return createHash("md5").update(value).digest("hex");
+}
+
+function sanitizeMessage(value, maxLen = 200) {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\b(?:Bearer|Cloud-IDE-JWT)\s+[A-Za-z0-9._~+/=-]+/gi, "[redacted]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
+function expandHomeWithBase(raw, homeDir) {
+  const trimmed = String(raw || "").trim();
+  if (trimmed === "~") return homeDir;
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(homeDir, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+async function readJsonFile(filePath) {
+  try {
+    const parsed = JSON.parse(await readFile(filePath, "utf8"));
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function decodePortableLoginPayload(raw) {
+  const trimmed = asString(raw);
+  if (!trimmed) return null;
+  const tryParse = (text) => {
+    try {
+      const parsed = JSON.parse(text);
+      return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+  const direct = tryParse(trimmed);
+  if (direct) return direct;
+  try {
+    return tryParse(Buffer.from(trimmed, "base64").toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function parseTimestampMs(value) {
+  const num = asNumber(value);
+  if (num !== undefined && num > 0) {
+    return num < 1e12 ? num * 1000 : num;
+  }
+  const str = asString(value);
+  if (!str) return undefined;
+  const ms = Date.parse(str);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function detectChallenge(contentType, rawText, status) {
+  const ct = String(contentType ?? "").toLowerCase();
+  const looksHtml = ct.includes("text/html") || /^\s*<(?:!doctype|html)\b/i.test(rawText);
+  if (CHALLENGE_PATTERN.test(rawText)) return true;
+  if (looksHtml && (status === 403 || status === 429 || status === 503)) return true;
+  return false;
+}
+
+function tryParseJson(rawText) {
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+async function loadSiblingModule(filename) {
+  try {
+    const url = new URL(`./${filename}`, import.meta.url);
+    return await import(url.href);
+  } catch {
+    try {
+      const home = (process.env.PASEO_HOME || "").trim() || path.join(os.homedir(), ".paseo");
+      const fallback = path.join(home, "plugin-data", "provider-accounts", "runtime", filename);
+      if (existsSync(fallback)) return await import(pathToFileURL(fallback).href);
+    } catch {
+      // Ignore missing sibling helper.
+    }
+    return null;
+  }
+}
+
+async function resolveAccountProxy(route) {
+  if (!route) return null;
+  if (route.proxySource) {
+    if (route.proxySource.fixedProxyUrl) return route.proxySource.fixedProxyUrl;
+    const launcher = await loadSiblingModule("ssh-proxy-launcher.mjs");
+    if (launcher && typeof launcher.readSharedTunnelProxy === "function") {
+      const proxy = await launcher.readSharedTunnelProxy(route.proxySource.serverId).catch(() => null);
+      if (proxy) return proxy;
+    }
+    throw new Error("Account proxy is unavailable");
+  }
+  return route.proxyUrl || null;
+}
+
+async function requestThroughProxy(endpoint, method, headers, payload, proxy, allowHttp, timeoutMs) {
+  if (
+    !["https:", "http:", "socks:", "socks5:", "socks5h:", "socks4:", "socks4a:"].includes(
+      new URL(proxy).protocol,
+    )
+  ) {
+    throw new Error("Invalid account proxy");
+  }
+  const maxSecs = String(Math.max(5, Math.ceil(timeoutMs / 1000)));
+  const launch = execFileAsync(
+    process.platform === "win32" ? "curl.exe" : "curl",
+    [
+      "--disable",
+      "--proto",
+      allowHttp ? "=http,https" : "=https",
+      "--silent",
+      "--max-time",
+      maxSecs,
+      "--noproxy",
+      "",
+      "-X",
+      method,
+      "--header",
+      "@-",
+      ...(payload !== undefined ? ["--data-binary", payload] : []),
+      "--write-out",
+      "\n%{http_code}\n%{content_type}",
+      endpoint,
+    ],
+    {
+      env: { ...process.env, http_proxy: proxy, HTTP_PROXY: proxy, https_proxy: proxy, HTTPS_PROXY: proxy },
+      timeout: timeoutMs + 2_000,
+      maxBuffer: 512 * 1024,
+    },
+  );
+  launch.child?.stdin?.on("error", () => {});
+  launch.child?.stdin?.end(
+    Object.entries(headers)
+      .map(([name, value]) => `${name}: ${value}\n`)
+      .join(""),
+  );
+  const { stdout } = await launch;
+  const lastNl = stdout.lastIndexOf("\n");
+  const contentType = lastNl >= 0 ? stdout.slice(lastNl + 1).trim() : "";
+  const beforeCt = lastNl >= 0 ? stdout.slice(0, lastNl) : stdout;
+  const codeNl = beforeCt.lastIndexOf("\n");
+  const status = codeNl >= 0 ? Number(beforeCt.slice(codeNl + 1).trim()) : 0;
+  const rawText = codeNl >= 0 ? beforeCt.slice(0, codeNl) : beforeCt;
+  return {
+    status: Number.isFinite(status) ? status : 0,
+    body: tryParseJson(rawText),
+    rawText: rawText.slice(0, 512),
+    isChallenge: detectChallenge(contentType, rawText, status),
+  };
+}
+
+async function checkinHttpRequest(req) {
+  const parsedUrl = new URL(req.url);
+  const allowedProtocols = req.allowHttp ? ["https:", "http:"] : ["https:"];
+  if (!allowedProtocols.includes(parsedUrl.protocol) || parsedUrl.username || parsedUrl.password) {
+    throw new Error("Invalid check-in endpoint URL");
+  }
+  const headers = {
+    Accept: "application/json",
+    ...(req.headers ?? {}),
+  };
+  const payload =
+    req.method === "POST"
+      ? typeof req.body === "string"
+        ? req.body
+        : JSON.stringify(req.body ?? {})
+      : undefined;
+  if (req.method === "POST" && !Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
+    headers["Content-Type"] = "application/json";
+  }
+  for (const [name, value] of Object.entries(headers)) {
+    if (!/^[a-z0-9-]+$/i.test(name) || /[\r\n]/.test(value)) {
+      throw new Error("Invalid check-in request header");
+    }
+  }
+  const timeoutMs = req.timeoutMs ?? 12_000;
+  const proxy = req.route ? await resolveAccountProxy(req.route) : null;
+  if (proxy) {
+    return requestThroughProxy(req.url, req.method, headers, payload, proxy, Boolean(req.allowHttp), timeoutMs);
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(req.url, {
+      method: req.method,
+      redirect: "manual",
+      signal: controller.signal,
+      headers,
+      ...(payload !== undefined ? { body: payload } : {}),
+    });
+    const rawText = await response.text();
+    const contentType = response.headers.get("content-type");
+    return {
+      status: response.status,
+      body: tryParseJson(rawText),
+      rawText: rawText.slice(0, 512),
+      isChallenge: detectChallenge(contentType, rawText, response.status),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readBalanceAfterClaim(reader, balanceBefore, deps) {
+  const first = await reader().catch(() => undefined);
+  if (first === undefined || balanceBefore === undefined || first !== balanceBefore) {
+    return first;
+  }
+  if (deps?.httpRequest && !deps.sleep) {
+    return first;
+  }
+  const wait =
+    deps?.sleep ??
+    ((ms) =>
+      new Promise((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        timer.unref?.();
+      }));
+  await wait(350);
+  const second = await reader().catch(() => undefined);
+  return second ?? first;
+}
+
+function formatDayKey(date, timezone) {
+  const tz = asString(timezone) || "Asia/Shanghai";
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(date);
+    const pick = (type) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+    return `${String(pick("year")).padStart(4, "0")}-${String(pick("month")).padStart(2, "0")}-${String(pick("day")).padStart(2, "0")}`;
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+function isTraeCheckinProviderId(id) {
+  const normalized = String(id || "").trim().toLowerCase();
+  return (
+    normalized === "trae" ||
+    normalized === "trae-cn" ||
+    normalized === "traecli" ||
+    normalized.startsWith("trae-")
+  );
+}
+
+function isRelayAccountKind(account) {
+  return (
+    account.kind === "claude-relay" ||
+    account.kind === "codex-relay" ||
+    (account.kind === "antigravity" && account.antigravityMode === "relay")
+  );
+}
+
+function getAccountCheckinCapability(account, env) {
+  if (account.kind === "domestic-acp") {
+    const preset = account.domesticPreset;
+    if (preset === "workbuddy" || preset === "codebuddy") {
+      if (account.codebuddyRegion === "ioa" || account.codebuddyRegion === "self_hosted") {
+        return { supported: false, kind: null };
+      }
+      return { supported: true, kind: "codebuddy" };
+    }
+    if (preset === "minimax-code") return { supported: true, kind: "minimax" };
+    if (preset === "qoder-cn") return { supported: true, kind: "qoder-cn" };
+    if (preset === "qoder") return { supported: true, kind: "qoder" };
+    if (preset === "trae") return { supported: true, kind: "trae-cn" };
+    return { supported: false, kind: null };
+  }
+  if (account.kind === "other-custom") {
+    const id = String(account.id || "").trim().toLowerCase();
+    if (isTraeCheckinProviderId(id)) return { supported: true, kind: "trae-cn" };
+    if (id === "codebuddy-code" || id.startsWith("codebuddy-") || id === "workbuddy" || id.startsWith("workbuddy-")) {
+      if (account.codebuddyRegion === "ioa" || account.codebuddyRegion === "self_hosted") {
+        return { supported: false, kind: null };
+      }
+      return { supported: true, kind: "codebuddy" };
+    }
+    if (id === "minimax-code" || id.startsWith("minimax-code-")) return { supported: true, kind: "minimax" };
+    if (id === "qoder-cn" || id.startsWith("qoder-cn-") || id === "qodercn") return { supported: true, kind: "qoder-cn" };
+    if (id === "qoder" || id.startsWith("qoder-")) return { supported: true, kind: "qoder" };
+  }
+  const hasRelayToken = Boolean(account.hasRelayCheckinConfig || asString(env?.[RELAY_CHECKIN_TOKEN_ENV]));
+  if (isRelayAccountKind(account) && account.baseUrl && hasRelayToken) {
+    return { supported: true, kind: "relay" };
+  }
+  return { supported: false, kind: null };
+}
+
+function makeRecord(ctx, providerKind, status, fields) {
+  const now = ctx.deps?.now ? ctx.deps.now() : new Date();
+  const record = {
+    providerId: ctx.account.id,
+    ...(ctx.account.label ? { label: ctx.account.label } : {}),
+    providerKind,
+    status,
+    checkedAt: now.toISOString(),
+    dayKey: ctx.dayKey,
+  };
+  if (fields?.rewardAmount !== undefined && Number.isFinite(fields.rewardAmount)) {
+    record.rewardAmount = fields.rewardAmount;
+  }
+  if (fields?.rewardUnit) record.rewardUnit = fields.rewardUnit;
+  if (fields?.balanceBefore !== undefined && Number.isFinite(fields.balanceBefore)) {
+    record.balanceBefore = fields.balanceBefore;
+  }
+  if (fields?.balanceAfter !== undefined && Number.isFinite(fields.balanceAfter)) {
+    record.balanceAfter = fields.balanceAfter;
+  }
+  if (fields?.balanceUnit) record.balanceUnit = fields.balanceUnit;
+  if (fields?.streakDays !== undefined && Number.isInteger(fields.streakDays) && fields.streakDays >= 0) {
+    record.streakDays = fields.streakDays;
+  }
+  const msg = sanitizeMessage(fields?.message);
+  if (msg) record.message = msg;
+  if (fields?.dedupKey) record.dedupKey = fields.dedupKey;
+  if (fields?.sharedWithHostLabel) record.sharedWithHostLabel = fields.sharedWithHostLabel;
+  return record;
+}
+
+function reuseDedupRecord(ctx, providerKind, dedupKey) {
+  if (ctx.mode === "inspect") return null;
+  const existing = ctx.completedByDedupKey?.get(dedupKey);
+  if (!existing) return null;
+  if (existing.dayKey !== ctx.dayKey) return null;
+  if (existing.status !== "claimed" && existing.status !== "already_checked_in") return null;
+  const sharedWithHostLabel =
+    existing.hostLabel && existing.hostLabel !== ctx.hostLabel ? existing.hostLabel : undefined;
+  return makeRecord(ctx, providerKind, "already_checked_in", {
+    rewardAmount: existing.rewardAmount,
+    rewardUnit: existing.rewardUnit,
+    balanceBefore: existing.balanceBefore,
+    balanceAfter: existing.balanceAfter,
+    balanceUnit: existing.balanceUnit,
+    streakDays: existing.streakDays,
+    dedupKey,
+    ...(sharedWithHostLabel ? { sharedWithHostLabel } : {}),
+    message: sharedWithHostLabel
+      ? `Already checked in today via ${sharedWithHostLabel}.`
+      : existing.message ?? "Already checked in today via shared account.",
+  });
+}
+
+function resolveRoute(account, env) {
+  const proxyUrl =
+    asString(account.proxyUrl) ||
+    asString(env.HTTPS_PROXY) ||
+    asString(env.HTTP_PROXY) ||
+    asString(env.ALL_PROXY) ||
+    null;
+  return {
+    proxyUrl,
+    proxySource: account.proxySource ?? null,
+  };
+}
+
+// ---------- CodeBuddy / WorkBuddy ----------
+
+function hasPlainCodeBuddyToken(session) {
+  if (!session) return false;
+  return Boolean(asString(asRow(session.auth).accessToken));
+}
+
+function getCodeBuddyDesktopAuthDir(homeDir, platform, procEnv) {
+  const base =
+    platform === "darwin"
+      ? path.join(homeDir, "Library", "Application Support")
+      : platform === "win32"
+        ? procEnv.LOCALAPPDATA || path.join(homeDir, "AppData", "Local")
+        : path.join(homeDir, ".local", "share");
+  return path.join(base, "CodeBuddyExtension", "Data", "Public", "auth");
+}
+
+async function resolveCodeBuddySession(ctx, env) {
+  const homeDir = ctx.deps?.homedir ? ctx.deps.homedir() : os.homedir();
+  const platform = ctx.deps?.platform ?? process.platform;
+  const procEnv = ctx.deps?.env ?? process.env;
+
+  const idLower = String(ctx.account.id || "").toLowerCase();
+  const isWorkBuddy =
+    ctx.account.domesticPreset === "workbuddy" ||
+    idLower === "workbuddy" ||
+    idLower.startsWith("workbuddy-");
+  const defaultDir = path.resolve(homeDir, isWorkBuddy ? ".workbuddy" : ".codebuddy");
+  const configuredDir = env.CODEBUDDY_CONFIG_DIR || ctx.account.isolatedDir || defaultDir;
+  const dir = path.resolve(expandHomeWithBase(configuredDir, homeDir));
+
+  const snapshotPath = env.CODEBUDDY_AUTH_SNAPSHOT_PATH
+    ? expandHomeWithBase(env.CODEBUDDY_AUTH_SNAPSHOT_PATH, homeDir)
+    : path.join(dir, "paseo-auth-snapshot.json");
+  const snapshot = await readJsonFile(snapshotPath);
+  if (snapshot) {
+    const nested = asRow(snapshot.session);
+    if (hasPlainCodeBuddyToken(nested)) return nested;
+    if (hasPlainCodeBuddyToken(snapshot)) return snapshot;
+  }
+
+  const portable = decodePortableLoginPayload(env.PASEO_ACCOUNT_LOGIN);
+  if (portable) {
+    const nested = asRow(portable.session);
+    if (hasPlainCodeBuddyToken(nested)) return nested;
+    if (hasPlainCodeBuddyToken(portable)) return portable;
+  }
+
+  if (!env.CODEBUDDY_AUTH_SNAPSHOT_PATH && dir === defaultDir) {
+    const authDir = getCodeBuddyDesktopAuthDir(homeDir, platform, procEnv);
+    const filenames = isWorkBuddy
+      ? ["workbuddy-desktop.info", "Tencent-Cloud.coding-copilot.info"]
+      : ["Tencent-Cloud.coding-copilot.info", "workbuddy-desktop.info"];
+    for (const filename of filenames) {
+      const candidate = await readJsonFile(path.join(authDir, filename));
+      if (hasPlainCodeBuddyToken(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+async function fetchCodeBuddyCreditsBalance(ctx, accessToken, route) {
+  const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
+  try {
+    const res = await httpRequest({
+      url: `${CODEBUDDY_ORIGIN}/billing/meter/get-user-resource-summary`,
+      method: "POST",
+      headers: { Authorization: `Bearer ${accessToken}` },
+      body: {},
+      route,
+    });
+    if (res.status < 200 || res.status >= 300) return undefined;
+    const body = asRow(res.body);
+    if (body.code !== 0) return undefined;
+    const data = asRow(body.data);
+    if (!Array.isArray(data.Packages)) return undefined;
+    let totalRemain = 0;
+    let found = false;
+    for (const entry of data.Packages) {
+      const remain = asNumber(asRow(entry).CycleRemainCapacity);
+      if (remain !== undefined && remain >= 0) {
+        totalRemain += remain;
+        found = true;
+      }
+    }
+    return found ? roundBalance(totalRemain, 2) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function postCodeBuddyWithFallback(ctx, accessToken, route, primaryPath, fallbackPath) {
+  const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
+  const headers = { Authorization: `Bearer ${accessToken}` };
+  const primaryRes = await httpRequest({
+    url: `${CODEBUDDY_ORIGIN}${primaryPath}`,
+    method: "POST",
+    headers,
+    body: {},
+    route,
+  });
+  if (primaryRes.status !== 404) return primaryRes;
+  return httpRequest({
+    url: `${CODEBUDDY_ORIGIN}${fallbackPath}`,
+    method: "POST",
+    headers,
+    body: {},
+    route,
+  });
+}
+
+async function executeCodeBuddy(ctx, env) {
+  if (
+    asString(env.CODEBUDDY_BASE_URL) ||
+    asString(env.CODEBUDDY_API_KEY) ||
+    asString(env.CODEBUDDY_AUTH_TOKEN) ||
+    ctx.account.codebuddyRegion === "ioa" ||
+    ctx.account.codebuddyRegion === "self_hosted"
+  ) {
+    return makeRecord(ctx, "codebuddy", "unsupported", {
+      message: "Daily check-in requires a personal CodeBuddy CN / WorkBuddy OAuth session.",
+    });
+  }
+
+  const session = await resolveCodeBuddySession(ctx, env);
+  if (!session) {
+    return makeRecord(ctx, "codebuddy", "unsupported", {
+      message: "No CodeBuddy / WorkBuddy OAuth session found.",
+    });
+  }
+
+  const auth = asRow(session.auth);
+  const selectedAccount = asRow(session.account);
+  const user = asRow(session.user);
+  const accessToken = asString(auth.accessToken);
+  if (!accessToken) {
+    return makeRecord(ctx, "codebuddy", "unsupported", {
+      message: "CodeBuddy / WorkBuddy OAuth access token is missing.",
+    });
+  }
+  const domain = asString(auth.domain);
+  if (!domain || !CODEBUDDY_ACCEPTED_DOMAINS.has(domain)) {
+    return makeRecord(ctx, "codebuddy", "unsupported", {
+      message: "Daily check-in is only supported for CodeBuddy CN / WorkBuddy CN accounts.",
+    });
+  }
+  const enterpriseId = asString(selectedAccount.enterpriseId) || asString(selectedAccount.enterprise_id);
+  if (asString(selectedAccount.type) !== "personal" || enterpriseId) {
+    return makeRecord(ctx, "codebuddy", "unsupported", {
+      message: "Daily check-in is only supported for personal accounts.",
+    });
+  }
+
+  const uid = asString(selectedAccount.uid) || asString(auth.uid) || asString(user.uid);
+  const dedupKey = `codebuddy:${uid || sha256Short(accessToken)}`;
+  const reused = reuseDedupRecord(ctx, "codebuddy", dedupKey);
+  if (reused) return reused;
+
+  const route = resolveRoute(ctx.account, env);
+  const inspectOnly = ctx.mode === "inspect";
+  const extractMsg = (body, data, rawText) =>
+    asString(body.message) || asString(body.msg) || asString(data.message) || asString(data.msg) || asString(rawText);
+
+  try {
+    const [statusRes, balanceBefore] = await Promise.all([
+      postCodeBuddyWithFallback(
+        ctx,
+        accessToken,
+        route,
+        "/v2/billing/meter/checkin-activity-status",
+        "/billing/meter/checkin-activity-status",
+      ),
+      fetchCodeBuddyCreditsBalance(ctx, accessToken, route),
+    ]);
+    const balanceSameFields =
+      balanceBefore !== undefined ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" } : {};
+
+    if (statusRes.isChallenge) {
+      return makeRecord(ctx, "codebuddy", "blocked", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "Check-in blocked by anti-bot challenge.",
+      });
+    }
+    if (statusRes.status === 401 || statusRes.status === 403) {
+      return makeRecord(ctx, "codebuddy", "auth_expired", {
+        dedupKey,
+        message: "CodeBuddy session expired. Please sign in again.",
+      });
+    }
+
+    const statusBody = asRow(statusRes.body);
+    const statusData = asRow(statusBody.data);
+    const statusCode = asNumber(statusBody.code);
+    const statusMsg = extractMsg(statusBody, statusData, statusRes.rawText);
+
+    if (statusRes.status < 200 || statusRes.status >= 300) {
+      return makeRecord(ctx, "codebuddy", "error", {
+        dedupKey,
+        ...balanceSameFields,
+        message: sanitizeMessage(statusMsg) ?? `Status check failed (HTTP ${statusRes.status}).`,
+      });
+    }
+
+    if (statusCode === 0 || statusCode === undefined) {
+      if (statusData.active === false) {
+        return makeRecord(ctx, "codebuddy", "no_campaign", {
+          dedupKey,
+          ...balanceSameFields,
+          message: "No active check-in campaign.",
+        });
+      }
+      if (statusData.today_checked_in === true) {
+        const rewardAmount = asNumber(statusData.today_credit ?? statusData.daily_credit ?? statusData.credit);
+        const streakDays = asNonNegativeInt(statusData.streak_days);
+        return makeRecord(ctx, "codebuddy", "already_checked_in", {
+          dedupKey,
+          ...balanceSameFields,
+          ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
+          ...(streakDays !== undefined ? { streakDays } : {}),
+          message: "Already checked in today.",
+        });
+      }
+      if (inspectOnly) {
+        const rewardAmount = asNumber(statusData.daily_credit ?? statusData.today_credit);
+        const streakDays = asNonNegativeInt(statusData.streak_days);
+        return makeRecord(ctx, "codebuddy", "pending", {
+          dedupKey,
+          ...balanceSameFields,
+          ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
+          ...(streakDays !== undefined ? { streakDays } : {}),
+          message: "Ready to claim today's check-in.",
+        });
+      }
+    } else if (statusCode === 1003) {
+      return makeRecord(ctx, "codebuddy", "no_campaign", {
+        dedupKey,
+        ...balanceSameFields,
+        message: statusMsg ?? "No active check-in campaign.",
+      });
+    } else if (statusCode === 1002 || (statusMsg && CODEBUDDY_RISK_PATTERN.test(statusMsg))) {
+      return makeRecord(ctx, "codebuddy", "blocked", {
+        dedupKey,
+        ...balanceSameFields,
+        message: statusMsg ?? "Check-in blocked by risk control.",
+      });
+    } else if (statusCode === 1001) {
+      return makeRecord(ctx, "codebuddy", "already_checked_in", {
+        dedupKey,
+        ...balanceSameFields,
+        message: statusMsg ?? "Already checked in today.",
+      });
+    } else {
+      return makeRecord(ctx, "codebuddy", "error", {
+        dedupKey,
+        ...balanceSameFields,
+        message: statusMsg ?? `Unexpected status code (${statusCode}).`,
+      });
+    }
+
+    const claimRes = await postCodeBuddyWithFallback(
+      ctx,
+      accessToken,
+      route,
+      "/v2/billing/meter/daily-checkin",
+      "/billing/meter/daily-checkin",
+    );
+    if (claimRes.isChallenge) {
+      return makeRecord(ctx, "codebuddy", "blocked", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "Check-in blocked by anti-bot challenge.",
+      });
+    }
+    if (claimRes.status === 401 || claimRes.status === 403) {
+      return makeRecord(ctx, "codebuddy", "auth_expired", {
+        dedupKey,
+        message: "CodeBuddy session expired. Please sign in again.",
+      });
+    }
+
+    const claimBody = asRow(claimRes.body);
+    const claimData = asRow(claimBody.data);
+    const claimCode = asNumber(claimBody.code);
+    const claimMsg = extractMsg(claimBody, claimData, claimRes.rawText);
+
+    if (claimCode === 1001) {
+      const rewardAmount = asNumber(
+        claimData.credit ?? claimData.today_credit ?? statusData.today_credit ?? statusData.daily_credit,
+      );
+      const streakDays = asNonNegativeInt(claimData.streak_days ?? statusData.streak_days);
+      return makeRecord(ctx, "codebuddy", "already_checked_in", {
+        dedupKey,
+        ...balanceSameFields,
+        ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
+        ...(streakDays !== undefined ? { streakDays } : {}),
+        message: claimMsg ?? "Already checked in today.",
+      });
+    }
+    if (claimCode === 1002 || (claimMsg && CODEBUDDY_RISK_PATTERN.test(claimMsg))) {
+      return makeRecord(ctx, "codebuddy", "blocked", {
+        dedupKey,
+        ...balanceSameFields,
+        message: claimMsg ?? "Check-in blocked by risk control.",
+      });
+    }
+    if (claimCode === 1003) {
+      return makeRecord(ctx, "codebuddy", "no_campaign", {
+        dedupKey,
+        ...balanceSameFields,
+        message: claimMsg ?? "No active check-in campaign.",
+      });
+    }
+
+    if (claimRes.status >= 200 && claimRes.status < 300 && (claimCode === 0 || claimCode === undefined)) {
+      const balanceAfter = await readBalanceAfterClaim(
+        () => fetchCodeBuddyCreditsBalance(ctx, accessToken, route),
+        balanceBefore,
+        ctx.deps,
+      );
+      const rawReward = asNumber(claimData.credit ?? claimData.today_credit ?? claimBody.credit);
+      const derivedReward =
+        rawReward ??
+        (balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore
+          ? roundBalance(balanceAfter - balanceBefore, 2)
+          : undefined);
+      const streakDays = asNonNegativeInt(claimData.streak_days ?? claimBody.streak_days);
+      return makeRecord(ctx, "codebuddy", "claimed", {
+        dedupKey,
+        ...(balanceBefore !== undefined ? { balanceBefore } : {}),
+        ...(balanceAfter !== undefined ? { balanceAfter } : {}),
+        ...(balanceBefore !== undefined || balanceAfter !== undefined ? { balanceUnit: "credits" } : {}),
+        ...(derivedReward !== undefined ? { rewardAmount: derivedReward, rewardUnit: "credits" } : {}),
+        ...(streakDays !== undefined ? { streakDays } : {}),
+        message: "Daily check-in claimed.",
+      });
+    }
+
+    return makeRecord(ctx, "codebuddy", "error", {
+      dedupKey,
+      ...balanceSameFields,
+      message:
+        sanitizeMessage(claimMsg) ??
+        `Check-in failed (HTTP ${claimRes.status}${claimCode !== undefined ? `, code ${claimCode}` : ""}).`,
+    });
+  } catch (err) {
+    return makeRecord(ctx, "codebuddy", "error", {
+      dedupKey,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+// ---------- MiniMax Code ----------
+
+function inferMiniMaxRegionFromUrl(rawUrl) {
+  const trimmed = asString(rawUrl);
+  if (!trimmed) return null;
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    if (host === "agent.minimax.io" || host === "api.minimax.io" || host.endsWith(".minimax.io")) return "global";
+    if (
+      host === "agent.minimax.cn" ||
+      host === "api.minimaxi.com" ||
+      host.endsWith(".minimax.cn") ||
+      host.endsWith(".minimaxi.com")
+    ) {
+      return "cn";
+    }
+  } catch {
+    // Ignore malformed URLs
+  }
+  return null;
+}
+
+async function readMiniMaxConfigYaml(dir) {
+  try {
+    const filePath = path.join(dir, "config.yaml");
+    const info = await stat(filePath);
+    if (info.size > 1024 * 1024) return null;
+    const raw = await readFile(filePath, "utf8");
+    const baseUrlMatch = raw.match(/^\s*baseURL\s*:\s*["']?([^"'\r\n#]+?)["']?\s*(?:#.*)?$/m);
+    const apiKeyMatch = raw.match(/^\s*apiKey\s*:\s*["']?([^"'\r\n#]+?)["']?\s*(?:#.*)?$/m);
+    return {
+      baseURL: asString(baseUrlMatch?.[1]),
+      apiKey: asString(apiKeyMatch?.[1]),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractMiniMaxTokenEntry(row, fallbackRegion) {
+  const accessToken = asString(row.accessToken) || asString(row.access_token);
+  if (!accessToken) return null;
+  const refreshToken = asString(row.refreshToken) || asString(row.refresh_token);
+  const expiresAtMs = parseTimestampMs(
+    row.expiresAtMs ?? row.expires_at_ms ?? row.expiresAt ?? row.expires_at,
+  );
+  const rawRegion = asString(row.region)?.toLowerCase();
+  const region =
+    rawRegion === "global" || rawRegion === "en" || rawRegion === "io"
+      ? "global"
+      : rawRegion === "cn"
+        ? "cn"
+        : fallbackRegion;
+  return { accessToken, refreshToken, expiresAtMs, region };
+}
+
+function extractMiniMaxFromAuthJson(json, pathRegion, defaultRegion) {
+  const records = asRow(json.records);
+  for (const [key, value] of Object.entries(records)) {
+    const keyLower = key.toLowerCase();
+    const keyRegion =
+      keyLower.includes(".en") || keyLower.includes("global")
+        ? "global"
+        : keyLower.includes(".cn")
+          ? "cn"
+          : null;
+    const creds = extractMiniMaxTokenEntry(asRow(value), keyRegion ?? pathRegion ?? defaultRegion);
+    if (creds) return creds;
+  }
+  return extractMiniMaxTokenEntry(json, pathRegion ?? defaultRegion);
+}
+
+async function readMiniMaxKeychainOAuth(dir, sub, reg, platform) {
+  if (platform !== "darwin") return null;
+  const resolvedAuthHome = path.join(path.resolve(dir), "auth");
+  const service = `com.minimax.mcode.oauth.prod.${sub}`;
+  const account = createHash("sha256").update(`${resolvedAuthHome}\0mcode-public`).digest("base64url");
+  try {
+    const { stdout } = await execFileAsync(
+      "/usr/bin/security",
+      ["find-generic-password", "-s", service, "-a", account, "-w"],
+      { timeout: 2500, maxBuffer: 64 * 1024 },
+    );
+    const parsed = JSON.parse(stdout.trim());
+    return extractMiniMaxFromAuthJson(asRow(parsed), reg, reg);
+  } catch {
+    return null;
+  }
+}
+
+async function resolveMiniMaxCredentials(ctx, env) {
+  const homeDir = ctx.deps?.homedir ? ctx.deps.homedir() : os.homedir();
+  const platform = ctx.deps?.platform ?? process.platform;
+  const dataDirs = [];
+  const pushDir = (raw) => {
+    const trimmed = asString(raw);
+    if (!trimmed) return;
+    const resolved = path.resolve(expandHomeWithBase(trimmed, homeDir));
+    if (!dataDirs.includes(resolved)) dataDirs.push(resolved);
+  };
+  pushDir(env.MINIMAX_DATA_DIR);
+  pushDir(ctx.account.isolatedDir);
+  if (dataDirs.length === 0) pushDir(path.join(homeDir, ".minimax"));
+
+  let yamlBaseUrl;
+  let yamlApiKey;
+  let preferredRegion = null;
+  for (const dir of dataDirs) {
+    const cfg = await readMiniMaxConfigYaml(dir);
+    if (cfg?.baseURL && !yamlBaseUrl) yamlBaseUrl = cfg.baseURL;
+    if (cfg?.apiKey && !yamlApiKey) yamlApiKey = cfg.apiKey;
+    if (!preferredRegion) {
+      const pref = await readJsonFile(path.join(dir, "preferences", "mcode-region.json"));
+      const prod = asString(asRow(pref?.regions).prod)?.toLowerCase();
+      if (prod === "en" || prod === "global") preferredRegion = "global";
+      else if (prod === "cn") preferredRegion = "cn";
+    }
+  }
+
+  const configuredRegion =
+    inferMiniMaxRegionFromUrl(env.MINIMAX_BASE_URL) ??
+    inferMiniMaxRegionFromUrl(ctx.account.baseUrl) ??
+    inferMiniMaxRegionFromUrl(yamlBaseUrl) ??
+    preferredRegion ??
+    "cn";
+
+  const portable = decodePortableLoginPayload(env.PASEO_ACCOUNT_LOGIN);
+  if (portable) {
+    const fromRecord = extractMiniMaxTokenEntry(asRow(portable.record), configuredRegion);
+    if (fromRecord) return { creds: fromRecord, hasApiKeyOnly: false };
+    const fromRoot = extractMiniMaxTokenEntry(portable, configuredRegion);
+    if (fromRoot) return { creds: fromRoot, hasApiKeyOnly: false };
+  }
+
+  const regionDirs =
+    configuredRegion === "global"
+      ? [
+          ["en", "global"],
+          ["global", "global"],
+          ["cn", "cn"],
+        ]
+      : [
+          ["cn", "cn"],
+          ["en", "global"],
+          ["global", "global"],
+        ];
+
+  for (const dir of dataDirs) {
+    for (const [sub, reg] of regionDirs) {
+      const json = await readJsonFile(path.join(dir, "auth", "prod", sub, "mcode-public", "auth.json"));
+      if (json) {
+        const creds = extractMiniMaxFromAuthJson(json, reg, configuredRegion);
+        if (creds) return { creds, hasApiKeyOnly: false };
+      }
+    }
+    for (const [sub, reg] of regionDirs) {
+      if (sub === "global") continue;
+      const kc = await readMiniMaxKeychainOAuth(dir, sub, reg, platform);
+      if (kc) return { creds: kc, hasApiKeyOnly: false };
+    }
+    const directJson = await readJsonFile(path.join(dir, "auth.json"));
+    if (directJson) {
+      const creds = extractMiniMaxFromAuthJson(directJson, null, configuredRegion);
+      if (creds) return { creds, hasApiKeyOnly: false };
+    }
+  }
+
+  const apiKey = asString(env.MINIMAX_API_KEY) || yamlApiKey;
+  return { creds: null, hasApiKeyOnly: Boolean(apiKey && apiKey.startsWith("sk-cp-")) };
+}
+
+function buildMiniMaxAgentUrl(region, pathname, nowMs, platform, userId = "0") {
+  const agentApi = region === "global" ? "https://agent.minimax.io" : "https://agent.minimaxi.com";
+  const url = new URL(pathname, agentApi);
+  const lang = region === "cn" ? "zh" : "en";
+  const tzOffset = String(new Date(nowMs).getTimezoneOffset() * -60);
+  url.search = new URLSearchParams({
+    device_platform: "mcode",
+    biz_id: "3",
+    app_id: "3001",
+    version_code: "22201",
+    unix: String(nowMs),
+    timezone_offset: tzOffset,
+    sys_language: lang,
+    lang,
+    device_id: "0",
+    os_name: platform,
+    browser_name: "mcode",
+    user_id: userId,
+    client: "mcode",
+  }).toString();
+  return url;
+}
+
+function miniMaxSignedHeaders(url, nowMs, bodyStr = "{}", includeBodyInSig = false) {
+  const unixSec = Math.floor(nowMs / 1000);
+  const pathWithSearch = `${url.pathname}${url.search}`;
+  const sigSeed = includeBodyInSig
+    ? `${unixSec}I*7Cf%WZ#S&%1RlZJ&C2${bodyStr}`
+    : `${unixSec}I*7Cf%WZ#S&%1RlZJ&C2`;
+  return {
+    "User-Agent": "MiniMaxCode",
+    yy: md5Hex(`${encodeURIComponent(pathWithSearch)}_${bodyStr}${md5Hex(String(nowMs))}ooui`),
+    "x-timestamp": String(unixSec),
+    "x-signature": md5Hex(sigSeed),
+  };
+}
+
+async function fetchMiniMaxCreditsBalance(ctx, creds, route) {
+  const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
+  const platform = ctx.deps?.platform ?? process.platform;
+  const nowFn = () => (ctx.deps?.now ? ctx.deps.now().getTime() : Date.now());
+  try {
+    const nowMs = nowFn();
+    const infoUrl = buildMiniMaxAgentUrl(creds.region, "/v1/api/user/info", nowMs, platform);
+    const infoRes = await httpRequest({
+      url: infoUrl.href,
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${creds.accessToken}`,
+        ...miniMaxSignedHeaders(infoUrl, nowMs, "{}", false),
+      },
+      route,
+    });
+    if (infoRes.status < 200 || infoRes.status >= 300) return undefined;
+    const infoBody = asRow(infoRes.body);
+    if (asRow(infoBody.statusInfo).code === 1000048) return undefined;
+    const infoData = asRow(infoBody.data);
+    const userInfo = asRow(
+      infoData.userInfo ?? infoData.user_info ?? infoBody.userInfo ?? infoBody.user_info,
+    );
+    const realUserId = asString(userInfo.realUserID) || asString(userInfo.real_user_id);
+    if (!realUserId) return undefined;
+
+    const extraNow = nowFn();
+    const extraUrl = buildMiniMaxAgentUrl(
+      creds.region,
+      "/matrix/api/v1/user/get_user_extra_info",
+      extraNow,
+      platform,
+      realUserId,
+    );
+    const extraRes = await httpRequest({
+      url: extraUrl.href,
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${creds.accessToken}`,
+        ...miniMaxSignedHeaders(extraUrl, extraNow, "{}", true),
+      },
+      body: {},
+      route,
+    });
+    if (extraRes.status < 200 || extraRes.status >= 300) return undefined;
+    const extraBody = asRow(extraRes.body);
+    const extraData = asRow(extraBody.data);
+    const workspaces = Array.isArray(extraBody.workspaces)
+      ? extraBody.workspaces
+      : Array.isArray(extraData.workspaces)
+        ? extraData.workspaces
+        : [];
+    const personal = workspaces.map(asRow).find((ws) => Number(ws.workspace_type) === 0);
+    if (!personal) return undefined;
+    const creditNum = asNumber(
+      asRow(personal.op_credit_summary).total_remaining_amount ?? personal.opcredit_balance,
+    );
+    return creditNum !== undefined && creditNum >= 0 ? roundBalance(creditNum, 2) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function executeMiniMax(ctx, env) {
+  const { creds, hasApiKeyOnly } = await resolveMiniMaxCredentials(ctx, env);
+  if (!creds) {
+    return makeRecord(ctx, "minimax", "unsupported", {
+      message: hasApiKeyOnly
+        ? "MiniMax daily check-in requires an OAuth login (API key accounts are unsupported)."
+        : "No MiniMax OAuth credentials found.",
+    });
+  }
+
+  const dedupKey = `minimax:${creds.region}:${sha256Short(creds.refreshToken || creds.accessToken)}`;
+  const nowMs = ctx.deps?.now ? ctx.deps.now().getTime() : Date.now();
+  if (creds.expiresAtMs !== undefined && creds.expiresAtMs <= nowMs) {
+    return makeRecord(ctx, "minimax", "auth_expired", {
+      dedupKey,
+      message: "MiniMax OAuth token has expired. Please sign in again.",
+    });
+  }
+
+  const reused = reuseDedupRecord(ctx, "minimax", dedupKey);
+  if (reused) return reused;
+
+  const origin = creds.region === "global" ? "https://agent.minimax.io" : "https://agent.minimax.cn";
+  const tz = encodeURIComponent(ctx.timezone || "Asia/Shanghai");
+  const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
+  const route = resolveRoute(ctx.account, env);
+  const headers = { Authorization: `Bearer ${creds.accessToken}` };
+  const inspectOnly = ctx.mode === "inspect";
+
+  try {
+    const [statusRes, balanceBefore] = await Promise.all([
+      httpRequest({
+        url: `${origin}/minimax-cloud/api/v1/signin/status?timezone_id=${tz}`,
+        method: "GET",
+        headers,
+        route,
+      }),
+      fetchMiniMaxCreditsBalance(ctx, creds, route),
+    ]);
+    const balanceSameFields =
+      balanceBefore !== undefined ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" } : {};
+
+    if (statusRes.isChallenge) {
+      return makeRecord(ctx, "minimax", "blocked", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "MiniMax check-in blocked by anti-bot challenge.",
+      });
+    }
+
+    const statusBody = asRow(statusRes.body);
+    const statusBaseResp = asRow(statusBody.base_resp);
+    const statusRespCode = asNumber(statusBaseResp.status_code);
+    const statusMsg =
+      asString(statusBaseResp.status_msg) || asString(statusBody.message) || asString(statusRes.rawText);
+
+    if (statusRes.status === 401 || statusRes.status === 403 || statusRespCode === 1004) {
+      return makeRecord(ctx, "minimax", "auth_expired", {
+        dedupKey,
+        message: "MiniMax OAuth session expired. Please sign in again.",
+      });
+    }
+    if (
+      statusRes.status < 200 ||
+      statusRes.status >= 300 ||
+      (statusRespCode !== undefined && statusRespCode !== 0)
+    ) {
+      return makeRecord(ctx, "minimax", "error", {
+        dedupKey,
+        ...balanceSameFields,
+        message:
+          sanitizeMessage(statusMsg) ??
+          `MiniMax status check failed (HTTP ${statusRes.status}${statusRespCode !== undefined ? `, code ${statusRespCode}` : ""}).`,
+      });
+    }
+
+    const statusData = asRow(statusBody.data);
+    const days = Array.isArray(statusData.days) ? statusData.days.map(asRow) : [];
+    const claimableDay =
+      days.find((d) => d.is_today === true && asNumber(d.status) === 2) ??
+      days.find((d) => asNumber(d.status) === 2);
+
+    if (!claimableDay) {
+      const alreadyDay = days.find((d) => d.is_today === true && asNumber(d.status) === 3);
+      if (alreadyDay) {
+        const points = asNumber(alreadyDay.points);
+        const bonus = asNumber(alreadyDay.bonus_points);
+        const total = points !== undefined || bonus !== undefined ? (points ?? 0) + (bonus ?? 0) : undefined;
+        const streakDays = asNonNegativeInt(alreadyDay.day_no);
+        return makeRecord(ctx, "minimax", "already_checked_in", {
+          dedupKey,
+          ...balanceSameFields,
+          ...(total !== undefined ? { rewardAmount: total, rewardUnit: "credits" } : {}),
+          ...(streakDays !== undefined ? { streakDays } : {}),
+          message: "Already checked in today.",
+        });
+      }
+      return makeRecord(ctx, "minimax", "no_campaign", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "No claimable MiniMax check-in campaign today.",
+      });
+    }
+
+    if (inspectOnly) {
+      const points = asNumber(claimableDay.points);
+      const bonus = asNumber(claimableDay.bonus_points);
+      const expectedReward = points !== undefined || bonus !== undefined ? (points ?? 0) + (bonus ?? 0) : undefined;
+      const streakDays = asNonNegativeInt(claimableDay.day_no);
+      return makeRecord(ctx, "minimax", "pending", {
+        dedupKey,
+        ...balanceSameFields,
+        ...(expectedReward !== undefined ? { rewardAmount: expectedReward, rewardUnit: "credits" } : {}),
+        ...(streakDays !== undefined ? { streakDays } : {}),
+        message: "Ready to claim today's check-in.",
+      });
+    }
+
+    const claimRes = await httpRequest({
+      url: `${origin}/minimax-cloud/api/v1/signin/claim?timezone_id=${tz}`,
+      method: "POST",
+      headers,
+      body: {},
+      route,
+    });
+    if (claimRes.isChallenge) {
+      return makeRecord(ctx, "minimax", "blocked", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "MiniMax check-in blocked by anti-bot challenge.",
+      });
+    }
+
+    const claimBody = asRow(claimRes.body);
+    const claimBaseResp = asRow(claimBody.base_resp);
+    const claimRespCode = asNumber(claimBaseResp.status_code);
+    const claimMsg =
+      asString(claimBaseResp.status_msg) || asString(claimBody.message) || asString(claimRes.rawText);
+
+    if (claimRes.status === 401 || claimRes.status === 403 || claimRespCode === 1004) {
+      return makeRecord(ctx, "minimax", "auth_expired", {
+        dedupKey,
+        message: "MiniMax OAuth session expired. Please sign in again.",
+      });
+    }
+    if (
+      claimRes.status < 200 ||
+      claimRes.status >= 300 ||
+      (claimRespCode !== undefined && claimRespCode !== 0)
+    ) {
+      return makeRecord(ctx, "minimax", "error", {
+        dedupKey,
+        ...balanceSameFields,
+        message:
+          sanitizeMessage(claimMsg) ??
+          `MiniMax check-in failed (HTTP ${claimRes.status}${claimRespCode !== undefined ? `, code ${claimRespCode}` : ""}).`,
+      });
+    }
+
+    const claimData = asRow(claimBody.data);
+    const claimResult = asNumber(claimData.claim_result);
+    const claimPoints = asNumber(claimData.points ?? claimableDay.points);
+    const claimBonus = asNumber(claimData.bonus_points);
+    const rewardAmount =
+      claimPoints !== undefined || claimBonus !== undefined ? (claimPoints ?? 0) + (claimBonus ?? 0) : undefined;
+    const streakDays = asNonNegativeInt(claimData.day_no ?? claimableDay.day_no);
+
+    if (claimResult === 2) {
+      return makeRecord(ctx, "minimax", "already_checked_in", {
+        dedupKey,
+        ...balanceSameFields,
+        ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
+        ...(streakDays !== undefined ? { streakDays } : {}),
+        message: "Already checked in today.",
+      });
+    }
+
+    const balanceAfter = await readBalanceAfterClaim(
+      () => fetchMiniMaxCreditsBalance(ctx, creds, route),
+      balanceBefore,
+      ctx.deps,
+    );
+    const derivedReward =
+      rewardAmount ??
+      (balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore
+        ? roundBalance(balanceAfter - balanceBefore, 2)
+        : undefined);
+
+    return makeRecord(ctx, "minimax", "claimed", {
+      dedupKey,
+      ...(balanceBefore !== undefined ? { balanceBefore } : {}),
+      ...(balanceAfter !== undefined ? { balanceAfter } : {}),
+      ...(balanceBefore !== undefined || balanceAfter !== undefined ? { balanceUnit: "credits" } : {}),
+      ...(derivedReward !== undefined ? { rewardAmount: derivedReward, rewardUnit: "credits" } : {}),
+      ...(streakDays !== undefined ? { streakDays } : {}),
+      message: "Daily check-in claimed.",
+    });
+  } catch (err) {
+    return makeRecord(ctx, "minimax", "error", {
+      dedupKey,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+// ---------- Qoder / Qoder CN ----------
+
+function tryParseJsonObject(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function tryDecryptAes128Cbc(ciphertext, key) {
+  if (ciphertext.length === 0 || ciphertext.length % 16 !== 0) return null;
+  try {
+    const decipher = createDecipheriv("aes-128-cbc", key, key);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    return tryParseJsonObject(decrypted.trim());
+  } catch {
+    return null;
+  }
+}
+
+function decryptQoderAuthUser(encryptedRaw, machineId) {
+  const trimmed = String(encryptedRaw || "").trim();
+  if (!trimmed) return null;
+  const plain = tryParseJsonObject(trimmed);
+  if (plain) return plain;
+  const trimmedMachineId = String(machineId || "").trim();
+  if (trimmedMachineId.length < 16) return null;
+  const key = Buffer.from(trimmedMachineId.slice(0, 16), "utf8");
+  if (key.length !== 16) return null;
+  if (/^[0-9a-f]+$/i.test(trimmed) && trimmed.length % 2 === 0) {
+    const fromHex = tryDecryptAes128Cbc(Buffer.from(trimmed, "hex"), key);
+    if (fromHex) return fromHex;
+  }
+  try {
+    const fromBase64 = tryDecryptAes128Cbc(Buffer.from(trimmed, "base64"), key);
+    if (fromBase64) return fromBase64;
+  } catch {
+    // Ignore decode failure
+  }
+  return null;
+}
+
+async function resolveQoderCredentials(ctx, env, isCn) {
+  const homeDir = ctx.deps?.homedir ? ctx.deps.homedir() : os.homedir();
+  const dirEnv = isCn ? "QODERCN_CONFIG_DIR" : "QODER_CONFIG_DIR";
+  const tokenEnv = isCn ? "QODERCN_PERSONAL_ACCESS_TOKEN" : "QODER_PERSONAL_ACCESS_TOKEN";
+  const defaultDirName = isCn ? ".qoder-cn" : ".qoder";
+  const rawDir = env[dirEnv] || ctx.account.isolatedDir || path.join(homeDir, defaultDirName);
+  const configDir = path.resolve(expandHomeWithBase(rawDir, homeDir));
+  const authDir = path.join(configDir, ".auth");
+
+  let machineId;
+  let userRaw;
+  try {
+    machineId = asString(await readFile(path.join(authDir, "machine_id"), "utf8"));
+  } catch {}
+  try {
+    userRaw = asString(await readFile(path.join(authDir, "user"), "utf8"));
+  } catch {}
+
+  if (userRaw) {
+    const decrypted = decryptQoderAuthUser(userRaw, machineId ?? "");
+    if (decrypted) {
+      const token = asString(decrypted.accessToken) || asString(decrypted.access_token) || asString(decrypted.token);
+      if (token) {
+        return {
+          token,
+          uid:
+            asString(decrypted.uid) ||
+            asString(decrypted.userId) ||
+            asString(decrypted.user_id) ||
+            asString(decrypted.id),
+          expiresAtMs: parseTimestampMs(
+            decrypted.expiresAt ?? decrypted.expires_at ?? decrypted.expireAt ?? decrypted.expire_at,
+          ),
+          machineId: machineId || asString(decrypted.machineId) || asString(decrypted.machine_id),
+          machineToken: asString(decrypted.machineToken) || asString(decrypted.machine_token),
+          machineType: asString(decrypted.machineType) || asString(decrypted.machine_type),
+          machineCode: asString(decrypted.machineCode) || asString(decrypted.machine_code),
+        };
+      }
+    }
+  }
+
+  const pat = asString(env[tokenEnv]);
+  if (pat) return { token: pat, machineId };
+  return null;
+}
+
+function extractQoderCampaigns(body) {
+  if (Array.isArray(body)) return body.map(asRow);
+  const root = asRow(body);
+  if (Array.isArray(root.data)) return root.data.map(asRow);
+  const dataObj = asRow(root.data);
+  if (Array.isArray(dataObj.campaigns)) return dataObj.campaigns.map(asRow);
+  if (Array.isArray(dataObj.list)) return dataObj.list.map(asRow);
+  if (Array.isArray(root.campaigns)) return root.campaigns.map(asRow);
+  if (Array.isArray(root.list)) return root.list.map(asRow);
+  return [];
+}
+
+function isQoderCampaignAlreadyClaimed(c) {
+  if (
+    c.claimed === true ||
+    c.isClaimed === true ||
+    c.todayClaimed === true ||
+    c.checkedIn === true ||
+    c.today_claimed === true ||
+    c.checked_in === true
+  ) {
+    return true;
+  }
+  const status = (asString(c.status) || asString(c.claimStatus) || asString(c.claim_status) || "").toLowerCase();
+  return status === "claimed" || status === "completed" || status === "already_claimed";
+}
+
+function isQoderCampaignClaimable(c) {
+  const id = asString(c.id) || asString(c.campaignId) || asString(c.campaign_id);
+  if (!id || isQoderCampaignAlreadyClaimed(c)) return false;
+  if (
+    c.claimable === false ||
+    c.canClaim === false ||
+    c.can_claim === false ||
+    c.active === false ||
+    c.eligible === false
+  ) {
+    return false;
+  }
+  const status = (asString(c.status) || asString(c.claimStatus) || "").toLowerCase();
+  return status !== "inactive" && status !== "expired" && status !== "ended" && status !== "unavailable";
+}
+
+function extractQoderReward(obj) {
+  const data = asRow(obj.data);
+  return asNumber(
+    data.credits ??
+      data.credit ??
+      data.reward ??
+      data.points ??
+      data.amount ??
+      obj.credits ??
+      obj.credit ??
+      obj.reward ??
+      obj.points ??
+      obj.amount,
+  );
+}
+
+async function fetchQoderCreditsBalance(ctx, origin, headers, route) {
+  const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
+  try {
+    const res = await httpRequest({
+      url: `${origin}/api/v1/me/usage`,
+      method: "GET",
+      headers,
+      route,
+    });
+    if (res.status < 200 || res.status >= 300) return undefined;
+    const root = asRow(res.body);
+    const data = asRow(root.data);
+    const usage = Object.keys(data).length > 0 ? data : root;
+    let total = 0;
+    let found = false;
+    for (const [snake, camel] of [
+      ["user_quota", "userQuota"],
+      ["add_on_quota", "addOnQuota"],
+      ["org_resource_package", "orgResourcePackage"],
+    ]) {
+      const rem = asNumber(asRow(usage[snake] ?? usage[camel]).remaining);
+      if (rem !== undefined && rem >= 0) {
+        total += rem;
+        found = true;
+      }
+    }
+    return found ? roundBalance(total, 2) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function executeQoder(ctx, env) {
+  const idLower = String(ctx.account.id || "").toLowerCase();
+  const isCn =
+    ctx.account.domesticPreset === "qoder-cn" || idLower.startsWith("qoder-cn") || idLower === "qodercn";
+  const kind = isCn ? "qoder-cn" : "qoder";
+  const creds = await resolveQoderCredentials(ctx, env, isCn);
+  if (!creds) {
+    return makeRecord(ctx, kind, "unsupported", {
+      message: `No ${isCn ? "Qoder CN" : "Qoder"} credentials found.`,
+    });
+  }
+
+  const dedupKey = `${kind}:${creds.uid || sha256Short(creds.token)}`;
+  const nowMs = ctx.deps?.now ? ctx.deps.now().getTime() : Date.now();
+  if (creds.expiresAtMs !== undefined && creds.expiresAtMs <= nowMs) {
+    return makeRecord(ctx, kind, "auth_expired", {
+      dedupKey,
+      message: `${isCn ? "Qoder CN" : "Qoder"} session expired. Please sign in again.`,
+    });
+  }
+
+  const reused = reuseDedupRecord(ctx, kind, dedupKey);
+  if (reused) return reused;
+
+  const origin = isCn ? "https://openapi.qoder.com.cn" : "https://openapi.qoder.sh";
+  const platform = ctx.deps?.platform ?? process.platform;
+  const headers = {
+    Authorization: `Bearer ${creds.token}`,
+    "User-Agent": "Qoder",
+    "Cosy-ClientType": "10",
+    "Cosy-MachineOS": platform,
+  };
+  if (creds.machineId) headers["Cosy-MachineId"] = creds.machineId;
+  if (creds.machineToken) headers["Cosy-MachineToken"] = creds.machineToken;
+  if (creds.machineType) headers["Cosy-MachineType"] = creds.machineType;
+  if (creds.machineCode) headers["Cosy-MachineCode"] = creds.machineCode;
+
+  const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
+  const route = resolveRoute(ctx.account, env);
+  const inspectOnly = ctx.mode === "inspect";
+
+  try {
+    const [listRes, balanceBefore] = await Promise.all([
+      httpRequest({ url: `${origin}/sash/api/v1/me/campaigns`, method: "GET", headers, route }),
+      fetchQoderCreditsBalance(ctx, origin, headers, route),
+    ]);
+    const balanceSameFields =
+      balanceBefore !== undefined ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" } : {};
+
+    if (listRes.isChallenge) {
+      return makeRecord(ctx, kind, "blocked", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "Qoder check-in blocked by anti-bot challenge.",
+      });
+    }
+    if (listRes.status === 401 || listRes.status === 403) {
+      return makeRecord(ctx, kind, "auth_expired", {
+        dedupKey,
+        message: `${isCn ? "Qoder CN" : "Qoder"} session expired. Please sign in again.`,
+      });
+    }
+    if (listRes.status < 200 || listRes.status >= 300) {
+      const body = asRow(listRes.body);
+      const msg = asString(body.message) || asString(body.msg) || asString(listRes.rawText);
+      return makeRecord(ctx, kind, "error", {
+        dedupKey,
+        ...balanceSameFields,
+        message: sanitizeMessage(msg) ?? `Failed to query campaigns (HTTP ${listRes.status}).`,
+      });
+    }
+
+    const campaigns = extractQoderCampaigns(listRes.body);
+    if (campaigns.length === 0) {
+      return makeRecord(ctx, kind, "no_campaign", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "No active Qoder check-in campaigns.",
+      });
+    }
+
+    const claimable = campaigns.filter(isQoderCampaignClaimable);
+    const alreadyClaimed = campaigns.filter(isQoderCampaignAlreadyClaimed);
+    if (claimable.length === 0) {
+      if (alreadyClaimed.length > 0) {
+        let totalReward;
+        let streakDays;
+        for (const c of alreadyClaimed) {
+          const r = extractQoderReward(c);
+          if (r !== undefined) totalReward = (totalReward ?? 0) + r;
+          const s = asNonNegativeInt(c.streakDays ?? c.streak_days);
+          if (s !== undefined) streakDays = s;
+        }
+        return makeRecord(ctx, kind, "already_checked_in", {
+          dedupKey,
+          ...balanceSameFields,
+          ...(totalReward !== undefined ? { rewardAmount: totalReward, rewardUnit: "credits" } : {}),
+          ...(streakDays !== undefined ? { streakDays } : {}),
+          message: "Already checked in today.",
+        });
+      }
+      return makeRecord(ctx, kind, "no_campaign", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "No claimable Qoder check-in campaigns today.",
+      });
+    }
+
+    if (inspectOnly) {
+      let pendingReward;
+      for (const c of claimable) {
+        const r = extractQoderReward(c);
+        if (r !== undefined) pendingReward = (pendingReward ?? 0) + r;
+      }
+      return makeRecord(ctx, kind, "pending", {
+        dedupKey,
+        ...balanceSameFields,
+        ...(pendingReward !== undefined ? { rewardAmount: pendingReward, rewardUnit: "credits" } : {}),
+        message: "Claimable campaign available today.",
+      });
+    }
+
+    let claimedCount = 0;
+    let alreadyCount = 0;
+    let totalReward;
+    let streakDays;
+    let lastError;
+
+    for (const campaign of claimable) {
+      const id = asString(campaign.id) || asString(campaign.campaignId) || asString(campaign.campaign_id);
+      const claimRes = await httpRequest({
+        url: `${origin}/sash/api/v1/me/campaigns/${encodeURIComponent(id)}/claim`,
+        method: "POST",
+        headers,
+        body: {},
+        route,
+      });
+      if (claimRes.isChallenge) {
+        return makeRecord(ctx, kind, "blocked", {
+          dedupKey,
+          ...balanceSameFields,
+          message: "Qoder check-in blocked by anti-bot challenge.",
+        });
+      }
+      if (claimRes.status === 401 || claimRes.status === 403) {
+        return makeRecord(ctx, kind, "auth_expired", {
+          dedupKey,
+          message: `${isCn ? "Qoder CN" : "Qoder"} session expired. Please sign in again.`,
+        });
+      }
+
+      const body = asRow(claimRes.body);
+      const data = asRow(body.data);
+      const code = asNumber(body.code);
+      const msg =
+        asString(body.message) || asString(body.msg) || asString(data.message) || asString(claimRes.rawText);
+
+      if (msg && QODER_ALREADY_PATTERN.test(msg)) {
+        alreadyCount++;
+        continue;
+      }
+
+      const ok =
+        claimRes.status >= 200 &&
+        claimRes.status < 300 &&
+        body.success !== false &&
+        (code === undefined || code === 0 || code === 200);
+      if (ok) {
+        claimedCount++;
+        const reward = extractQoderReward(body) ?? extractQoderReward(campaign);
+        if (reward !== undefined) totalReward = (totalReward ?? 0) + reward;
+        const streak = asNonNegativeInt(
+          data.streakDays ?? data.streak_days ?? body.streakDays ?? body.streak_days,
+        );
+        if (streak !== undefined) streakDays = streak;
+      } else {
+        lastError = sanitizeMessage(msg) ?? `Campaign claim failed (HTTP ${claimRes.status}).`;
+      }
+    }
+
+    if (claimedCount > 0) {
+      const balanceAfter = await readBalanceAfterClaim(
+        () => fetchQoderCreditsBalance(ctx, origin, headers, route),
+        balanceBefore,
+        ctx.deps,
+      );
+      const rewardAmount =
+        totalReward ??
+        (balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore
+          ? roundBalance(balanceAfter - balanceBefore, 2)
+          : undefined);
+      return makeRecord(ctx, kind, "claimed", {
+        dedupKey,
+        ...(balanceBefore !== undefined ? { balanceBefore } : {}),
+        ...(balanceAfter !== undefined ? { balanceAfter } : {}),
+        ...(balanceBefore !== undefined || balanceAfter !== undefined ? { balanceUnit: "credits" } : {}),
+        ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
+        ...(streakDays !== undefined ? { streakDays } : {}),
+        message: "Daily campaign check-in claimed.",
+      });
+    }
+    if (alreadyCount > 0 || alreadyClaimed.length > 0) {
+      return makeRecord(ctx, kind, "already_checked_in", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "Already checked in today.",
+      });
+    }
+    return makeRecord(ctx, kind, "error", {
+      dedupKey,
+      ...balanceSameFields,
+      message: lastError ?? "Failed to claim Qoder campaign.",
+    });
+  } catch (err) {
+    return makeRecord(ctx, kind, "error", {
+      dedupKey,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+// ---------- TRAE CN ----------
+
+function decryptTraeAuthBlob(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+  const plain = tryParseJsonObject(trimmed);
+  if (plain) return plain;
+  let bytes;
+  try {
+    bytes = Buffer.from(trimmed, "base64");
+  } catch {
+    return null;
+  }
+  if (bytes.length < TRAE_HEADER_LEN + TRAE_KEY_LEN + 16) return null;
+
+  let secret = null;
+  if (
+    bytes[0] === 116 &&
+    bytes[1] === 99 &&
+    bytes[2] === 5 &&
+    bytes[3] === 16 &&
+    bytes[4] === 0 &&
+    bytes[5] === 0
+  ) {
+    secret = TRAE_AES_PUBLIC_SECRET;
+  } else if (
+    bytes[0] === 18 &&
+    bytes[1] === 57 &&
+    bytes[2] === 32 &&
+    bytes[3] === 32 &&
+    bytes[4] === 2 &&
+    bytes[5] === 3
+  ) {
+    secret = TRAE_AES_PRIVATE_SECRET;
+  }
+  if (!secret) return null;
+
+  const keyMaterial = bytes.subarray(TRAE_HEADER_LEN, TRAE_HEADER_LEN + TRAE_KEY_LEN);
+  const ciphertext = bytes.subarray(TRAE_HEADER_LEN + TRAE_KEY_LEN);
+  if (ciphertext.length === 0 || ciphertext.length % 16 !== 0) return null;
+
+  try {
+    const h1 = createHash("sha512").update(keyMaterial).digest();
+    const h2 = createHash("sha512").update(Buffer.concat([h1, secret])).digest();
+    const decipher = createDecipheriv("aes-128-cbc", h2.subarray(0, 16), h2.subarray(16, 32));
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    if (decrypted.length <= TRAE_SHA512_LEN) return null;
+    const expectedDigest = decrypted.subarray(0, TRAE_SHA512_LEN);
+    const payload = decrypted.subarray(TRAE_SHA512_LEN);
+    const actualDigest = createHash("sha512").update(payload).digest();
+    if (!timingSafeEqual(expectedDigest, actualDigest)) return null;
+    return tryParseJsonObject(payload.toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function isEnterpriseTraeHost(rawHost) {
+  const trimmed = asString(rawHost);
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed.includes("://") ? trimmed : `https://${trimmed}`);
+    const host = parsed.hostname.toLowerCase();
+    return host !== "trae.cn" && !host.endsWith(".trae.cn");
+  } catch {
+    return true;
+  }
+}
+
+function resolveTraeStoragePath(env, homeDir, platform, procEnv) {
+  const override = asString(env.TRAE_CN_STORAGE_PATH) || asString(procEnv.TRAE_CN_STORAGE_PATH);
+  if (override) return path.resolve(expandHomeWithBase(override, homeDir));
+  if (platform === "darwin") {
+    return path.join(homeDir, "Library", "Application Support", "Trae CN", "User", "globalStorage", "storage.json");
+  }
+  if (platform === "win32") {
+    const appData = procEnv.APPDATA || path.join(homeDir, "AppData", "Roaming");
+    return path.join(appData, "Trae CN", "User", "globalStorage", "storage.json");
+  }
+  return path.join(homeDir, ".config", "Trae CN", "User", "globalStorage", "storage.json");
+}
+
+async function readTraeDeviceIdFromLogs(storagePath) {
+  const appDataRoot = path.resolve(path.dirname(storagePath), "..", "..");
+  const logsDir = path.join(appDataRoot, "logs");
+  try {
+    const entries = await readdir(logsDir);
+    for (const dirName of entries.sort().reverse().slice(0, 3)) {
+      for (const file of ["main.log", "sharedprocess.log"]) {
+        try {
+          const text = await readFile(path.join(logsDir, dirName, file), "utf8");
+          const match = text.match(/(?:guaranteedDeviceId|device_id|deviceId)["'=:\s]+([a-zA-Z0-9_-]{8,64})/);
+          if (match?.[1] && match[1] !== "0") return match[1];
+        } catch {}
+      }
+    }
+  } catch {}
+  return undefined;
+}
+
+async function resolveTraeDesktopSession(storagePath) {
+  const storage = await readJsonFile(storagePath);
+  if (!storage) return null;
+
+  const candidates = [];
+  if ("iCubeAuthInfo://icube.cloudide" in storage) candidates.push(storage["iCubeAuthInfo://icube.cloudide"]);
+  for (const [key, value] of Object.entries(storage)) {
+    if (
+      key.startsWith("iCubeAuthInfo://") &&
+      key !== "iCubeAuthInfo://icube.cloudide" &&
+      key !== "iCubeAuthInfo://usertag"
+    ) {
+      candidates.push(value);
+    }
+  }
+  if ("iCubeAuthInfo" in storage) candidates.push(storage.iCubeAuthInfo);
+  if ("token" in storage || "accessToken" in storage) candidates.push(storage);
+
+  let authObj = null;
+  for (const candidate of candidates) {
+    const decoded =
+      typeof candidate === "string"
+        ? decryptTraeAuthBlob(candidate)
+        : candidate !== null && typeof candidate === "object" && !Array.isArray(candidate)
+          ? candidate
+          : null;
+    if (decoded && (asString(decoded.token) || asString(decoded.accessToken) || asString(decoded.jwt))) {
+      authObj = decoded;
+      break;
+    }
+  }
+  if (!authObj) return null;
+  const token = asString(authObj.token) || asString(authObj.accessToken) || asString(authObj.jwt);
+  if (!token) return null;
+
+  const account = asRow(authObj.account);
+  const userId =
+    asString(authObj.userId) ||
+    asString(authObj.user_id) ||
+    asString(authObj.uid) ||
+    asString(account.userId) ||
+    asString(storage.userId);
+  const expiredAtMs = parseTimestampMs(
+    authObj.expiredAt ?? authObj.expiresAt ?? authObj.expired_at ?? authObj.expires_at,
+  );
+  const deviceId =
+    asString(authObj.deviceId) ||
+    asString(authObj.device_id) ||
+    asString(storage.deviceId) ||
+    asString(storage.device_id) ||
+    asString(storage["telemetry.devDeviceId"]) ||
+    asString(storage["telemetry.machineId"]) ||
+    (await readTraeDeviceIdFromLogs(storagePath));
+  return { token, userId, deviceId, expiredAtMs };
+}
+
+async function fetchTraeCreditsBalance(ctx, headers, route) {
+  const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
+  try {
+    const res = await httpRequest({
+      url: `${TRAE_CN_API_ORIGIN}/trae/api/v2/pay/ide_user_ent_usage`,
+      method: "POST",
+      headers,
+      body: { require_usage: true, req_source: 1 },
+      route,
+    });
+    if (res.status < 200 || res.status >= 300) return undefined;
+    const body = asRow(res.body);
+    const data = asRow(body.data);
+    const payload = Object.keys(data).length > 0 ? data : body;
+    const total = asNumber(payload.total_balance);
+    if (total !== undefined && total >= 0) return roundBalance(total, 2);
+    if (Array.isArray(payload.balance_summary)) {
+      let sum = 0;
+      let found = false;
+      for (const entry of payload.balance_summary) {
+        const bal = asNumber(asRow(entry).total_balance);
+        if (bal !== undefined && bal >= 0) {
+          sum += bal;
+          found = true;
+        }
+      }
+      if (found) return roundBalance(sum, 2);
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function executeTrae(ctx, env) {
+  if (isEnterpriseTraeHost(env.TRAECLI_HOST)) {
+    return makeRecord(ctx, "trae-cn", "unsupported", {
+      message: "Daily check-in is not supported for enterprise TRAE hosts.",
+    });
+  }
+  const homeDir = ctx.deps?.homedir ? ctx.deps.homedir() : os.homedir();
+  const platform = ctx.deps?.platform ?? process.platform;
+  const procEnv = ctx.deps?.env ?? process.env;
+  const storagePath = resolveTraeStoragePath(env, homeDir, platform, procEnv);
+  const session = await resolveTraeDesktopSession(storagePath);
+  if (!session) {
+    return makeRecord(ctx, "trae-cn", "unsupported", {
+      message: "TRAE CN desktop sign-in is required for daily check-in.",
+    });
+  }
+
+  const dedupKey = `trae-cn:${session.userId || sha256Short(session.token)}`;
+  const nowMs = ctx.deps?.now ? ctx.deps.now().getTime() : Date.now();
+  if (session.expiredAtMs !== undefined && session.expiredAtMs <= nowMs) {
+    return makeRecord(ctx, "trae-cn", "auth_expired", {
+      dedupKey,
+      message: "TRAE CN desktop session has expired. Please sign in again.",
+    });
+  }
+
+  const reused = reuseDedupRecord(ctx, "trae-cn", dedupKey);
+  if (reused) return reused;
+
+  const headers = { Authorization: `Cloud-IDE-JWT ${session.token}` };
+  if (session.deviceId) headers["x-device-id"] = session.deviceId;
+  const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
+  const route = resolveRoute(ctx.account, env);
+  const inspectOnly = ctx.mode === "inspect";
+
+  try {
+    const [statusRes, balanceBefore] = await Promise.all([
+      httpRequest({
+        url: `${TRAE_CN_API_ORIGIN}/trae/api/v2/ug/checkin_credits/status`,
+        method: "POST",
+        headers,
+        body: { req_source: 1 },
+        route,
+      }),
+      fetchTraeCreditsBalance(ctx, headers, route),
+    ]);
+    const balanceSameFields =
+      balanceBefore !== undefined ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" } : {};
+
+    if (statusRes.isChallenge) {
+      return makeRecord(ctx, "trae-cn", "blocked", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "TRAE CN check-in blocked by anti-bot challenge.",
+      });
+    }
+    if (statusRes.status === 401 || statusRes.status === 403) {
+      return makeRecord(ctx, "trae-cn", "auth_expired", {
+        dedupKey,
+        message: "TRAE CN session expired. Please sign in again in Trae CN desktop.",
+      });
+    }
+
+    const statusBody = asRow(statusRes.body);
+    const statusInner = asRow(statusBody.data);
+    const statusPayload = Object.keys(statusInner).length > 0 ? statusInner : statusBody;
+    const statusCode = asNumber(statusBody.code ?? statusPayload.code);
+    const statusMsg =
+      asString(statusBody.message) ||
+      asString(statusBody.msg) ||
+      asString(statusPayload.message) ||
+      asString(statusRes.rawText);
+
+    if (statusCode === 1001 || statusCode === 1002) {
+      return makeRecord(ctx, "trae-cn", "auth_expired", {
+        dedupKey,
+        message: statusMsg ?? "TRAE CN session expired. Please sign in again.",
+      });
+    }
+    if (statusCode === 9090 || statusPayload.enable === false) {
+      return makeRecord(ctx, "trae-cn", "no_campaign", {
+        dedupKey,
+        ...balanceSameFields,
+        message: statusMsg ?? "TRAE CN check-in campaign is not active.",
+      });
+    }
+    if (statusCode === 9095 || statusCode === 9074) {
+      return makeRecord(ctx, "trae-cn", "blocked", {
+        dedupKey,
+        ...balanceSameFields,
+        message: statusMsg ?? "Device daily check-in limit reached.",
+      });
+    }
+    if (
+      statusRes.status < 200 ||
+      statusRes.status >= 300 ||
+      (statusCode !== undefined && statusCode !== 0)
+    ) {
+      return makeRecord(ctx, "trae-cn", "error", {
+        dedupKey,
+        ...balanceSameFields,
+        message:
+          sanitizeMessage(statusMsg) ??
+          `TRAE CN status check failed (HTTP ${statusRes.status}${statusCode !== undefined ? `, code ${statusCode}` : ""}).`,
+      });
+    }
+
+    const statusCredits = asNumber(statusPayload.credits ?? statusBody.credits);
+    if (statusPayload.checked_in === true) {
+      return makeRecord(ctx, "trae-cn", "already_checked_in", {
+        dedupKey,
+        ...balanceSameFields,
+        ...(statusCredits !== undefined ? { rewardAmount: statusCredits, rewardUnit: "credits" } : {}),
+        message: "Already checked in today.",
+      });
+    }
+    if (inspectOnly) {
+      return makeRecord(ctx, "trae-cn", "pending", {
+        dedupKey,
+        ...balanceSameFields,
+        ...(statusCredits !== undefined ? { rewardAmount: statusCredits, rewardUnit: "credits" } : {}),
+        message: "Ready to claim today's check-in.",
+      });
+    }
+
+    const claimRes = await httpRequest({
+      url: `${TRAE_CN_API_ORIGIN}/trae/api/v2/ug/checkin_credits/claim`,
+      method: "POST",
+      headers,
+      body: { req_source: 1 },
+      route,
+    });
+    if (claimRes.isChallenge) {
+      return makeRecord(ctx, "trae-cn", "blocked", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "TRAE CN check-in blocked by anti-bot challenge.",
+      });
+    }
+    if (claimRes.status === 401 || claimRes.status === 403) {
+      return makeRecord(ctx, "trae-cn", "auth_expired", {
+        dedupKey,
+        message: "TRAE CN session expired. Please sign in again in Trae CN desktop.",
+      });
+    }
+
+    const claimBody = asRow(claimRes.body);
+    const claimInner = asRow(claimBody.data);
+    const claimPayload = Object.keys(claimInner).length > 0 ? claimInner : claimBody;
+    const claimCode = asNumber(claimBody.code ?? claimPayload.code);
+    const claimMsg =
+      asString(claimBody.message) ||
+      asString(claimBody.msg) ||
+      asString(claimPayload.message) ||
+      asString(claimRes.rawText);
+
+    if (claimCode === 1001 || claimCode === 1002) {
+      return makeRecord(ctx, "trae-cn", "auth_expired", {
+        dedupKey,
+        message: claimMsg ?? "TRAE CN session expired. Please sign in again.",
+      });
+    }
+    if (claimCode === 9090) {
+      return makeRecord(ctx, "trae-cn", "no_campaign", {
+        dedupKey,
+        ...balanceSameFields,
+        message: claimMsg ?? "TRAE CN check-in campaign is not active.",
+      });
+    }
+    if (claimCode === 9095 || claimCode === 9074) {
+      return makeRecord(ctx, "trae-cn", "blocked", {
+        dedupKey,
+        ...balanceSameFields,
+        message: claimMsg ?? "Device daily check-in limit reached.",
+      });
+    }
+    if (claimRes.status >= 200 && claimRes.status < 300 && (claimCode === 0 || claimCode === undefined)) {
+      const balanceAfter = await readBalanceAfterClaim(
+        () => fetchTraeCreditsBalance(ctx, headers, route),
+        balanceBefore,
+        ctx.deps,
+      );
+      const rawReward = asNumber(claimPayload.credits ?? claimBody.credits ?? statusCredits);
+      const rewardAmount =
+        rawReward ??
+        (balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore
+          ? roundBalance(balanceAfter - balanceBefore, 2)
+          : undefined);
+      return makeRecord(ctx, "trae-cn", "claimed", {
+        dedupKey,
+        ...(balanceBefore !== undefined ? { balanceBefore } : {}),
+        ...(balanceAfter !== undefined ? { balanceAfter } : {}),
+        ...(balanceBefore !== undefined || balanceAfter !== undefined ? { balanceUnit: "credits" } : {}),
+        ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
+        message: "Daily check-in claimed.",
+      });
+    }
+
+    return makeRecord(ctx, "trae-cn", "error", {
+      dedupKey,
+      ...balanceSameFields,
+      message:
+        sanitizeMessage(claimMsg) ??
+        `TRAE CN check-in failed (HTTP ${claimRes.status}${claimCode !== undefined ? `, code ${claimCode}` : ""}).`,
+    });
+  } catch (err) {
+    return makeRecord(ctx, "trae-cn", "error", {
+      dedupKey,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+// ---------- Compatible Relay ----------
+
+function normalizeRelayCheckinPath(rawPath) {
+  const trimmed = String(rawPath ?? "").trim();
+  if (!trimmed) return null;
+  if (
+    trimmed.includes("://") ||
+    trimmed.startsWith("//") ||
+    trimmed.includes("\0") ||
+    /[\r\n\\]/.test(trimmed)
+  ) {
+    throw new Error("Check-in path must be a relative path starting with /");
+  }
+  const normalized = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  if (normalized.split("/").some((seg) => seg === "..")) {
+    throw new Error("Check-in path cannot contain parent directory segments");
+  }
+  return normalized;
+}
+
+function buildRelayAuthHeader(rawToken) {
+  const trimmed = rawToken.trim();
+  if (/^bearer\s+/i.test(trimmed)) {
+    return { Authorization: `Bearer ${trimmed.replace(/^bearer\s+/i, "").trim()}` };
+  }
+  if (/^cookie\s*:/i.test(trimmed)) {
+    return { Cookie: trimmed.replace(/^cookie\s*:/i, "").trim() };
+  }
+  if (trimmed.includes(";") && /(?:^|;\s*)[a-zA-Z0-9_.-]+=[^;]/.test(trimmed)) {
+    return { Cookie: trimmed };
+  }
+  const eqIdx = trimmed.indexOf("=");
+  if (
+    eqIdx > 0 &&
+    eqIdx < trimmed.length - 1 &&
+    !/^sk-/i.test(trimmed) &&
+    /^[a-zA-Z_][a-zA-Z0-9_.-]*$/.test(trimmed.slice(0, eqIdx)) &&
+    !/^=+$/.test(trimmed.slice(eqIdx))
+  ) {
+    return { Cookie: trimmed };
+  }
+  return { Authorization: `Bearer ${trimmed}` };
+}
+
+function extractRelayReward(body, data) {
+  const quotaVal = asNumber(data.quota_awarded ?? data.quota ?? body.quota_awarded ?? body.quota);
+  if (quotaVal !== undefined) return { amount: quotaVal, unit: "quota" };
+  const creditVal = asNumber(
+    data.reward ?? data.points ?? data.amount ?? body.reward ?? body.points ?? body.amount,
+  );
+  if (creditVal !== undefined) return { amount: creditVal, unit: "credits" };
+  return undefined;
+}
+
+async function fetchRelaySelfInfo(ctx, origin, headers, allowHttp, route) {
+  const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
+  try {
+    const res = await httpRequest({
+      url: `${origin}/api/user/self`,
+      method: "GET",
+      headers,
+      allowHttp,
+      route,
+    });
+    if (res.isChallenge) return { status: res.status, isChallenge: true };
+    if (res.status < 200 || res.status >= 300) return { status: res.status, isChallenge: false };
+    const body = asRow(res.body);
+    if (body.success === false) return { status: res.status, isChallenge: false };
+    const data = asRow(body.data);
+    const quota = asNumber(data.quota);
+    const balanceUsd =
+      quota !== undefined && quota >= 0 ? roundBalance(quota / ONE_API_QUOTA_PER_USD, 4) : undefined;
+    const alreadyCheckedIn =
+      data.checked_in === true ||
+      data.today_checked_in === true ||
+      data.has_checked_in === true ||
+      data.checkin_today === true;
+    return {
+      status: res.status,
+      isChallenge: false,
+      ...(balanceUsd !== undefined ? { balanceUsd } : {}),
+      ...(alreadyCheckedIn ? { alreadyCheckedIn: true } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function executeRelay(ctx, env) {
+  const rawBaseUrl = asString(ctx.account.baseUrl);
+  const token = asString(env[RELAY_CHECKIN_TOKEN_ENV]);
+  if (!rawBaseUrl || !token) {
+    return makeRecord(ctx, "relay", "unsupported", {
+      message: "Relay check-in requires both a base URL and check-in token or cookie.",
+    });
+  }
+
+  let origin;
+  let allowHttp;
+  try {
+    const parsed = new URL(rawBaseUrl);
+    if (
+      (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return makeRecord(ctx, "relay", "unsupported", {
+        message: "Relay base URL is not a valid HTTP(S) origin.",
+      });
+    }
+    origin = parsed.origin;
+    allowHttp = parsed.protocol === "http:";
+  } catch {
+    return makeRecord(ctx, "relay", "unsupported", { message: "Relay base URL is invalid." });
+  }
+
+  let customPath = null;
+  try {
+    customPath = normalizeRelayCheckinPath(env[RELAY_CHECKIN_PATH_ENV] ?? ctx.account.relayCheckinPath);
+  } catch (err) {
+    return makeRecord(ctx, "relay", "error", {
+      message: err instanceof Error ? err.message : "Invalid relay check-in path.",
+    });
+  }
+
+  const userId = asString(env[RELAY_CHECKIN_USER_ENV]) || asString(ctx.account.relayCheckinUser);
+  const dedupKey = `relay:${origin}:${userId || sha256Short(token)}`;
+  const reused = reuseDedupRecord(ctx, "relay", dedupKey);
+  if (reused) return reused;
+
+  const headers = { ...buildRelayAuthHeader(token) };
+  if (userId) {
+    headers["New-Api-User"] = userId;
+    headers["Rix-Api-User"] = userId;
+    headers["Veloera-User"] = userId;
+  }
+
+  const candidatePaths = customPath ? [customPath] : [...DEFAULT_RELAY_CHECKIN_PATHS];
+  const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
+  const route = resolveRoute(ctx.account, env);
+  const inspectOnly = ctx.mode === "inspect";
+
+  try {
+    const selfBefore = await fetchRelaySelfInfo(ctx, origin, headers, allowHttp, route);
+    const balanceBefore = selfBefore?.balanceUsd;
+    const balanceSameFields =
+      balanceBefore !== undefined ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "USD" } : {};
+
+    if (inspectOnly) {
+      if (selfBefore?.isChallenge) {
+        return makeRecord(ctx, "relay", "blocked", {
+          dedupKey,
+          message: "Relay check-in blocked by Cloudflare/CAPTCHA challenge.",
+        });
+      }
+      if (selfBefore && (selfBefore.status === 401 || selfBefore.status === 403)) {
+        return makeRecord(ctx, "relay", "auth_expired", {
+          dedupKey,
+          message: "Relay check-in credentials expired or unauthorized.",
+        });
+      }
+      if (selfBefore?.alreadyCheckedIn) {
+        return makeRecord(ctx, "relay", "already_checked_in", {
+          dedupKey,
+          ...balanceSameFields,
+          message: "Already checked in today.",
+        });
+      }
+      return makeRecord(ctx, "relay", "pending", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "Ready to claim today's check-in.",
+      });
+    }
+
+    let sawNotFound = false;
+    for (const candidatePath of candidatePaths) {
+      const res = await httpRequest({
+        url: `${origin}${candidatePath}`,
+        method: "POST",
+        headers,
+        body: {},
+        allowHttp,
+        route,
+      });
+      if (res.isChallenge) {
+        return makeRecord(ctx, "relay", "blocked", {
+          dedupKey,
+          ...balanceSameFields,
+          message: "Relay check-in blocked by Cloudflare/CAPTCHA challenge.",
+        });
+      }
+      if (res.status === 404 || res.status === 405) {
+        sawNotFound = true;
+        continue;
+      }
+      if (res.status === 401 || res.status === 403) {
+        return makeRecord(ctx, "relay", "auth_expired", {
+          dedupKey,
+          message: "Relay check-in credentials expired or unauthorized.",
+        });
+      }
+
+      const body = asRow(res.body);
+      const data = asRow(body.data);
+      const msg =
+        asString(body.message) ||
+        asString(body.msg) ||
+        asString(data.message) ||
+        asString(data.msg) ||
+        asString(res.rawText);
+      const reward = extractRelayReward(body, data);
+      const streakDays = asNonNegativeInt(
+        data.streak_days ?? data.streakDays ?? data.continuous_days ?? body.streak_days ?? body.streakDays,
+      );
+
+      if (msg && RELAY_ALREADY_PATTERN.test(msg)) {
+        return makeRecord(ctx, "relay", "already_checked_in", {
+          dedupKey,
+          ...balanceSameFields,
+          ...(reward ? { rewardAmount: reward.amount, rewardUnit: reward.unit } : {}),
+          ...(streakDays !== undefined ? { streakDays } : {}),
+          message: msg,
+        });
+      }
+      if (msg && RELAY_AUTH_EXPIRED_PATTERN.test(msg) && body.success === false) {
+        return makeRecord(ctx, "relay", "auth_expired", { dedupKey, message: msg });
+      }
+
+      const code = asNumber(body.code);
+      const isOk =
+        res.status >= 200 &&
+        res.status < 300 &&
+        body.success !== false &&
+        (code === undefined || code === 0 || code === 200);
+      if (isOk) {
+        const balanceAfter =
+          balanceBefore !== undefined
+            ? await readBalanceAfterClaim(
+                async () => (await fetchRelaySelfInfo(ctx, origin, headers, allowHttp, route))?.balanceUsd,
+                balanceBefore,
+                ctx.deps,
+              )
+            : undefined;
+        const derivedReward =
+          reward ??
+          (balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore
+            ? { amount: roundBalance(balanceAfter - balanceBefore, 4), unit: "USD" }
+            : undefined);
+        return makeRecord(ctx, "relay", "claimed", {
+          dedupKey,
+          ...(balanceBefore !== undefined ? { balanceBefore } : {}),
+          ...(balanceAfter !== undefined ? { balanceAfter } : {}),
+          ...(balanceBefore !== undefined || balanceAfter !== undefined ? { balanceUnit: "USD" } : {}),
+          ...(derivedReward ? { rewardAmount: derivedReward.amount, rewardUnit: derivedReward.unit } : {}),
+          ...(streakDays !== undefined ? { streakDays } : {}),
+          message: sanitizeMessage(msg) ?? "Daily check-in claimed.",
+        });
+      }
+      return makeRecord(ctx, "relay", "error", {
+        dedupKey,
+        ...balanceSameFields,
+        message: sanitizeMessage(msg) ?? `Relay check-in failed (HTTP ${res.status}).`,
+      });
+    }
+
+    if (sawNotFound) {
+      return makeRecord(ctx, "relay", "unsupported", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "Relay does not expose a supported check-in endpoint.",
+      });
+    }
+    return makeRecord(ctx, "relay", "error", {
+      dedupKey,
+      ...balanceSameFields,
+      message: "Relay check-in failed.",
+    });
+  } catch (err) {
+    return makeRecord(ctx, "relay", "error", {
+      dedupKey,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+async function executeSingleRemoteAccount(ctx, env) {
+  const cap = getAccountCheckinCapability(ctx.account, env);
+  if (!cap.supported || !cap.kind) {
+    return makeRecord(ctx, null, "unsupported", {
+      message: "Daily check-in is not supported for this account.",
+    });
+  }
+  switch (cap.kind) {
+    case "codebuddy":
+      return executeCodeBuddy(ctx, env);
+    case "minimax":
+      return executeMiniMax(ctx, env);
+    case "qoder":
+    case "qoder-cn":
+      return executeQoder(ctx, env);
+    case "trae-cn":
+      return executeTrae(ctx, env);
+    case "relay":
+      return executeRelay(ctx, env);
+    default:
+      return makeRecord(ctx, null, "unsupported", {
+        message: "Daily check-in is not supported for this account.",
+      });
+  }
+}
+
+/**
+ * Standalone entry point executed on remote hosts (via terminal runner or one-shot provider)
+ * without requiring the plugin to be installed on the target host.
+ */
+export async function runRemoteCheckin(payload, deps) {
+  const now = deps?.now ? deps.now() : new Date();
+  const timezone = asString(payload?.timezone) || "Asia/Shanghai";
+  const dayKey = asString(payload?.dayKey) || formatDayKey(now, timezone);
+  const mode = payload?.mode === "inspect" ? "inspect" : "claim";
+  const hostLabel = asString(payload?.hostLabel);
+  const providers = asRow(payload?.providers);
+  const rawAccounts = Array.isArray(payload?.accounts) ? payload.accounts : [];
+  const targetProviderId = asString(payload?.providerId);
+
+  const completedByDedupKey = new Map();
+  if (payload?.completedByDedupKey && typeof payload.completedByDedupKey === "object") {
+    for (const [key, val] of Object.entries(payload.completedByDedupKey)) {
+      if (val && typeof val === "object") {
+        completedByDedupKey.set(key, val);
+      }
+    }
+  }
+
+  const targets = targetProviderId
+    ? rawAccounts.filter((acc) => acc && acc.id === targetProviderId)
+    : rawAccounts.filter((acc) => acc && acc.enabled !== false);
+
+  const results = [];
+  for (const account of targets) {
+    const providerCfg = asRow(providers[account.id]);
+    const env = asStringRecord(providerCfg.env);
+    const ctx = {
+      account,
+      config: providerCfg,
+      dayKey,
+      timezone,
+      mode,
+      hostLabel,
+      completedByDedupKey,
+      deps,
+    };
+    let record;
+    try {
+      record = await executeSingleRemoteAccount(ctx, env);
+    } catch (err) {
+      const cap = getAccountCheckinCapability(account, env);
+      record = makeRecord(ctx, cap.kind, "error", {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+    if (
+      mode !== "inspect" &&
+      record.dedupKey &&
+      (record.status === "claimed" || record.status === "already_checked_in") &&
+      !completedByDedupKey.has(record.dedupKey)
+    ) {
+      completedByDedupKey.set(record.dedupKey, { ...record, ...(hostLabel ? { hostLabel } : {}) });
+    }
+    results.push(record);
+  }
+  return results;
+}

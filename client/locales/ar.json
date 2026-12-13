@@ -845,6 +845,24 @@
     "toastAccountAuthExpired": "{{label}}: انتهت صلاحية جلسة التسجيل. {{detail}}",
     "toastAccountBlocked": "{{label}}: تم الحظر بواسطة التحقق الأمني. {{detail}}",
     "toastAccountUnsupported": "{{label}}: تسجيل الحضور غير مدعوم. {{detail}}",
-    "toastAccountError": "{{label}}: فشل تسجيل الحضور. {{detail}}"
+    "toastAccountError": "{{label}}: فشل تسجيل الحضور. {{detail}}",
+    "remoteReady": "جاهز عن بُعد",
+    "hostOffline": "المضيف غير متصل",
+    "remoteHint": "يُنفَّذ تسجيل الحضور بنقرة واحدة واستلام النقاط مباشرة على {{host}}، بينما تعمل الجدولة التلقائية اليومية على {{pluginHost}}.",
+    "inspectAll": "فحص النقاط",
+    "runFleetAll": "تسجيل جميع المضيفين",
+    "claimPointsNow": "استلام النقاط",
+    "statusPending": "جاهز للاستلام",
+    "pendingSummary": "{{count}} جاهز",
+    "pointsGainedToday": "المستلم اليوم {{reward}}",
+    "balanceLabel": "الرصيد {{balance}}",
+    "sharedWithHost": "مشترك مع {{host}}",
+    "fleetTitle": "ملخص تسجيل المضيفين",
+    "fleetHostOffline": "غير متصل",
+    "fleetHostError": "خطأ",
+    "fleetHostSummary": "{{done}}/{{total}} مكتمل",
+    "toastInspectSummary": "اكتمل الفحص: {{pending}} جاهز للاستلام، {{done}} مكتمل، {{failed}} فشل.",
+    "toastFleetSummary": "اكتمل تسجيل جميع المضيفين ({{ok}}/{{total}}): {{claimed}} جديد، {{already}} مسجّل مسبقاً، {{failed}} فشل.",
+    "toastAccountPending": "{{label}} جاهز لاستلام نقاط اليوم{{detail}}."
   }
 }

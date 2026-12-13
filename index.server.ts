@@ -32,6 +32,7 @@ import {
   remoteRelayQuotaRpc,
   runCheckinRpc,
   saveAccountRpc,
+  saveFleetCheckinRpc,
   saveSshRouteRpc,
   startLoginRpc,
   submitLoginCodeRpc,
@@ -272,6 +273,11 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(runCheckinRpc, async (input, { paseo }) => {
     return checkinManager.runCheckin(paseo, input);
+  });
+
+  server.handle(saveFleetCheckinRpc, async (input, { paseo }) => {
+    checkinManager.attachPaseo(paseo);
+    return checkinManager.saveFleetSnapshot(input);
   });
 
   server.handle(getRuntimeBundleRpc, async (_input, { paseo }) => {

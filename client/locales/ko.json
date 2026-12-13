@@ -845,6 +845,24 @@
     "toastAccountAuthExpired": "{{label}}: 출석 인증이 만료되었습니다. {{detail}}",
     "toastAccountBlocked": "{{label}}: 보안 검사로 차단되었습니다. {{detail}}",
     "toastAccountUnsupported": "{{label}}: 자동 출석을 지원하지 않습니다. {{detail}}",
-    "toastAccountError": "{{label}}: 출석 실패. {{detail}}"
+    "toastAccountError": "{{label}}: 출석 실패. {{detail}}",
+    "remoteReady": "원격 실행 가능",
+    "hostOffline": "호스트 오프라인",
+    "remoteHint": "{{host}}에서 원클릭 출석과 포인트 수령을 직접 실행할 수 있습니다. 매일 자동 일정은 {{pluginHost}}에서 실행됩니다.",
+    "inspectAll": "포인트 조회",
+    "runFleetAll": "전체 호스트 일괄 출석",
+    "claimPointsNow": "포인트 수령",
+    "statusPending": "수령 가능",
+    "pendingSummary": "대기 {{count}}",
+    "pointsGainedToday": "오늘 수령 {{reward}}",
+    "balanceLabel": "잔액 {{balance}}",
+    "sharedWithHost": "{{host}}와 공유 출석",
+    "fleetTitle": "멀티 호스트 출석 요약",
+    "fleetHostOffline": "오프라인",
+    "fleetHostError": "오류",
+    "fleetHostSummary": "{{done}}/{{total}} 완료",
+    "toastInspectSummary": "조회 완료: 수령 가능 {{pending}}건, 완료 {{done}}건, 오류 {{failed}}건.",
+    "toastFleetSummary": "전체 호스트 완료 ({{ok}}/{{total}}대): 신규 {{claimed}}건, 완료됨 {{already}}건, 실패 {{failed}}건.",
+    "toastAccountPending": "{{label}} 오늘 포인트를 수령할 수 있습니다{{detail}}."
   }
 }

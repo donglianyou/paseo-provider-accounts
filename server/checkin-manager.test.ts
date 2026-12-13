@@ -285,4 +285,189 @@ describe("CheckinManager", () => {
     expect(results[0]?.status).toBe("claimed");
     await mgr.dispose();
   });
+
+  test("inspect mode records pending without setting lastSweepAt, allows subsequent claim, and preserves claimed delta on re-inspect", async () => {
+    const home = await makeTempHome();
+    const accounts = [
+      makeAccount("workbuddy", { domesticPreset: "workbuddy" }),
+      makeAccount("minimax-code", { domesticPreset: "minimax-code", codebuddyRegion: null }),
+    ];
+
+    let wbClaimed = false;
+    const seenModes: Array<{ id: string; mode: string | undefined }> = [];
+    const executeCheckin = vi.fn(async (ctx: CheckinExecutionContext): Promise<AccountCheckinRecord> => {
+      seenModes.push({ id: ctx.account.id, mode: ctx.mode });
+      if (ctx.account.id === "workbuddy") {
+        if (ctx.mode === "inspect") {
+          return wbClaimed
+            ? {
+                providerId: "workbuddy",
+                providerKind: "codebuddy",
+                status: "already_checked_in",
+                checkedAt: "2026-12-06T03:10:00.000Z",
+                dayKey: ctx.dayKey,
+                balanceBefore: 620,
+                balanceAfter: 620,
+                balanceUnit: "credits",
+              }
+            : {
+                providerId: "workbuddy",
+                providerKind: "codebuddy",
+                status: "pending",
+                checkedAt: "2026-12-06T03:00:00.000Z",
+                dayKey: ctx.dayKey,
+                rewardAmount: 100,
+                rewardUnit: "credits",
+                balanceBefore: 500,
+                balanceAfter: 500,
+                balanceUnit: "credits",
+              };
+        }
+        wbClaimed = true;
+        return {
+          providerId: "workbuddy",
+          providerKind: "codebuddy",
+          status: "claimed",
+          checkedAt: "2026-12-06T03:05:00.000Z",
+          dayKey: ctx.dayKey,
+          rewardAmount: 100,
+          rewardUnit: "credits",
+          balanceBefore: 500,
+          balanceAfter: 600,
+          balanceUnit: "credits",
+        };
+      }
+      return {
+        providerId: "minimax-code",
+        providerKind: "minimax",
+        status: ctx.mode === "inspect" ? "pending" : "claimed",
+        checkedAt: "2026-12-06T03:00:00.000Z",
+        dayKey: ctx.dayKey,
+        rewardAmount: 400,
+        rewardUnit: "credits",
+      };
+    });
+
+    const mgr = new CheckinManager({
+      paseoHome: () => home,
+      now: () => new Date("2026-12-06T03:00:00.000Z"),
+      listAccounts: async () => makeListed(accounts),
+      executeCheckin,
+      staggerMaxMs: 0,
+      pollIntervalMs: 999_999,
+      startupDelayMs: 999_999,
+    });
+    const fakePaseo = makeFakePaseo();
+
+    // Disable minimax-code for auto/claim sweeps; inspect should still query live status for it.
+    await mgr.updateSettings({ accountId: "minimax-code", accountEnabled: false });
+
+    const inspected = await mgr.runCheckin(fakePaseo, { mode: "inspect", force: true });
+    expect(inspected.results.map((r) => `${r.providerId}:${r.status}`)).toEqual([
+      "workbuddy:pending",
+      "minimax-code:pending",
+    ]);
+    expect(inspected.state.lastSweepAt).toBeNull();
+
+    // Subsequent claim sweep (force: false) DOES claim pending workbuddy and skips disabled minimax-code.
+    const claimed = await mgr.runCheckin(fakePaseo, { mode: "claim", force: false });
+    expect(claimed.results.map((r) => `${r.providerId}:${r.status}`)).toEqual(["workbuddy:claimed"]);
+    expect(claimed.state.lastSweepAt).not.toBeNull();
+    expect(claimed.state.records.workbuddy).toMatchObject({
+      status: "claimed",
+      balanceBefore: 500,
+      balanceAfter: 600,
+      rewardAmount: 100,
+    });
+
+    // Re-inspecting after claim preserves today's claimed status, balanceBefore, and rewardAmount while refreshing balanceAfter.
+    const reInspected = await mgr.runCheckin(fakePaseo, { mode: "inspect", force: true });
+    expect(reInspected.state.records.workbuddy).toMatchObject({
+      status: "claimed",
+      balanceBefore: 500,
+      balanceAfter: 620,
+      rewardAmount: 100,
+      balanceUnit: "credits",
+    });
+    expect(seenModes.some((m) => m.id === "workbuddy" && m.mode === "inspect")).toBe(true);
+    await mgr.dispose();
+  });
+
+  test("persists multi-host fleet snapshots across restarts and retries errors on manual claim sweep", async () => {
+    const home = await makeTempHome();
+    let attempt = 0;
+    const executeCheckin = vi.fn(async (ctx: CheckinExecutionContext): Promise<AccountCheckinRecord> => {
+      attempt += 1;
+      return {
+        providerId: ctx.account.id,
+        providerKind: "codebuddy",
+        status: attempt === 1 ? "error" : "claimed",
+        checkedAt: "2026-12-06T03:00:00.000Z",
+        dayKey: ctx.dayKey,
+        ...(attempt === 1 ? { message: "transient error" } : { rewardAmount: 100, rewardUnit: "credits" }),
+      };
+    });
+
+    const mgr1 = new CheckinManager({
+      paseoHome: () => home,
+      now: () => new Date("2026-12-06T03:00:00.000Z"),
+      listAccounts: async () => makeListed([makeAccount("workbuddy", { domesticPreset: "workbuddy" })]),
+      executeCheckin,
+      staggerMaxMs: 0,
+      pollIntervalMs: 999_999,
+      startupDelayMs: 999_999,
+    });
+
+    const fakePaseo = makeFakePaseo();
+    const first = await mgr1.runCheckin(fakePaseo, { mode: "claim", force: false });
+    expect(first.results[0]?.status).toBe("error");
+    // Manual batch claim retries error immediately without needing force: true.
+    const retry = await mgr1.runCheckin(fakePaseo, { mode: "claim", force: false });
+    expect(retry.results[0]?.status).toBe("claimed");
+
+    const saved = await mgr1.saveFleetSnapshot({
+      checkedAt: "2026-12-06T03:05:00.000Z",
+      hosts: [
+        {
+          serverId: "srv_idc",
+          hostLabel: "IDC美国服务器",
+          status: "ok",
+          checkedAt: "2026-12-06T03:05:00.000Z",
+          dayKey: "2026-12-06",
+          records: [
+            {
+              providerId: "workbuddy",
+              label: "WorkBuddy",
+              providerKind: "codebuddy",
+              status: "claimed",
+              checkedAt: "2026-12-06T03:05:00.000Z",
+              dayKey: "2026-12-06",
+              rewardAmount: 100,
+              rewardUnit: "credits",
+              balanceBefore: 500,
+              balanceAfter: 600,
+              balanceUnit: "credits",
+            },
+          ],
+        },
+      ],
+    });
+    expect(saved.fleetLastRunAt).toBe("2026-12-06T03:05:00.000Z");
+    expect(saved.fleetHosts?.srv_idc?.hostLabel).toBe("IDC美国服务器");
+    await mgr1.dispose();
+
+    const mgr2 = new CheckinManager({
+      paseoHome: () => home,
+      now: () => new Date("2026-12-06T03:10:00.000Z"),
+    });
+    const reloaded = await mgr2.getState();
+    expect(reloaded.fleetLastRunAt).toBe("2026-12-06T03:05:00.000Z");
+    expect(reloaded.fleetHosts?.srv_idc?.records[0]).toMatchObject({
+      providerId: "workbuddy",
+      status: "claimed",
+      balanceBefore: 500,
+      balanceAfter: 600,
+    });
+    await mgr2.dispose();
+  });
 });

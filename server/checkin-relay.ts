@@ -13,13 +13,17 @@ import {
   asRow,
   asString,
   makeRecord,
+  readBalanceAfterClaim,
   resolveHttpRequest,
   reuseDedupRecord,
+  roundBalance,
   sanitizeMessage,
   sha256Short,
   type CheckinExecutionContext,
   type Row,
 } from "./checkin-utils";
+
+const ONE_API_QUOTA_PER_USD = 500_000;
 
 const DEFAULT_RELAY_CHECKIN_PATHS = [
   "/api/user/checkin",
@@ -71,6 +75,59 @@ function extractRelayReward(body: Row, data: Row): { amount: number; unit: strin
     return { amount: creditVal, unit: "credits" };
   }
   return undefined;
+}
+
+interface RelaySelfInfo {
+  status: number;
+  isChallenge: boolean;
+  balanceUsd?: number;
+  alreadyCheckedIn?: boolean;
+}
+
+async function fetchRelaySelfInfo(
+  ctx: CheckinExecutionContext,
+  origin: string,
+  headers: Record<string, string>,
+  allowHttp: boolean,
+): Promise<RelaySelfInfo | null> {
+  const httpRequest = resolveHttpRequest(ctx.deps);
+  const route = accountHttpRoute(ctx.account);
+  try {
+    const res = await httpRequest({
+      url: `${origin}/api/user/self`,
+      method: "GET",
+      headers,
+      allowHttp,
+      route,
+    });
+    if (res.isChallenge) {
+      return { status: res.status, isChallenge: true };
+    }
+    if (res.status < 200 || res.status >= 300) {
+      return { status: res.status, isChallenge: false };
+    }
+    const body = asRow(res.body);
+    if (body.success === false) {
+      return { status: res.status, isChallenge: false };
+    }
+    const data = asRow(body.data);
+    const quota = asNumber(data.quota);
+    const balanceUsd =
+      quota !== undefined && quota >= 0 ? roundBalance(quota / ONE_API_QUOTA_PER_USD, 4) : undefined;
+    const alreadyCheckedIn =
+      data.checked_in === true ||
+      data.today_checked_in === true ||
+      data.has_checked_in === true ||
+      data.checkin_today === true;
+    return {
+      status: res.status,
+      isChallenge: false,
+      ...(balanceUsd !== undefined ? { balanceUsd } : {}),
+      ...(alreadyCheckedIn ? { alreadyCheckedIn: true } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function executeRelayCheckin(
@@ -136,8 +193,43 @@ export async function executeRelayCheckin(
   const candidatePaths = customPath ? [customPath] : [...DEFAULT_RELAY_CHECKIN_PATHS];
   const httpRequest = resolveHttpRequest(ctx.deps);
   const route = accountHttpRoute(ctx.account);
+  const inspectOnly = ctx.mode === "inspect";
 
   try {
+    const selfBefore = await fetchRelaySelfInfo(ctx, origin, headers, allowHttp);
+    const balanceBefore = selfBefore?.balanceUsd;
+    const balanceSameFields =
+      balanceBefore !== undefined
+        ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "USD" }
+        : {};
+
+    if (inspectOnly) {
+      if (selfBefore?.isChallenge) {
+        return makeRecord(ctx, "relay", "blocked", {
+          dedupKey,
+          message: "Relay check-in blocked by Cloudflare/CAPTCHA challenge.",
+        });
+      }
+      if (selfBefore && (selfBefore.status === 401 || selfBefore.status === 403)) {
+        return makeRecord(ctx, "relay", "auth_expired", {
+          dedupKey,
+          message: "Relay check-in credentials expired or unauthorized.",
+        });
+      }
+      if (selfBefore?.alreadyCheckedIn) {
+        return makeRecord(ctx, "relay", "already_checked_in", {
+          dedupKey,
+          ...balanceSameFields,
+          message: "Already checked in today.",
+        });
+      }
+      return makeRecord(ctx, "relay", "pending", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "Ready to claim today's check-in.",
+      });
+    }
+
     let sawNotFound = false;
 
     for (const candidatePath of candidatePaths) {
@@ -153,6 +245,7 @@ export async function executeRelayCheckin(
       if (res.isChallenge) {
         return makeRecord(ctx, "relay", "blocked", {
           dedupKey,
+          ...balanceSameFields,
           message: "Relay check-in blocked by Cloudflare/CAPTCHA challenge.",
         });
       }
@@ -190,6 +283,7 @@ export async function executeRelayCheckin(
       if (msg && ALREADY_CHECKED_IN_PATTERN.test(msg)) {
         return makeRecord(ctx, "relay", "already_checked_in", {
           dedupKey,
+          ...balanceSameFields,
           ...(reward ? { rewardAmount: reward.amount, rewardUnit: reward.unit } : {}),
           ...(streakDays !== undefined ? { streakDays } : {}),
           message: msg,
@@ -211,9 +305,27 @@ export async function executeRelayCheckin(
         (code === undefined || code === 0 || code === 200);
 
       if (isOk) {
+        const balanceAfter =
+          balanceBefore !== undefined
+            ? await readBalanceAfterClaim(
+                async () => (await fetchRelaySelfInfo(ctx, origin, headers, allowHttp))?.balanceUsd,
+                balanceBefore,
+                ctx.deps,
+              )
+            : undefined;
+        const derivedReward =
+          reward ??
+          (balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore
+            ? { amount: roundBalance(balanceAfter - balanceBefore, 4), unit: "USD" }
+            : undefined);
         return makeRecord(ctx, "relay", "claimed", {
           dedupKey,
-          ...(reward ? { rewardAmount: reward.amount, rewardUnit: reward.unit } : {}),
+          ...(balanceBefore !== undefined ? { balanceBefore } : {}),
+          ...(balanceAfter !== undefined ? { balanceAfter } : {}),
+          ...(balanceBefore !== undefined || balanceAfter !== undefined ? { balanceUnit: "USD" } : {}),
+          ...(derivedReward
+            ? { rewardAmount: derivedReward.amount, rewardUnit: derivedReward.unit }
+            : {}),
           ...(streakDays !== undefined ? { streakDays } : {}),
           message: sanitizeMessage(msg) ?? "Daily check-in claimed.",
         });
@@ -221,6 +333,7 @@ export async function executeRelayCheckin(
 
       return makeRecord(ctx, "relay", "error", {
         dedupKey,
+        ...balanceSameFields,
         message: sanitizeMessage(msg) ?? `Relay check-in failed (HTTP ${res.status}).`,
       });
     }
@@ -228,12 +341,14 @@ export async function executeRelayCheckin(
     if (sawNotFound) {
       return makeRecord(ctx, "relay", "unsupported", {
         dedupKey,
+        ...balanceSameFields,
         message: "Relay does not expose a supported check-in endpoint.",
       });
     }
 
     return makeRecord(ctx, "relay", "error", {
       dedupKey,
+      ...balanceSameFields,
       message: "Relay check-in failed.",
     });
   } catch (err) {

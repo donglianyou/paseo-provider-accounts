@@ -845,6 +845,24 @@
     "toastAccountAuthExpired": "{{label}}: сессия истекла. {{detail}}",
     "toastAccountBlocked": "{{label}}: заблокировано системой защиты. {{detail}}",
     "toastAccountUnsupported": "{{label}}: авточек-ин не поддерживается. {{detail}}",
-    "toastAccountError": "{{label}}: ошибка чек-ина. {{detail}}"
+    "toastAccountError": "{{label}}: ошибка чек-ина. {{detail}}",
+    "remoteReady": "Доступно удалённо",
+    "hostOffline": "Хост не в сети",
+    "remoteHint": "Чек-ин в один клик и получение баллов выполняются напрямую на {{host}}. Ежедневное расписание работает на {{pluginHost}}.",
+    "inspectAll": "Проверить баллы",
+    "runFleetAll": "Отметить все хосты",
+    "claimPointsNow": "Получить баллы",
+    "statusPending": "Можно получить",
+    "pendingSummary": "Ожидают: {{count}}",
+    "pointsGainedToday": "Получено сегодня: {{reward}}",
+    "balanceLabel": "Баланс {{balance}}",
+    "sharedWithHost": "Общий с {{host}}",
+    "fleetTitle": "Сводка по хостам",
+    "fleetHostOffline": "Не в сети",
+    "fleetHostError": "Ошибка",
+    "fleetHostSummary": "{{done}}/{{total}} готово",
+    "toastInspectSummary": "Проверка завершена: доступно {{pending}}, уже отмечено {{done}}, ошибок {{failed}}.",
+    "toastFleetSummary": "Чек-ин всех хостов завершён ({{ok}}/{{total}}): получено {{claimed}}, уже было {{already}}, ошибок {{failed}}.",
+    "toastAccountPending": "{{label}}: сегодня можно получить баллы{{detail}}."
   }
 }

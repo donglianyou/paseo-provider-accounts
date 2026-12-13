@@ -845,6 +845,24 @@
     "toastAccountAuthExpired": "{{label}}: 認証の有効期限が切れています。{{detail}}",
     "toastAccountBlocked": "{{label}}: リスク制御でブロックされました。{{detail}}",
     "toastAccountUnsupported": "{{label}}: 自動チェックイン非対応です。{{detail}}",
-    "toastAccountError": "{{label}}: チェックインに失敗しました。{{detail}}"
+    "toastAccountError": "{{label}}: チェックインに失敗しました。{{detail}}",
+    "remoteReady": "リモート実行可",
+    "hostOffline": "ホストオフライン",
+    "remoteHint": "{{host}} 上でワンクリックのチェックインとポイント受取を直接実行できます。毎日の自動スケジュールは {{pluginHost}} で動作します。",
+    "inspectAll": "ポイント確認",
+    "runFleetAll": "全ホスト一括チェックイン",
+    "claimPointsNow": "ポイント受取",
+    "statusPending": "受取可能",
+    "pendingSummary": "受取待ち {{count}}",
+    "pointsGainedToday": "本日受取 {{reward}}",
+    "balanceLabel": "残高 {{balance}}",
+    "sharedWithHost": "{{host}} と共有済み",
+    "fleetTitle": "マルチホスト チェックイン概要",
+    "fleetHostOffline": "オフライン",
+    "fleetHostError": "エラー",
+    "fleetHostSummary": "{{done}}/{{total}} 完了",
+    "toastInspectSummary": "確認完了: 受取可能 {{pending}} 件、済 {{done}} 件、異常 {{failed}} 件。",
+    "toastFleetSummary": "全ホスト完了 ({{ok}}/{{total}} 台): 新規 {{claimed}} 件、済 {{already}} 件、失敗 {{failed}} 件。",
+    "toastAccountPending": "{{label}} は本日のポイントを受け取れます{{detail}}。"
   }
 }

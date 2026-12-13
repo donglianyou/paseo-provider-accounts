@@ -49,6 +49,7 @@ import {
   remoteRelayQuotaRpc,
   runCheckinRpc,
   saveAccountRpc,
+  saveFleetCheckinRpc,
   saveSshRouteRpc,
   slugifyProviderId,
   startLoginRpc,
@@ -61,9 +62,12 @@ import {
   type AccountCheckinRecord,
   type AntigravityExportedAuth,
   type AntigravitySubmode,
+  type CheckinMode,
   type CheckinStateOutput,
   type DomesticAcpPreset,
   type EditableAccountKind,
+  type FleetAccountCheckinEntry,
+  type FleetHostCheckinSnapshot,
   type LanProxyProfile,
   type ListAccountsOutput,
   type LoginJobSnapshot,
@@ -120,6 +124,13 @@ import {
   submitRemoteLoginCode,
 } from "./remote-login";
 import { readRemoteAccountQuotaViaPaseoClient } from "./remote-quota";
+import {
+  buildDedupSeedFromState,
+  formatLocalDayKey,
+  mergeHostCheckinRecords,
+  runFleetCheckin,
+  runRemoteHostCheckinViaPaseoClient,
+} from "./remote-checkin";
 import {
   deleteSshRouteViaPaseoClient,
   listSshRoutesViaPaseoClient,
@@ -382,6 +393,7 @@ export function AccountsManagerView({
   const getCheckinState = useRpc(getCheckinStateRpc);
   const updateCheckinSettings = useRpc(updateCheckinSettingsRpc);
   const runCheckin = useRpc(runCheckinRpc);
+  const saveFleetCheckin = useRpc(saveFleetCheckinRpc);
   const readQuota = useRpc(accountQuotaRpc);
   const readRemoteRelayQuota = useRpc(remoteRelayQuotaRpc);
   const getRuntimeBundle = useRpc(getRuntimeBundleRpc);
@@ -430,6 +442,8 @@ export function AccountsManagerView({
   const [checkinLoading, setCheckinLoading] = useState(false);
   const [savingCheckinSettings, setSavingCheckinSettings] = useState(false);
   const [runningAllCheckin, setRunningAllCheckin] = useState(false);
+  const [inspectingAllCheckin, setInspectingAllCheckin] = useState(false);
+  const [runningFleetCheckin, setRunningFleetCheckin] = useState(false);
   const [runningCheckinIds, setRunningCheckinIds] = useState<Record<string, boolean>>({});
 
   const [modalOpen, setModalOpen] = useState(false);
@@ -551,7 +565,6 @@ export function AccountsManagerView({
       const generation = ++loadGeneration.current;
       if (!isTargetOnline) {
         setLoadedAccounts(null);
-        setCheckinState(null);
         setCheckinLoading(false);
         setLoading(false);
         setRefreshing(false);
@@ -560,12 +573,7 @@ export function AccountsManagerView({
       }
       if (silent) setRefreshing(true);
       else setLoading(true);
-      if (isLocalPluginHost) {
-        if (!silent) setCheckinLoading(true);
-      } else {
-        setCheckinState(null);
-        setCheckinLoading(false);
-      }
+      if (!silent) setCheckinLoading(true);
       setLoadError(null);
       try {
         if (modelCheck) {
@@ -582,12 +590,15 @@ export function AccountsManagerView({
               data: modelCheck && previous?.serverId === activeHost.serverId
                 ? withNewRemoteModels(previous.data, result) : result,
             }));
-            setCheckinState(nextCheckin);
+            if (nextCheckin) setCheckinState(nextCheckin);
           }
         } else {
-          const result = await listAccountsViaPaseoClient(activeHost.serverId, {
-            ensureRuntime: () => ensureRemoteRuntime(activeHost.serverId),
-          });
+          const [result, nextCheckin] = await Promise.all([
+            listAccountsViaPaseoClient(activeHost.serverId, {
+              ensureRuntime: () => ensureRemoteRuntime(activeHost.serverId),
+            }),
+            getCheckinState({}).catch(() => null),
+          ]);
           if (generation === loadGeneration.current) {
             setLoadedAccounts((previous) => {
               const sameHost = previous?.serverId === activeHost.serverId;
@@ -595,6 +606,7 @@ export function AccountsManagerView({
                 sameHost && modelCheck ? withNewRemoteModels(previous.data, result) : result;
               return { serverId: activeHost.serverId, generation, data: nextData };
             });
+            if (nextCheckin) setCheckinState(nextCheckin);
           }
         }
       } catch (err) {
@@ -727,11 +739,41 @@ export function AccountsManagerView({
   const showCheckinPanel = useMemo(
     () =>
       data !== null &&
-      accounts.some(
+      (accounts.some(
         (account) => getAccountCheckinCapability(account).supported || isRelayAccountKind(account),
-      ),
-    [data, accounts],
+      ) ||
+        Object.keys(checkinState?.fleetHosts ?? {}).length > 0),
+    [data, accounts, checkinState?.fleetHosts],
   );
+
+  const activeHostRecords = useMemo<Record<string, FleetAccountCheckinEntry>>(() => {
+    const out: Record<string, FleetAccountCheckinEntry> = {};
+    if (!checkinState) return out;
+    if (isLocalPluginHost) {
+      for (const [id, rec] of Object.entries(checkinState.records)) {
+        out[id] = rec;
+      }
+      const fleetLocal = checkinState.fleetHosts?.[host.id];
+      if (fleetLocal && fleetLocal.dayKey === checkinState.todayKey) {
+        for (const rec of fleetLocal.records) {
+          if (out[rec.providerId] && rec.sharedWithHostLabel && !out[rec.providerId]!.sharedWithHostLabel) {
+            out[rec.providerId] = {
+              ...out[rec.providerId]!,
+              sharedWithHostLabel: rec.sharedWithHostLabel,
+            };
+          }
+        }
+      }
+      return out;
+    }
+    const remoteSnap = checkinState.fleetHosts?.[activeHost.serverId];
+    if (remoteSnap) {
+      for (const rec of remoteSnap.records) {
+        out[rec.providerId] = rec;
+      }
+    }
+    return out;
+  }, [checkinState, isLocalPluginHost, host.id, activeHost.serverId]);
 
   const counts = useMemo(() => {
     let builtin = 0;
@@ -2091,15 +2133,58 @@ export function AccountsManagerView({
   const formatRecordDetail = useCallback(
     (record: AccountCheckinRecord | undefined): string => {
       if (!record) return "";
+      const fmtVal = (val: number, unit?: string) => {
+        const formatted = new Intl.NumberFormat(locale, { maximumFractionDigits: 4 }).format(val);
+        return unit === "USD" ? `$${formatted}` : `${formatted}${unit ? ` ${unit}` : ""}`;
+      };
+      const parts: string[] = [];
       if (record.rewardAmount !== undefined) {
-        const formatted = new Intl.NumberFormat(locale, { maximumFractionDigits: 4 }).format(
-          record.rewardAmount,
-        );
-        return ` (+${formatted}${record.rewardUnit ? ` ${record.rewardUnit}` : ""})`;
+        parts.push(`+${fmtVal(record.rewardAmount, record.rewardUnit)}`);
       }
-      return "";
+      if (
+        record.balanceBefore !== undefined &&
+        record.balanceAfter !== undefined &&
+        record.balanceAfter !== record.balanceBefore
+      ) {
+        parts.push(
+          `${fmtVal(record.balanceBefore, record.balanceUnit)} → ${fmtVal(record.balanceAfter, record.balanceUnit)}`,
+        );
+      } else if (record.balanceAfter !== undefined || record.balanceBefore !== undefined) {
+        const cur = record.balanceAfter ?? record.balanceBefore!;
+        parts.push(t("checkin.balanceLabel", { balance: fmtVal(cur, record.balanceUnit) }));
+      }
+      return parts.length > 0 ? ` (${parts.join(" · ")})` : "";
     },
-    [locale],
+    [locale, t],
+  );
+
+  const persistLocalHostFleetSnapshot = useCallback(
+    async (nextState: CheckinStateOutput, localAccounts: readonly ManagedAccount[]) => {
+      const checkedAt = new Date().toISOString();
+      const labelById = new Map(localAccounts.map((a) => [a.id, a.label]));
+      const entries: FleetAccountCheckinEntry[] = [];
+      for (const rec of Object.values(nextState.records)) {
+        if (rec.dayKey !== nextState.todayKey) continue;
+        entries.push({
+          ...rec,
+          ...(labelById.get(rec.providerId) ? { label: labelById.get(rec.providerId) } : {}),
+        });
+      }
+      const snapshot: FleetHostCheckinSnapshot = {
+        serverId: host.id,
+        hostLabel: host.label,
+        status: "ok",
+        checkedAt,
+        dayKey: nextState.todayKey,
+        records: entries,
+      };
+      try {
+        return await saveFleetCheckin({ checkedAt, hosts: [snapshot] });
+      } catch {
+        return nextState;
+      }
+    },
+    [host.id, host.label, saveFleetCheckin],
   );
 
   const handleUpdateCheckinSettings = useCallback(
@@ -2147,39 +2232,209 @@ export function AccountsManagerView({
     [isLocalPluginHost, updateCheckinSettings, toast, t],
   );
 
-  const handleRunAllCheckin = useCallback(async () => {
-    if (!isLocalPluginHost) return;
-    setRunningAllCheckin(true);
-    try {
-      const res = await runCheckin({ force: false });
-      setCheckinState(res.state);
-      if (res.results.length === 0) {
-        toast.show(t("checkin.toastNothingToRun"), { variant: "info" });
-        return;
+  const handleRunActiveHostCheckin = useCallback(
+    async (mode: CheckinMode) => {
+      if (!isTargetOnline) return;
+      if (mode === "inspect") setInspectingAllCheckin(true);
+      else setRunningAllCheckin(true);
+      try {
+        let results: AccountCheckinRecord[];
+        if (isLocalPluginHost) {
+          const res = await runCheckin({ force: mode === "inspect", mode });
+          results = res.results;
+          const saved = await persistLocalHostFleetSnapshot(res.state, accounts);
+          setCheckinState(saved);
+        } else {
+          const timezone = checkinState?.timezone || "Asia/Shanghai";
+          const dayKey = checkinState?.todayKey || formatLocalDayKey(new Date(), timezone);
+          const completedByDedupKey =
+            mode === "claim"
+              ? buildDedupSeedFromState(checkinState, host.id, host.label, activeHost.serverId)
+              : undefined;
+          const remoteResults = await runRemoteHostCheckinViaPaseoClient({
+            serverId: activeHost.serverId,
+            hostLabel: activeHost.label,
+            accounts,
+            mode,
+            dayKey,
+            timezone,
+            completedByDedupKey,
+            ensureRuntime: () =>
+              ensureRemoteRuntime(activeHost.serverId, { forceWhenPluginEnabled: true }),
+          });
+          results = remoteResults;
+          const checkedAt = new Date().toISOString();
+          const existingSnap = checkinState?.fleetHosts?.[activeHost.serverId];
+          const existingRecords =
+            existingSnap && existingSnap.dayKey === dayKey ? existingSnap.records : [];
+          const mergedRecords = mergeHostCheckinRecords(existingRecords, remoteResults, dayKey, mode);
+          const snapshot: FleetHostCheckinSnapshot = {
+            serverId: activeHost.serverId,
+            hostLabel: activeHost.label,
+            status: "ok",
+            checkedAt,
+            dayKey,
+            records: mergedRecords,
+          };
+          const saved = await saveFleetCheckin({ checkedAt, hosts: [snapshot] });
+          setCheckinState(saved);
+        }
+
+        if (results.length === 0) {
+          toast.show(t("checkin.toastNothingToRun"), { variant: "info" });
+          return;
+        }
+        if (mode === "inspect") {
+          const pending = results.filter((r) => r.status === "pending").length;
+          const done = results.filter(
+            (r) => r.status === "claimed" || r.status === "already_checked_in",
+          ).length;
+          const failed = results.filter(
+            (r) => r.status === "error" || r.status === "auth_expired" || r.status === "blocked",
+          ).length;
+          toast.show(t("checkin.toastInspectSummary", { pending, done, failed }), {
+            variant: failed > 0 ? "warning" : "info",
+          });
+          return;
+        }
+        const claimed = results.filter((r) => r.status === "claimed").length;
+        const already = results.filter((r) => r.status === "already_checked_in").length;
+        const failed = results.filter(
+          (r) => r.status === "error" || r.status === "auth_expired" || r.status === "blocked",
+        ).length;
+        toast.show(t("checkin.toastSweepSummary", { claimed, already, failed }), {
+          variant: failed > 0 ? "warning" : "success",
+        });
+      } catch (err) {
+        toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
+      } finally {
+        if (mode === "inspect") setInspectingAllCheckin(false);
+        else setRunningAllCheckin(false);
       }
-      const claimed = res.results.filter((r) => r.status === "claimed").length;
-      const already = res.results.filter((r) => r.status === "already_checked_in").length;
-      const failed = res.results.filter(
+    },
+    [
+      isTargetOnline,
+      isLocalPluginHost,
+      runCheckin,
+      persistLocalHostFleetSnapshot,
+      accounts,
+      checkinState,
+      host.id,
+      host.label,
+      activeHost.serverId,
+      activeHost.label,
+      ensureRemoteRuntime,
+      saveFleetCheckin,
+      toast,
+      t,
+    ],
+  );
+
+  const handleRunFleetCheckin = useCallback(async () => {
+    setRunningFleetCheckin(true);
+    try {
+      const fleet = await runFleetCheckin({
+        hosts: hostEntries,
+        pluginHostId: host.id,
+        pluginHostLabel: host.label,
+        activeHostId: activeHost.serverId,
+        activeHostAccounts: accounts,
+        currentState: checkinState,
+        mode: "claim",
+        runLocalCheckin: runCheckin,
+        listLocalAccounts: () => listAccounts({}),
+        ensureRuntime: (serverId) => ensureRemoteRuntime(serverId, { forceWhenPluginEnabled: true }),
+      });
+      const saved = await saveFleetCheckin({
+        checkedAt: fleet.checkedAt,
+        hosts: fleet.hosts,
+      });
+      setCheckinState(saved);
+      const okHosts = fleet.hosts.filter((h) => h.status === "ok").length;
+      const claimed = fleet.allResults.filter((r) => r.status === "claimed").length;
+      const already = fleet.allResults.filter((r) => r.status === "already_checked_in").length;
+      const failed = fleet.allResults.filter(
         (r) => r.status === "error" || r.status === "auth_expired" || r.status === "blocked",
       ).length;
-      toast.show(t("checkin.toastSweepSummary", { claimed, already, failed }), {
-        variant: failed > 0 ? "warning" : "success",
-      });
+      toast.show(
+        t("checkin.toastFleetSummary", {
+          ok: okHosts,
+          total: fleet.hosts.length,
+          claimed,
+          already,
+          failed,
+        }),
+        { variant: failed > 0 || okHosts < fleet.hosts.length ? "warning" : "success" },
+      );
     } catch (err) {
       toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
     } finally {
-      setRunningAllCheckin(false);
+      setRunningFleetCheckin(false);
     }
-  }, [isLocalPluginHost, runCheckin, toast, t]);
+  }, [
+    hostEntries,
+    host.id,
+    host.label,
+    activeHost.serverId,
+    accounts,
+    checkinState,
+    runCheckin,
+    listAccounts,
+    ensureRemoteRuntime,
+    saveFleetCheckin,
+    toast,
+    t,
+  ]);
 
   const handleRunAccountCheckin = useCallback(
     async (account: ManagedAccount) => {
-      if (!isLocalPluginHost) return;
+      if (!isTargetOnline) return;
       setRunningCheckinIds((prev) => ({ ...prev, [account.id]: true }));
       try {
-        const res = await runCheckin({ provider: account.id, force: true });
-        setCheckinState(res.state);
-        const rec = res.results.find((r) => r.providerId === account.id) ?? res.results[0];
+        let rec: AccountCheckinRecord | undefined;
+        if (isLocalPluginHost) {
+          const res = await runCheckin({ provider: account.id, force: true, mode: "claim" });
+          const saved = await persistLocalHostFleetSnapshot(res.state, accounts);
+          setCheckinState(saved);
+          rec = res.results.find((r) => r.providerId === account.id) ?? res.results[0];
+        } else {
+          const timezone = checkinState?.timezone || "Asia/Shanghai";
+          const dayKey = checkinState?.todayKey || formatLocalDayKey(new Date(), timezone);
+          const remoteResults = await runRemoteHostCheckinViaPaseoClient({
+            serverId: activeHost.serverId,
+            hostLabel: activeHost.label,
+            accounts,
+            providerId: account.id,
+            mode: "claim",
+            dayKey,
+            timezone,
+            ensureRuntime: () =>
+              ensureRemoteRuntime(activeHost.serverId, { forceWhenPluginEnabled: true }),
+          });
+          rec = remoteResults.find((r) => r.providerId === account.id) ?? remoteResults[0];
+          if (remoteResults.length > 0) {
+            const checkedAt = new Date().toISOString();
+            const existingSnap = checkinState?.fleetHosts?.[activeHost.serverId];
+            const existingRecords =
+              existingSnap && existingSnap.dayKey === dayKey ? existingSnap.records : [];
+            const mergedRecords = mergeHostCheckinRecords(
+              existingRecords,
+              remoteResults,
+              dayKey,
+              "claim",
+            );
+            const snapshot: FleetHostCheckinSnapshot = {
+              serverId: activeHost.serverId,
+              hostLabel: activeHost.label,
+              status: "ok",
+              checkedAt,
+              dayKey,
+              records: mergedRecords,
+            };
+            const saved = await saveFleetCheckin({ checkedAt, hosts: [snapshot] });
+            setCheckinState(saved);
+          }
+        }
         if (!rec) {
           toast.show(t("checkin.toastNothingToRun"), { variant: "info" });
           return;
@@ -2187,6 +2442,11 @@ export function AccountsManagerView({
         const detail = formatRecordDetail(rec);
         const msg = rec.message?.trim() ?? "";
         switch (rec.status) {
+          case "pending":
+            toast.show(t("checkin.toastAccountPending", { label: account.label, detail }), {
+              variant: "info",
+            });
+            break;
           case "claimed":
             toast.show(t("checkin.toastAccountClaimed", { label: account.label, detail }), {
               variant: "success",
@@ -2231,7 +2491,21 @@ export function AccountsManagerView({
         });
       }
     },
-    [isLocalPluginHost, runCheckin, formatRecordDetail, toast, t],
+    [
+      isTargetOnline,
+      isLocalPluginHost,
+      runCheckin,
+      persistLocalHostFleetSnapshot,
+      accounts,
+      checkinState,
+      activeHost.serverId,
+      activeHost.label,
+      ensureRemoteRuntime,
+      saveFleetCheckin,
+      formatRecordDetail,
+      toast,
+      t,
+    ],
   );
 
   const defaultCreateKindForFilter: EditableAccountKind =
@@ -2614,17 +2888,27 @@ export function AccountsManagerView({
       {showCheckinPanel ? (
         <CheckinPanel
           accounts={accounts}
-          state={isLocalPluginHost ? checkinState : null}
-          supportedHost={isLocalPluginHost}
-          targetHostLabel={activeHost.label}
+          state={checkinState}
+          activeHostId={activeHost.serverId}
+          activeHostLabel={activeHost.label}
+          pluginHostLabel={host.label}
+          isLocalHost={isLocalPluginHost}
+          hostOnline={isTargetOnline}
+          hostRecords={activeHostRecords}
+          hostCount={hostEntries.length}
           loading={checkinLoading}
           savingSettings={savingCheckinSettings}
           runningAll={runningAllCheckin}
+          inspectingAll={inspectingAllCheckin}
+          runningFleet={runningFleetCheckin}
           compact={compact}
           theme={theme}
           onToggleGlobal={(enabled) => void handleUpdateCheckinSettings({ enabled })}
           onSaveScheduleTime={(scheduleTime) => void handleUpdateCheckinSettings({ scheduleTime })}
-          onRunAll={() => void handleRunAllCheckin()}
+          onRunAll={() => void handleRunActiveHostCheckin("claim")}
+          onInspectAll={() => void handleRunActiveHostCheckin("inspect")}
+          onRunFleetAll={hostEntries.length > 1 ? () => void handleRunFleetCheckin() : undefined}
+          onSelectHost={(serverId) => setSelectedServerId(serverId)}
         />
       ) : null}
 
@@ -2709,9 +2993,16 @@ export function AccountsManagerView({
               canDeployToOtherHosts={canDeployToOtherHosts}
               busy={busyId === account.id}
               theme={theme}
-              checkinState={isLocalPluginHost ? checkinState : null}
-              checkinSupportedHost={isLocalPluginHost}
-              checkinBusy={Boolean(runningCheckinIds[account.id]) || runningAllCheckin}
+              checkinState={checkinState}
+              checkinRecord={activeHostRecords[account.id] ?? null}
+              checkinSupportedHost={isTargetOnline}
+              checkinCanToggleAuto={isLocalPluginHost}
+              checkinBusy={
+                Boolean(runningCheckinIds[account.id]) ||
+                runningAllCheckin ||
+                inspectingAllCheckin ||
+                runningFleetCheckin
+              }
               onToggleCheckin={(acc, enabled) =>
                 void handleUpdateCheckinSettings({
                   accountId: acc.id,

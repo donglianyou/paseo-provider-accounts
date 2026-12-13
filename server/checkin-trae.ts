@@ -11,6 +11,7 @@ import {
   expandHomeWithBase,
   makeRecord,
   parseTimestampMs,
+  readBalanceAfterClaim,
   readJsonFile,
   resolveHomeDir,
   resolveHttpRequest,
@@ -18,6 +19,7 @@ import {
   resolvePlatform,
   resolveProcessEnv,
   reuseDedupRecord,
+  roundBalance,
   sanitizeMessage,
   sha256Short,
   type CheckinExecutionContext,
@@ -280,6 +282,47 @@ async function resolveTraeDesktopSession(
   return { token, userId, deviceId, expiredAtMs };
 }
 
+async function fetchTraeCreditsBalance(
+  ctx: CheckinExecutionContext,
+  headers: Record<string, string>,
+): Promise<number | undefined> {
+  const httpRequest = resolveHttpRequest(ctx.deps);
+  const route = accountHttpRoute(ctx.account);
+  try {
+    const res = await httpRequest({
+      url: `${TRAE_CN_API_ORIGIN}/trae/api/v2/pay/ide_user_ent_usage`,
+      method: "POST",
+      headers,
+      body: { require_usage: true, req_source: 1 },
+      route,
+    });
+    if (res.status < 200 || res.status >= 300) return undefined;
+    const body = asRow(res.body);
+    const data = asRow(body.data);
+    const payload = Object.keys(data).length > 0 ? data : body;
+    const total = asNumber(payload.total_balance);
+    if (total !== undefined && total >= 0) {
+      return roundBalance(total, 2);
+    }
+    if (Array.isArray(payload.balance_summary)) {
+      let sum = 0;
+      let found = false;
+      for (const entry of payload.balance_summary) {
+        const item = asRow(entry);
+        const bal = asNumber(item.total_balance);
+        if (bal !== undefined && bal >= 0) {
+          sum += bal;
+          found = true;
+        }
+      }
+      if (found) return roundBalance(sum, 2);
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function executeTraeCheckin(
   ctx: CheckinExecutionContext,
 ): Promise<AccountCheckinRecord> {
@@ -324,19 +367,29 @@ export async function executeTraeCheckin(
 
   const httpRequest = resolveHttpRequest(ctx.deps);
   const route = accountHttpRoute(ctx.account);
+  const inspectOnly = ctx.mode === "inspect";
 
   try {
-    // 1) Status check
-    const statusRes = await httpRequest({
-      url: `${TRAE_CN_API_ORIGIN}/trae/api/v2/ug/checkin_credits/status`,
-      method: "POST",
-      headers,
-      body: { req_source: 1 },
-      route,
-    });
+    // 1) Status check + pre-claim credits balance
+    const [statusRes, balanceBefore] = await Promise.all([
+      httpRequest({
+        url: `${TRAE_CN_API_ORIGIN}/trae/api/v2/ug/checkin_credits/status`,
+        method: "POST",
+        headers,
+        body: { req_source: 1 },
+        route,
+      }),
+      fetchTraeCreditsBalance(ctx, headers),
+    ]);
+    const balanceSameFields =
+      balanceBefore !== undefined
+        ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" }
+        : {};
+
     if (statusRes.isChallenge) {
       return makeRecord(ctx, "trae-cn", "blocked", {
         dedupKey,
+        ...balanceSameFields,
         message: "TRAE CN check-in blocked by anti-bot challenge.",
       });
     }
@@ -357,7 +410,7 @@ export async function executeTraeCheckin(
       asString(statusPayload.message) ||
       asString(statusRes.rawText);
 
-    if (statusCode === 1002) {
+    if (statusCode === 1001 || statusCode === 1002) {
       return makeRecord(ctx, "trae-cn", "auth_expired", {
         dedupKey,
         message: statusMsg ?? "TRAE CN session expired. Please sign in again.",
@@ -366,12 +419,14 @@ export async function executeTraeCheckin(
     if (statusCode === 9090 || statusPayload.enable === false) {
       return makeRecord(ctx, "trae-cn", "no_campaign", {
         dedupKey,
+        ...balanceSameFields,
         message: statusMsg ?? "TRAE CN check-in campaign is not active.",
       });
     }
     if (statusCode === 9095 || statusCode === 9074) {
       return makeRecord(ctx, "trae-cn", "blocked", {
         dedupKey,
+        ...balanceSameFields,
         message: statusMsg ?? "Device daily check-in limit reached.",
       });
     }
@@ -382,6 +437,7 @@ export async function executeTraeCheckin(
     ) {
       return makeRecord(ctx, "trae-cn", "error", {
         dedupKey,
+        ...balanceSameFields,
         message:
           sanitizeMessage(statusMsg) ??
           `TRAE CN status check failed (HTTP ${statusRes.status}${statusCode !== undefined ? `, code ${statusCode}` : ""}).`,
@@ -392,8 +448,18 @@ export async function executeTraeCheckin(
     if (statusPayload.checked_in === true) {
       return makeRecord(ctx, "trae-cn", "already_checked_in", {
         dedupKey,
+        ...balanceSameFields,
         ...(statusCredits !== undefined ? { rewardAmount: statusCredits, rewardUnit: "credits" } : {}),
         message: "Already checked in today.",
+      });
+    }
+
+    if (inspectOnly) {
+      return makeRecord(ctx, "trae-cn", "pending", {
+        dedupKey,
+        ...balanceSameFields,
+        ...(statusCredits !== undefined ? { rewardAmount: statusCredits, rewardUnit: "credits" } : {}),
+        message: "Ready to claim today's check-in.",
       });
     }
 
@@ -408,6 +474,7 @@ export async function executeTraeCheckin(
     if (claimRes.isChallenge) {
       return makeRecord(ctx, "trae-cn", "blocked", {
         dedupKey,
+        ...balanceSameFields,
         message: "TRAE CN check-in blocked by anti-bot challenge.",
       });
     }
@@ -428,7 +495,7 @@ export async function executeTraeCheckin(
       asString(claimPayload.message) ||
       asString(claimRes.rawText);
 
-    if (claimCode === 1002) {
+    if (claimCode === 1001 || claimCode === 1002) {
       return makeRecord(ctx, "trae-cn", "auth_expired", {
         dedupKey,
         message: claimMsg ?? "TRAE CN session expired. Please sign in again.",
@@ -437,19 +504,34 @@ export async function executeTraeCheckin(
     if (claimCode === 9090) {
       return makeRecord(ctx, "trae-cn", "no_campaign", {
         dedupKey,
+        ...balanceSameFields,
         message: claimMsg ?? "TRAE CN check-in campaign is not active.",
       });
     }
     if (claimCode === 9095 || claimCode === 9074) {
       return makeRecord(ctx, "trae-cn", "blocked", {
         dedupKey,
+        ...balanceSameFields,
         message: claimMsg ?? "Device daily check-in limit reached.",
       });
     }
     if (claimRes.status >= 200 && claimRes.status < 300 && (claimCode === 0 || claimCode === undefined)) {
-      const rewardAmount = asNumber(claimPayload.credits ?? claimBody.credits ?? statusCredits);
+      const balanceAfter = await readBalanceAfterClaim(
+        () => fetchTraeCreditsBalance(ctx, headers),
+        balanceBefore,
+        ctx.deps,
+      );
+      const rawReward = asNumber(claimPayload.credits ?? claimBody.credits ?? statusCredits);
+      const rewardAmount =
+        rawReward ??
+        (balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore
+          ? roundBalance(balanceAfter - balanceBefore, 2)
+          : undefined);
       return makeRecord(ctx, "trae-cn", "claimed", {
         dedupKey,
+        ...(balanceBefore !== undefined ? { balanceBefore } : {}),
+        ...(balanceAfter !== undefined ? { balanceAfter } : {}),
+        ...(balanceBefore !== undefined || balanceAfter !== undefined ? { balanceUnit: "credits" } : {}),
         ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
         message: "Daily check-in claimed.",
       });
@@ -457,6 +539,7 @@ export async function executeTraeCheckin(
 
     return makeRecord(ctx, "trae-cn", "error", {
       dedupKey,
+      ...balanceSameFields,
       message:
         sanitizeMessage(claimMsg) ??
         `TRAE CN check-in failed (HTTP ${claimRes.status}${claimCode !== undefined ? `, code ${claimCode}` : ""}).`,

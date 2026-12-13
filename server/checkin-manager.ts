@@ -8,9 +8,12 @@ import {
   DEFAULT_CHECKIN_TIME,
   DEFAULT_CHECKIN_TIMEZONE,
   AccountCheckinRecordSchema,
+  FleetHostCheckinSnapshotSchema,
   getAccountCheckinCapability,
   type AccountCheckinRecord,
+  type CheckinMode,
   type CheckinStateOutput,
+  type FleetHostCheckinSnapshot,
   type ListAccountsOutput,
 } from "../shared/contracts";
 import { listAccounts, type RawProviderConfig } from "./accounts";
@@ -36,6 +39,8 @@ const PersistedCheckinStateSchema = z.object({
   disabledAccountIds: z.array(z.string()).default([]),
   lastSweepAt: z.string().datetime().nullable().default(null),
   records: z.record(z.string(), AccountCheckinRecordSchema).default({}),
+  fleetLastRunAt: z.string().datetime().nullable().default(null),
+  fleetHosts: z.record(z.string(), FleetHostCheckinSnapshotSchema).default({}),
 });
 type PersistedCheckinState = z.infer<typeof PersistedCheckinStateSchema>;
 
@@ -67,6 +72,12 @@ export interface UpdateCheckinSettingsInput {
 export interface RunCheckinInput {
   provider?: string;
   force?: boolean;
+  mode?: CheckinMode;
+}
+
+export interface SaveFleetCheckinInput {
+  checkedAt?: string;
+  hosts: FleetHostCheckinSnapshot[];
 }
 
 function resolvePaseoHome(deps?: CheckinManagerDeps): string {
@@ -206,6 +217,8 @@ function defaultState(): PersistedCheckinState {
     disabledAccountIds: [],
     lastSweepAt: null,
     records: {},
+    fleetLastRunAt: null,
+    fleetHosts: {},
   };
 }
 
@@ -213,16 +226,65 @@ function isDoneForToday(
   record: AccountCheckinRecord | undefined,
   todayKey: string,
   nowMs: number,
-  allowErrorRetry: boolean,
+  scheduled: boolean,
 ): boolean {
   if (!record || record.dayKey !== todayKey) return false;
-  if (record.status === "error" && allowErrorRetry) {
+  if (record.status === "pending") return false;
+  if (!scheduled && (record.status === "error" || record.status === "auth_expired")) {
+    return false;
+  }
+  if (record.status === "error" && scheduled) {
     const checkedMs = Date.parse(record.checkedAt);
     if (Number.isFinite(checkedMs) && nowMs - checkedMs >= ERROR_RETRY_COOLDOWN_MS) {
       return false;
     }
   }
   return true;
+}
+
+function mergeInspectedRecord(
+  previous: AccountCheckinRecord | undefined,
+  next: AccountCheckinRecord,
+  todayKey: string,
+): AccountCheckinRecord {
+  if (
+    previous &&
+    previous.dayKey === todayKey &&
+    previous.status === "claimed" &&
+    next.status === "already_checked_in"
+  ) {
+    return {
+      ...next,
+      status: "claimed",
+      ...(previous.balanceBefore !== undefined
+        ? { balanceBefore: previous.balanceBefore }
+        : next.balanceBefore !== undefined
+          ? { balanceBefore: next.balanceBefore }
+          : {}),
+      ...(next.balanceAfter !== undefined
+        ? { balanceAfter: next.balanceAfter }
+        : previous.balanceAfter !== undefined
+          ? { balanceAfter: previous.balanceAfter }
+          : {}),
+      ...(next.balanceUnit || previous.balanceUnit
+        ? { balanceUnit: next.balanceUnit ?? previous.balanceUnit }
+        : {}),
+      ...(previous.rewardAmount !== undefined
+        ? { rewardAmount: previous.rewardAmount }
+        : next.rewardAmount !== undefined
+          ? { rewardAmount: next.rewardAmount }
+          : {}),
+      ...(previous.rewardUnit || next.rewardUnit
+        ? { rewardUnit: previous.rewardUnit ?? next.rewardUnit }
+        : {}),
+      ...(next.streakDays !== undefined
+        ? { streakDays: next.streakDays }
+        : previous.streakDays !== undefined
+          ? { streakDays: previous.streakDays }
+          : {}),
+    };
+  }
+  return next;
 }
 
 function createDiskFallbackPaseo(paseoHome: string): PaseoApi {
@@ -251,7 +313,7 @@ export class CheckinManager {
   private state: PersistedCheckinState = defaultState();
   private loadPromise: Promise<void> | null = null;
   private saveChain: Promise<void> = Promise.resolve();
-  private activeSweep: Promise<AccountCheckinRecord[]> | null = null;
+  private readonly activeSweeps = new Map<CheckinMode, Promise<AccountCheckinRecord[]>>();
   private readonly inflightProviders = new Map<string, Promise<AccountCheckinRecord>>();
   private started = false;
   private disposed = false;
@@ -317,6 +379,8 @@ export class CheckinManager {
       nextRunAt: computeNextRunAt(now, this.state.enabled, this.state.scheduleTime, tz, alreadySweptToday),
       disabledAccountIds: [...this.state.disabledAccountIds],
       records: { ...this.state.records },
+      fleetLastRunAt: this.state.fleetLastRunAt,
+      fleetHosts: { ...this.state.fleetHosts },
     };
   }
 
@@ -403,7 +467,7 @@ export class CheckinManager {
     }
 
     const paseo = this.paseo ?? createDiskFallbackPaseo(resolvePaseoHome(this.deps));
-    const res = await this.executeSweep(paseo, { force: false, scheduled: true });
+    const res = await this.executeSweep(paseo, { force: false, scheduled: true, mode: "claim" });
     return res;
   }
 
@@ -417,6 +481,7 @@ export class CheckinManager {
       provider: input.provider,
       force: Boolean(input.force),
       scheduled: false,
+      mode: input.mode ?? "claim",
     });
     return {
       results,
@@ -424,12 +489,24 @@ export class CheckinManager {
     };
   }
 
+  async saveFleetSnapshot(input: SaveFleetCheckinInput): Promise<CheckinStateOutput> {
+    await this.ensureLoaded();
+    for (const hostSnap of input.hosts) {
+      this.state.fleetHosts[hostSnap.serverId] = hostSnap;
+    }
+    this.state.fleetLastRunAt = input.checkedAt ?? this.now().toISOString();
+    await this.persist();
+    return this.buildStateOutput();
+  }
+
   private async executeSweep(
     paseo: PaseoApi,
-    opts: { provider?: string; force: boolean; scheduled: boolean },
+    opts: { provider?: string; force: boolean; scheduled: boolean; mode: CheckinMode },
   ): Promise<AccountCheckinRecord[]> {
-    if (!opts.provider && this.activeSweep) {
-      return this.activeSweep;
+    const inspectOnly = opts.mode === "inspect";
+    if (!opts.provider) {
+      const existingSweep = this.activeSweeps.get(opts.mode);
+      if (existingSweep) return existingSweep;
     }
 
     const runner = async (): Promise<AccountCheckinRecord[]> => {
@@ -458,17 +535,21 @@ export class CheckinManager {
       const targets = listed.accounts.filter((acc) => {
         if (opts.provider) return acc.id === opts.provider;
         if (!acc.enabled) return false;
-        if (disabledSet.has(acc.id)) return false;
+        if (!inspectOnly && disabledSet.has(acc.id)) return false;
         const cap = getAccountCheckinCapability(acc);
         if (!cap.supported) return false;
-        if (!opts.force && isDoneForToday(this.state.records[acc.id], todayKey, nowMs, opts.scheduled)) {
+        if (
+          !inspectOnly &&
+          !opts.force &&
+          isDoneForToday(this.state.records[acc.id], todayKey, nowMs, opts.scheduled)
+        ) {
           return false;
         }
         return true;
       });
 
       if (targets.length === 0) {
-        if (opts.scheduled && !opts.provider) {
+        if (opts.scheduled && !opts.provider && !inspectOnly) {
           this.state.lastSweepAt = this.now().toISOString();
           await this.persist();
         }
@@ -494,7 +575,8 @@ export class CheckinManager {
           if (delayMs > 0) await sleepFn(delayMs);
         }
 
-        const existingInflight = this.inflightProviders.get(account.id);
+        const inflightKey = `${opts.mode}:${account.id}`;
+        const existingInflight = this.inflightProviders.get(inflightKey);
         let record: AccountCheckinRecord;
         if (existingInflight) {
           record = await existingInflight;
@@ -507,7 +589,8 @@ export class CheckinManager {
                 config: cfg,
                 dayKey: todayKey,
                 timezone: tz,
-                completedByDedupKey: opts.force ? undefined : completedByDedupKey,
+                mode: opts.mode,
+                completedByDedupKey: opts.force || inspectOnly ? undefined : completedByDedupKey,
                 deps: this.deps.providerDeps ?? (this.deps.now ? { now: this.deps.now } : undefined),
               });
             } catch (err) {
@@ -522,20 +605,25 @@ export class CheckinManager {
               };
             }
           })().finally(() => {
-            this.inflightProviders.delete(account.id);
+            this.inflightProviders.delete(inflightKey);
           });
-          this.inflightProviders.set(account.id, p);
+          this.inflightProviders.set(inflightKey, p);
           record = await p;
         }
 
-        this.state.records[account.id] = record;
-        if (record.dedupKey && (record.status === "claimed" || record.status === "already_checked_in")) {
-          completedByDedupKey.set(record.dedupKey, record);
+        const merged = mergeInspectedRecord(this.state.records[account.id], record, todayKey);
+        this.state.records[account.id] = merged;
+        if (
+          !inspectOnly &&
+          merged.dedupKey &&
+          (merged.status === "claimed" || merged.status === "already_checked_in")
+        ) {
+          completedByDedupKey.set(merged.dedupKey, merged);
         }
-        results.push(record);
+        results.push(merged);
       }
 
-      if (!opts.provider) {
+      if (!opts.provider && !inspectOnly) {
         this.state.lastSweepAt = this.now().toISOString();
       }
       await this.persist();
@@ -544,9 +632,11 @@ export class CheckinManager {
 
     if (!opts.provider) {
       const p = runner().finally(() => {
-        if (this.activeSweep === p) this.activeSweep = null;
+        if (this.activeSweeps.get(opts.mode) === p) {
+          this.activeSweeps.delete(opts.mode);
+        }
       });
-      this.activeSweep = p;
+      this.activeSweeps.set(opts.mode, p);
       return p;
     }
     return runner();
@@ -563,7 +653,7 @@ export class CheckinManager {
       this.pollTimer = null;
     }
     await Promise.allSettled([
-      this.activeSweep ?? Promise.resolve(),
+      ...this.activeSweeps.values(),
       ...this.inflightProviders.values(),
       this.saveChain,
     ]);

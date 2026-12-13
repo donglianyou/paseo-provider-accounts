@@ -12,11 +12,13 @@ import {
   expandHomeWithBase,
   makeRecord,
   parseTimestampMs,
+  readBalanceAfterClaim,
   resolveHomeDir,
   resolveHttpRequest,
   resolveNow,
   resolvePlatform,
   reuseDedupRecord,
+  roundBalance,
   sanitizeMessage,
   sha256Short,
   type CheckinExecutionContext,
@@ -222,10 +224,51 @@ function extractCampaignReward(obj: Row): number | undefined {
   );
 }
 
+async function fetchQoderCreditsBalance(
+  ctx: CheckinExecutionContext,
+  origin: string,
+  headers: Record<string, string>,
+): Promise<number | undefined> {
+  const httpRequest = resolveHttpRequest(ctx.deps);
+  const route = accountHttpRoute(ctx.account);
+  try {
+    const res = await httpRequest({
+      url: `${origin}/api/v1/me/usage`,
+      method: "GET",
+      headers,
+      route,
+    });
+    if (res.status < 200 || res.status >= 300) return undefined;
+    const root = asRow(res.body);
+    const data = asRow(root.data);
+    const usage = Object.keys(data).length > 0 ? data : root;
+    let total = 0;
+    let found = false;
+    for (const [snake, camel] of [
+      ["user_quota", "userQuota"],
+      ["add_on_quota", "addOnQuota"],
+      ["org_resource_package", "orgResourcePackage"],
+    ] as const) {
+      const bucket = asRow(usage[snake] ?? usage[camel]);
+      const rem = asNumber(bucket.remaining);
+      if (rem !== undefined && rem >= 0) {
+        total += rem;
+        found = true;
+      }
+    }
+    return found ? roundBalance(total, 2) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function executeQoderCheckin(
   ctx: CheckinExecutionContext,
 ): Promise<AccountCheckinRecord> {
-  const isCn = ctx.account.domesticPreset === "qoder-cn";
+  const isCn =
+    ctx.account.domesticPreset === "qoder-cn" ||
+    ctx.account.id.toLowerCase().startsWith("qoder-cn") ||
+    ctx.account.id.toLowerCase() === "qodercn";
   const kind = isCn ? "qoder-cn" : "qoder";
   const env = asStringRecord(ctx.config.env);
 
@@ -263,17 +306,27 @@ export async function executeQoderCheckin(
 
   const httpRequest = resolveHttpRequest(ctx.deps);
   const route = accountHttpRoute(ctx.account);
+  const inspectOnly = ctx.mode === "inspect";
 
   try {
-    const listRes = await httpRequest({
-      url: `${origin}/sash/api/v1/me/campaigns`,
-      method: "GET",
-      headers,
-      route,
-    });
+    const [listRes, balanceBefore] = await Promise.all([
+      httpRequest({
+        url: `${origin}/sash/api/v1/me/campaigns`,
+        method: "GET",
+        headers,
+        route,
+      }),
+      fetchQoderCreditsBalance(ctx, origin, headers),
+    ]);
+    const balanceSameFields =
+      balanceBefore !== undefined
+        ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" }
+        : {};
+
     if (listRes.isChallenge) {
       return makeRecord(ctx, kind, "blocked", {
         dedupKey,
+        ...balanceSameFields,
         message: "Qoder check-in blocked by anti-bot challenge.",
       });
     }
@@ -288,6 +341,7 @@ export async function executeQoderCheckin(
       const msg = asString(body.message) || asString(body.msg) || asString(listRes.rawText);
       return makeRecord(ctx, kind, "error", {
         dedupKey,
+        ...balanceSameFields,
         message: sanitizeMessage(msg) ?? `Failed to query campaigns (HTTP ${listRes.status}).`,
       });
     }
@@ -296,6 +350,7 @@ export async function executeQoderCheckin(
     if (campaigns.length === 0) {
       return makeRecord(ctx, kind, "no_campaign", {
         dedupKey,
+        ...balanceSameFields,
         message: "No active Qoder check-in campaigns.",
       });
     }
@@ -315,6 +370,7 @@ export async function executeQoderCheckin(
         }
         return makeRecord(ctx, kind, "already_checked_in", {
           dedupKey,
+          ...balanceSameFields,
           ...(totalReward !== undefined ? { rewardAmount: totalReward, rewardUnit: "credits" } : {}),
           ...(streakDays !== undefined ? { streakDays } : {}),
           message: "Already checked in today.",
@@ -322,7 +378,22 @@ export async function executeQoderCheckin(
       }
       return makeRecord(ctx, kind, "no_campaign", {
         dedupKey,
+        ...balanceSameFields,
         message: "No claimable Qoder check-in campaigns today.",
+      });
+    }
+
+    if (inspectOnly) {
+      let pendingReward: number | undefined;
+      for (const c of claimable) {
+        const r = extractCampaignReward(c);
+        if (r !== undefined) pendingReward = (pendingReward ?? 0) + r;
+      }
+      return makeRecord(ctx, kind, "pending", {
+        dedupKey,
+        ...balanceSameFields,
+        ...(pendingReward !== undefined ? { rewardAmount: pendingReward, rewardUnit: "credits" } : {}),
+        message: "Claimable campaign available today.",
       });
     }
 
@@ -349,6 +420,7 @@ export async function executeQoderCheckin(
       if (claimRes.isChallenge) {
         return makeRecord(ctx, kind, "blocked", {
           dedupKey,
+          ...balanceSameFields,
           message: "Qoder check-in blocked by anti-bot challenge.",
         });
       }
@@ -395,9 +467,22 @@ export async function executeQoderCheckin(
     }
 
     if (claimedCount > 0) {
+      const balanceAfter = await readBalanceAfterClaim(
+        () => fetchQoderCreditsBalance(ctx, origin, headers),
+        balanceBefore,
+        ctx.deps,
+      );
+      const rewardAmount =
+        totalReward ??
+        (balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore
+          ? roundBalance(balanceAfter - balanceBefore, 2)
+          : undefined);
       return makeRecord(ctx, kind, "claimed", {
         dedupKey,
-        ...(totalReward !== undefined ? { rewardAmount: totalReward, rewardUnit: "credits" } : {}),
+        ...(balanceBefore !== undefined ? { balanceBefore } : {}),
+        ...(balanceAfter !== undefined ? { balanceAfter } : {}),
+        ...(balanceBefore !== undefined || balanceAfter !== undefined ? { balanceUnit: "credits" } : {}),
+        ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
         ...(streakDays !== undefined ? { streakDays } : {}),
         message: "Daily campaign check-in claimed.",
       });
@@ -405,11 +490,13 @@ export async function executeQoderCheckin(
     if (alreadyCount > 0 || alreadyClaimed.length > 0) {
       return makeRecord(ctx, kind, "already_checked_in", {
         dedupKey,
+        ...balanceSameFields,
         message: "Already checked in today.",
       });
     }
     return makeRecord(ctx, kind, "error", {
       dedupKey,
+      ...balanceSameFields,
       message: lastError ?? "Failed to claim Qoder campaign.",
     });
   } catch (err) {

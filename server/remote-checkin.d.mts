@@ -1,0 +1,41 @@
+import type { CheckinMode, FleetAccountCheckinEntry } from "../shared/contracts";
+
+export interface RemoteCheckinHttpRequest {
+  url: string;
+  method: "GET" | "POST";
+  headers?: Record<string, string>;
+  body?: unknown;
+  allowHttp?: boolean;
+  timeoutMs?: number;
+  route?: unknown;
+}
+
+export interface RemoteCheckinHttpResponse {
+  status: number;
+  body: unknown;
+  rawText: string;
+  isChallenge: boolean;
+}
+
+export interface RemoteCheckinDeps {
+  httpRequest?: (req: RemoteCheckinHttpRequest) => Promise<RemoteCheckinHttpResponse>;
+  homedir?: () => string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  now?: () => Date;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export function runRemoteCheckin(
+  payload: {
+    mode?: CheckinMode;
+    dayKey?: string;
+    timezone?: string;
+    hostLabel?: string;
+    providerId?: string;
+    accounts?: Array<Record<string, unknown>>;
+    providers?: Record<string, unknown>;
+    completedByDedupKey?: Record<string, Record<string, unknown>>;
+  },
+  deps?: RemoteCheckinDeps,
+): Promise<FleetAccountCheckinEntry[]>;

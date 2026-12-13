@@ -16,6 +16,7 @@ import {
   type AccountCheckinRecord,
   type AccountQuotaResult,
   type CheckinStateOutput,
+  type FleetAccountCheckinEntry,
   type LoginMethod,
   type ManagedAccount,
 } from "../shared/contracts";
@@ -159,16 +160,43 @@ const cardStyles = StyleSheet.create({
   },
 });
 
-function formatCheckinReward(record: AccountCheckinRecord, locale: string): string | null {
+function formatCheckinValue(
+  amount: number,
+  unit: string | undefined,
+  locale: string,
+): string {
+  const formatted = new Intl.NumberFormat(locale, { maximumFractionDigits: 4 }).format(amount);
+  if (unit === "USD") return `$${formatted}`;
+  return `${formatted}${unit ? ` ${unit}` : ""}`;
+}
+
+function formatCheckinRewardAmount(record: AccountCheckinRecord, locale: string): string | null {
   if (record.rewardAmount === undefined) return null;
-  const formatted = new Intl.NumberFormat(locale, { maximumFractionDigits: 4 }).format(
-    record.rewardAmount,
-  );
-  return `+${formatted}${record.rewardUnit ? ` ${record.rewardUnit}` : ""}`;
+  return formatCheckinValue(record.rewardAmount, record.rewardUnit, locale);
+}
+
+function formatCheckinBalance(
+  record: AccountCheckinRecord,
+  locale: string,
+  t: Translate,
+): string | null {
+  const unit = record.balanceUnit;
+  if (
+    record.balanceBefore !== undefined &&
+    record.balanceAfter !== undefined &&
+    record.balanceAfter !== record.balanceBefore
+  ) {
+    return `${formatCheckinValue(record.balanceBefore, unit, locale)} → ${formatCheckinValue(record.balanceAfter, unit, locale)}`;
+  }
+  const current = record.balanceAfter ?? record.balanceBefore;
+  if (current !== undefined) {
+    return t("checkin.balanceLabel", { balance: formatCheckinValue(current, unit, locale) });
+  }
+  return null;
 }
 
 function resolveCheckinVisual(
-  record: AccountCheckinRecord | null,
+  record: FleetAccountCheckinEntry | null,
   autoPaused: boolean,
   locale: string,
   t: Translate,
@@ -178,21 +206,37 @@ function resolveCheckinVisual(
       ? { label: t("checkin.statusAutoPaused"), tone: "muted", detail: null }
       : { label: t("checkin.statusNotCheckedToday"), tone: "muted", detail: null };
   }
-  const reward = formatCheckinReward(record, locale);
+  const reward = formatCheckinRewardAmount(record, locale);
+  const balance = formatCheckinBalance(record, locale, t);
   const streak =
     record.streakDays !== undefined && record.streakDays > 0
       ? t("checkin.streakDays", { days: record.streakDays })
       : null;
+  const shared = record.sharedWithHostLabel
+    ? t("checkin.sharedWithHost", { host: record.sharedWithHostLabel })
+    : null;
 
   switch (record.status) {
-    case "claimed":
+    case "pending": {
+      const extras = [reward ? `+${reward}` : null, balance, streak].filter(Boolean).join(" · ");
+      return {
+        label: t("checkin.statusPending"),
+        tone: "accent",
+        detail: extras || null,
+      };
+    }
+    case "claimed": {
+      const extras = [balance, streak, shared].filter(Boolean).join(" · ");
       return {
         label: reward ? t("checkin.statusClaimedReward", { reward }) : t("checkin.statusClaimed"),
         tone: "success",
-        detail: streak,
+        detail: extras || null,
       };
+    }
     case "already_checked_in": {
-      const extras = [reward, streak].filter(Boolean).join(" · ");
+      const extras = [reward ? `+${reward}` : null, balance, streak, shared]
+        .filter(Boolean)
+        .join(" · ");
       return {
         label: t("checkin.statusAlreadyCheckedIn"),
         tone: "success",
@@ -203,7 +247,7 @@ function resolveCheckinVisual(
       return {
         label: t("checkin.statusNoCampaign"),
         tone: "muted",
-        detail: null,
+        detail: balance,
       };
     case "auth_expired":
       return {
@@ -215,7 +259,7 @@ function resolveCheckinVisual(
       return {
         label: t("checkin.statusBlocked"),
         tone: "danger",
-        detail: record.message?.trim() || null,
+        detail: [balance, record.message?.trim() || null].filter(Boolean).join(" · ") || null,
       };
     case "unsupported":
       return {
@@ -227,7 +271,7 @@ function resolveCheckinVisual(
       return {
         label: t("checkin.statusError"),
         tone: "danger",
-        detail: record.message?.trim() || null,
+        detail: [balance, record.message?.trim() || null].filter(Boolean).join(" · ") || null,
       };
   }
 }
@@ -360,7 +404,9 @@ export interface AccountCardProps {
   busy: boolean;
   theme: PluginTheme;
   checkinState?: CheckinStateOutput | null;
+  checkinRecord?: FleetAccountCheckinEntry | null;
   checkinSupportedHost?: boolean;
+  checkinCanToggleAuto?: boolean;
   checkinBusy?: boolean;
   onToggleCheckin?: (account: ManagedAccount, enabled: boolean) => void;
   onRunCheckin?: (account: ManagedAccount) => void;
@@ -390,7 +436,9 @@ export function AccountCard({
   busy,
   theme,
   checkinState,
+  checkinRecord,
   checkinSupportedHost = false,
+  checkinCanToggleAuto = false,
   checkinBusy = false,
   onToggleCheckin,
   onRunCheckin,
@@ -458,16 +506,17 @@ export function AccountCard({
   const autoCheckinEnabled = checkinState
     ? !checkinState.disabledAccountIds.includes(account.id)
     : true;
-  const rawCheckinRecord = checkinState?.records[account.id];
+  const rawCheckinRecord: FleetAccountCheckinEntry | null =
+    checkinRecord !== undefined ? checkinRecord : (checkinState?.records[account.id] ?? null);
   const todayCheckinRecord =
-    rawCheckinRecord && checkinState && rawCheckinRecord.dayKey === checkinState.todayKey
+    rawCheckinRecord && (!checkinState || rawCheckinRecord.dayKey === checkinState.todayKey)
       ? rawCheckinRecord
       : null;
   const checkinVisual =
-    checkinCapability.supported && checkinState
+    checkinCapability.supported && (checkinState || todayCheckinRecord)
       ? resolveCheckinVisual(
           todayCheckinRecord,
-          !checkinState.enabled || !autoCheckinEnabled,
+          Boolean(checkinCanToggleAuto && checkinState && (!checkinState.enabled || !autoCheckinEnabled)),
           locale,
           t,
         )
@@ -725,16 +774,20 @@ export function AccountCard({
               {onRunCheckin ? (
                 <ActionButton
                   grid
-                  label={t("checkin.checkInNow")}
+                  label={
+                    todayCheckinRecord?.status === "pending"
+                      ? t("checkin.claimPointsNow")
+                      : t("checkin.checkInNow")
+                  }
                   icon="CalendarCheck"
-                  variant="outline"
+                  variant={todayCheckinRecord?.status === "pending" ? "secondary" : "outline"}
                   loading={checkinBusy}
                   disabled={busy}
                   theme={theme}
                   onPress={() => onRunCheckin(account)}
                 />
               ) : null}
-              {checkinState && onToggleCheckin ? (
+              {checkinCanToggleAuto && checkinState && onToggleCheckin ? (
                 <View
                   style={[
                     cardStyles.checkinSwitchWrap,

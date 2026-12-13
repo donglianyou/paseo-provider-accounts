@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type {
   AccountCheckinRecord,
+  CheckinMode,
   CheckinProviderKind,
   CheckinStatus,
   ManagedAccount,
@@ -24,6 +25,7 @@ export interface CheckinProviderDeps {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface CheckinExecutionContext {
@@ -31,8 +33,39 @@ export interface CheckinExecutionContext {
   config: RawProviderConfig;
   dayKey: string;
   timezone: string;
+  mode?: CheckinMode;
   completedByDedupKey?: ReadonlyMap<string, AccountCheckinRecord>;
   deps?: CheckinProviderDeps;
+}
+
+export function roundBalance(value: number, decimals = 2): number {
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+
+export async function readBalanceAfterClaim(
+  reader: () => Promise<number | undefined>,
+  balanceBefore: number | undefined,
+  deps?: CheckinProviderDeps,
+): Promise<number | undefined> {
+  const first = await reader().catch(() => undefined);
+  if (first === undefined || balanceBefore === undefined || first !== balanceBefore) {
+    return first;
+  }
+  // Skip settle retry when a custom mock httpRequest is injected without an explicit sleep helper.
+  if (deps?.httpRequest && !deps.sleep) {
+    return first;
+  }
+  const wait =
+    deps?.sleep ??
+    ((ms: number) =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        timer.unref?.();
+      }));
+  await wait(350);
+  const second = await reader().catch(() => undefined);
+  return second ?? first;
 }
 
 export function asRow(value: unknown): Row {
@@ -189,6 +222,15 @@ export function makeRecord(
   if (fields?.rewardUnit) {
     record.rewardUnit = fields.rewardUnit;
   }
+  if (fields?.balanceBefore !== undefined && Number.isFinite(fields.balanceBefore)) {
+    record.balanceBefore = fields.balanceBefore;
+  }
+  if (fields?.balanceAfter !== undefined && Number.isFinite(fields.balanceAfter)) {
+    record.balanceAfter = fields.balanceAfter;
+  }
+  if (fields?.balanceUnit) {
+    record.balanceUnit = fields.balanceUnit;
+  }
   if (fields?.streakDays !== undefined && Number.isInteger(fields.streakDays) && fields.streakDays >= 0) {
     record.streakDays = fields.streakDays;
   }
@@ -216,6 +258,9 @@ export function reuseDedupRecord(
   return makeRecord(ctx, providerKind, "already_checked_in", {
     rewardAmount: existing.rewardAmount,
     rewardUnit: existing.rewardUnit,
+    balanceBefore: existing.balanceBefore,
+    balanceAfter: existing.balanceAfter,
+    balanceUnit: existing.balanceUnit,
     streakDays: existing.streakDays,
     dedupKey,
     message: existing.message ?? "Already checked in today via shared account.",

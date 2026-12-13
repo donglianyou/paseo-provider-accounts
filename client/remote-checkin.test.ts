@@ -1,0 +1,680 @@
+import { createCipheriv } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+const { mockClient, getPaseoClientMock, listAccountsViaPaseoClientMock } = vi.hoisted(() => {
+  const mockClient = {
+    config: {
+      get: vi.fn(),
+      patch: vi.fn(),
+    },
+    providers: {
+      refresh: vi.fn(),
+      snapshot: vi.fn(),
+    },
+    workspaces: {
+      list: vi.fn(),
+    },
+    projects: {
+      list: vi.fn(),
+    },
+    terminals: {
+      create: vi.fn(),
+    },
+  };
+  return {
+    mockClient,
+    getPaseoClientMock: vi.fn(() => mockClient),
+    listAccountsViaPaseoClientMock: vi.fn(),
+  };
+});
+
+vi.mock("@getpaseo/plugin/client", () => ({
+  getPaseoClient: getPaseoClientMock,
+}));
+
+vi.mock("./remote-host-adapter", () => ({
+  listAccountsViaPaseoClient: listAccountsViaPaseoClientMock,
+}));
+
+import {
+  RELAY_CHECKIN_TOKEN_ENV,
+  RELAY_CHECKIN_USER_ENV,
+  type CheckinStateOutput,
+  type FleetAccountCheckinEntry,
+  type ManagedAccount,
+} from "../shared/contracts";
+import { utf8ToBase64 } from "../shared/encoding";
+import {
+  buildDedupSeedFromState,
+  mergeHostCheckinRecords,
+  runFleetCheckin,
+  runRemoteHostCheckinViaPaseoClient,
+} from "./remote-checkin";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeAccount(overrides: Partial<ManagedAccount>): ManagedAccount {
+  return {
+    id: "workbuddy",
+    label: "WorkBuddy",
+    description: "",
+    kind: "domestic-acp",
+    codexSource: null,
+    proxySource: null,
+    builtinRelaySource: null,
+    oauthTokenConfigured: false,
+    antigravityMode: null,
+    domesticPreset: "workbuddy",
+    codebuddyRegion: "internal",
+    extendsProvider: "acp",
+    enabled: true,
+    isBuiltin: false,
+    canDelete: true,
+    canLogin: false,
+    supportsDeviceLogin: false,
+    authState: "logged_in",
+    authSummary: "Ready",
+    accountEmail: null,
+    planType: null,
+    isolatedDir: null,
+    baseUrl: null,
+    hasApiKey: false,
+    maskedApiKey: null,
+    proxyUrl: null,
+    noProxy: null,
+    disableWebSearch: false,
+    models: [],
+    providerStatus: "ready",
+    providerError: null,
+    ...overrides,
+  };
+}
+
+describe("remote check-in client & standalone runner", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockClient.config.get.mockResolvedValue({ config: { providers: {} } });
+    mockClient.config.patch.mockResolvedValue({ config: { providers: {} } });
+    mockClient.providers.refresh.mockResolvedValue(undefined);
+    mockClient.providers.snapshot.mockResolvedValue({ entries: [] });
+    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+    mockClient.projects.list.mockResolvedValue({ entries: [] });
+  });
+
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!;
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  test("runRemoteHostCheckinViaPaseoClient executes via terminal runner when a workspace exists", async () => {
+    mockClient.workspaces.list.mockResolvedValue({
+      entries: [{ id: "wks_idc", workspaceDirectory: "/root/workspace" }],
+    });
+
+    const remoteOutput: FleetAccountCheckinEntry[] = [
+      {
+        providerId: "workbuddy",
+        label: "WorkBuddy",
+        providerKind: "codebuddy",
+        status: "claimed",
+        checkedAt: "2026-12-06T03:00:00.000Z",
+        dayKey: "2026-12-06",
+        rewardAmount: 100,
+        rewardUnit: "credits",
+        balanceBefore: 500,
+        balanceAfter: 600,
+        balanceUnit: "credits",
+        dedupKey: "codebuddy:uid-idc",
+      },
+    ];
+
+    let nonce = "";
+    const term = {
+      write: vi.fn((chunk: string) => {
+        const m = chunk.match(/const n='([a-z0-9]+)'/i);
+        if (m?.[1]) nonce = m[1];
+      }),
+      capture: vi.fn(async () => ({
+        lines: [
+          `RN_R_${nonce}`,
+          `RN_O_${nonce}`,
+          utf8ToBase64(JSON.stringify(remoteOutput)),
+          `RN_OE_${nonce}`,
+        ],
+      })),
+      kill: vi.fn(async () => undefined),
+    };
+    mockClient.terminals.create.mockResolvedValue(term);
+
+    const ensureRuntime = vi.fn(async () => undefined);
+    const results = await runRemoteHostCheckinViaPaseoClient({
+      serverId: "srv_idc",
+      hostLabel: "IDC美国服务器",
+      accounts: [makeAccount({ id: "workbuddy", label: "WorkBuddy" })],
+      mode: "claim",
+      dayKey: "2026-12-06",
+      timezone: "Asia/Shanghai",
+      ensureRuntime,
+    });
+
+    expect(ensureRuntime).toHaveBeenCalledTimes(1);
+    expect(mockClient.terminals.create).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: "wks_idc", name: "provider-accounts-checkin" }),
+    );
+    expect(term.kill).toHaveBeenCalledTimes(1);
+    expect(results).toEqual(remoteOutput);
+  });
+
+  test("runRemoteHostCheckinViaPaseoClient falls back to one-shot provider when target host has no workspace", async () => {
+    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+    let tempId = "";
+    let beginMarker = "";
+    let endMarker = "";
+    mockClient.config.patch.mockImplementation(async (patch: Record<string, unknown>) => {
+      const providers = patch.providers as Record<string, { env?: Record<string, string> }> | undefined;
+      if (providers) {
+        tempId = Object.keys(providers)[0] ?? "";
+        beginMarker = providers[tempId]?.env?.PASEO_CK_B ?? "";
+        endMarker = providers[tempId]?.env?.PASEO_CK_E ?? "";
+      }
+      return { config: {} };
+    });
+
+    const remoteOutput: FleetAccountCheckinEntry[] = [
+      {
+        providerId: "qoder-cn",
+        label: "Qoder CN",
+        providerKind: "qoder-cn",
+        status: "pending",
+        checkedAt: "2026-12-06T03:00:00.000Z",
+        dayKey: "2026-12-06",
+        rewardAmount: 50,
+        rewardUnit: "credits",
+        balanceBefore: 200,
+        balanceAfter: 200,
+        balanceUnit: "credits",
+      },
+    ];
+    mockClient.providers.snapshot.mockImplementation(async () => ({
+      entries: [
+        {
+          provider: tempId,
+          status: "error",
+          error: `${beginMarker}${utf8ToBase64(JSON.stringify(remoteOutput))}${endMarker}`,
+        },
+      ],
+    }));
+
+    const ensureRuntime = vi.fn(async () => undefined);
+    const results = await runRemoteHostCheckinViaPaseoClient({
+      serverId: "srv_win",
+      hostLabel: "Windows",
+      accounts: [makeAccount({ id: "qoder-cn", label: "Qoder CN", domesticPreset: "qoder-cn", codebuddyRegion: null })],
+      mode: "inspect",
+      dayKey: "2026-12-06",
+      timezone: "Asia/Shanghai",
+      ensureRuntime,
+    });
+
+    expect(ensureRuntime).toHaveBeenCalledTimes(1);
+    expect(results).toEqual(remoteOutput);
+    expect(mockClient.config.patch).toHaveBeenCalledWith({ removeProviders: [tempId] });
+  });
+
+  test("mergeHostCheckinRecords and buildDedupSeedFromState preserve claimed deltas and filter excluded host", () => {
+    const existing: FleetAccountCheckinEntry[] = [
+      {
+        providerId: "workbuddy",
+        providerKind: "codebuddy",
+        status: "claimed",
+        checkedAt: "2026-12-06T02:00:00.000Z",
+        dayKey: "2026-12-06",
+        rewardAmount: 100,
+        rewardUnit: "credits",
+        balanceBefore: 500,
+        balanceAfter: 600,
+        balanceUnit: "credits",
+        dedupKey: "codebuddy:uid-1",
+      },
+    ];
+    const incoming: FleetAccountCheckinEntry[] = [
+      {
+        providerId: "workbuddy",
+        providerKind: "codebuddy",
+        status: "already_checked_in",
+        checkedAt: "2026-12-06T04:00:00.000Z",
+        dayKey: "2026-12-06",
+        balanceBefore: 650,
+        balanceAfter: 650,
+        balanceUnit: "credits",
+        dedupKey: "codebuddy:uid-1",
+      },
+    ];
+
+    const merged = mergeHostCheckinRecords(existing, incoming, "2026-12-06", "inspect");
+    expect(merged[0]).toMatchObject({
+      status: "claimed",
+      rewardAmount: 100,
+      balanceBefore: 500,
+      balanceAfter: 650,
+      balanceUnit: "credits",
+    });
+
+    const state: CheckinStateOutput = {
+      enabled: true,
+      scheduleTime: "10:05",
+      timezone: "Asia/Shanghai",
+      todayKey: "2026-12-06",
+      lastSweepAt: "2026-12-06T02:00:00.000Z",
+      nextRunAt: "2026-12-07T02:05:00.000Z",
+      disabledAccountIds: [],
+      records: { workbuddy: existing[0]! },
+      fleetLastRunAt: "2026-12-06T02:05:00.000Z",
+      fleetHosts: {
+        srv_mac: {
+          serverId: "srv_mac",
+          hostLabel: "Mac",
+          status: "ok",
+          checkedAt: "2026-12-06T02:05:00.000Z",
+          dayKey: "2026-12-06",
+          records: [
+            {
+              providerId: "minimax-code",
+              providerKind: "minimax",
+              status: "claimed",
+              checkedAt: "2026-12-06T02:05:00.000Z",
+              dayKey: "2026-12-06",
+              rewardAmount: 400,
+              rewardUnit: "credits",
+              dedupKey: "minimax:cn:abc",
+            },
+          ],
+        },
+      },
+    };
+
+    const seedForRemote = buildDedupSeedFromState(state, "srv_idc", "IDC美国服务器", "srv_mac");
+    expect(seedForRemote["codebuddy:uid-1"]?.hostLabel).toBe("IDC美国服务器");
+    expect(seedForRemote["minimax:cn:abc"]).toBeUndefined();
+  });
+
+  test("runFleetCheckin runs plugin host first, seeds cross-host dedup, and isolates offline/error hosts", async () => {
+    // Configure remote terminal runner for srv_mac
+    mockClient.workspaces.list.mockResolvedValue({
+      entries: [{ id: "wks_mac", workspaceDirectory: "/Users/test/repo" }],
+    });
+    const captured: { payload?: Record<string, unknown> } = {};
+    let nonce = "";
+    const macOutput: FleetAccountCheckinEntry[] = [
+      {
+        providerId: "workbuddy",
+        label: "WorkBuddy",
+        providerKind: "codebuddy",
+        status: "already_checked_in",
+        checkedAt: "2026-12-06T03:01:00.000Z",
+        dayKey: "2026-12-06",
+        rewardAmount: 100,
+        rewardUnit: "credits",
+        balanceBefore: 500,
+        balanceAfter: 600,
+        balanceUnit: "credits",
+        dedupKey: "codebuddy:uid-shared",
+        sharedWithHostLabel: "IDC美国服务器",
+      },
+    ];
+    let stdinBuf = "";
+    const term = {
+      write: vi.fn((chunk: string) => {
+        const m = chunk.match(/const n='([a-z0-9]+)'/i);
+        if (m?.[1]) nonce = m[1];
+        stdinBuf += chunk;
+        if (nonce && stdinBuf.includes(`END_${nonce}`)) {
+          const start = stdinBuf.indexOf(`ST_${nonce}`);
+          const end = stdinBuf.indexOf(`END_${nonce}`);
+          const b64 = stdinBuf.slice(start + `ST_${nonce}`.length, end).replace(/[^A-Za-z0-9+/=]/g, "");
+          const decoded = JSON.parse(Buffer.from(b64, "base64").toString("utf8")) as {
+            payload?: Record<string, unknown>;
+          };
+          captured.payload = decoded.payload;
+        }
+      }),
+      capture: vi.fn(async () => ({
+        lines: [
+          `RN_R_${nonce}`,
+          `RN_O_${nonce}`,
+          utf8ToBase64(JSON.stringify(macOutput)),
+          `RN_OE_${nonce}`,
+        ],
+      })),
+      kill: vi.fn(async () => undefined),
+    };
+    mockClient.terminals.create.mockResolvedValue(term);
+
+    listAccountsViaPaseoClientMock.mockImplementation(async (serverId: string) => {
+      if (serverId === "srv_broken") {
+        throw new Error("SSH connection reset");
+      }
+      return { accounts: [makeAccount({ id: "workbuddy", label: "WorkBuddy" })] };
+    });
+
+    const localState: CheckinStateOutput = {
+      enabled: true,
+      scheduleTime: "10:05",
+      timezone: "Asia/Shanghai",
+      todayKey: "2026-12-06",
+      lastSweepAt: "2026-12-06T02:00:00.000Z",
+      nextRunAt: "2026-12-07T02:05:00.000Z",
+      disabledAccountIds: [],
+      records: {
+        workbuddy: {
+          providerId: "workbuddy",
+          providerKind: "codebuddy",
+          status: "claimed",
+          checkedAt: "2026-12-06T02:00:00.000Z",
+          dayKey: "2026-12-06",
+          rewardAmount: 100,
+          rewardUnit: "credits",
+          balanceBefore: 500,
+          balanceAfter: 600,
+          balanceUnit: "credits",
+          dedupKey: "codebuddy:uid-shared",
+        },
+      },
+      fleetLastRunAt: null,
+      fleetHosts: {},
+    };
+
+    const fleet = await runFleetCheckin({
+      hosts: [
+        { serverId: "srv_mac", label: "Mac", status: "online" },
+        { serverId: "srv_idc", label: "IDC美国服务器", status: "online" },
+        { serverId: "srv_win", label: "Windows", status: "offline" },
+        { serverId: "srv_broken", label: "Broken Node", status: "online" },
+      ],
+      pluginHostId: "srv_idc",
+      pluginHostLabel: "IDC美国服务器",
+      activeHostId: "srv_idc",
+      activeHostAccounts: [makeAccount({ id: "workbuddy", label: "WorkBuddy" })],
+      currentState: localState,
+      mode: "claim",
+      // Simulate local workbuddy already claimed earlier today -> empty results, state still has today's record.
+      runLocalCheckin: async () => ({ results: [], state: localState }),
+      listLocalAccounts: async () => ({ accounts: [makeAccount({ id: "workbuddy", label: "WorkBuddy" })] }),
+      ensureRuntime: async () => undefined,
+    });
+
+    // Plugin host ran first (first in snapshots) and seeded dedup for srv_mac.
+    expect(fleet.hosts.map((h) => `${h.serverId}:${h.status}`)).toEqual([
+      "srv_idc:ok",
+      "srv_mac:ok",
+      "srv_win:offline",
+      "srv_broken:error",
+    ]);
+    const seededDedup = (captured.payload?.completedByDedupKey ?? {}) as Record<
+      string,
+      { hostLabel?: string }
+    >;
+    expect(seededDedup["codebuddy:uid-shared"]?.hostLabel).toBe("IDC美国服务器");
+    expect(fleet.hosts[1]?.records[0]?.sharedWithHostLabel).toBe("IDC美国服务器");
+    expect(fleet.hosts[3]?.error).toContain("SSH connection reset");
+    // Both already-claimed local account and deduped remote account show up in summary.
+    expect(fleet.allResults.filter((r) => r.status === "already_checked_in")).toHaveLength(2);
+  });
+
+  test("remote-checkin.mjs runs all 5 provider kinds with inspect/claim/balance/cross-host dedup without leaking secrets", async () => {
+    const mod = await import("../server/remote-checkin.mjs");
+    const home = await makeTempDir("paseo-remote-ck-");
+
+    // 1) CodeBuddy / WorkBuddy
+    const wbDir = path.join(home, ".workbuddy");
+    await mkdir(wbDir, { recursive: true });
+    await writeFile(
+      path.join(wbDir, "paseo-auth-snapshot.json"),
+      JSON.stringify({
+        session: {
+          auth: { domain: "www.codebuddy.cn", accessToken: "secret-cb-token" },
+          account: { type: "personal", uid: "uid-remote-1" },
+        },
+      }),
+    );
+
+    // 2) MiniMax (global "en" region)
+    await mkdir(path.join(home, ".minimax", "preferences"), { recursive: true });
+    await writeFile(
+      path.join(home, ".minimax", "preferences", "mcode-region.json"),
+      JSON.stringify({ regions: { prod: "en" } }),
+    );
+    await mkdir(path.join(home, ".minimax", "auth", "prod", "en", "mcode-public"), {
+      recursive: true,
+    });
+    await writeFile(
+      path.join(home, ".minimax", "auth", "prod", "en", "mcode-public", "auth.json"),
+      JSON.stringify({ accessToken: "secret-mm-token", refreshToken: "secret-mm-refresh" }),
+    );
+
+    // 3) Qoder CN (AES-128-CBC)
+    const qoderAuth = path.join(home, ".qoder-cn", ".auth");
+    await mkdir(qoderAuth, { recursive: true });
+    const machineId = "abcdef1234567890-idc-host";
+    const key = Buffer.from(machineId.slice(0, 16), "utf8");
+    const cipher = createCipheriv("aes-128-cbc", key, key);
+    const encQoder = Buffer.concat([
+      cipher.update(JSON.stringify({ accessToken: "secret-qoder-tok", userId: "q-idc-1" }), "utf8"),
+      cipher.final(),
+    ]).toString("base64");
+    await writeFile(path.join(qoderAuth, "machine_id"), machineId);
+    await writeFile(path.join(qoderAuth, "user"), encQoder);
+
+    // 4) TRAE CN
+    const traeStorage = path.join(home, "trae-storage.json");
+    await writeFile(
+      traeStorage,
+      JSON.stringify({
+        "iCubeAuthInfo://icube.cloudide": JSON.stringify({
+          token: "secret-trae-jwt",
+          userId: "t-idc-1",
+          deviceId: "dev-idc-1",
+        }),
+      }),
+    );
+
+    const state = {
+      cbClaimed: false,
+      mmClaimed: false,
+      qoderClaimed: false,
+      traeClaimed: false,
+      relayClaimed: false,
+    };
+
+    const httpRequest = vi.fn(async (req: { url: string; method: string }) => {
+      const ok = (body: unknown, status = 200) => ({
+        status,
+        body,
+        rawText: JSON.stringify(body),
+        isChallenge: false,
+      });
+      // CodeBuddy
+      if (req.url.includes("get-user-resource-summary")) {
+        return ok({ code: 0, data: { Packages: [{ CycleRemainCapacity: state.cbClaimed ? 600 : 500 }] } });
+      }
+      if (req.url.includes("checkin-activity-status")) {
+        return ok({ code: 0, data: { active: true, today_checked_in: state.cbClaimed, daily_credit: 100 } });
+      }
+      if (req.url.includes("daily-checkin")) {
+        state.cbClaimed = true;
+        return ok({ code: 0, data: { streak_days: 5 } });
+      }
+      // MiniMax
+      if (req.url.includes("/v1/api/user/info")) {
+        return ok({ data: { userInfo: { realUserID: "mm-idc" } } });
+      }
+      if (req.url.includes("/get_user_extra_info")) {
+        return ok({
+          workspaces: [{ workspace_type: 0, op_credit_summary: { total_remaining_amount: state.mmClaimed ? 1400 : 1000 } }],
+        });
+      }
+      if (req.url.includes("/signin/status")) {
+        return ok({
+          base_resp: { status_code: 0 },
+          data: { days: [{ day_no: 2, is_today: true, status: state.mmClaimed ? 3 : 2, points: 400 }] },
+        });
+      }
+      if (req.url.includes("/signin/claim")) {
+        state.mmClaimed = true;
+        return ok({ base_resp: { status_code: 0 }, data: { claim_result: 1, points: 400, day_no: 2 } });
+      }
+      // Qoder CN
+      if (req.url.endsWith("/api/v1/me/usage")) {
+        return ok({ data: { user_quota: { remaining: state.qoderClaimed ? 250 : 200 } } });
+      }
+      if (req.url.endsWith("/sash/api/v1/me/campaigns")) {
+        return ok({ data: [{ id: "daily-1", canClaim: !state.qoderClaimed, claimed: state.qoderClaimed, credits: 50 }] });
+      }
+      if (req.url.endsWith("/campaigns/daily-1/claim")) {
+        state.qoderClaimed = true;
+        return ok({ success: true, data: { credits: 50 } });
+      }
+      // TRAE CN
+      if (req.url.endsWith("/ide_user_ent_usage")) {
+        return ok({ data: { total_balance: state.traeClaimed ? 330 : 300 } });
+      }
+      if (req.url.endsWith("/checkin_credits/status")) {
+        return ok({ code: 0, enable: true, checked_in: state.traeClaimed, credits: 30 });
+      }
+      if (req.url.endsWith("/checkin_credits/claim")) {
+        state.traeClaimed = true;
+        return ok({ code: 0, credits: 30 });
+      }
+      // Relay
+      if (req.url.endsWith("/api/user/self")) {
+        return ok({ success: true, data: { quota: state.relayClaimed ? 1_500_000 : 1_000_000, checked_in: state.relayClaimed } });
+      }
+      if (req.url.endsWith("/api/user/checkin")) return ok({}, 404);
+      if (req.url.endsWith("/api/user/sign_in")) {
+        state.relayClaimed = true;
+        return ok({ success: true, data: { streak_days: 3 } });
+      }
+      return ok({}, 404);
+    });
+
+    const accounts = [
+      { id: "workbuddy", label: "WorkBuddy", kind: "domestic-acp", domesticPreset: "workbuddy", codebuddyRegion: "internal" },
+      { id: "minimax-code", label: "MiniMax", kind: "domestic-acp", domesticPreset: "minimax-code" },
+      { id: "qoder-cn", label: "Qoder CN", kind: "domestic-acp", domesticPreset: "qoder-cn" },
+      { id: "traecli", label: "TRAE CN", kind: "other-custom" },
+      { id: "relay-1", label: "My Relay", kind: "claude-relay", baseUrl: "https://relay.example.com/v1", hasRelayCheckinConfig: true },
+    ];
+    const providers = {
+      workbuddy: { env: { CODEBUDDY_CONFIG_DIR: wbDir } },
+      "minimax-code": { env: {} },
+      "qoder-cn": { env: {} },
+      traecli: { env: { TRAE_CN_STORAGE_PATH: traeStorage } },
+      "relay-1": {
+        env: {
+          [RELAY_CHECKIN_TOKEN_ENV]: "session=secret-relay-cookie",
+          [RELAY_CHECKIN_USER_ENV]: "77",
+        },
+      },
+    };
+    const deps = {
+      httpRequest,
+      homedir: () => home,
+      platform: "linux" as const,
+      now: () => new Date("2026-12-06T03:00:00.000Z"),
+    };
+
+    // 1) Inspect mode: all 5 return pending with balances and no claims are executed.
+    const inspectResults = await mod.runRemoteCheckin(
+      { mode: "inspect", dayKey: "2026-12-06", timezone: "Asia/Shanghai", hostLabel: "IDC美国服务器", accounts, providers },
+      deps,
+    );
+    expect(inspectResults.map((r) => `${r.providerId}:${r.status}`)).toEqual([
+      "workbuddy:pending",
+      "minimax-code:pending",
+      "qoder-cn:pending",
+      "traecli:pending",
+      "relay-1:pending",
+    ]);
+    expect(state).toEqual({
+      cbClaimed: false,
+      mmClaimed: false,
+      qoderClaimed: false,
+      traeClaimed: false,
+      relayClaimed: false,
+    });
+
+    // 2) Claim mode: all 5 claim and capture before -> after balances.
+    const claimResults = await mod.runRemoteCheckin(
+      { mode: "claim", dayKey: "2026-12-06", timezone: "Asia/Shanghai", hostLabel: "IDC美国服务器", accounts, providers },
+      deps,
+    );
+    expect(claimResults.map((r) => `${r.providerId}:${r.status}`)).toEqual([
+      "workbuddy:claimed",
+      "minimax-code:claimed",
+      "qoder-cn:claimed",
+      "traecli:claimed",
+      "relay-1:claimed",
+    ]);
+    expect(claimResults[0]).toMatchObject({ balanceBefore: 500, balanceAfter: 600, rewardAmount: 100 });
+    expect(claimResults[1]).toMatchObject({ balanceBefore: 1000, balanceAfter: 1400, rewardAmount: 400 });
+    expect(claimResults[2]).toMatchObject({ balanceBefore: 200, balanceAfter: 250, rewardAmount: 50 });
+    expect(claimResults[3]).toMatchObject({ balanceBefore: 300, balanceAfter: 330, rewardAmount: 30 });
+    expect(claimResults[4]).toMatchObject({
+      balanceBefore: 2,
+      balanceAfter: 3,
+      balanceUnit: "USD",
+      rewardAmount: 1,
+      rewardUnit: "USD",
+    });
+
+    // 3) Cross-host dedup skips HTTP and tags sharedWithHostLabel.
+    const callsBeforeCrossDedup = httpRequest.mock.calls.length;
+    const deduped = await mod.runRemoteCheckin(
+      {
+        mode: "claim",
+        dayKey: "2026-12-06",
+        timezone: "Asia/Shanghai",
+        hostLabel: "Mac",
+        accounts: [accounts[0]],
+        providers,
+        completedByDedupKey: {
+          "codebuddy:uid-remote-1": {
+            status: "claimed",
+            dayKey: "2026-12-06",
+            rewardAmount: 100,
+            rewardUnit: "credits",
+            balanceBefore: 500,
+            balanceAfter: 600,
+            balanceUnit: "credits",
+            hostLabel: "IDC美国服务器",
+          },
+        },
+      },
+      deps,
+    );
+    expect(deduped[0]).toMatchObject({
+      status: "already_checked_in",
+      sharedWithHostLabel: "IDC美国服务器",
+      rewardAmount: 100,
+      balanceBefore: 500,
+      balanceAfter: 600,
+    });
+    expect(httpRequest).toHaveBeenCalledTimes(callsBeforeCrossDedup);
+
+    // 4) Zero secret leakage in serialized outputs.
+    const serialized = JSON.stringify({ inspectResults, claimResults, deduped });
+    expect(serialized).not.toMatch(/secret-(cb|mm|qoder|trae|relay)/);
+  });
+});

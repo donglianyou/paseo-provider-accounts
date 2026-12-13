@@ -845,6 +845,24 @@
     "toastAccountAuthExpired": "{{label}}: la sesión caducó. {{detail}}",
     "toastAccountBlocked": "{{label}}: bloqueado por control de riesgo. {{detail}}",
     "toastAccountUnsupported": "{{label}}: no compatible con registro automático. {{detail}}",
-    "toastAccountError": "{{label}}: error al registrar. {{detail}}"
+    "toastAccountError": "{{label}}: error al registrar. {{detail}}",
+    "remoteReady": "Listo en remoto",
+    "hostOffline": "Host sin conexión",
+    "remoteHint": "El registro en un clic y el reclamo de puntos se ejecutan directamente en {{host}}. La programación diaria automática corre en {{pluginHost}}.",
+    "inspectAll": "Consultar puntos",
+    "runFleetAll": "Registrar todos los hosts",
+    "claimPointsNow": "Reclamar puntos",
+    "statusPending": "Listo para reclamar",
+    "pendingSummary": "{{count}} pendientes",
+    "pointsGainedToday": "Reclamado {{reward}} hoy",
+    "balanceLabel": "Saldo {{balance}}",
+    "sharedWithHost": "Compartido con {{host}}",
+    "fleetTitle": "Resumen multi-host",
+    "fleetHostOffline": "Sin conexión",
+    "fleetHostError": "Error",
+    "fleetHostSummary": "{{done}}/{{total}} hechos",
+    "toastInspectSummary": "Consulta lista: {{pending}} por reclamar, {{done}} ya hechos, {{failed}} con error.",
+    "toastFleetSummary": "Registro global completado ({{ok}}/{{total}} hosts): {{claimed}} reclamados, {{already}} ya hechos, {{failed}} fallidos.",
+    "toastAccountPending": "{{label}} tiene puntos disponibles para reclamar hoy{{detail}}."
   }
 }

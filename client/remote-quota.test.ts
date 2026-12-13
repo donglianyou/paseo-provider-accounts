@@ -232,6 +232,7 @@ describe("remote account quota lookup across all agents", () => {
     expect(mockClient.terminals.create).toHaveBeenCalledWith({
       workspaceId: "wks_mac",
       name: "provider-accounts-quota",
+      size: { rows: 32, cols: 240 },
     });
     expect(res).toEqual(probeResult);
     expect(term.kill).toHaveBeenCalledTimes(1);

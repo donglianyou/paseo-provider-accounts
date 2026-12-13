@@ -7,6 +7,7 @@ import {
   RELAY_CHECKIN_PATH_ENV,
   RELAY_CHECKIN_TOKEN_ENV,
   RELAY_CHECKIN_USER_ENV,
+  getAccountCheckinCapability,
   type AccountCheckinRecord,
   type ManagedAccount,
 } from "../shared/contracts";
@@ -73,8 +74,34 @@ function okJson(body: unknown, status = 200): CheckinHttpResponse {
   return { status, body, rawText: JSON.stringify(body), isChallenge: false };
 }
 
+describe("getAccountCheckinCapability", () => {
+  test("recognizes other-custom provider IDs matching supported domestic check-in providers", () => {
+    expect(
+      getAccountCheckinCapability(makeAccount({ id: "traecli", kind: "other-custom", domesticPreset: null })),
+    ).toEqual({ supported: true, kind: "trae-cn" });
+    expect(
+      getAccountCheckinCapability(makeAccount({ id: "workbuddy", kind: "other-custom", domesticPreset: null })),
+    ).toEqual({ supported: true, kind: "codebuddy" });
+    expect(
+      getAccountCheckinCapability(makeAccount({ id: "codebuddy-code", kind: "other-custom", domesticPreset: null })),
+    ).toEqual({ supported: true, kind: "codebuddy" });
+    expect(
+      getAccountCheckinCapability(makeAccount({ id: "minimax-code", kind: "other-custom", domesticPreset: null })),
+    ).toEqual({ supported: true, kind: "minimax" });
+    expect(
+      getAccountCheckinCapability(makeAccount({ id: "qoder-cn", kind: "other-custom", domesticPreset: null })),
+    ).toEqual({ supported: true, kind: "qoder-cn" });
+    expect(
+      getAccountCheckinCapability(makeAccount({ id: "qoder", kind: "other-custom", domesticPreset: null })),
+    ).toEqual({ supported: true, kind: "qoder" });
+    expect(
+      getAccountCheckinCapability(makeAccount({ id: "my-custom-acp", kind: "other-custom", domesticPreset: null })),
+    ).toEqual({ supported: false, kind: null });
+  });
+});
+
 describe("executeAccountCheckin", () => {
-  test("CodeBuddy / WorkBuddy claims daily credits and deduplicates shared Tencent UID", async () => {
+  test("CodeBuddy / WorkBuddy supports inspect, claims credits with before/after balance, derives omitted reward, and deduplicates shared Tencent UID", async () => {
     const home = await makeTempDir("paseo-cb-");
     const snapDir = path.join(home, ".workbuddy");
     await mkdir(snapDir, { recursive: true });
@@ -88,34 +115,69 @@ describe("executeAccountCheckin", () => {
       }),
     );
 
+    let claimed = false;
     const calls: CheckinHttpRequest[] = [];
     const httpRequest = vi.fn(async (req: CheckinHttpRequest): Promise<CheckinHttpResponse> => {
       calls.push(req);
+      if (req.url.includes("get-user-resource-summary")) {
+        return okJson({
+          code: 0,
+          data: { Packages: [{ CycleRemainCapacity: claimed ? 600 : 500 }] },
+        });
+      }
       if (req.url.includes("checkin-activity-status")) {
-        return okJson({ code: 0, data: { active: true, today_checked_in: false, daily_credit: 100, streak_days: 3 } });
+        return okJson({
+          code: 0,
+          data: { active: true, today_checked_in: claimed, daily_credit: 100, streak_days: claimed ? 4 : 3 },
+        });
       }
       if (req.url.includes("daily-checkin")) {
-        return okJson({ code: 0, data: { credit: 100, streak_days: 4 } });
+        claimed = true;
+        // Omit credit to verify balance-delta reward derivation.
+        return okJson({ code: 0, data: { streak_days: 4 } });
       }
       return okJson({}, 404);
     });
 
+    // 1) Inspect mode checks status + balance without calling daily-checkin.
+    const inspected = await executeAccountCheckin({
+      account: makeAccount({ id: "workbuddy", domesticPreset: "workbuddy", codebuddyRegion: "internal" }),
+      config: { env: { CODEBUDDY_CONFIG_DIR: snapDir } },
+      dayKey: "2026-12-06",
+      timezone: "Asia/Shanghai",
+      mode: "inspect",
+      deps: { httpRequest, homedir: () => home, now: () => new Date("2026-12-06T02:04:00Z") },
+    });
+    expect(inspected.status).toBe("pending");
+    expect(inspected.rewardAmount).toBe(100);
+    expect(inspected.balanceBefore).toBe(500);
+    expect(inspected.balanceAfter).toBe(500);
+    expect(inspected.balanceUnit).toBe("credits");
+    expect(calls.some((c) => c.url.includes("daily-checkin"))).toBe(false);
+
+    // 2) Claim mode claims credits and captures balance before -> after.
+    calls.length = 0;
     const first = await executeAccountCheckin({
       account: makeAccount({ id: "workbuddy", domesticPreset: "workbuddy", codebuddyRegion: "internal" }),
       config: { env: { CODEBUDDY_CONFIG_DIR: snapDir } },
       dayKey: "2026-12-06",
       timezone: "Asia/Shanghai",
+      mode: "claim",
       deps: { httpRequest, homedir: () => home, now: () => new Date("2026-12-06T02:05:00Z") },
     });
 
     expect(first.status).toBe("claimed");
     expect(first.rewardAmount).toBe(100);
     expect(first.rewardUnit).toBe("credits");
+    expect(first.balanceBefore).toBe(500);
+    expect(first.balanceAfter).toBe(600);
+    expect(first.balanceUnit).toBe("credits");
     expect(first.streakDays).toBe(4);
     expect(first.dedupKey).toBe("codebuddy:uid-999");
-    expect(calls).toHaveLength(2);
+    expect(calls.some((c) => c.url.includes("daily-checkin"))).toBe(true);
 
-    // Shared UID on codebuddy-code reuses the completed record without making HTTP calls.
+    // 3) Shared UID on codebuddy-code reuses the completed record without making HTTP calls.
+    const callCountBeforeDedup = httpRequest.mock.calls.length;
     const completed = new Map<string, AccountCheckinRecord>([[first.dedupKey!, first]]);
     const second = await executeAccountCheckin({
       account: makeAccount({ id: "codebuddy-code", domesticPreset: "codebuddy", codebuddyRegion: "overseas" }),
@@ -128,7 +190,9 @@ describe("executeAccountCheckin", () => {
 
     expect(second.status).toBe("already_checked_in");
     expect(second.rewardAmount).toBe(100);
-    expect(httpRequest).toHaveBeenCalledTimes(2);
+    expect(second.balanceBefore).toBe(500);
+    expect(second.balanceAfter).toBe(600);
+    expect(httpRequest).toHaveBeenCalledTimes(callCountBeforeDedup);
   });
 
   test("CodeBuddy returns unsupported for overseas domain or API key", async () => {
@@ -164,7 +228,7 @@ describe("executeAccountCheckin", () => {
     expect(apiKeyOnly.status).toBe("unsupported");
   });
 
-  test("MiniMax Code claims reward from OAuth auth.json and rejects API-key-only accounts", async () => {
+  test("MiniMax Code supports inspect, balance capture, global en region preference, and rejects API-key-only accounts", async () => {
     const home = await makeTempDir("paseo-mm-");
     const authDir = path.join(home, ".minimax", "auth", "prod", "cn", "mcode-public");
     await mkdir(authDir, { recursive: true });
@@ -173,14 +237,35 @@ describe("executeAccountCheckin", () => {
       JSON.stringify({ accessToken: "mmoat_test_token", refreshToken: "mmrt_test" }),
     );
 
+    let claimed = false;
+    const calls: CheckinHttpRequest[] = [];
     const httpRequest = vi.fn(async (req: CheckinHttpRequest): Promise<CheckinHttpResponse> => {
+      calls.push(req);
+      if (req.url.includes("/v1/api/user/info")) {
+        return okJson({ data: { userInfo: { realUserID: "mm-u-1" } } });
+      }
+      if (req.url.includes("/matrix/api/v1/user/get_user_extra_info")) {
+        return okJson({
+          workspaces: [
+            {
+              workspace_type: 0,
+              op_credit_summary: { total_remaining_amount: claimed ? 2200 : 1200 },
+            },
+          ],
+        });
+      }
       if (req.url.includes("/signin/status")) {
         return okJson({
           base_resp: { status_code: 0 },
-          data: { days: [{ day_no: 4, is_today: true, status: 2, points: 400, bonus_points: 600 }] },
+          data: {
+            days: [
+              { day_no: 4, is_today: true, status: claimed ? 3 : 2, points: 400, bonus_points: 600 },
+            ],
+          },
         });
       }
       if (req.url.includes("/signin/claim")) {
+        claimed = true;
         return okJson({
           base_resp: { status_code: 0 },
           data: { claim_result: 1, points: 1000, day_no: 4 },
@@ -189,30 +274,84 @@ describe("executeAccountCheckin", () => {
       return okJson({}, 404);
     });
 
+    const inspected = await executeAccountCheckin({
+      account: makeAccount({ id: "minimax-code", domesticPreset: "minimax-code", codebuddyRegion: null }),
+      config: { env: {} },
+      dayKey: "2026-12-06",
+      timezone: "Asia/Shanghai",
+      mode: "inspect",
+      deps: { httpRequest, homedir: () => home, platform: "linux", now: () => new Date("2026-12-06T02:04:00Z") },
+    });
+    expect(inspected.status).toBe("pending");
+    expect(inspected.rewardAmount).toBe(1000);
+    expect(inspected.balanceBefore).toBe(1200);
+    expect(inspected.balanceAfter).toBe(1200);
+    expect(inspected.balanceUnit).toBe("credits");
+    expect(calls.some((c) => c.url.includes("/signin/claim"))).toBe(false);
+
     const res = await executeAccountCheckin({
       account: makeAccount({ id: "minimax-code", domesticPreset: "minimax-code", codebuddyRegion: null }),
       config: { env: {} },
       dayKey: "2026-12-06",
       timezone: "Asia/Shanghai",
-      deps: { httpRequest, homedir: () => home, now: () => new Date("2026-12-06T02:05:00Z") },
+      mode: "claim",
+      deps: { httpRequest, homedir: () => home, platform: "linux", now: () => new Date("2026-12-06T02:05:00Z") },
     });
 
     expect(res.status).toBe("claimed");
     expect(res.rewardAmount).toBe(1000);
+    expect(res.balanceBefore).toBe(1200);
+    expect(res.balanceAfter).toBe(2200);
+    expect(res.balanceUnit).toBe("credits");
     expect(res.streakDays).toBe(4);
-    expect(httpRequest).toHaveBeenCalledTimes(2);
+
+    // Global "en" auth dir + mcode-region.json selects https://agent.minimax.io
+    const globalHome = await makeTempDir("paseo-mm-en-");
+    await mkdir(path.join(globalHome, ".minimax", "preferences"), { recursive: true });
+    await writeFile(
+      path.join(globalHome, ".minimax", "preferences", "mcode-region.json"),
+      JSON.stringify({ regions: { prod: "en" } }),
+    );
+    await mkdir(path.join(globalHome, ".minimax", "auth", "prod", "en", "mcode-public"), {
+      recursive: true,
+    });
+    await writeFile(
+      path.join(globalHome, ".minimax", "auth", "prod", "en", "mcode-public", "auth.json"),
+      JSON.stringify({ accessToken: "mmoat_global_tok" }),
+    );
+    const globalUrls: string[] = [];
+    const globalHttp = vi.fn(async (req: CheckinHttpRequest): Promise<CheckinHttpResponse> => {
+      globalUrls.push(req.url);
+      if (req.url.includes("/signin/status")) {
+        return okJson({
+          base_resp: { status_code: 0 },
+          data: { days: [{ day_no: 1, is_today: true, status: 2, points: 200 }] },
+        });
+      }
+      return okJson({}, 404);
+    });
+    const globalInspect = await executeAccountCheckin({
+      account: makeAccount({ id: "minimax-code", domesticPreset: "minimax-code", codebuddyRegion: null }),
+      config: { env: {} },
+      dayKey: "2026-12-06",
+      timezone: "America/Los_Angeles",
+      mode: "inspect",
+      deps: { httpRequest: globalHttp, homedir: () => globalHome, platform: "linux" },
+    });
+    expect(globalInspect.status).toBe("pending");
+    expect(globalUrls.some((u) => u.startsWith("https://agent.minimax.io/minimax-cloud/api/v1/signin/status"))).toBe(true);
 
     const apiKeyOnly = await executeAccountCheckin({
       account: makeAccount({ id: "minimax-api", domesticPreset: "minimax-code", codebuddyRegion: null }),
       config: { env: { MINIMAX_API_KEY: "sk-cp-only", MINIMAX_DATA_DIR: path.join(home, "empty") } },
       dayKey: "2026-12-06",
       timezone: "Asia/Shanghai",
-      deps: { httpRequest: vi.fn(), homedir: () => home },
+      deps: { httpRequest: vi.fn(), homedir: () => home, platform: "linux" },
     });
     expect(apiKeyOnly.status).toBe("unsupported");
   });
 
-  test("Qoder decrypts AES-128-CBC .auth/user and claims active campaigns", async () => {
+  test("Qoder decrypts AES-128-CBC .auth/user, supports inspect, and claims active campaigns with credits balance", async () => {
     const home = await makeTempDir("paseo-qoder-");
     const authDir = path.join(home, ".qoder-cn", ".auth");
     await mkdir(authDir, { recursive: true });
@@ -230,40 +369,117 @@ describe("executeAccountCheckin", () => {
     await writeFile(path.join(authDir, "machine_id"), machineId);
     await writeFile(path.join(authDir, "user"), encrypted);
 
+    let claimed = false;
+    const calls: CheckinHttpRequest[] = [];
     const httpRequest = vi.fn(async (req: CheckinHttpRequest): Promise<CheckinHttpResponse> => {
+      calls.push(req);
+      if (req.method === "GET" && req.url.endsWith("/api/v1/me/usage")) {
+        return okJson({
+          data: {
+            user_quota: { remaining: 150 },
+            add_on_quota: { remaining: claimed ? 100 : 50 },
+          },
+        });
+      }
       if (req.method === "GET" && req.url.endsWith("/sash/api/v1/me/campaigns")) {
         expect(req.headers?.["Cosy-MachineId"]).toBe(machineId);
-        return okJson({ data: [{ id: "camp-daily", canClaim: true, claimed: false }] });
+        return okJson({ data: [{ id: "camp-daily", canClaim: !claimed, claimed, credits: 50 }] });
       }
       if (req.method === "POST" && req.url.endsWith("/sash/api/v1/me/campaigns/camp-daily/claim")) {
-        return okJson({ success: true, data: { credits: 50 } });
+        claimed = true;
+        return okJson({ success: true, data: {} });
       }
       return okJson({}, 404);
     });
+
+    const inspected = await executeAccountCheckin({
+      account: makeAccount({ id: "qoder-cn", domesticPreset: "qoder-cn", codebuddyRegion: null }),
+      config: { env: {} },
+      dayKey: "2026-12-06",
+      timezone: "Asia/Shanghai",
+      mode: "inspect",
+      deps: { httpRequest, homedir: () => home, platform: "darwin" },
+    });
+    expect(inspected.status).toBe("pending");
+    expect(inspected.balanceBefore).toBe(200);
+    expect(inspected.balanceAfter).toBe(200);
+    expect(inspected.rewardAmount).toBe(50);
+    expect(calls.some((c) => c.url.endsWith("/claim"))).toBe(false);
 
     const res = await executeAccountCheckin({
       account: makeAccount({ id: "qoder-cn", domesticPreset: "qoder-cn", codebuddyRegion: null }),
       config: { env: {} },
       dayKey: "2026-12-06",
       timezone: "Asia/Shanghai",
+      mode: "claim",
       deps: { httpRequest, homedir: () => home, platform: "darwin" },
     });
 
     expect(res.status).toBe("claimed");
     expect(res.rewardAmount).toBe(50);
+    expect(res.balanceBefore).toBe(200);
+    expect(res.balanceAfter).toBe(250);
+    expect(res.balanceUnit).toBe("credits");
     expect(res.providerKind).toBe("qoder-cn");
   });
 
-  test("TRAE CN reads storage.json, handles already_checked_in and device-limit 9095", async () => {
+  test("TRAE CN reads storage.json, supports inspect/claim with balance delta, already_checked_in, and device-limit 9095", async () => {
     const home = await makeTempDir("paseo-trae-");
     const storagePath = path.join(home, "storage.json");
     const authJson = JSON.stringify({ token: "trae-jwt-1", userId: "u-trae", deviceId: "dev-1" });
     expect(decryptTraeAuthBlob(authJson)).toEqual({ token: "trae-jwt-1", userId: "u-trae", deviceId: "dev-1" });
     await writeFile(storagePath, JSON.stringify({ "iCubeAuthInfo://icube.cloudide": authJson }));
 
-    const alreadyHttp = vi.fn(async (): Promise<CheckinHttpResponse> =>
-      okJson({ code: 0, enable: true, checked_in: true, credits: 20 }),
-    );
+    let claimed = false;
+    const claimCalls: CheckinHttpRequest[] = [];
+    const claimFlowHttp = vi.fn(async (req: CheckinHttpRequest): Promise<CheckinHttpResponse> => {
+      claimCalls.push(req);
+      if (req.url.endsWith("/ide_user_ent_usage")) {
+        return okJson({ data: { total_balance: claimed ? 320 : 300 } });
+      }
+      if (req.url.endsWith("/status")) {
+        return okJson({ code: 0, enable: true, checked_in: claimed });
+      }
+      if (req.url.endsWith("/claim")) {
+        claimed = true;
+        return okJson({ code: 0 });
+      }
+      return okJson({}, 404);
+    });
+
+    const inspected = await executeAccountCheckin({
+      account: makeAccount({ id: "traecli", domesticPreset: "trae", codebuddyRegion: null }),
+      config: { env: { TRAE_CN_STORAGE_PATH: storagePath } },
+      dayKey: "2026-12-06",
+      timezone: "Asia/Shanghai",
+      mode: "inspect",
+      deps: { httpRequest: claimFlowHttp, homedir: () => home },
+    });
+    expect(inspected.status).toBe("pending");
+    expect(inspected.balanceBefore).toBe(300);
+    expect(inspected.balanceAfter).toBe(300);
+    expect(claimCalls.some((c) => c.url.endsWith("/claim"))).toBe(false);
+
+    const claimRes = await executeAccountCheckin({
+      account: makeAccount({ id: "traecli", domesticPreset: "trae", codebuddyRegion: null }),
+      config: { env: { TRAE_CN_STORAGE_PATH: storagePath } },
+      dayKey: "2026-12-06",
+      timezone: "Asia/Shanghai",
+      mode: "claim",
+      deps: { httpRequest: claimFlowHttp, homedir: () => home },
+    });
+    expect(claimRes.status).toBe("claimed");
+    expect(claimRes.balanceBefore).toBe(300);
+    expect(claimRes.balanceAfter).toBe(320);
+    expect(claimRes.rewardAmount).toBe(20);
+    expect(claimRes.balanceUnit).toBe("credits");
+
+    const alreadyHttp = vi.fn(async (req: CheckinHttpRequest): Promise<CheckinHttpResponse> => {
+      if (req.url.endsWith("/ide_user_ent_usage")) {
+        return okJson({ data: { total_balance: 320 } });
+      }
+      return okJson({ code: 0, enable: true, checked_in: true, credits: 20 });
+    });
     const already = await executeAccountCheckin({
       account: makeAccount({ id: "traecli", domesticPreset: "trae", codebuddyRegion: null }),
       config: { env: { TRAE_CN_STORAGE_PATH: storagePath } },
@@ -273,8 +489,10 @@ describe("executeAccountCheckin", () => {
     });
     expect(already.status).toBe("already_checked_in");
     expect(already.rewardAmount).toBe(20);
+    expect(already.balanceAfter).toBe(320);
 
     const blockedHttp = vi.fn(async (req: CheckinHttpRequest): Promise<CheckinHttpResponse> => {
+      if (req.url.endsWith("/ide_user_ent_usage")) return okJson({ data: { total_balance: 300 } });
       if (req.url.endsWith("/status")) return okJson({ code: 0, enable: true, checked_in: false });
       return okJson({ code: 9095, message: "device limit reached" });
     });
@@ -288,44 +506,80 @@ describe("executeAccountCheckin", () => {
     expect(blocked.status).toBe("blocked");
   });
 
-  test("Relay supports cookie vs bearer, path fallback, and blocks on Cloudflare challenge", async () => {
+  test("Relay supports inspect without POST, USD balance capture, cookie vs bearer, path fallback, and Cloudflare challenge blocking", async () => {
+    let signedIn = false;
     const calls: CheckinHttpRequest[] = [];
     const httpRequest = vi.fn(async (req: CheckinHttpRequest): Promise<CheckinHttpResponse> => {
       calls.push(req);
+      if (req.method === "GET" && req.url.endsWith("/api/user/self")) {
+        return okJson({
+          success: true,
+          data: { quota: signedIn ? 1_250_000 : 1_000_000, checked_in: signedIn },
+        });
+      }
       if (req.url.endsWith("/api/user/checkin")) return okJson({}, 404);
       if (req.url.endsWith("/api/user/sign_in")) {
-        return okJson({ success: true, data: { quota_awarded: 500, streak_days: 2 } });
+        signedIn = true;
+        return okJson({ success: true, data: { streak_days: 2 } });
       }
       return okJson({}, 404);
     });
 
-    const claimed = await executeAccountCheckin({
-      account: makeAccount({
-        id: "claude-relay-1",
-        kind: "claude-relay",
-        domesticPreset: null,
-        codebuddyRegion: null,
-        baseUrl: "https://relay.example.com/v1",
-        hasRelayCheckinConfig: true,
-      }),
-      config: {
-        env: {
-          [RELAY_CHECKIN_TOKEN_ENV]: "session=abc123; theme=dark",
-          [RELAY_CHECKIN_USER_ENV]: "42",
-        },
+    const relayAccount = makeAccount({
+      id: "claude-relay-1",
+      kind: "claude-relay",
+      domesticPreset: null,
+      codebuddyRegion: null,
+      baseUrl: "https://relay.example.com/v1",
+      hasRelayCheckinConfig: true,
+    });
+    const relayConfig = {
+      env: {
+        [RELAY_CHECKIN_TOKEN_ENV]: "session=abc123; theme=dark",
+        [RELAY_CHECKIN_USER_ENV]: "42",
       },
+    };
+
+    // 1) Inspect mode only queries /api/user/self, never sends POST.
+    const inspected = await executeAccountCheckin({
+      account: relayAccount,
+      config: relayConfig,
       dayKey: "2026-12-06",
       timezone: "Asia/Shanghai",
+      mode: "inspect",
+      deps: { httpRequest },
+    });
+    expect(inspected.status).toBe("pending");
+    expect(inspected.balanceBefore).toBe(2);
+    expect(inspected.balanceAfter).toBe(2);
+    expect(inspected.balanceUnit).toBe("USD");
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+
+    // 2) Claim mode falls back from /api/user/checkin -> /api/user/sign_in and derives USD reward.
+    calls.length = 0;
+    const claimed = await executeAccountCheckin({
+      account: relayAccount,
+      config: relayConfig,
+      dayKey: "2026-12-06",
+      timezone: "Asia/Shanghai",
+      mode: "claim",
       deps: { httpRequest },
     });
 
     expect(claimed.status).toBe("claimed");
-    expect(claimed.rewardAmount).toBe(500);
-    expect(calls[0]?.url).toBe("https://relay.example.com/api/user/checkin");
-    expect(calls[1]?.url).toBe("https://relay.example.com/api/user/sign_in");
-    expect(calls[1]?.headers?.Cookie).toBe("session=abc123; theme=dark");
-    expect(calls[1]?.headers?.["New-Api-User"]).toBe("42");
+    expect(claimed.balanceBefore).toBe(2);
+    expect(claimed.balanceAfter).toBe(2.5);
+    expect(claimed.balanceUnit).toBe("USD");
+    expect(claimed.rewardAmount).toBe(0.5);
+    expect(claimed.rewardUnit).toBe("USD");
+    expect(claimed.streakDays).toBe(2);
+    const postCalls = calls.filter((c) => c.method === "POST");
+    expect(postCalls[0]?.url).toBe("https://relay.example.com/api/user/checkin");
+    expect(postCalls[1]?.url).toBe("https://relay.example.com/api/user/sign_in");
+    expect(postCalls[1]?.headers?.Cookie).toBe("session=abc123; theme=dark");
+    expect(postCalls[1]?.headers?.["New-Api-User"]).toBe("42");
 
+    // 3) Challenge blocks check-in and preserves Bearer auth header.
     const challengeHttp = vi.fn(async (_req: CheckinHttpRequest): Promise<CheckinHttpResponse> => ({
       status: 403,
       body: null,

@@ -845,6 +845,24 @@
     "toastAccountAuthExpired": "{{label}}: sessão expirada. {{detail}}",
     "toastAccountBlocked": "{{label}}: bloqueado pelo controle de risco. {{detail}}",
     "toastAccountUnsupported": "{{label}}: check-in não suportado. {{detail}}",
-    "toastAccountError": "{{label}}: falha no check-in. {{detail}}"
+    "toastAccountError": "{{label}}: falha no check-in. {{detail}}",
+    "remoteReady": "Pronto remotamente",
+    "hostOffline": "Host offline",
+    "remoteHint": "O check-in em um clique e o resgate de pontos rodam diretamente em {{host}}. O agendamento diário automático roda em {{pluginHost}}.",
+    "inspectAll": "Consultar pontos",
+    "runFleetAll": "Check-in em todos os hosts",
+    "claimPointsNow": "Resgatar pontos",
+    "statusPending": "Pronto para resgatar",
+    "pendingSummary": "{{count}} pendentes",
+    "pointsGainedToday": "Resgatado {{reward}} hoje",
+    "balanceLabel": "Saldo {{balance}}",
+    "sharedWithHost": "Compartilhado com {{host}}",
+    "fleetTitle": "Resumo multi-host",
+    "fleetHostOffline": "Offline",
+    "fleetHostError": "Erro",
+    "fleetHostSummary": "{{done}}/{{total}} feitos",
+    "toastInspectSummary": "Consulta concluída: {{pending}} prontos para resgate, {{done}} já feitos, {{failed}} falhas.",
+    "toastFleetSummary": "Check-in geral concluído ({{ok}}/{{total}} hosts): {{claimed}} resgatados, {{already}} já feitos, {{failed}} falhas.",
+    "toastAccountPending": "{{label}} tem pontos prontos para resgatar hoje{{detail}}."
   }
 }
