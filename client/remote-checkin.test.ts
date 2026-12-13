@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-const { mockClient, getPaseoClientMock, listAccountsViaPaseoClientMock } = vi.hoisted(() => {
+const { mockClient, getPaseoClientMock } = vi.hoisted(() => {
   const mockClient = {
     config: {
       get: vi.fn(),
@@ -26,17 +26,12 @@ const { mockClient, getPaseoClientMock, listAccountsViaPaseoClientMock } = vi.ho
   };
   return {
     mockClient,
-    getPaseoClientMock: vi.fn(() => mockClient),
-    listAccountsViaPaseoClientMock: vi.fn(),
+    getPaseoClientMock: vi.fn((_serverId?: string) => mockClient),
   };
 });
 
 vi.mock("@getpaseo/plugin/client", () => ({
   getPaseoClient: getPaseoClientMock,
-}));
-
-vi.mock("./remote-host-adapter", () => ({
-  listAccountsViaPaseoClient: listAccountsViaPaseoClientMock,
 }));
 
 import {
@@ -47,6 +42,10 @@ import {
   type ManagedAccount,
 } from "../shared/contracts";
 import { utf8ToBase64 } from "../shared/encoding";
+import {
+  clearStagedRuntimeCache,
+  stageRuntimeBundleViaPaseoClient,
+} from "./remote-exec";
 import {
   buildDedupSeedFromState,
   discoverFleetCheckinCatalog,
@@ -103,6 +102,8 @@ function makeAccount(overrides: Partial<ManagedAccount>): ManagedAccount {
 describe("remote check-in client & standalone runner", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    clearStagedRuntimeCache();
+    getPaseoClientMock.mockImplementation(() => mockClient);
     mockClient.config.get.mockResolvedValue({ config: { providers: {} } });
     mockClient.config.patch.mockResolvedValue({ config: { providers: {} } });
     mockClient.providers.refresh.mockResolvedValue(undefined);
@@ -363,11 +364,29 @@ describe("remote check-in client & standalone runner", () => {
     };
     mockClient.terminals.create.mockResolvedValue(term);
 
-    listAccountsViaPaseoClientMock.mockImplementation(async (serverId: string) => {
-      if (serverId === "srv_broken") {
-        throw new Error("SSH connection reset");
-      }
-      return { accounts: [makeAccount({ id: "workbuddy", label: "WorkBuddy" })] };
+    const brokenClient = {
+      ...mockClient,
+      config: {
+        ...mockClient.config,
+        get: vi.fn(async () => {
+          throw new Error("SSH connection reset");
+        }),
+      },
+    };
+    getPaseoClientMock.mockImplementation((serverId?: string) =>
+      serverId === "srv_broken" ? brokenClient : mockClient,
+    );
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        providers: {
+          workbuddy: {
+            extends: "acp",
+            label: "WorkBuddy",
+            enabled: true,
+            env: { PASEO_ACP_PRESET: "workbuddy" },
+          },
+        },
+      },
     });
 
     const localState: CheckinStateOutput = {
@@ -821,8 +840,17 @@ describe("remote check-in client & standalone runner", () => {
       kill: vi.fn(async () => undefined),
     };
     mockClient.terminals.create.mockResolvedValue(term);
-    listAccountsViaPaseoClientMock.mockResolvedValue({
-      accounts: [makeAccount({ id: "minimax-code", label: "MiniMax Code", domesticPreset: "minimax-code", codebuddyRegion: null })],
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        providers: {
+          "minimax-code": {
+            extends: "acp",
+            label: "MiniMax Code",
+            enabled: true,
+            env: { PASEO_ACP_PRESET: "minimax-code" },
+          },
+        },
+      },
     });
 
     const localInspectRec = {
@@ -875,5 +903,117 @@ describe("remote check-in client & standalone runner", () => {
       "workbuddy:pending",
       "minimax-code:pending",
     ]);
+  });
+
+  test("runRemoteHostCheckinViaPaseoClient falls back to one-shot when terminal execution fails and tolerates non-fatal ensureRuntime error", async () => {
+    mockClient.workspaces.list.mockResolvedValue({
+      entries: [{ id: "wks_ctrl", workspaceDirectory: "/Users/dong/repo" }],
+    });
+    mockClient.terminals.create.mockRejectedValue(new Error("PTY unavailable"));
+
+    let tempId = "";
+    let beginMarker = "";
+    let endMarker = "";
+    mockClient.config.patch.mockImplementation(async (patch: Record<string, unknown>) => {
+      const providers = patch.providers as Record<string, { env?: Record<string, string> }> | undefined;
+      if (providers) {
+        tempId = Object.keys(providers)[0] ?? "";
+        beginMarker = providers[tempId]?.env?.PASEO_CK_B ?? "";
+        endMarker = providers[tempId]?.env?.PASEO_CK_E ?? "";
+      }
+      return { config: {} };
+    });
+    const fallbackOutput: FleetAccountCheckinEntry[] = [
+      {
+        providerId: "codebuddy-code",
+        label: "Codebuddy Code",
+        providerKind: "codebuddy",
+        status: "already_checked_in",
+        checkedAt: "2026-12-13T15:00:00.000Z",
+        dayKey: "2026-12-13",
+        rewardAmount: 100,
+        rewardUnit: "credits",
+        balanceBefore: 132.43,
+        balanceAfter: 132.43,
+        balanceUnit: "credits",
+      },
+    ];
+    mockClient.providers.snapshot.mockImplementation(async () => ({
+      entries: [
+        {
+          provider: tempId,
+          status: "error",
+          error: `${beginMarker}${utf8ToBase64(JSON.stringify(fallbackOutput))}${endMarker}`,
+        },
+      ],
+    }));
+
+    const results = await runRemoteHostCheckinViaPaseoClient({
+      serverId: "srv_ctrl",
+      hostLabel: "总控电脑",
+      accounts: [makeAccount({ id: "codebuddy-code", label: "Codebuddy Code", domesticPreset: "codebuddy" })],
+      mode: "inspect",
+      dayKey: "2026-12-13",
+      timezone: "Asia/Shanghai",
+      // Simulate ensureRuntime failing even though remote host already has remote-checkin.mjs.
+      ensureRuntime: async () => {
+        throw new Error("transient stage error");
+      },
+    });
+
+    expect(results).toEqual(fallbackOutput);
+    expect(mockClient.config.patch).toHaveBeenCalledWith({ removeProviders: [tempId] });
+  });
+
+  test("stageRuntimeBundleViaPaseoClient splits large bundles into <=14KB chunks on Windows to stay under CreateProcess env limit", async () => {
+    mockClient.config.get.mockResolvedValue({
+      config: { providers: {} },
+    });
+    mockClient.workspaces.list.mockResolvedValue({
+      entries: [{ id: "wks_win", workspaceDirectory: "C:\\Users\\dong\\repo" }],
+    });
+
+    const patchEnvSizes: number[] = [];
+    let currentTempId = "";
+    let currentEnv: Record<string, string> = {};
+    mockClient.config.patch.mockImplementation(async (patch: Record<string, unknown>) => {
+      const providers = patch.providers as Record<string, { env?: Record<string, string> }> | undefined;
+      if (providers) {
+        currentTempId = Object.keys(providers)[0] ?? "";
+        currentEnv = providers[currentTempId]?.env ?? {};
+        const totalSize = Object.entries(currentEnv).reduce(
+          (sum, [k, v]) => sum + k.length + v.length + 2,
+          0,
+        );
+        patchEnvSizes.push(totalSize);
+      }
+      return { config: {} };
+    });
+
+    mockClient.providers.snapshot.mockImplementation(async () => {
+      if (currentTempId.startsWith("paseo-rt-check-")) {
+        return {
+          entries: [{ provider: currentTempId, status: "error", error: `PASEO_RT_MISS:${currentEnv.PASEO_RT_NONCE}` }],
+        };
+      }
+      const marker =
+        currentEnv.PASEO_RT_FINAL === "1"
+          ? `PASEO_RT_OK:${currentEnv.PASEO_RT_NONCE}`
+          : `PASEO_RT_PART_OK:${currentEnv.PASEO_RT_NONCE}:${currentEnv.PASEO_RT_IDX}`;
+      return {
+        entries: [{ provider: currentTempId, status: "error", error: marker }],
+      };
+    });
+
+    const bigGzipB64 = "A".repeat(45_000);
+    await stageRuntimeBundleViaPaseoClient(
+      "srv_win",
+      { version: "1234567890abcdef12345678", gzipBase64: bigGzipB64 },
+      { forceWhenPluginEnabled: true },
+    );
+
+    // 1 check + 4 chunks (45000 / 14000 = 4)
+    expect(patchEnvSizes).toHaveLength(5);
+    expect(Math.max(...patchEnvSizes)).toBeLessThan(16_000);
   });
 });

@@ -165,10 +165,11 @@ export async function runRemoteNodeJson<T>(
     size: { rows: 32, cols: 240 },
   });
   const deadline = Date.now() + (opts.timeoutMs ?? 20_000);
+  const readyDeadline = Math.min(deadline, Date.now() + 15_000);
   try {
     term.write(`${bootstrap}\r`);
     let ready = false;
-    while (Date.now() < deadline) {
+    while (Date.now() < readyDeadline) {
       const cap = await term.capture({ start: 0, stripAnsi: true });
       if ((cap.lines ?? []).join("\n").includes(readyMarker)) {
         ready = true;

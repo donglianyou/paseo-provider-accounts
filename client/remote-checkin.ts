@@ -4,10 +4,14 @@ import {
   DEFAULT_CHECKIN_TIMEZONE,
   DOMESTIC_ACP_PRESETS,
   FleetAccountCheckinEntrySchema,
+  RELAY_CHECKIN_PATH_ENV,
   RELAY_CHECKIN_TOKEN_ENV,
+  RELAY_CHECKIN_USER_ENV,
   classifyProviderMeta,
   getAccountCheckinCapability,
   isRelayAccountKind,
+  readProxySourceBinding,
+  resolveAcpEnvironment,
   type AccountCheckinRecord,
   type CheckinMode,
   type CheckinProviderKind,
@@ -24,7 +28,6 @@ import {
   runRemoteNodeJson,
   runRemoteOneShotProviderJson,
 } from "./remote-exec";
-import { listAccountsViaPaseoClient } from "./remote-host-adapter";
 
 export interface CheckinDedupSeedEntry {
   status: AccountCheckinRecord["status"];
@@ -264,6 +267,8 @@ const REMOTE_CHECKIN_ONESHOT_SCRIPT =
 
 const RemoteCheckinResultArraySchema = z.array(FleetAccountCheckinEntrySchema);
 
+type MinimalCheckinAccount = ReturnType<typeof toMinimalAccountPayload>;
+
 function toMinimalAccountPayload(account: ManagedAccount) {
   return {
     id: account.id,
@@ -281,6 +286,122 @@ function toMinimalAccountPayload(account: ManagedAccount) {
     proxySource: account.proxySource ?? null,
     enabled: account.enabled,
   };
+}
+
+/**
+ * Pure read-only discovery of check-in account payloads for a remote host.
+ * Avoids mutating remote configs or triggering unrelated Antigravity/ACP repairs.
+ */
+async function readRemoteCheckinAccounts(serverId: string): Promise<MinimalCheckinAccount[]> {
+  const client = getPaseoClient(serverId);
+  const [{ config }, snapshot] = await Promise.all([
+    client.config.get(),
+    client.providers?.snapshot
+      ? client.providers.snapshot().catch(() => ({ entries: [] }))
+      : Promise.resolve({ entries: [] }),
+  ]);
+  const rawProviders = ((config as { providers?: Record<string, Record<string, unknown>> })
+    ?.providers ?? {}) as Record<string, Record<string, unknown>>;
+  const snapEntries = (
+    snapshot as { entries?: Array<{ provider?: string; label?: string; enabled?: boolean }> }
+  )?.entries ?? [];
+  const snapById = new Map<string, { label?: string; enabled?: boolean }>();
+  for (const entry of snapEntries) {
+    if (typeof entry?.provider === "string" && entry.provider.trim()) {
+      snapById.set(entry.provider.trim(), entry);
+    }
+  }
+  const allIds = new Set<string>([...Object.keys(rawProviders), ...snapById.keys()]);
+  const accounts: MinimalCheckinAccount[] = [];
+
+  for (const id of allIds) {
+    const cfg = rawProviders[id] ?? {};
+    const snapEntry = snapById.get(id);
+    const enabled =
+      typeof cfg.enabled === "boolean"
+        ? cfg.enabled
+        : typeof snapEntry?.enabled === "boolean"
+          ? snapEntry.enabled
+          : true;
+    if (!enabled) continue;
+
+    const env = asStringMap(cfg.env);
+    const cmd = Array.isArray(cfg.command)
+      ? cfg.command.filter((v): v is string => typeof v === "string")
+      : undefined;
+    const meta = classifyProviderMeta(id, {
+      extends: typeof cfg.extends === "string" ? cfg.extends : undefined,
+      command: cmd,
+      env,
+    });
+
+    let baseUrl: string | null = null;
+    if (meta.kind === "claude-relay") {
+      baseUrl = env.ANTHROPIC_BASE_URL ?? null;
+    } else if (meta.kind === "codex-relay") {
+      baseUrl = env.OPENAI_BASE_URL ?? null;
+    } else if (meta.kind === "antigravity" && meta.antigravityMode === "relay") {
+      baseUrl = env.ANTHROPIC_BASE_URL || env.OPENAI_BASE_URL || null;
+    } else if (meta.kind === "domestic-acp" && meta.domesticPreset) {
+      const presetMeta = DOMESTIC_ACP_PRESETS[meta.domesticPreset];
+      if (presetMeta?.hostEnv) baseUrl = env[presetMeta.hostEnv] ?? null;
+    }
+
+    const acpEnv = meta.domesticPreset
+      ? resolveAcpEnvironment(meta.domesticPreset, cmd, env)
+      : null;
+    const isolatedDir = acpEnv?.isolatedDirEnv ? env[acpEnv.isolatedDirEnv] ?? null : null;
+
+    const isRelay = isRelayAccountKind(meta);
+    const hasRelayCheckinConfig = Boolean(isRelay && env[RELAY_CHECKIN_TOKEN_ENV]?.trim());
+    const relayCheckinPath = isRelay ? env[RELAY_CHECKIN_PATH_ENV]?.trim() || null : null;
+    const relayCheckinUser = isRelay ? env[RELAY_CHECKIN_USER_ENV]?.trim() || null : null;
+    const proxyUrl =
+      env.ALL_PROXY ||
+      env.all_proxy ||
+      env.HTTPS_PROXY ||
+      env.https_proxy ||
+      env.HTTP_PROXY ||
+      env.http_proxy ||
+      null;
+    const proxySource = readProxySourceBinding(env);
+
+    const cap = getAccountCheckinCapability({
+      id,
+      kind: meta.kind,
+      antigravityMode: meta.antigravityMode,
+      domesticPreset: meta.domesticPreset,
+      codebuddyRegion: meta.codebuddyRegion,
+      baseUrl,
+      hasRelayCheckinConfig,
+    });
+    if (!cap.supported) continue;
+
+    const label =
+      (typeof cfg.label === "string" && cfg.label.trim()) ||
+      (typeof snapEntry?.label === "string" && snapEntry.label.trim()) ||
+      (meta.domesticPreset ? DOMESTIC_ACP_PRESETS[meta.domesticPreset]?.title : "") ||
+      id;
+
+    accounts.push({
+      id,
+      label,
+      kind: meta.kind,
+      antigravityMode: meta.antigravityMode ?? null,
+      domesticPreset: meta.domesticPreset ?? null,
+      codebuddyRegion: meta.codebuddyRegion ?? null,
+      baseUrl,
+      isolatedDir,
+      hasRelayCheckinConfig,
+      relayCheckinPath,
+      relayCheckinUser,
+      proxyUrl,
+      proxySource,
+      enabled,
+    });
+  }
+
+  return accounts;
 }
 
 export function formatLocalDayKey(date: Date, timezone = DEFAULT_CHECKIN_TIMEZONE): string {
@@ -403,7 +524,7 @@ export function buildDedupSeedFromState(
 export async function runRemoteHostCheckinViaPaseoClient(opts: {
   serverId: string;
   hostLabel: string;
-  accounts: readonly ManagedAccount[];
+  accounts: readonly (ManagedAccount | MinimalCheckinAccount)[];
   providerId?: string;
   mode?: CheckinMode;
   dayKey: string;
@@ -417,8 +538,14 @@ export async function runRemoteHostCheckinViaPaseoClient(opts: {
     : opts.accounts.filter((a) => a.enabled && getAccountCheckinCapability(a).supported);
   if (targets.length === 0) return [];
 
+  let stageError: unknown = null;
   if (opts.ensureRuntime) {
-    await opts.ensureRuntime();
+    try {
+      await opts.ensureRuntime();
+    } catch (err) {
+      // Do not abort before checking if the target already has plugin/runtime remote-checkin.mjs.
+      stageError = err;
+    }
   }
 
   const client = getPaseoClient(opts.serverId);
@@ -428,25 +555,15 @@ export async function runRemoteHostCheckinViaPaseoClient(opts: {
     timezone: opts.timezone,
     hostLabel: opts.hostLabel,
     ...(opts.providerId ? { providerId: opts.providerId } : {}),
-    accounts: targets.map(toMinimalAccountPayload),
+    accounts: targets.map((a) =>
+      "authState" in a ? toMinimalAccountPayload(a) : a,
+    ),
     ...(mode === "claim" && opts.completedByDedupKey && Object.keys(opts.completedByDedupKey).length > 0
       ? { completedByDedupKey: opts.completedByDedupKey }
       : {}),
   };
 
-  const workspaceId = await pickRemoteWorkspaceId(client);
-  let rawResult: unknown;
-  if (workspaceId && typeof client.terminals?.create === "function") {
-    rawResult = await runRemoteNodeJson<unknown>(client, {
-      name: "provider-accounts-checkin",
-      script: REMOTE_CHECKIN_TERMINAL_SCRIPT,
-      payload,
-      timeoutMs: opts.providerId ? 35_000 : 65_000,
-    });
-  } else if (
-    typeof client.config?.patch === "function" &&
-    typeof client.providers?.refresh === "function"
-  ) {
+  const runViaOneShot = async () => {
     const { config } = await client.config.get();
     const isWindows = await detectRemoteIsWindows(
       client,
@@ -455,7 +572,7 @@ export async function runRemoteHostCheckinViaPaseoClient(opts: {
     const nonce = randomNonce();
     const beginMarker = `PASEO_CK_B_${nonce}:`;
     const endMarker = `:PASEO_CK_E_${nonce}`;
-    rawResult = await runRemoteOneShotProviderJson<unknown>(client, {
+    return runRemoteOneShotProviderJson<unknown>(client, {
       idPrefix: "paseo-checkin",
       script: REMOTE_CHECKIN_ONESHOT_SCRIPT,
       env: {
@@ -467,8 +584,37 @@ export async function runRemoteHostCheckinViaPaseoClient(opts: {
       endMarker,
       isWindows,
     });
-  } else {
-    throw new Error("Remote host does not support terminal or one-shot execution.");
+  };
+
+  const canOneShot =
+    typeof client.config?.patch === "function" && typeof client.providers?.refresh === "function";
+  const workspaceId = await pickRemoteWorkspaceId(client);
+  let rawResult: unknown;
+
+  try {
+    if (workspaceId && typeof client.terminals?.create === "function") {
+      try {
+        rawResult = await runRemoteNodeJson<unknown>(client, {
+          name: "provider-accounts-checkin",
+          script: REMOTE_CHECKIN_TERMINAL_SCRIPT,
+          payload,
+          timeoutMs: opts.providerId ? 35_000 : 65_000,
+        });
+      } catch (termErr) {
+        if (!canOneShot) throw termErr;
+        rawResult = await runViaOneShot();
+      }
+    } else if (canOneShot) {
+      rawResult = await runViaOneShot();
+    } else {
+      throw new Error("Remote host does not support terminal or one-shot execution.");
+    }
+  } catch (execErr) {
+    const execMsg = execErr instanceof Error ? execErr.message : String(execErr);
+    if (stageError && /missing|remote-checkin\.mjs/i.test(execMsg)) {
+      throw stageError;
+    }
+    throw execErr;
   }
 
   return RemoteCheckinResultArraySchema.parse(rawResult);
@@ -609,11 +755,7 @@ export async function runFleetCheckin(opts: {
       const remoteAccounts =
         hostItem.serverId === opts.activeHostId
           ? opts.activeHostAccounts
-          : (
-              await listAccountsViaPaseoClient(hostItem.serverId, {
-                ensureRuntime: () => opts.ensureRuntime(hostItem.serverId),
-              })
-            ).accounts;
+          : await readRemoteCheckinAccounts(hostItem.serverId);
       const runResults = await runRemoteHostCheckinViaPaseoClient({
         serverId: hostItem.serverId,
         hostLabel: hostItem.label,

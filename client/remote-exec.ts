@@ -132,10 +132,16 @@ export async function runRemoteOneShotProvider(
     },
   });
   try {
-    await client.providers.refresh({ providers: [tempId] }).catch(() => undefined);
-    const snap = await client.providers.snapshot().catch(() => null);
-    const entry = snap?.entries.find((e) => e.provider === tempId);
-    const errText = typeof entry?.error === "string" ? entry.error : "";
+    const readErr = async () => {
+      const snap = await client.providers.snapshot().catch(() => null);
+      const entry = snap?.entries.find((e) => e.provider === tempId);
+      return typeof entry?.error === "string" ? entry.error : "";
+    };
+    let errText = await readErr();
+    if (!errText.includes(opts.okMarker)) {
+      await client.providers.refresh({ providers: [tempId] }).catch(() => undefined);
+      errText = await readErr();
+    }
     if (!errText.includes(opts.okMarker)) {
       throw new Error(errText || "Remote one-shot provider sync did not confirm completion.");
     }
@@ -169,18 +175,30 @@ export async function runRemoteOneShotProviderJson<T>(
     },
   });
   try {
-    await client.providers.refresh({ providers: [tempId] }).catch(() => undefined);
-    const snap = await client.providers.snapshot().catch(() => null);
-    const entry = snap?.entries.find((e) => e.provider === tempId);
-    const errText = typeof entry?.error === "string" ? entry.error : "";
-    const startIdx = errText.indexOf(opts.beginMarker);
-    const endIdx = startIdx >= 0 ? errText.indexOf(opts.endMarker, startIdx + opts.beginMarker.length) : -1;
-    if (startIdx < 0 || endIdx < 0) {
+    const readErr = async () => {
+      const snap = await client.providers.snapshot().catch(() => null);
+      const entry = snap?.entries.find((e) => e.provider === tempId);
+      return typeof entry?.error === "string" ? entry.error : "";
+    };
+    const extract = (text: string) => {
+      const startIdx = text.indexOf(opts.beginMarker);
+      const endIdx =
+        startIdx >= 0 ? text.indexOf(opts.endMarker, startIdx + opts.beginMarker.length) : -1;
+      if (startIdx < 0 || endIdx < 0) return null;
+      return text
+        .slice(startIdx + opts.beginMarker.length, endIdx)
+        .replace(/[^A-Za-z0-9+/=]/g, "");
+    };
+    let errText = await readErr();
+    let b64 = extract(errText);
+    if (b64 === null) {
+      await client.providers.refresh({ providers: [tempId] }).catch(() => undefined);
+      errText = await readErr();
+      b64 = extract(errText);
+    }
+    if (b64 === null) {
       throw new Error(errText || "Remote one-shot provider probe did not return a framed result.");
     }
-    const b64 = errText
-      .slice(startIdx + opts.beginMarker.length, endIdx)
-      .replace(/[^A-Za-z0-9+/=]/g, "");
     return JSON.parse(base64ToUtf8(b64)) as T;
   } finally {
     await client.config.patch({ removeProviders: [tempId] }).catch(() => undefined);
@@ -228,6 +246,12 @@ return { staged: true, version: String(decoded.version || payload.version) };
 const STAGE_RUNTIME_ONESHOT_SCRIPT =
   "import { randomBytes } from 'node:crypto'; import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { join } from 'node:path'; import { gunzipSync } from 'node:zlib'; const home = (process.env.PASEO_HOME || '').trim() || join(homedir(), '.paseo'); const dir = join(home, 'plugin-data', 'provider-accounts', 'runtime'); const verFile = join(dir, '.version'); const ver = (process.env.PASEO_RT_VER || '').trim(); const n = Number(process.env.PASEO_RT_N || '0'); const expected = ['codex-source.mjs', 'codex-source-input.mjs', 'codex-source-bridge.cjs', 'antigravity-storage.mjs', 'ssh-proxy-launcher.mjs', 'domestic-launcher.mjs', 'remote-quota-probe.mjs', 'remote-checkin.mjs', 'reset-cards.mjs']; const nonce = process.env.PASEO_RT_NONCE || ''; let already = false; try { already = readFileSync(verFile, 'utf8').trim() === ver && expected.every((f) => existsSync(join(dir, f))); } catch {} if (!already) { let b64 = ''; for (let i = 0; i < n; i++) b64 += process.env['PASEO_RT_' + i] || ''; const decoded = JSON.parse(gunzipSync(Buffer.from(b64, 'base64')).toString('utf8')); mkdirSync(dir, { recursive: true, mode: 0o700 }); for (const [name, content] of Object.entries(decoded.files || {})) { if (!expected.includes(name) || typeof content !== 'string') continue; const dst = join(dir, name); const tmp = dst + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(tmp, dst); } finally { rmSync(tmp, { force: true }); } } const vt = verFile + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(vt, ver + '\\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(vt, verFile); } finally { rmSync(vt, { force: true }); } } console.error('PASEO_RT_OK:' + nonce); process.exit(1);";
 
+const STAGE_RUNTIME_CHECK_ONESHOT_SCRIPT =
+  "import { existsSync, readFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { join } from 'node:path'; const home = (process.env.PASEO_HOME || '').trim() || join(homedir(), '.paseo'); const dir = join(home, 'plugin-data', 'provider-accounts', 'runtime'); const verFile = join(dir, '.version'); const ver = (process.env.PASEO_RT_VER || '').trim(); const expected = ['codex-source.mjs', 'codex-source-input.mjs', 'codex-source-bridge.cjs', 'antigravity-storage.mjs', 'ssh-proxy-launcher.mjs', 'domestic-launcher.mjs', 'remote-quota-probe.mjs', 'remote-checkin.mjs', 'reset-cards.mjs']; const nonce = process.env.PASEO_RT_NONCE || ''; let ok = false; try { ok = readFileSync(verFile, 'utf8').trim() === ver && expected.every((f) => existsSync(join(dir, f))); } catch {} console.error((ok ? 'PASEO_RT_OK:' : 'PASEO_RT_MISS:') + nonce); process.exit(1);";
+
+const STAGE_RUNTIME_CHUNK_ONESHOT_SCRIPT =
+  "import { randomBytes } from 'node:crypto'; import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { join } from 'node:path'; import { gunzipSync } from 'node:zlib'; const home = (process.env.PASEO_HOME || '').trim() || join(homedir(), '.paseo'); const dir = join(home, 'plugin-data', 'provider-accounts', 'runtime'); const verFile = join(dir, '.version'); const ver = (process.env.PASEO_RT_VER || '').trim(); const nonce = process.env.PASEO_RT_NONCE || ''; const idx = Number(process.env.PASEO_RT_IDX || '0'); const isFinal = process.env.PASEO_RT_FINAL === '1'; const part = process.env.PASEO_RT_DATA || ''; const expected = ['codex-source.mjs', 'codex-source-input.mjs', 'codex-source-bridge.cjs', 'antigravity-storage.mjs', 'ssh-proxy-launcher.mjs', 'domestic-launcher.mjs', 'remote-quota-probe.mjs', 'remote-checkin.mjs', 'reset-cards.mjs']; mkdirSync(dir, { recursive: true, mode: 0o700 }); const stageFile = join(dir, '.stage-' + nonce + '.b64'); if (idx === 0) writeFileSync(stageFile, part, { encoding: 'utf8', mode: 0o600 }); else appendFileSync(stageFile, part, 'utf8'); if (isFinal) { try { const b64 = readFileSync(stageFile, 'utf8'); const decoded = JSON.parse(gunzipSync(Buffer.from(b64, 'base64')).toString('utf8')); for (const [name, content] of Object.entries(decoded.files || {})) { if (!expected.includes(name) || typeof content !== 'string') continue; const dst = join(dir, name); const tmp = dst + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(tmp, dst); } finally { rmSync(tmp, { force: true }); } } const vt = verFile + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(vt, ver + '\\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(vt, verFile); } finally { rmSync(vt, { force: true }); } } finally { rmSync(stageFile, { force: true }); } console.error('PASEO_RT_OK:' + nonce); } else { console.error('PASEO_RT_PART_OK:' + nonce + ':' + idx); } process.exit(1);";
+
 export async function stageRuntimeBundleViaPaseoClient(
   serverId: string,
   bundle: RuntimeBundleOutput,
@@ -245,8 +269,61 @@ export async function stageRuntimeBundleViaPaseoClient(
   }
 
   const isWindows = await detectRemoteIsWindows(client, config as RemoteConfigLike);
-  const chunks = chunkBase64Lines(bundle.gzipBase64, 7_500);
   const nonce = randomNonce();
+
+  // Windows CreateProcess limits the entire environment block to 32,767 chars.
+  // Check version first with a tiny env, then stage via <=14 KB chunks when needed.
+  if (isWindows && bundle.gzipBase64.length > 20_000) {
+    try {
+      await runRemoteOneShotProvider(client, {
+        idPrefix: "paseo-rt-check",
+        script: STAGE_RUNTIME_CHECK_ONESHOT_SCRIPT,
+        env: { PASEO_RT_VER: bundle.version, PASEO_RT_NONCE: nonce },
+        okMarker: `PASEO_RT_OK:${nonce}`,
+        isWindows,
+      });
+      stagedRuntimeCache.add(cacheKey);
+      return;
+    } catch {
+      // Not staged yet (PASEO_RT_MISS) -> continue to chunked staging.
+    }
+    try {
+      const parts = chunkBase64Lines(bundle.gzipBase64, 14_000);
+      for (let i = 0; i < parts.length; i += 1) {
+        const isFinal = i === parts.length - 1;
+        await runRemoteOneShotProvider(client, {
+          idPrefix: "paseo-rt-stage",
+          script: STAGE_RUNTIME_CHUNK_ONESHOT_SCRIPT,
+          env: {
+            PASEO_RT_VER: bundle.version,
+            PASEO_RT_NONCE: nonce,
+            PASEO_RT_IDX: String(i),
+            PASEO_RT_FINAL: isFinal ? "1" : "0",
+            PASEO_RT_DATA: parts[i]!,
+          },
+          okMarker: isFinal ? `PASEO_RT_OK:${nonce}` : `PASEO_RT_PART_OK:${nonce}:${i}`,
+          isWindows,
+        });
+      }
+      stagedRuntimeCache.add(cacheKey);
+      return;
+    } catch (chunkErr) {
+      const workspaceId = await pickRemoteWorkspaceId(client);
+      if (!workspaceId || typeof client.terminals?.create !== "function") {
+        throw chunkErr;
+      }
+      await runRemoteNodeJson(client, {
+        name: "provider-accounts-stage-runtime",
+        script: STAGE_RUNTIME_TERMINAL_SCRIPT,
+        payload: { version: bundle.version, gzipBase64: bundle.gzipBase64 },
+        timeoutMs: 60_000,
+      });
+      stagedRuntimeCache.add(cacheKey);
+      return;
+    }
+  }
+
+  const chunks = chunkBase64Lines(bundle.gzipBase64, 7_500);
   const env: Record<string, string> = {
     PASEO_RT_VER: bundle.version,
     PASEO_RT_N: String(chunks.length),
@@ -275,7 +352,7 @@ export async function stageRuntimeBundleViaPaseoClient(
       name: "provider-accounts-stage-runtime",
       script: STAGE_RUNTIME_TERMINAL_SCRIPT,
       payload: { version: bundle.version, gzipBase64: bundle.gzipBase64 },
-      timeoutMs: 20_000,
+      timeoutMs: 60_000,
     });
     stagedRuntimeCache.add(cacheKey);
   }

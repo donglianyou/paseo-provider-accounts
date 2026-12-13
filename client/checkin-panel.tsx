@@ -526,12 +526,13 @@ export function CheckinPanel({
       allDoneCount += hostDone;
       allPendingCount += hostPending;
 
+      const snapIsToday = Boolean(snap && (!todayKey || snap.dayKey === todayKey));
       rows.push({
         serverId: hostItem.serverId,
         hostLabel: hostItem.label,
         hostStatus: hostItem.status,
-        snapshotStatus: snap?.status ?? null,
-        snapshotError: snap?.error,
+        snapshotStatus: snapIsToday ? (snap?.status ?? null) : null,
+        snapshotError: snapIsToday ? snap?.error : undefined,
         agents,
         doneCount: hostDone,
         pendingCount: hostPending,
@@ -928,6 +929,16 @@ export function CheckinPanel({
                         </Text>
                       </Pressable>
 
+                      {hasError && row.snapshotError ? (
+                        <Text
+                          accessibilityLanguage={locale}
+                          numberOfLines={3}
+                          style={[panelStyles.emptyHostText, { color: theme.colors.statusDanger }]}
+                        >
+                          {row.snapshotError}
+                        </Text>
+                      ) : null}
+
                       {row.agents.length > 0 ? (
                         <View style={panelStyles.agentList}>
                           {row.agents.map((agent) => {
@@ -979,14 +990,6 @@ export function CheckinPanel({
                             );
                           })}
                         </View>
-                      ) : row.snapshotError ? (
-                        <Text
-                          accessibilityLanguage={locale}
-                          numberOfLines={2}
-                          style={[panelStyles.emptyHostText, { color: theme.colors.statusDanger }]}
-                        >
-                          {row.snapshotError}
-                        </Text>
                       ) : null}
                     </View>
                   );
