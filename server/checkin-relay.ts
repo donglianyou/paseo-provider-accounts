@@ -82,6 +82,7 @@ interface RelaySelfInfo {
   isChallenge: boolean;
   balanceUsd?: number;
   alreadyCheckedIn?: boolean;
+  userId?: string;
 }
 
 async function fetchRelaySelfInfo(
@@ -119,11 +120,17 @@ async function fetchRelaySelfInfo(
       data.today_checked_in === true ||
       data.has_checked_in === true ||
       data.checkin_today === true;
+    const rawUserId = data.id ?? data.user_id ?? data.username;
+    const userId =
+      typeof rawUserId === "number" && Number.isFinite(rawUserId)
+        ? String(rawUserId)
+        : asString(rawUserId);
     return {
       status: res.status,
       isChallenge: false,
       ...(balanceUsd !== undefined ? { balanceUsd } : {}),
       ...(alreadyCheckedIn ? { alreadyCheckedIn: true } : {}),
+      ...(userId ? { userId } : {}),
     };
   } catch {
     return null;
@@ -176,7 +183,8 @@ export async function executeRelayCheckin(
   }
 
   const userId = asString(env[RELAY_CHECKIN_USER_ENV]) || asString(ctx.account.relayCheckinUser);
-  const dedupKey = `relay:${origin}:${userId || sha256Short(token)}`;
+  const initialDedupKey = `relay:${origin}:${userId || sha256Short(token)}`;
+  let dedupKey = initialDedupKey;
 
   const reused = reuseDedupRecord(ctx, "relay", dedupKey);
   if (reused) return reused;
@@ -197,6 +205,9 @@ export async function executeRelayCheckin(
 
   try {
     const selfBefore = await fetchRelaySelfInfo(ctx, origin, headers, allowHttp);
+    if (!userId && selfBefore?.userId) {
+      dedupKey = `relay:${origin}:${selfBefore.userId}`;
+    }
     const balanceBefore = selfBefore?.balanceUsd;
     const balanceSameFields =
       balanceBefore !== undefined
@@ -228,6 +239,11 @@ export async function executeRelayCheckin(
         ...balanceSameFields,
         message: "Ready to claim today's check-in.",
       });
+    }
+
+    if (dedupKey !== initialDedupKey) {
+      const reusedCanonical = reuseDedupRecord(ctx, "relay", dedupKey);
+      if (reusedCanonical) return reusedCanonical;
     }
 
     let sawNotFound = false;
@@ -297,10 +313,18 @@ export async function executeRelayCheckin(
         });
       }
 
+      if (res.body === null && /^\s*<(?:!doctype|html)\b/i.test(res.rawText)) {
+        sawNotFound = true;
+        continue;
+      }
+
+      const hasJsonBody =
+        res.body !== null && typeof res.body === "object" && !Array.isArray(res.body);
       const code = asNumber(body.code);
       const isOk =
         res.status >= 200 &&
         res.status < 300 &&
+        (hasJsonBody || res.status === 204 || res.rawText.trim().length === 0) &&
         body.success !== false &&
         (code === undefined || code === 0 || code === 200);
 

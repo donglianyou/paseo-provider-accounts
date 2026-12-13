@@ -685,12 +685,14 @@ async function executeCodeBuddy(ctx, env) {
       });
     }
 
+    const statusHasJson =
+      statusRes.body !== null && typeof statusRes.body === "object" && !Array.isArray(statusRes.body);
     const statusBody = asRow(statusRes.body);
     const statusData = asRow(statusBody.data);
     const statusCode = asNumber(statusBody.code);
     const statusMsg = extractMsg(statusBody, statusData, statusRes.rawText);
 
-    if (statusRes.status < 200 || statusRes.status >= 300) {
+    if (!statusHasJson || statusRes.status < 200 || statusRes.status >= 300) {
       return makeRecord(ctx, "codebuddy", "error", {
         dedupKey,
         ...balanceSameFields,
@@ -775,6 +777,8 @@ async function executeCodeBuddy(ctx, env) {
       });
     }
 
+    const claimHasJson =
+      claimRes.body !== null && typeof claimRes.body === "object" && !Array.isArray(claimRes.body);
     const claimBody = asRow(claimRes.body);
     const claimData = asRow(claimBody.data);
     const claimCode = asNumber(claimBody.code);
@@ -808,7 +812,12 @@ async function executeCodeBuddy(ctx, env) {
       });
     }
 
-    if (claimRes.status >= 200 && claimRes.status < 300 && (claimCode === 0 || claimCode === undefined)) {
+    if (
+      claimHasJson &&
+      claimRes.status >= 200 &&
+      claimRes.status < 300 &&
+      (claimCode === 0 || claimCode === undefined)
+    ) {
       const balanceAfter = await readBalanceAfterClaim(
         () => fetchCodeBuddyCreditsBalance(ctx, accessToken, route),
         balanceBefore,
@@ -1055,7 +1064,7 @@ function miniMaxSignedHeaders(url, nowMs, bodyStr = "{}", includeBodyInSig = fal
   };
 }
 
-async function fetchMiniMaxCreditsBalance(ctx, creds, route) {
+async function fetchMiniMaxAccountInfo(ctx, creds, route) {
   const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
   const platform = ctx.deps?.platform ?? process.platform;
   const nowFn = () => (ctx.deps?.now ? ctx.deps.now().getTime() : Date.now());
@@ -1071,15 +1080,15 @@ async function fetchMiniMaxCreditsBalance(ctx, creds, route) {
       },
       route,
     });
-    if (infoRes.status < 200 || infoRes.status >= 300) return undefined;
+    if (infoRes.status < 200 || infoRes.status >= 300) return {};
     const infoBody = asRow(infoRes.body);
-    if (asRow(infoBody.statusInfo).code === 1000048) return undefined;
+    if (asRow(infoBody.statusInfo).code === 1000048) return {};
     const infoData = asRow(infoBody.data);
     const userInfo = asRow(
       infoData.userInfo ?? infoData.user_info ?? infoBody.userInfo ?? infoBody.user_info,
     );
     const realUserId = asString(userInfo.realUserID) || asString(userInfo.real_user_id);
-    if (!realUserId) return undefined;
+    if (!realUserId) return {};
 
     const extraNow = nowFn();
     const extraUrl = buildMiniMaxAgentUrl(
@@ -1099,7 +1108,7 @@ async function fetchMiniMaxCreditsBalance(ctx, creds, route) {
       body: {},
       route,
     });
-    if (extraRes.status < 200 || extraRes.status >= 300) return undefined;
+    if (extraRes.status < 200 || extraRes.status >= 300) return { userId: realUserId };
     const extraBody = asRow(extraRes.body);
     const extraData = asRow(extraBody.data);
     const workspaces = Array.isArray(extraBody.workspaces)
@@ -1108,13 +1117,18 @@ async function fetchMiniMaxCreditsBalance(ctx, creds, route) {
         ? extraData.workspaces
         : [];
     const personal = workspaces.map(asRow).find((ws) => Number(ws.workspace_type) === 0);
-    if (!personal) return undefined;
+    if (!personal) return { userId: realUserId };
     const creditNum = asNumber(
-      asRow(personal.op_credit_summary).total_remaining_amount ?? personal.opcredit_balance,
+      asRow(personal.op_credit_summary).total_remaining_amount ??
+        personal.opcredit_balance ??
+        personal.total_remains_credit,
     );
-    return creditNum !== undefined && creditNum >= 0 ? roundBalance(creditNum, 2) : undefined;
+    return {
+      userId: realUserId,
+      ...(creditNum !== undefined && creditNum >= 0 ? { balance: roundBalance(creditNum, 2) } : {}),
+    };
   } catch {
-    return undefined;
+    return {};
   }
 }
 
@@ -1128,7 +1142,8 @@ async function executeMiniMax(ctx, env) {
     });
   }
 
-  const dedupKey = `minimax:${creds.region}:${sha256Short(creds.refreshToken || creds.accessToken)}`;
+  const initialDedupKey = `minimax:${creds.region}:${sha256Short(creds.refreshToken || creds.accessToken)}`;
+  let dedupKey = initialDedupKey;
   const nowMs = ctx.deps?.now ? ctx.deps.now().getTime() : Date.now();
   if (creds.expiresAtMs !== undefined && creds.expiresAtMs <= nowMs) {
     return makeRecord(ctx, "minimax", "auth_expired", {
@@ -1148,15 +1163,19 @@ async function executeMiniMax(ctx, env) {
   const inspectOnly = ctx.mode === "inspect";
 
   try {
-    const [statusRes, balanceBefore] = await Promise.all([
+    const [statusRes, accountInfo] = await Promise.all([
       httpRequest({
         url: `${origin}/minimax-cloud/api/v1/signin/status?timezone_id=${tz}`,
         method: "GET",
         headers,
         route,
       }),
-      fetchMiniMaxCreditsBalance(ctx, creds, route),
+      fetchMiniMaxAccountInfo(ctx, creds, route),
     ]);
+    if (accountInfo.userId) {
+      dedupKey = `minimax:${creds.region}:${accountInfo.userId}`;
+    }
+    const balanceBefore = accountInfo.balance;
     const balanceSameFields =
       balanceBefore !== undefined ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" } : {};
 
@@ -1168,6 +1187,8 @@ async function executeMiniMax(ctx, env) {
       });
     }
 
+    const statusHasJson =
+      statusRes.body !== null && typeof statusRes.body === "object" && !Array.isArray(statusRes.body);
     const statusBody = asRow(statusRes.body);
     const statusBaseResp = asRow(statusBody.base_resp);
     const statusRespCode = asNumber(statusBaseResp.status_code);
@@ -1181,6 +1202,7 @@ async function executeMiniMax(ctx, env) {
       });
     }
     if (
+      !statusHasJson ||
       statusRes.status < 200 ||
       statusRes.status >= 300 ||
       (statusRespCode !== undefined && statusRespCode !== 0)
@@ -1236,6 +1258,11 @@ async function executeMiniMax(ctx, env) {
       });
     }
 
+    if (dedupKey !== initialDedupKey) {
+      const reusedCanonical = reuseDedupRecord(ctx, "minimax", dedupKey);
+      if (reusedCanonical) return reusedCanonical;
+    }
+
     const claimRes = await httpRequest({
       url: `${origin}/minimax-cloud/api/v1/signin/claim?timezone_id=${tz}`,
       method: "POST",
@@ -1251,6 +1278,8 @@ async function executeMiniMax(ctx, env) {
       });
     }
 
+    const claimHasJson =
+      claimRes.body !== null && typeof claimRes.body === "object" && !Array.isArray(claimRes.body);
     const claimBody = asRow(claimRes.body);
     const claimBaseResp = asRow(claimBody.base_resp);
     const claimRespCode = asNumber(claimBaseResp.status_code);
@@ -1264,6 +1293,7 @@ async function executeMiniMax(ctx, env) {
       });
     }
     if (
+      !claimHasJson ||
       claimRes.status < 200 ||
       claimRes.status >= 300 ||
       (claimRespCode !== undefined && claimRespCode !== 0)
@@ -1294,9 +1324,17 @@ async function executeMiniMax(ctx, env) {
         message: "Already checked in today.",
       });
     }
+    if (claimResult !== undefined && claimResult !== 1) {
+      return makeRecord(ctx, "minimax", "error", {
+        dedupKey,
+        ...balanceSameFields,
+        message:
+          sanitizeMessage(claimMsg) ?? `MiniMax check-in returned unexpected result (${claimResult}).`,
+      });
+    }
 
     const balanceAfter = await readBalanceAfterClaim(
-      () => fetchMiniMaxCreditsBalance(ctx, creds, route),
+      async () => (await fetchMiniMaxAccountInfo(ctx, creds, route)).balance,
       balanceBefore,
       ctx.deps,
     );
@@ -1398,7 +1436,11 @@ async function resolveQoderCredentials(ctx, env, isCn) {
             asString(decrypted.user_id) ||
             asString(decrypted.id),
           expiresAtMs: parseTimestampMs(
-            decrypted.expiresAt ?? decrypted.expires_at ?? decrypted.expireAt ?? decrypted.expire_at,
+            decrypted.expiresAt ??
+              decrypted.expires_at ??
+              decrypted.expireAt ??
+              decrypted.expire_at ??
+              decrypted.expire_time,
           ),
           machineId: machineId || asString(decrypted.machineId) || asString(decrypted.machine_id),
           machineToken: asString(decrypted.machineToken) || asString(decrypted.machine_token),
@@ -1426,54 +1468,103 @@ function extractQoderCampaigns(body) {
   return [];
 }
 
-function isQoderCampaignAlreadyClaimed(c) {
+const QODER_CLAIMABLE_STATUSES = new Set(["claimable", "available", "active", "unclaimed", "pending"]);
+
+function isQoderBenefitCampaign(c, nowSec) {
+  const actionType = (asString(c.actionType) || asString(c.action_type) || "").toUpperCase();
   if (
+    actionType &&
+    actionType !== "CLAIM_BENEFIT" &&
+    actionType !== "CHECK_IN" &&
+    actionType !== "CHECKIN"
+  ) {
+    return false;
+  }
+  const benefit = asRow(c.benefit);
+  const benefitKind = asString(benefit.kind)?.toUpperCase();
+  if (benefitKind && benefitKind !== "CREDITS") {
+    return false;
+  }
+  const startAt = asNumber(c.startAt ?? c.start_at);
+  if (startAt !== undefined && startAt > 0) {
+    const startSec = startAt >= 1e12 ? Math.floor(startAt / 1000) : startAt;
+    if (nowSec < startSec) return false;
+  }
+  const endAt = asNumber(c.endAt ?? c.end_at);
+  if (endAt !== undefined && endAt > 0) {
+    const endSec = endAt >= 1e12 ? Math.floor(endAt / 1000) : endAt;
+    if (nowSec >= endSec) return false;
+  }
+  return true;
+}
+
+function isQoderCampaignAlreadyClaimed(c, dayKey, timezone) {
+  const flagClaimed =
     c.claimed === true ||
     c.isClaimed === true ||
     c.todayClaimed === true ||
     c.checkedIn === true ||
     c.today_claimed === true ||
-    c.checked_in === true
-  ) {
-    return true;
-  }
+    c.checked_in === true;
   const status = (asString(c.status) || asString(c.claimStatus) || asString(c.claim_status) || "").toLowerCase();
-  return status === "claimed" || status === "completed" || status === "already_claimed";
+  const statusClaimed = status === "claimed" || status === "completed" || status === "already_claimed";
+  if (!flagClaimed && !statusClaimed) return false;
+
+  const claimedAtMs = parseTimestampMs(c.claimedAt ?? c.claimed_at ?? c.lastClaimedAt ?? c.last_claimed_at);
+  if (claimedAtMs !== undefined) {
+    return formatDayKey(new Date(claimedAtMs), timezone) === dayKey;
+  }
+  return true;
 }
 
-function isQoderCampaignClaimable(c) {
+function isQoderCampaignClaimable(c, dayKey, timezone) {
   const id = asString(c.id) || asString(c.campaignId) || asString(c.campaign_id);
-  if (!id || isQoderCampaignAlreadyClaimed(c)) return false;
+  if (!id || isQoderCampaignAlreadyClaimed(c, dayKey, timezone)) return false;
   if (
     c.claimable === false ||
     c.canClaim === false ||
     c.can_claim === false ||
     c.active === false ||
-    c.eligible === false
+    c.eligible === false ||
+    c.achievementCompleted === false ||
+    c.achievement_completed === false ||
+    Boolean(asString(c.unavailableReason) || asString(c.unavailable_reason))
   ) {
     return false;
   }
-  const status = (asString(c.status) || asString(c.claimStatus) || "").toLowerCase();
-  return status !== "inactive" && status !== "expired" && status !== "ended" && status !== "unavailable";
+  const status = (asString(c.status) || asString(c.claimStatus) || asString(c.claim_status) || "").toLowerCase();
+  if (status && !QODER_CLAIMABLE_STATUSES.has(status)) return false;
+  return true;
+}
+
+function extractQoderBenefitCredits(benefitRaw) {
+  const benefit = asRow(benefitRaw);
+  const kind = asString(benefit.kind)?.toUpperCase();
+  if (kind && kind !== "CREDITS") return undefined;
+  return asNumber(benefit.amount ?? benefit.credits ?? benefit.credit);
 }
 
 function extractQoderReward(obj) {
   const data = asRow(obj.data);
-  return asNumber(
-    data.credits ??
-      data.credit ??
-      data.reward ??
-      data.points ??
-      data.amount ??
-      obj.credits ??
-      obj.credit ??
-      obj.reward ??
-      obj.points ??
-      obj.amount,
+  return (
+    extractQoderBenefitCredits(data.benefit) ??
+    extractQoderBenefitCredits(obj.benefit) ??
+    asNumber(
+      data.credits ??
+        data.credit ??
+        data.reward ??
+        data.points ??
+        data.amount ??
+        obj.credits ??
+        obj.credit ??
+        obj.reward ??
+        obj.points ??
+        obj.amount,
+    )
   );
 }
 
-async function fetchQoderCreditsBalance(ctx, origin, headers, route) {
+async function fetchQoderUsageInfo(ctx, origin, headers, route) {
   const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
   try {
     const res = await httpRequest({
@@ -1482,10 +1573,11 @@ async function fetchQoderCreditsBalance(ctx, origin, headers, route) {
       headers,
       route,
     });
-    if (res.status < 200 || res.status >= 300) return undefined;
+    if (res.status < 200 || res.status >= 300) return {};
     const root = asRow(res.body);
     const data = asRow(root.data);
     const usage = Object.keys(data).length > 0 ? data : root;
+    const userId = asString(usage.user_id) || asString(usage.userId) || asString(usage.uid);
     let total = 0;
     let found = false;
     for (const [snake, camel] of [
@@ -1499,9 +1591,12 @@ async function fetchQoderCreditsBalance(ctx, origin, headers, route) {
         found = true;
       }
     }
-    return found ? roundBalance(total, 2) : undefined;
+    return {
+      ...(found ? { balance: roundBalance(total, 2) } : {}),
+      ...(userId ? { userId } : {}),
+    };
   } catch {
-    return undefined;
+    return {};
   }
 }
 
@@ -1517,7 +1612,8 @@ async function executeQoder(ctx, env) {
     });
   }
 
-  const dedupKey = `${kind}:${creds.uid || sha256Short(creds.token)}`;
+  const initialDedupKey = `${kind}:${creds.uid || sha256Short(creds.token)}`;
+  let dedupKey = initialDedupKey;
   const nowMs = ctx.deps?.now ? ctx.deps.now().getTime() : Date.now();
   if (creds.expiresAtMs !== undefined && creds.expiresAtMs <= nowMs) {
     return makeRecord(ctx, kind, "auth_expired", {
@@ -1547,10 +1643,17 @@ async function executeQoder(ctx, env) {
   const inspectOnly = ctx.mode === "inspect";
 
   try {
-    const [listRes, balanceBefore] = await Promise.all([
+    const [listRes, usageInfo] = await Promise.all([
       httpRequest({ url: `${origin}/sash/api/v1/me/campaigns`, method: "GET", headers, route }),
-      fetchQoderCreditsBalance(ctx, origin, headers, route),
+      fetchQoderUsageInfo(ctx, origin, headers, route),
     ]);
+    const listRoot = asRow(listRes.body);
+    const resolvedUid =
+      creds.uid || asString(listRoot.uid) || asString(asRow(listRoot.data).uid) || usageInfo.userId;
+    if (resolvedUid) {
+      dedupKey = `${kind}:${resolvedUid}`;
+    }
+    const balanceBefore = usageInfo.balance;
     const balanceSameFields =
       balanceBefore !== undefined ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" } : {};
 
@@ -1567,9 +1670,8 @@ async function executeQoder(ctx, env) {
         message: `${isCn ? "Qoder CN" : "Qoder"} session expired. Please sign in again.`,
       });
     }
-    if (listRes.status < 200 || listRes.status >= 300) {
-      const body = asRow(listRes.body);
-      const msg = asString(body.message) || asString(body.msg) || asString(listRes.rawText);
+    if (listRes.status < 200 || listRes.status >= 300 || listRes.body === null || typeof listRes.body !== "object") {
+      const msg = asString(listRoot.message) || asString(listRoot.msg) || asString(listRes.rawText);
       return makeRecord(ctx, kind, "error", {
         dedupKey,
         ...balanceSameFields,
@@ -1577,8 +1679,7 @@ async function executeQoder(ctx, env) {
       });
     }
 
-    const campaigns = extractQoderCampaigns(listRes.body);
-    if (campaigns.length === 0) {
+    if (listRoot.showCampaign === false) {
       return makeRecord(ctx, kind, "no_campaign", {
         dedupKey,
         ...balanceSameFields,
@@ -1586,8 +1687,21 @@ async function executeQoder(ctx, env) {
       });
     }
 
-    const claimable = campaigns.filter(isQoderCampaignClaimable);
-    const alreadyClaimed = campaigns.filter(isQoderCampaignAlreadyClaimed);
+    const nowSec = Math.floor(nowMs / 1000);
+    const campaigns = extractQoderCampaigns(listRes.body);
+    const benefitCampaigns = campaigns.filter((c) => isQoderBenefitCampaign(c, nowSec));
+    if (benefitCampaigns.length === 0) {
+      return makeRecord(ctx, kind, "no_campaign", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "No active Qoder check-in campaigns.",
+      });
+    }
+
+    const claimable = benefitCampaigns.filter((c) => isQoderCampaignClaimable(c, ctx.dayKey, ctx.timezone));
+    const alreadyClaimed = benefitCampaigns.filter((c) =>
+      isQoderCampaignAlreadyClaimed(c, ctx.dayKey, ctx.timezone),
+    );
     if (claimable.length === 0) {
       if (alreadyClaimed.length > 0) {
         let totalReward;
@@ -1627,6 +1741,11 @@ async function executeQoder(ctx, env) {
       });
     }
 
+    if (dedupKey !== initialDedupKey) {
+      const reusedCanonical = reuseDedupRecord(ctx, kind, dedupKey);
+      if (reusedCanonical) return reusedCanonical;
+    }
+
     let claimedCount = 0;
     let alreadyCount = 0;
     let totalReward;
@@ -1656,22 +1775,54 @@ async function executeQoder(ctx, env) {
         });
       }
 
+      const hasJsonObject =
+        claimRes.body !== null && typeof claimRes.body === "object" && !Array.isArray(claimRes.body);
       const body = asRow(claimRes.body);
       const data = asRow(body.data);
       const code = asNumber(body.code);
       const msg =
         asString(body.message) || asString(body.msg) || asString(data.message) || asString(claimRes.rawText);
+      const claimStatusStr = (
+        asString(data.status) ||
+        asString(data.claimStatus) ||
+        asString(data.claim_status) ||
+        asString(body.status) ||
+        asString(body.claimStatus) ||
+        asString(body.claim_status) ||
+        ""
+      ).toLowerCase();
 
-      if (msg && QODER_ALREADY_PATTERN.test(msg)) {
+      if (
+        claimStatusStr === "already_claimed" ||
+        claimStatusStr === "already_checked_in" ||
+        (msg && QODER_ALREADY_PATTERN.test(msg))
+      ) {
         alreadyCount++;
         continue;
       }
 
+      const hasErrorField = Boolean(
+        asString(body.errorCode) ||
+          asString(body.error_code) ||
+          asString(data.errorCode) ||
+          asString(data.error_code) ||
+          asString(body.error),
+      );
+      const statusOk =
+        !claimStatusStr ||
+        claimStatusStr === "claimed" ||
+        claimStatusStr === "completed" ||
+        claimStatusStr === "success" ||
+        claimStatusStr === "ok";
       const ok =
         claimRes.status >= 200 &&
         claimRes.status < 300 &&
+        hasJsonObject &&
         body.success !== false &&
-        (code === undefined || code === 0 || code === 200);
+        data.success !== false &&
+        !hasErrorField &&
+        (code === undefined || code === 0 || code === 200) &&
+        statusOk;
       if (ok) {
         claimedCount++;
         const reward = extractQoderReward(body) ?? extractQoderReward(campaign);
@@ -1681,13 +1832,17 @@ async function executeQoder(ctx, env) {
         );
         if (streak !== undefined) streakDays = streak;
       } else {
-        lastError = sanitizeMessage(msg) ?? `Campaign claim failed (HTTP ${claimRes.status}).`;
+        lastError =
+          sanitizeMessage(msg) ??
+          (claimStatusStr
+            ? `Campaign claim returned status ${claimStatusStr}.`
+            : `Campaign claim failed (HTTP ${claimRes.status}).`);
       }
     }
 
     if (claimedCount > 0) {
       const balanceAfter = await readBalanceAfterClaim(
-        () => fetchQoderCreditsBalance(ctx, origin, headers, route),
+        async () => (await fetchQoderUsageInfo(ctx, origin, headers, route)).balance,
         balanceBefore,
         ctx.deps,
       );
@@ -1706,10 +1861,16 @@ async function executeQoder(ctx, env) {
         message: "Daily campaign check-in claimed.",
       });
     }
-    if (alreadyCount > 0 || alreadyClaimed.length > 0) {
+    if (!lastError && (alreadyCount > 0 || alreadyClaimed.length > 0)) {
+      let alreadyReward;
+      for (const c of alreadyClaimed) {
+        const r = extractQoderReward(c);
+        if (r !== undefined) alreadyReward = (alreadyReward ?? 0) + r;
+      }
       return makeRecord(ctx, kind, "already_checked_in", {
         dedupKey,
         ...balanceSameFields,
+        ...(alreadyReward !== undefined ? { rewardAmount: alreadyReward, rewardUnit: "credits" } : {}),
         message: "Already checked in today.",
       });
     }
@@ -1979,6 +2140,8 @@ async function executeTrae(ctx, env) {
       });
     }
 
+    const statusHasJson =
+      statusRes.body !== null && typeof statusRes.body === "object" && !Array.isArray(statusRes.body);
     const statusBody = asRow(statusRes.body);
     const statusInner = asRow(statusBody.data);
     const statusPayload = Object.keys(statusInner).length > 0 ? statusInner : statusBody;
@@ -2010,6 +2173,7 @@ async function executeTrae(ctx, env) {
       });
     }
     if (
+      !statusHasJson ||
       statusRes.status < 200 ||
       statusRes.status >= 300 ||
       (statusCode !== undefined && statusCode !== 0)
@@ -2062,6 +2226,8 @@ async function executeTrae(ctx, env) {
       });
     }
 
+    const claimHasJson =
+      claimRes.body !== null && typeof claimRes.body === "object" && !Array.isArray(claimRes.body);
     const claimBody = asRow(claimRes.body);
     const claimInner = asRow(claimBody.data);
     const claimPayload = Object.keys(claimInner).length > 0 ? claimInner : claimBody;
@@ -2092,7 +2258,12 @@ async function executeTrae(ctx, env) {
         message: claimMsg ?? "Device daily check-in limit reached.",
       });
     }
-    if (claimRes.status >= 200 && claimRes.status < 300 && (claimCode === 0 || claimCode === undefined)) {
+    if (
+      claimHasJson &&
+      claimRes.status >= 200 &&
+      claimRes.status < 300 &&
+      (claimCode === 0 || claimCode === undefined)
+    ) {
       const balanceAfter = await readBalanceAfterClaim(
         () => fetchTraeCreditsBalance(ctx, headers, route),
         balanceBefore,
@@ -2206,11 +2377,17 @@ async function fetchRelaySelfInfo(ctx, origin, headers, allowHttp, route) {
       data.today_checked_in === true ||
       data.has_checked_in === true ||
       data.checkin_today === true;
+    const rawUserId = data.id ?? data.user_id ?? data.username;
+    const userId =
+      typeof rawUserId === "number" && Number.isFinite(rawUserId)
+        ? String(rawUserId)
+        : asString(rawUserId);
     return {
       status: res.status,
       isChallenge: false,
       ...(balanceUsd !== undefined ? { balanceUsd } : {}),
       ...(alreadyCheckedIn ? { alreadyCheckedIn: true } : {}),
+      ...(userId ? { userId } : {}),
     };
   } catch {
     return null;
@@ -2255,7 +2432,8 @@ async function executeRelay(ctx, env) {
   }
 
   const userId = asString(env[RELAY_CHECKIN_USER_ENV]) || asString(ctx.account.relayCheckinUser);
-  const dedupKey = `relay:${origin}:${userId || sha256Short(token)}`;
+  const initialDedupKey = `relay:${origin}:${userId || sha256Short(token)}`;
+  let dedupKey = initialDedupKey;
   const reused = reuseDedupRecord(ctx, "relay", dedupKey);
   if (reused) return reused;
 
@@ -2273,6 +2451,9 @@ async function executeRelay(ctx, env) {
 
   try {
     const selfBefore = await fetchRelaySelfInfo(ctx, origin, headers, allowHttp, route);
+    if (!userId && selfBefore?.userId) {
+      dedupKey = `relay:${origin}:${selfBefore.userId}`;
+    }
     const balanceBefore = selfBefore?.balanceUsd;
     const balanceSameFields =
       balanceBefore !== undefined ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "USD" } : {};
@@ -2302,6 +2483,11 @@ async function executeRelay(ctx, env) {
         ...balanceSameFields,
         message: "Ready to claim today's check-in.",
       });
+    }
+
+    if (dedupKey !== initialDedupKey) {
+      const reusedCanonical = reuseDedupRecord(ctx, "relay", dedupKey);
+      if (reusedCanonical) return reusedCanonical;
     }
 
     let sawNotFound = false;
@@ -2358,10 +2544,18 @@ async function executeRelay(ctx, env) {
         return makeRecord(ctx, "relay", "auth_expired", { dedupKey, message: msg });
       }
 
+      if (res.body === null && /^\s*<(?:!doctype|html)\b/i.test(res.rawText)) {
+        sawNotFound = true;
+        continue;
+      }
+
+      const hasJsonBody =
+        res.body !== null && typeof res.body === "object" && !Array.isArray(res.body);
       const code = asNumber(body.code);
       const isOk =
         res.status >= 200 &&
         res.status < 300 &&
+        (hasJsonBody || res.status === 204 || res.rawText.trim().length === 0) &&
         body.success !== false &&
         (code === undefined || code === 0 || code === 200);
       if (isOk) {

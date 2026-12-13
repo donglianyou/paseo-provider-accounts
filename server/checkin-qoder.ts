@@ -134,7 +134,11 @@ async function resolveQoderCredentials(
             asString(decrypted.user_id) ||
             asString(decrypted.id),
           expiresAtMs: parseTimestampMs(
-            decrypted.expiresAt ?? decrypted.expires_at ?? decrypted.expireAt ?? decrypted.expire_at,
+            decrypted.expiresAt ??
+              decrypted.expires_at ??
+              decrypted.expireAt ??
+              decrypted.expire_at ??
+              decrypted.expire_time,
           ),
           machineId:
             machineId || asString(decrypted.machineId) || asString(decrypted.machine_id),
@@ -173,62 +177,148 @@ function extractCampaigns(body: unknown): Row[] {
   return [];
 }
 
-function isCampaignAlreadyClaimed(campaign: Row): boolean {
+function formatDayKeyInTimezone(date: Date, timezone: string): string {
+  const tz = asString(timezone) || "Asia/Shanghai";
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(date);
+    const pick = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+    return `${String(pick("year")).padStart(4, "0")}-${String(pick("month")).padStart(2, "0")}-${String(pick("day")).padStart(2, "0")}`;
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+function isBenefitCampaign(campaign: Row, nowSec: number): boolean {
+  const actionType = (
+    asString(campaign.actionType) ||
+    asString(campaign.action_type) ||
+    ""
+  ).toUpperCase();
+  // Qoder returns informational promo banners with actionType === "VIEW_DETAILS" and
+  // claimStatus === "CLAIMED" (used to mark the popup dismissed). Only credit-granting
+  // benefit / check-in campaigns should be treated as daily check-in campaigns.
   if (
+    actionType &&
+    actionType !== "CLAIM_BENEFIT" &&
+    actionType !== "CHECK_IN" &&
+    actionType !== "CHECKIN"
+  ) {
+    return false;
+  }
+
+  const benefit = asRow(campaign.benefit);
+  const benefitKind = asString(benefit.kind)?.toUpperCase();
+  if (benefitKind && benefitKind !== "CREDITS") {
+    return false;
+  }
+
+  const startAt = asNumber(campaign.startAt ?? campaign.start_at);
+  if (startAt !== undefined && startAt > 0) {
+    const startSec = startAt >= 1e12 ? Math.floor(startAt / 1000) : startAt;
+    if (nowSec < startSec) return false;
+  }
+  const endAt = asNumber(campaign.endAt ?? campaign.end_at);
+  if (endAt !== undefined && endAt > 0) {
+    const endSec = endAt >= 1e12 ? Math.floor(endAt / 1000) : endAt;
+    if (nowSec >= endSec) return false;
+  }
+
+  return true;
+}
+
+function isCampaignAlreadyClaimed(campaign: Row, dayKey: string, timezone: string): boolean {
+  const flagClaimed =
     campaign.claimed === true ||
     campaign.isClaimed === true ||
     campaign.todayClaimed === true ||
     campaign.checkedIn === true ||
     campaign.today_claimed === true ||
-    campaign.checked_in === true
-  ) {
-    return true;
+    campaign.checked_in === true;
+  const status = (
+    asString(campaign.status) ||
+    asString(campaign.claimStatus) ||
+    asString(campaign.claim_status) ||
+    ""
+  ).toLowerCase();
+  const statusClaimed = status === "claimed" || status === "completed" || status === "already_claimed";
+  if (!flagClaimed && !statusClaimed) return false;
+
+  const claimedAtMs = parseTimestampMs(
+    campaign.claimedAt ?? campaign.claimed_at ?? campaign.lastClaimedAt ?? campaign.last_claimed_at,
+  );
+  if (claimedAtMs !== undefined) {
+    return formatDayKeyInTimezone(new Date(claimedAtMs), timezone) === dayKey;
   }
-  const status = (asString(campaign.status) || asString(campaign.claimStatus) || asString(campaign.claim_status) || "").toLowerCase();
-  return status === "claimed" || status === "completed" || status === "already_claimed";
+  return true;
 }
 
-function isCampaignClaimable(campaign: Row): boolean {
+const CLAIMABLE_STATUSES = new Set(["claimable", "available", "active", "unclaimed", "pending"]);
+
+function isCampaignClaimable(campaign: Row, dayKey: string, timezone: string): boolean {
   const id = asString(campaign.id) || asString(campaign.campaignId) || asString(campaign.campaign_id);
   if (!id) return false;
-  if (isCampaignAlreadyClaimed(campaign)) return false;
+  if (isCampaignAlreadyClaimed(campaign, dayKey, timezone)) return false;
   if (
     campaign.claimable === false ||
     campaign.canClaim === false ||
     campaign.can_claim === false ||
     campaign.active === false ||
-    campaign.eligible === false
+    campaign.eligible === false ||
+    campaign.achievementCompleted === false ||
+    campaign.achievement_completed === false ||
+    Boolean(asString(campaign.unavailableReason) || asString(campaign.unavailable_reason))
   ) {
     return false;
   }
-  const status = (asString(campaign.status) || asString(campaign.claimStatus) || "").toLowerCase();
-  if (status === "inactive" || status === "expired" || status === "ended" || status === "unavailable") {
+  const status = (
+    asString(campaign.status) ||
+    asString(campaign.claimStatus) ||
+    asString(campaign.claim_status) ||
+    ""
+  ).toLowerCase();
+  if (status && !CLAIMABLE_STATUSES.has(status)) {
     return false;
   }
   return true;
 }
 
+function extractBenefitCredits(benefitRaw: unknown): number | undefined {
+  const benefit = asRow(benefitRaw);
+  const kind = asString(benefit.kind)?.toUpperCase();
+  if (kind && kind !== "CREDITS") return undefined;
+  return asNumber(benefit.amount ?? benefit.credits ?? benefit.credit);
+}
+
 function extractCampaignReward(obj: Row): number | undefined {
   const data = asRow(obj.data);
-  return asNumber(
-    data.credits ??
-      data.credit ??
-      data.reward ??
-      data.points ??
-      data.amount ??
-      obj.credits ??
-      obj.credit ??
-      obj.reward ??
-      obj.points ??
-      obj.amount,
+  return (
+    extractBenefitCredits(data.benefit) ??
+    extractBenefitCredits(obj.benefit) ??
+    asNumber(
+      data.credits ??
+        data.credit ??
+        data.reward ??
+        data.points ??
+        data.amount ??
+        obj.credits ??
+        obj.credit ??
+        obj.reward ??
+        obj.points ??
+        obj.amount,
+    )
   );
 }
 
-async function fetchQoderCreditsBalance(
+async function fetchQoderUsageInfo(
   ctx: CheckinExecutionContext,
   origin: string,
   headers: Record<string, string>,
-): Promise<number | undefined> {
+): Promise<{ balance?: number; userId?: string }> {
   const httpRequest = resolveHttpRequest(ctx.deps);
   const route = accountHttpRoute(ctx.account);
   try {
@@ -238,10 +328,11 @@ async function fetchQoderCreditsBalance(
       headers,
       route,
     });
-    if (res.status < 200 || res.status >= 300) return undefined;
+    if (res.status < 200 || res.status >= 300) return {};
     const root = asRow(res.body);
     const data = asRow(root.data);
     const usage = Object.keys(data).length > 0 ? data : root;
+    const userId = asString(usage.user_id) || asString(usage.userId) || asString(usage.uid);
     let total = 0;
     let found = false;
     for (const [snake, camel] of [
@@ -256,9 +347,12 @@ async function fetchQoderCreditsBalance(
         found = true;
       }
     }
-    return found ? roundBalance(total, 2) : undefined;
+    return {
+      ...(found ? { balance: roundBalance(total, 2) } : {}),
+      ...(userId ? { userId } : {}),
+    };
   } catch {
-    return undefined;
+    return {};
   }
 }
 
@@ -279,9 +373,11 @@ export async function executeQoderCheckin(
     });
   }
 
-  const dedupKey = `${kind}:${creds.uid || sha256Short(creds.token)}`;
+  const initialDedupKey = `${kind}:${creds.uid || sha256Short(creds.token)}`;
+  let dedupKey = initialDedupKey;
 
-  if (creds.expiresAtMs !== undefined && creds.expiresAtMs <= resolveNow(ctx.deps).getTime()) {
+  const nowDate = resolveNow(ctx.deps);
+  if (creds.expiresAtMs !== undefined && creds.expiresAtMs <= nowDate.getTime()) {
     return makeRecord(ctx, kind, "auth_expired", {
       dedupKey,
       message: `${isCn ? "Qoder CN" : "Qoder"} session expired. Please sign in again.`,
@@ -309,15 +405,25 @@ export async function executeQoderCheckin(
   const inspectOnly = ctx.mode === "inspect";
 
   try {
-    const [listRes, balanceBefore] = await Promise.all([
+    const [listRes, usageInfo] = await Promise.all([
       httpRequest({
         url: `${origin}/sash/api/v1/me/campaigns`,
         method: "GET",
         headers,
         route,
       }),
-      fetchQoderCreditsBalance(ctx, origin, headers),
+      fetchQoderUsageInfo(ctx, origin, headers),
     ]);
+    const listRoot = asRow(listRes.body);
+    const resolvedUid =
+      creds.uid ||
+      asString(listRoot.uid) ||
+      asString(asRow(listRoot.data).uid) ||
+      usageInfo.userId;
+    if (resolvedUid) {
+      dedupKey = `${kind}:${resolvedUid}`;
+    }
+    const balanceBefore = usageInfo.balance;
     const balanceSameFields =
       balanceBefore !== undefined
         ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" }
@@ -336,9 +442,9 @@ export async function executeQoderCheckin(
         message: `${isCn ? "Qoder CN" : "Qoder"} session expired. Please sign in again.`,
       });
     }
-    if (listRes.status < 200 || listRes.status >= 300) {
-      const body = asRow(listRes.body);
-      const msg = asString(body.message) || asString(body.msg) || asString(listRes.rawText);
+    if (listRes.status < 200 || listRes.status >= 300 || listRes.body === null || typeof listRes.body !== "object") {
+      const msg =
+        asString(listRoot.message) || asString(listRoot.msg) || asString(listRes.rawText);
       return makeRecord(ctx, kind, "error", {
         dedupKey,
         ...balanceSameFields,
@@ -346,8 +452,7 @@ export async function executeQoderCheckin(
       });
     }
 
-    const campaigns = extractCampaigns(listRes.body);
-    if (campaigns.length === 0) {
+    if (listRoot.showCampaign === false) {
       return makeRecord(ctx, kind, "no_campaign", {
         dedupKey,
         ...balanceSameFields,
@@ -355,8 +460,21 @@ export async function executeQoderCheckin(
       });
     }
 
-    const claimable = campaigns.filter(isCampaignClaimable);
-    const alreadyClaimed = campaigns.filter(isCampaignAlreadyClaimed);
+    const nowSec = Math.floor(nowDate.getTime() / 1000);
+    const campaigns = extractCampaigns(listRes.body);
+    const benefitCampaigns = campaigns.filter((c) => isBenefitCampaign(c, nowSec));
+    if (benefitCampaigns.length === 0) {
+      return makeRecord(ctx, kind, "no_campaign", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "No active Qoder check-in campaigns.",
+      });
+    }
+
+    const claimable = benefitCampaigns.filter((c) => isCampaignClaimable(c, ctx.dayKey, ctx.timezone));
+    const alreadyClaimed = benefitCampaigns.filter((c) =>
+      isCampaignAlreadyClaimed(c, ctx.dayKey, ctx.timezone),
+    );
 
     if (claimable.length === 0) {
       if (alreadyClaimed.length > 0) {
@@ -397,6 +515,11 @@ export async function executeQoderCheckin(
       });
     }
 
+    if (dedupKey !== initialDedupKey) {
+      const reusedCanonical = reuseDedupRecord(ctx, kind, dedupKey);
+      if (reusedCanonical) return reusedCanonical;
+    }
+
     let claimedCount = 0;
     let alreadyCount = 0;
     let totalReward: number | undefined;
@@ -431,6 +554,8 @@ export async function executeQoderCheckin(
         });
       }
 
+      const hasJsonObject =
+        claimRes.body !== null && typeof claimRes.body === "object" && !Array.isArray(claimRes.body);
       const body = asRow(claimRes.body);
       const data = asRow(body.data);
       const code = asNumber(body.code);
@@ -439,17 +564,47 @@ export async function executeQoderCheckin(
         asString(body.msg) ||
         asString(data.message) ||
         asString(claimRes.rawText);
+      const claimStatusStr = (
+        asString(data.status) ||
+        asString(data.claimStatus) ||
+        asString(data.claim_status) ||
+        asString(body.status) ||
+        asString(body.claimStatus) ||
+        asString(body.claim_status) ||
+        ""
+      ).toLowerCase();
 
-      if (msg && ALREADY_CLAIMED_PATTERN.test(msg)) {
+      if (
+        claimStatusStr === "already_claimed" ||
+        claimStatusStr === "already_checked_in" ||
+        (msg && ALREADY_CLAIMED_PATTERN.test(msg))
+      ) {
         alreadyCount++;
         continue;
       }
 
+      const hasErrorField = Boolean(
+        asString(body.errorCode) ||
+          asString(body.error_code) ||
+          asString(data.errorCode) ||
+          asString(data.error_code) ||
+          asString(body.error),
+      );
+      const statusOk =
+        !claimStatusStr ||
+        claimStatusStr === "claimed" ||
+        claimStatusStr === "completed" ||
+        claimStatusStr === "success" ||
+        claimStatusStr === "ok";
       const ok =
         claimRes.status >= 200 &&
         claimRes.status < 300 &&
+        hasJsonObject &&
         body.success !== false &&
-        (code === undefined || code === 0 || code === 200);
+        data.success !== false &&
+        !hasErrorField &&
+        (code === undefined || code === 0 || code === 200) &&
+        statusOk;
 
       if (ok) {
         claimedCount++;
@@ -462,13 +617,17 @@ export async function executeQoderCheckin(
         );
         if (streak !== undefined) streakDays = streak;
       } else {
-        lastError = sanitizeMessage(msg) ?? `Campaign claim failed (HTTP ${claimRes.status}).`;
+        lastError =
+          sanitizeMessage(msg) ??
+          (claimStatusStr
+            ? `Campaign claim returned status ${claimStatusStr}.`
+            : `Campaign claim failed (HTTP ${claimRes.status}).`);
       }
     }
 
     if (claimedCount > 0) {
       const balanceAfter = await readBalanceAfterClaim(
-        () => fetchQoderCreditsBalance(ctx, origin, headers),
+        async () => (await fetchQoderUsageInfo(ctx, origin, headers)).balance,
         balanceBefore,
         ctx.deps,
       );
@@ -487,10 +646,16 @@ export async function executeQoderCheckin(
         message: "Daily campaign check-in claimed.",
       });
     }
-    if (alreadyCount > 0 || alreadyClaimed.length > 0) {
+    if (!lastError && (alreadyCount > 0 || alreadyClaimed.length > 0)) {
+      let alreadyReward: number | undefined;
+      for (const c of alreadyClaimed) {
+        const r = extractCampaignReward(c);
+        if (r !== undefined) alreadyReward = (alreadyReward ?? 0) + r;
+      }
       return makeRecord(ctx, kind, "already_checked_in", {
         dedupKey,
         ...balanceSameFields,
+        ...(alreadyReward !== undefined ? { rewardAmount: alreadyReward, rewardUnit: "credits" } : {}),
         message: "Already checked in today.",
       });
     }

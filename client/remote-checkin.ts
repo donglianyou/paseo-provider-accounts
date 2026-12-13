@@ -1,6 +1,7 @@
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import { z } from "zod";
 import {
+  ACCOUNT_EMAIL_ENV,
   DEFAULT_CHECKIN_TIMEZONE,
   DOMESTIC_ACP_PRESETS,
   FleetAccountCheckinEntrySchema,
@@ -53,6 +54,29 @@ export interface FleetCheckinAgentSummary {
   providerId: string;
   label: string;
   providerKind: CheckinProviderKind;
+  accountHint?: string;
+}
+
+function buildRelayAccountHint(
+  baseUrl: string | null | undefined,
+  relayUser: string | null | undefined,
+): string | undefined {
+  const user = relayUser?.trim();
+  const rawUrl = baseUrl?.trim();
+  if (!user || !rawUrl) return undefined;
+  try {
+    return `${new URL(rawUrl).origin}:${user}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function isLegacyUnverifiedQoderAlready(rec: AccountCheckinRecord): boolean {
+  return Boolean(
+    rec.status === "already_checked_in" &&
+      rec.rewardAmount === undefined &&
+      (rec.providerKind === "qoder" || rec.providerKind === "qoder-cn"),
+  );
 }
 
 export interface FleetCheckinHostCatalog {
@@ -84,10 +108,17 @@ export function extractHostCheckinCatalogFromAccounts(
     if (!account.enabled) continue;
     const cap = getAccountCheckinCapability(account);
     if (cap.supported && cap.kind) {
+      const accountHint =
+        cap.kind === "relay"
+          ? buildRelayAccountHint(account.baseUrl, account.relayCheckinUser) ||
+            account.accountEmail?.trim() ||
+            undefined
+          : account.accountEmail?.trim() || undefined;
       agents.push({
         providerId: account.id,
         label: account.label || account.id,
         providerKind: cap.kind,
+        ...(accountHint ? { accountHint } : {}),
       });
     } else if (isRelayAccountKind(account) && !account.hasRelayCheckinConfig) {
       relayUnconfiguredCount += 1;
@@ -213,10 +244,17 @@ export async function discoverFleetCheckinCatalog(opts: {
               (typeof snapEntry?.label === "string" && snapEntry.label.trim()) ||
               (meta.domesticPreset ? DOMESTIC_ACP_PRESETS[meta.domesticPreset]?.title : "") ||
               id;
+            const accountHint =
+              cap.kind === "relay"
+                ? buildRelayAccountHint(baseUrl, env[RELAY_CHECKIN_USER_ENV]) ||
+                  env[ACCOUNT_EMAIL_ENV]?.trim() ||
+                  undefined
+                : env[ACCOUNT_EMAIL_ENV]?.trim() || undefined;
             agents.push({
               providerId: id,
               label: rawLabel,
               providerKind: cap.kind,
+              ...(accountHint ? { accountHint } : {}),
             });
           } else if (isRelayAccountKind(meta) && !hasRelayCheckinConfig) {
             relayUnconfiguredCount += 1;
@@ -492,6 +530,7 @@ export function buildDedupSeedFromState(
 
   const ingest = (rec: AccountCheckinRecord, hostLabel: string) => {
     if (rec.dayKey !== dayKey || !rec.dedupKey) return;
+    if (isLegacyUnverifiedQoderAlready(rec)) return;
     if (rec.status !== "claimed" && rec.status !== "already_checked_in") return;
     if (seed[rec.dedupKey]) return;
     seed[rec.dedupKey] = {
@@ -665,6 +704,7 @@ export async function runFleetCheckin(opts: {
   const registerCompleted = (rec: AccountCheckinRecord, hostLabel: string) => {
     if (opts.mode !== "claim") return;
     if (rec.dayKey !== dayKey || !rec.dedupKey) return;
+    if (isLegacyUnverifiedQoderAlready(rec)) return;
     if (rec.status !== "claimed" && rec.status !== "already_checked_in") return;
     if (dedupSeed[rec.dedupKey]) return;
     dedupSeed[rec.dedupKey] = {

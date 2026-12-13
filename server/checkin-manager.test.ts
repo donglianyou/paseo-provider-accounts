@@ -470,4 +470,71 @@ describe("CheckinManager", () => {
     });
     await mgr2.dispose();
   });
+
+  test("re-verifies legacy Qoder already_checked_in records without rewardAmount and corrects them to no_campaign", async () => {
+    const home = await makeTempHome();
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    const stateDir = path.join(home, "plugin-data", "provider-accounts");
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(
+      path.join(stateDir, "checkin-state.json"),
+      JSON.stringify({
+        version: 1,
+        enabled: true,
+        scheduleTime: "10:05",
+        timezone: "Asia/Shanghai",
+        disabledAccountIds: [],
+        lastSweepAt: "2026-12-14T02:08:00.000Z",
+        records: {
+          qoder: {
+            providerId: "qoder",
+            providerKind: "qoder",
+            status: "already_checked_in",
+            checkedAt: "2026-12-14T02:08:00.000Z",
+            dayKey: "2026-12-14",
+            message: "Already checked in today.",
+            dedupKey: "qoder:uid-free",
+          },
+        },
+        fleetLastRunAt: null,
+        fleetHosts: {},
+      }),
+    );
+
+    const executeCheckin = vi.fn(async (ctx: CheckinExecutionContext): Promise<AccountCheckinRecord> => ({
+      providerId: ctx.account.id,
+      providerKind: "qoder",
+      status: "no_campaign",
+      checkedAt: "2026-12-14T03:00:00.000Z",
+      dayKey: ctx.dayKey,
+      balanceBefore: 500,
+      balanceAfter: 500,
+      balanceUnit: "credits",
+      dedupKey: "qoder:uid-free",
+      message: "No active Qoder check-in campaigns.",
+    }));
+
+    const mgr = new CheckinManager({
+      paseoHome: () => home,
+      now: () => new Date("2026-12-14T03:00:00.000Z"),
+      listAccounts: async () =>
+        makeListed([makeAccount("qoder", { domesticPreset: "qoder", codebuddyRegion: null })]),
+      executeCheckin,
+      staggerMaxMs: 0,
+      pollIntervalMs: 999_999,
+      startupDelayMs: 999_999,
+    });
+
+    const first = await mgr.runCheckin(makeFakePaseo(), { mode: "claim", force: false });
+    expect(executeCheckin).toHaveBeenCalledTimes(1);
+    expect(first.results[0]?.status).toBe("no_campaign");
+    expect(first.state.records.qoder?.status).toBe("no_campaign");
+    expect(first.state.records.qoder?.balanceAfter).toBe(500);
+
+    // Once corrected to no_campaign, subsequent non-force runs do not re-query today.
+    const second = await mgr.runCheckin(makeFakePaseo(), { mode: "claim", force: false });
+    expect(second.results).toEqual([]);
+    expect(executeCheckin).toHaveBeenCalledTimes(1);
+    await mgr.dispose();
+  });
 });

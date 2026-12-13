@@ -86,6 +86,7 @@ import { ModelModal } from "./model-modal";
 import { discoverOnHost } from "./model-management";
 import { AccountCard } from "./account-card";
 import { CheckinPanel } from "./checkin-panel";
+import { deduplicateCheckinResults } from "./checkin-summary";
 import {
   DeploymentError,
   EditAccountModal,
@@ -2294,12 +2295,13 @@ export function AccountsManagerView({
         });
         setCheckinState(saved);
         const okHosts = fleet.hosts.filter((h) => h.status === "ok").length;
+        const uniqueResults = deduplicateCheckinResults(fleet.allResults);
         if (mode === "inspect") {
-          const pending = fleet.allResults.filter((r) => r.status === "pending").length;
-          const done = fleet.allResults.filter(
+          const pending = uniqueResults.filter((r) => r.status === "pending").length;
+          const done = uniqueResults.filter(
             (r) => r.status === "claimed" || r.status === "already_checked_in",
           ).length;
-          const failed = fleet.allResults.filter(
+          const failed = uniqueResults.filter(
             (r) => r.status === "error" || r.status === "auth_expired" || r.status === "blocked",
           ).length;
           toast.show(
@@ -2314,9 +2316,9 @@ export function AccountsManagerView({
           );
           return;
         }
-        const claimed = fleet.allResults.filter((r) => r.status === "claimed").length;
-        const already = fleet.allResults.filter((r) => r.status === "already_checked_in").length;
-        const failed = fleet.allResults.filter(
+        const claimed = uniqueResults.filter((r) => r.status === "claimed").length;
+        const already = uniqueResults.filter((r) => r.status === "already_checked_in").length;
+        const failed = uniqueResults.filter(
           (r) => r.status === "error" || r.status === "auth_expired" || r.status === "blocked",
         ).length;
         toast.show(

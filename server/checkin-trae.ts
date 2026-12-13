@@ -400,6 +400,8 @@ export async function executeTraeCheckin(
       });
     }
 
+    const statusHasJson =
+      statusRes.body !== null && typeof statusRes.body === "object" && !Array.isArray(statusRes.body);
     const statusBody = asRow(statusRes.body);
     const statusInner = asRow(statusBody.data);
     const statusPayload = Object.keys(statusInner).length > 0 ? statusInner : statusBody;
@@ -431,6 +433,7 @@ export async function executeTraeCheckin(
       });
     }
     if (
+      !statusHasJson ||
       statusRes.status < 200 ||
       statusRes.status >= 300 ||
       (statusCode !== undefined && statusCode !== 0)
@@ -485,6 +488,8 @@ export async function executeTraeCheckin(
       });
     }
 
+    const claimHasJson =
+      claimRes.body !== null && typeof claimRes.body === "object" && !Array.isArray(claimRes.body);
     const claimBody = asRow(claimRes.body);
     const claimInner = asRow(claimBody.data);
     const claimPayload = Object.keys(claimInner).length > 0 ? claimInner : claimBody;
@@ -515,7 +520,12 @@ export async function executeTraeCheckin(
         message: claimMsg ?? "Device daily check-in limit reached.",
       });
     }
-    if (claimRes.status >= 200 && claimRes.status < 300 && (claimCode === 0 || claimCode === undefined)) {
+    if (
+      claimHasJson &&
+      claimRes.status >= 200 &&
+      claimRes.status < 300 &&
+      (claimCode === 0 || claimCode === undefined)
+    ) {
       const balanceAfter = await readBalanceAfterClaim(
         () => fetchTraeCreditsBalance(ctx, headers),
         balanceBefore,

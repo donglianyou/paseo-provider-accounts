@@ -1091,4 +1091,108 @@ describe("remote check-in client & standalone runner", () => {
     expect(macbookAttempts).toBe(2);
     expect(disconnectedClient.config.get).toHaveBeenCalledTimes(2);
   });
+
+  test("remote-checkin.mjs treats Qoder VIEW_DETAILS banners as no_campaign and uses MiniMax realUserId for dedupKey", async () => {
+    const mod = await import("../server/remote-checkin.mjs");
+    const home = await makeTempDir("paseo-remote-qoder-mm-");
+
+    await mkdir(path.join(home, ".minimax", "auth", "prod", "cn", "mcode-public"), { recursive: true });
+    await writeFile(
+      path.join(home, ".minimax", "auth", "prod", "cn", "mcode-public", "auth.json"),
+      JSON.stringify({ accessToken: "mm-token-host-b", refreshToken: "mm-refresh-host-b" }),
+    );
+
+    const calls: Array<{ url: string; method: string }> = [];
+    const httpRequest = vi.fn(async (req: { url: string; method: string }) => {
+      calls.push({ url: req.url, method: req.method });
+      const ok = (body: unknown, status = 200) => ({
+        status,
+        body,
+        rawText: JSON.stringify(body),
+        isChallenge: false,
+      });
+      if (req.url.endsWith("/api/v1/me/usage")) {
+        return ok({ user_id: "uid-qoder-cn-free", add_on_quota: { remaining: 300 } });
+      }
+      if (req.url.endsWith("/sash/api/v1/me/campaigns")) {
+        return ok({
+          showCampaign: true,
+          claimable: false,
+          uid: "uid-qoder-cn-free",
+          campaigns: [
+            {
+              campaignId: "banner-1",
+              actionType: "VIEW_DETAILS",
+              claimStatus: "CLAIMED",
+            },
+          ],
+        });
+      }
+      if (req.url.includes("/v1/api/user/info")) {
+        return ok({ data: { userInfo: { realUserID: "346085681017077765" } } });
+      }
+      if (req.url.includes("/get_user_extra_info")) {
+        return ok({ workspaces: [{ workspace_type: 0, opcredit_balance: 0 }] });
+      }
+      if (req.url.includes("/signin/status")) {
+        return ok({
+          base_resp: { status_code: 0 },
+          data: { days: [{ day_no: 1, is_today: true, status: 2, points: 400 }] },
+        });
+      }
+      return ok({}, 404);
+    });
+
+    const results = await mod.runRemoteCheckin(
+      {
+        mode: "claim",
+        dayKey: "2026-12-14",
+        timezone: "Asia/Shanghai",
+        hostLabel: "IDC",
+        accounts: [
+          { id: "qoder-cn", label: "Qoder CLI CN", kind: "domestic-acp", domesticPreset: "qoder-cn" },
+          { id: "minimax-code", label: "MiniMax Code", kind: "domestic-acp", domesticPreset: "minimax-code" },
+        ],
+        providers: {
+          "qoder-cn": { env: { QODERCN_PERSONAL_ACCESS_TOKEN: "pat-cn" } },
+          "minimax-code": { env: {} },
+        },
+        // Cross-host dedup seeded with canonical realUserID from Mac (different OAuth token!)
+        completedByDedupKey: {
+          "minimax:cn:346085681017077765": {
+            status: "claimed",
+            dayKey: "2026-12-14",
+            rewardAmount: 400,
+            rewardUnit: "credits",
+            hostLabel: "Mac",
+          },
+        },
+      },
+      {
+        httpRequest,
+        homedir: () => home,
+        platform: "linux",
+        now: () => new Date("2026-12-14T00:30:00+08:00"),
+      },
+    );
+
+    expect(results[0]).toMatchObject({
+      providerId: "qoder-cn",
+      status: "no_campaign",
+      balanceBefore: 300,
+      balanceAfter: 300,
+      dedupKey: "qoder-cn:uid-qoder-cn-free",
+    });
+    expect(calls.some((c) => c.url.endsWith("/claim"))).toBe(false);
+
+    // MiniMax resolved realUserID and reused Mac's claim without calling /signin/claim!
+    expect(results[1]).toMatchObject({
+      providerId: "minimax-code",
+      status: "already_checked_in",
+      dedupKey: "minimax:cn:346085681017077765",
+      sharedWithHostLabel: "Mac",
+      rewardAmount: 400,
+    });
+    expect(calls.some((c) => c.url.includes("/signin/claim"))).toBe(false);
+  });
 });

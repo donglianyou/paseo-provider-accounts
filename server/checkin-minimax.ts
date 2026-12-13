@@ -287,10 +287,10 @@ function miniMaxSignedHeaders(
   };
 }
 
-async function fetchMiniMaxCreditsBalance(
+async function fetchMiniMaxAccountInfo(
   ctx: CheckinExecutionContext,
   creds: MiniMaxOAuthCredentials,
-): Promise<number | undefined> {
+): Promise<{ balance?: number; userId?: string }> {
   const httpRequest = resolveHttpRequest(ctx.deps);
   const route = accountHttpRoute(ctx.account);
   const platform = resolvePlatform(ctx.deps);
@@ -306,15 +306,15 @@ async function fetchMiniMaxCreditsBalance(
       },
       route,
     });
-    if (infoRes.status < 200 || infoRes.status >= 300) return undefined;
+    if (infoRes.status < 200 || infoRes.status >= 300) return {};
     const infoBody = asRow(infoRes.body);
-    if (asRow(infoBody.statusInfo).code === 1000048) return undefined;
+    if (asRow(infoBody.statusInfo).code === 1000048) return {};
     const infoData = asRow(infoBody.data);
     const userInfo = asRow(
       infoData.userInfo ?? infoData.user_info ?? infoBody.userInfo ?? infoBody.user_info,
     );
     const realUserId = asString(userInfo.realUserID) || asString(userInfo.real_user_id);
-    if (!realUserId) return undefined;
+    if (!realUserId) return {};
 
     const extraNow = resolveNow(ctx.deps).getTime();
     const extraUrl = buildMiniMaxAgentUrl(
@@ -334,7 +334,7 @@ async function fetchMiniMaxCreditsBalance(
       body: {},
       route,
     });
-    if (extraRes.status < 200 || extraRes.status >= 300) return undefined;
+    if (extraRes.status < 200 || extraRes.status >= 300) return { userId: realUserId };
     const extraBody = asRow(extraRes.body);
     const extraData = asRow(extraBody.data);
     const workspaces = Array.isArray(extraBody.workspaces)
@@ -343,13 +343,18 @@ async function fetchMiniMaxCreditsBalance(
         ? extraData.workspaces
         : [];
     const personal = workspaces.map(asRow).find((ws) => Number(ws.workspace_type) === 0);
-    if (!personal) return undefined;
+    if (!personal) return { userId: realUserId };
     const creditNum = asNumber(
-      asRow(personal.op_credit_summary).total_remaining_amount ?? personal.opcredit_balance,
+      asRow(personal.op_credit_summary).total_remaining_amount ??
+        personal.opcredit_balance ??
+        personal.total_remains_credit,
     );
-    return creditNum !== undefined && creditNum >= 0 ? roundBalance(creditNum, 2) : undefined;
+    return {
+      userId: realUserId,
+      ...(creditNum !== undefined && creditNum >= 0 ? { balance: roundBalance(creditNum, 2) } : {}),
+    };
   } catch {
-    return undefined;
+    return {};
   }
 }
 
@@ -367,7 +372,8 @@ export async function executeMiniMaxCheckin(
     });
   }
 
-  const dedupKey = `minimax:${creds.region}:${sha256Short(creds.refreshToken || creds.accessToken)}`;
+  const initialDedupKey = `minimax:${creds.region}:${sha256Short(creds.refreshToken || creds.accessToken)}`;
+  let dedupKey = initialDedupKey;
 
   if (creds.expiresAtMs !== undefined && creds.expiresAtMs <= resolveNow(ctx.deps).getTime()) {
     return makeRecord(ctx, "minimax", "auth_expired", {
@@ -387,16 +393,20 @@ export async function executeMiniMaxCheckin(
   const inspectOnly = ctx.mode === "inspect";
 
   try {
-    // 1) Check status and capture pre-claim credits balance
-    const [statusRes, balanceBefore] = await Promise.all([
+    // 1) Check status and capture pre-claim credits balance + stable realUserId
+    const [statusRes, accountInfo] = await Promise.all([
       httpRequest({
         url: `${origin}/minimax-cloud/api/v1/signin/status?timezone_id=${tz}`,
         method: "GET",
         headers,
         route,
       }),
-      fetchMiniMaxCreditsBalance(ctx, creds),
+      fetchMiniMaxAccountInfo(ctx, creds),
     ]);
+    if (accountInfo.userId) {
+      dedupKey = `minimax:${creds.region}:${accountInfo.userId}`;
+    }
+    const balanceBefore = accountInfo.balance;
     const balanceSameFields =
       balanceBefore !== undefined
         ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" }
@@ -410,6 +420,8 @@ export async function executeMiniMaxCheckin(
       });
     }
 
+    const statusHasJson =
+      statusRes.body !== null && typeof statusRes.body === "object" && !Array.isArray(statusRes.body);
     const statusBody = asRow(statusRes.body);
     const statusBaseResp = asRow(statusBody.base_resp);
     const statusRespCode = asNumber(statusBaseResp.status_code);
@@ -425,6 +437,7 @@ export async function executeMiniMaxCheckin(
       });
     }
     if (
+      !statusHasJson ||
       statusRes.status < 200 ||
       statusRes.status >= 300 ||
       (statusRespCode !== undefined && statusRespCode !== 0)
@@ -483,6 +496,11 @@ export async function executeMiniMaxCheckin(
       });
     }
 
+    if (dedupKey !== initialDedupKey) {
+      const reusedCanonical = reuseDedupRecord(ctx, "minimax", dedupKey);
+      if (reusedCanonical) return reusedCanonical;
+    }
+
     // 2) Claim today's check-in
     const claimRes = await httpRequest({
       url: `${origin}/minimax-cloud/api/v1/signin/claim?timezone_id=${tz}`,
@@ -499,6 +517,8 @@ export async function executeMiniMaxCheckin(
       });
     }
 
+    const claimHasJson =
+      claimRes.body !== null && typeof claimRes.body === "object" && !Array.isArray(claimRes.body);
     const claimBody = asRow(claimRes.body);
     const claimBaseResp = asRow(claimBody.base_resp);
     const claimRespCode = asNumber(claimBaseResp.status_code);
@@ -514,6 +534,7 @@ export async function executeMiniMaxCheckin(
       });
     }
     if (
+      !claimHasJson ||
       claimRes.status < 200 ||
       claimRes.status >= 300 ||
       (claimRespCode !== undefined && claimRespCode !== 0)
@@ -546,9 +567,17 @@ export async function executeMiniMaxCheckin(
         message: "Already checked in today.",
       });
     }
+    if (claimResult !== undefined && claimResult !== 1) {
+      return makeRecord(ctx, "minimax", "error", {
+        dedupKey,
+        ...balanceSameFields,
+        message:
+          sanitizeMessage(claimMsg) ?? `MiniMax check-in returned unexpected result (${claimResult}).`,
+      });
+    }
 
     const balanceAfter = await readBalanceAfterClaim(
-      () => fetchMiniMaxCreditsBalance(ctx, creds),
+      async () => (await fetchMiniMaxAccountInfo(ctx, creds)).balance,
       balanceBefore,
       ctx.deps,
     );

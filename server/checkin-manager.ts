@@ -222,6 +222,15 @@ function defaultState(): PersistedCheckinState {
   };
 }
 
+function isLegacyUnverifiedQoderAlready(record: AccountCheckinRecord | undefined): boolean {
+  return Boolean(
+    record &&
+      record.status === "already_checked_in" &&
+      record.rewardAmount === undefined &&
+      (record.providerKind === "qoder" || record.providerKind === "qoder-cn"),
+  );
+}
+
 function isDoneForToday(
   record: AccountCheckinRecord | undefined,
   todayKey: string,
@@ -230,6 +239,7 @@ function isDoneForToday(
 ): boolean {
   if (!record || record.dayKey !== todayKey) return false;
   if (record.status === "pending") return false;
+  if (isLegacyUnverifiedQoderAlready(record)) return false;
   if (!scheduled && (record.status === "error" || record.status === "auth_expired")) {
     return false;
   }
@@ -526,6 +536,7 @@ export class CheckinManager {
         if (
           rec.dayKey === todayKey &&
           rec.dedupKey &&
+          !isLegacyUnverifiedQoderAlready(rec) &&
           (rec.status === "claimed" || rec.status === "already_checked_in")
         ) {
           completedByDedupKey.set(rec.dedupKey, rec);

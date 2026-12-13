@@ -272,12 +272,14 @@ export async function executeCodeBuddyCheckin(
       });
     }
 
+    const statusHasJson =
+      statusRes.body !== null && typeof statusRes.body === "object" && !Array.isArray(statusRes.body);
     const statusBody = asRow(statusRes.body);
     const statusData = asRow(statusBody.data);
     const statusCode = asNumber(statusBody.code);
     const statusMsg = extractMessage(statusBody, statusData, statusRes.rawText);
 
-    if (statusRes.status < 200 || statusRes.status >= 300) {
+    if (!statusHasJson || statusRes.status < 200 || statusRes.status >= 300) {
       return makeRecord(ctx, "codebuddy", "error", {
         dedupKey,
         ...balanceSameFields,
@@ -364,6 +366,8 @@ export async function executeCodeBuddyCheckin(
       });
     }
 
+    const claimHasJson =
+      claimRes.body !== null && typeof claimRes.body === "object" && !Array.isArray(claimRes.body);
     const claimBody = asRow(claimRes.body);
     const claimData = asRow(claimBody.data);
     const claimCode = asNumber(claimBody.code);
@@ -397,7 +401,12 @@ export async function executeCodeBuddyCheckin(
       });
     }
 
-    if (claimRes.status >= 200 && claimRes.status < 300 && (claimCode === 0 || claimCode === undefined)) {
+    if (
+      claimHasJson &&
+      claimRes.status >= 200 &&
+      claimRes.status < 300 &&
+      (claimCode === 0 || claimCode === undefined)
+    ) {
       const balanceAfter = await readBalanceAfterClaim(
         () => fetchCodeBuddyCreditsBalance(ctx, accessToken),
         balanceBefore,

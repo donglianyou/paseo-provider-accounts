@@ -1,0 +1,532 @@
+import type {
+  CheckinProviderKind,
+  CheckinStateOutput,
+  CheckinStatus,
+  FleetAccountCheckinEntry,
+  FleetHostCheckinSnapshot,
+} from "../shared/contracts";
+import type { FleetCheckinHostCatalog, FleetHostEntryLike } from "./remote-checkin";
+
+export interface FleetCheckinHostStatus {
+  serverId: string;
+  hostLabel: string;
+  hostStatus: string;
+  snapshotStatus: FleetHostCheckinSnapshot["status"] | null;
+  snapshotError?: string;
+}
+
+export interface UnifiedCheckinAccountRow {
+  key: string;
+  label: string;
+  aliasLabels: string[];
+  providerKind: CheckinProviderKind | null;
+  accountHint?: string;
+  record: FleetAccountCheckinEntry | null;
+  primaryHostServerId: string;
+  primaryHostLabel: string;
+  hostLabels: string[];
+  hostServerIds: string[];
+}
+
+export interface FleetCheckinOverview {
+  hostStatuses: FleetCheckinHostStatus[];
+  accounts: UnifiedCheckinAccountRow[];
+  onlineHostCount: number;
+  totalHostCount: number;
+  totalAgents: number;
+  doneAgents: number;
+  pendingAgents: number;
+  pendingTotals: Map<string, number>;
+  claimedTotals: Map<string, number>;
+  balanceTotals: Map<string, number>;
+  totalUnconfiguredRelays: number;
+}
+
+const STATUS_PRIORITY: Record<CheckinStatus, number> = {
+  claimed: 8,
+  already_checked_in: 7,
+  pending: 6,
+  no_campaign: 5,
+  blocked: 4,
+  auth_expired: 3,
+  error: 2,
+  unsupported: 1,
+};
+
+function checkedAtMs(rec: FleetAccountCheckinEntry): number {
+  const ms = Date.parse(rec.checkedAt);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function hasBalanceDelta(rec: FleetAccountCheckinEntry): boolean {
+  return (
+    rec.balanceBefore !== undefined &&
+    rec.balanceAfter !== undefined &&
+    rec.balanceAfter !== rec.balanceBefore
+  );
+}
+
+function hasAnyBalance(rec: FleetAccountCheckinEntry): boolean {
+  return rec.balanceAfter !== undefined || rec.balanceBefore !== undefined;
+}
+
+function isLegacyUnverifiedQoderAlready(rec: FleetAccountCheckinEntry): boolean {
+  return (
+    rec.status === "already_checked_in" &&
+    rec.rewardAmount === undefined &&
+    (rec.providerKind === "qoder" || rec.providerKind === "qoder-cn")
+  );
+}
+
+function effectiveStatusPriority(rec: FleetAccountCheckinEntry): number {
+  if (isLegacyUnverifiedQoderAlready(rec)) {
+    // Allow a freshly verified `no_campaign` / `pending` / `claimed` record from
+    // another host to supersede a stale v1.3.4 Qoder promo-banner false positive.
+    return 4.5;
+  }
+  return STATUS_PRIORITY[rec.status];
+}
+
+function compareRecords(a: FleetAccountCheckinEntry, b: FleetAccountCheckinEntry): number {
+  const statusDiff = effectiveStatusPriority(a) - effectiveStatusPriority(b);
+  if (statusDiff !== 0) return statusDiff;
+
+  // Prefer the real direct check-in execution over a cross-host dedup copy.
+  const aDirect = a.sharedWithHostLabel ? 0 : 1;
+  const bDirect = b.sharedWithHostLabel ? 0 : 1;
+  if (aDirect !== bDirect) return aDirect - bDirect;
+
+  const deltaDiff = Number(hasBalanceDelta(a)) - Number(hasBalanceDelta(b));
+  if (deltaDiff !== 0) return deltaDiff;
+
+  const rewardDiff = Number(a.rewardAmount !== undefined) - Number(b.rewardAmount !== undefined);
+  if (rewardDiff !== 0) return rewardDiff;
+
+  const balanceDiff = Number(hasAnyBalance(a)) - Number(hasAnyBalance(b));
+  if (balanceDiff !== 0) return balanceDiff;
+
+  const streakDiff = Number(a.streakDays !== undefined) - Number(b.streakDays !== undefined);
+  if (streakDiff !== 0) return streakDiff;
+
+  return checkedAtMs(a) - checkedAtMs(b);
+}
+
+interface RawHostAgentItem {
+  serverId: string;
+  hostLabel: string;
+  providerId: string;
+  label: string;
+  providerKind: CheckinProviderKind | null;
+  accountHint?: string;
+  record: FleetAccountCheckinEntry | null;
+  todayDedupKey?: string;
+  historicalDedupKey?: string;
+}
+
+interface AccountGroup {
+  key: string;
+  todayDedupKey?: string;
+  historicalDedupKey?: string;
+  hintKey?: string;
+  items: RawHostAgentItem[];
+}
+
+function normalizeHintKey(
+  providerKind: CheckinProviderKind | null,
+  accountHint: string | undefined,
+): string | undefined {
+  const trimmed = accountHint?.trim().toLowerCase();
+  if (!providerKind || !trimmed) return undefined;
+  return `${providerKind}:hint:${trimmed}`;
+}
+
+function mergeGroupRecords(items: readonly RawHostAgentItem[]): {
+  record: FleetAccountCheckinEntry | null;
+  winner: RawHostAgentItem;
+} {
+  const withRecord = items.filter(
+    (item): item is RawHostAgentItem & { record: FleetAccountCheckinEntry } => item.record !== null,
+  );
+  if (withRecord.length === 0) {
+    return { record: null, winner: items[0]! };
+  }
+
+  let bestItem = withRecord[0]!;
+  for (let i = 1; i < withRecord.length; i++) {
+    const candidate = withRecord[i]!;
+    if (compareRecords(candidate.record, bestItem.record) > 0) {
+      bestItem = candidate;
+    }
+  }
+
+  const best = bestItem.record;
+  const merged: FleetAccountCheckinEntry = { ...best };
+  // The unified row represents the single canonical account across all listed hosts.
+  delete merged.sharedWithHostLabel;
+
+  const bestTime = checkedAtMs(best);
+  let freshestBalanceTime = hasAnyBalance(best) ? bestTime : -1;
+  let freshestBalance: number | undefined = best.balanceAfter ?? best.balanceBefore;
+  let freshestBalanceUnit: string | undefined = best.balanceUnit;
+
+  for (const item of withRecord) {
+    const rec = item.record;
+    if (rec === best) continue;
+
+    // Fresher verified balance (e.g. later inspect on another host after an earlier claim)
+    const recBal = rec.balanceAfter ?? rec.balanceBefore;
+    const recTime = checkedAtMs(rec);
+    if (
+      recBal !== undefined &&
+      rec.status !== "error" &&
+      rec.status !== "auth_expired" &&
+      rec.status !== "unsupported" &&
+      (freshestBalance === undefined || recTime > freshestBalanceTime)
+    ) {
+      freshestBalance = recBal;
+      freshestBalanceTime = recTime;
+      if (rec.balanceUnit) freshestBalanceUnit = rec.balanceUnit;
+    }
+
+    if (merged.balanceBefore === undefined && rec.balanceBefore !== undefined) {
+      merged.balanceBefore = rec.balanceBefore;
+      if (!merged.balanceUnit && rec.balanceUnit) merged.balanceUnit = rec.balanceUnit;
+    }
+
+    const compatibleRewardStatus =
+      merged.status === rec.status ||
+      ((merged.status === "claimed" || merged.status === "already_checked_in") &&
+        (rec.status === "claimed" || rec.status === "already_checked_in"));
+
+    if (compatibleRewardStatus) {
+      if (merged.rewardAmount === undefined && rec.rewardAmount !== undefined) {
+        merged.rewardAmount = rec.rewardAmount;
+        if (!merged.rewardUnit && rec.rewardUnit) merged.rewardUnit = rec.rewardUnit;
+      }
+      if (merged.streakDays === undefined && rec.streakDays !== undefined) {
+        merged.streakDays = rec.streakDays;
+      }
+    }
+  }
+
+  if (freshestBalance !== undefined) {
+    merged.balanceAfter = freshestBalance;
+    if (merged.balanceBefore === undefined) {
+      merged.balanceBefore = freshestBalance;
+    }
+    if (freshestBalanceUnit && !merged.balanceUnit) {
+      merged.balanceUnit = freshestBalanceUnit;
+    }
+  }
+
+  return { record: merged, winner: bestItem };
+}
+
+export function buildFleetCheckinOverview(opts: {
+  hosts: readonly FleetHostEntryLike[];
+  fleetCatalog: readonly FleetCheckinHostCatalog[];
+  state: CheckinStateOutput | null;
+  pluginHostId: string;
+  todayKey?: string;
+}): FleetCheckinOverview {
+  const catalogById = new Map(opts.fleetCatalog.map((item) => [item.serverId, item]));
+  const hostStatuses: FleetCheckinHostStatus[] = [];
+  const rawItems: RawHostAgentItem[] = [];
+  let totalUnconfiguredRelays = 0;
+
+  for (const hostItem of opts.hosts) {
+    const cat = catalogById.get(hostItem.serverId);
+    const snap = opts.state?.fleetHosts?.[hostItem.serverId];
+    totalUnconfiguredRelays += cat?.relayUnconfiguredCount ?? 0;
+
+    const snapIsToday = Boolean(snap && (!opts.todayKey || snap.dayKey === opts.todayKey));
+    hostStatuses.push({
+      serverId: hostItem.serverId,
+      hostLabel: hostItem.label,
+      hostStatus: hostItem.status,
+      snapshotStatus: snapIsToday ? (snap?.status ?? null) : null,
+      snapshotError: snapIsToday ? snap?.error : undefined,
+    });
+
+    const todayRecordById = new Map<string, FleetAccountCheckinEntry>();
+    const historicalDedupById = new Map<string, string>();
+    if (snap) {
+      for (const rec of snap.records) {
+        if (rec.dedupKey) historicalDedupById.set(rec.providerId, rec.dedupKey);
+        if (snapIsToday) {
+          todayRecordById.set(rec.providerId, rec);
+        }
+      }
+    }
+    if (hostItem.serverId === opts.pluginHostId && opts.state?.records) {
+      for (const [id, rec] of Object.entries(opts.state.records)) {
+        if (rec.dedupKey) historicalDedupById.set(id, rec.dedupKey);
+        if (opts.todayKey && rec.dayKey !== opts.todayKey) continue;
+        const prev = todayRecordById.get(id);
+        todayRecordById.set(id, {
+          ...rec,
+          ...(prev?.label ? { label: prev.label } : {}),
+          ...(prev?.sharedWithHostLabel ? { sharedWithHostLabel: prev.sharedWithHostLabel } : {}),
+        });
+      }
+    }
+
+    const seenAgentIds = new Set<string>();
+    if (cat && cat.agents.length > 0) {
+      for (const agent of cat.agents) {
+        seenAgentIds.add(agent.providerId);
+        const rec = todayRecordById.get(agent.providerId) ?? null;
+        rawItems.push({
+          serverId: hostItem.serverId,
+          hostLabel: hostItem.label,
+          providerId: agent.providerId,
+          label: agent.label,
+          providerKind: rec?.providerKind ?? agent.providerKind,
+          accountHint: agent.accountHint,
+          record: rec,
+          todayDedupKey: rec?.dedupKey,
+          historicalDedupKey: historicalDedupById.get(agent.providerId),
+        });
+      }
+    }
+    if (!cat) {
+      for (const [providerId, rec] of todayRecordById) {
+        if (seenAgentIds.has(providerId)) continue;
+        seenAgentIds.add(providerId);
+        rawItems.push({
+          serverId: hostItem.serverId,
+          hostLabel: hostItem.label,
+          providerId,
+          label: rec.label || providerId,
+          providerKind: rec.providerKind ?? null,
+          record: rec,
+          todayDedupKey: rec.dedupKey,
+          historicalDedupKey: historicalDedupById.get(providerId),
+        });
+      }
+    }
+  }
+
+  // Group entries that belong to the exact same agent + same account across hosts or aliases.
+  const groups: AccountGroup[] = [];
+  const byDedupKey = new Map<string, AccountGroup>();
+  const byHintKey = new Map<string, AccountGroup>();
+  const byUnidentifiedKey = new Map<string, AccountGroup>();
+
+  const hasDedupConflict = (
+    dedupA: string | undefined,
+    dedupB: string | undefined,
+  ): boolean => Boolean(dedupA && dedupB && dedupA !== dedupB);
+
+  const reindexGroup = (from: AccountGroup, into: AccountGroup) => {
+    for (const [k, v] of byDedupKey) {
+      if (v === from) byDedupKey.set(k, into);
+    }
+    for (const [k, v] of byHintKey) {
+      if (v === from) byHintKey.set(k, into);
+    }
+    for (const [k, v] of byUnidentifiedKey) {
+      if (v === from) byUnidentifiedKey.set(k, into);
+    }
+  };
+
+  for (const item of rawItems) {
+    const effectiveDedup = item.todayDedupKey || item.historicalDedupKey;
+    const hintKey = normalizeHintKey(item.providerKind, item.accountHint);
+    const isUnidentified = !effectiveDedup && !hintKey;
+    const unidentifiedKey = isUnidentified
+      ? `unidentified:${item.providerKind ?? "unknown"}:${item.providerId}`
+      : undefined;
+
+    const dedupCandidate = effectiveDedup ? byDedupKey.get(effectiveDedup) : undefined;
+    const validDedupGroup =
+      dedupCandidate && !hasDedupConflict(dedupCandidate.todayDedupKey, item.todayDedupKey)
+        ? dedupCandidate
+        : undefined;
+
+    const hintCandidate = hintKey ? byHintKey.get(hintKey) : undefined;
+    const validHintGroup =
+      hintCandidate && !hasDedupConflict(hintCandidate.todayDedupKey, item.todayDedupKey)
+        ? hintCandidate
+        : undefined;
+
+    let group = validDedupGroup ?? validHintGroup;
+
+    // Transitive merge when an item bridges an existing dedup group and a hint-only group (order-independent).
+    if (
+      validDedupGroup &&
+      validHintGroup &&
+      validDedupGroup !== validHintGroup &&
+      !hasDedupConflict(validDedupGroup.todayDedupKey, validHintGroup.todayDedupKey)
+    ) {
+      validDedupGroup.items.push(...validHintGroup.items);
+      if (validHintGroup.todayDedupKey && !validDedupGroup.todayDedupKey) {
+        validDedupGroup.todayDedupKey = validHintGroup.todayDedupKey;
+      }
+      if (validHintGroup.historicalDedupKey && !validDedupGroup.historicalDedupKey) {
+        validDedupGroup.historicalDedupKey = validHintGroup.historicalDedupKey;
+      }
+      if (validHintGroup.hintKey && !validDedupGroup.hintKey) {
+        validDedupGroup.hintKey = validHintGroup.hintKey;
+      }
+      reindexGroup(validHintGroup, validDedupGroup);
+      const removeIdx = groups.indexOf(validHintGroup);
+      if (removeIdx >= 0) groups.splice(removeIdx, 1);
+      group = validDedupGroup;
+    }
+
+    if (!group && unidentifiedKey) {
+      group = byUnidentifiedKey.get(unidentifiedKey);
+    }
+
+    if (!group) {
+      group = {
+        key:
+          effectiveDedup ||
+          hintKey ||
+          unidentifiedKey ||
+          `${item.serverId}:${item.providerId}`,
+        ...(item.todayDedupKey ? { todayDedupKey: item.todayDedupKey } : {}),
+        ...(item.historicalDedupKey ? { historicalDedupKey: item.historicalDedupKey } : {}),
+        ...(hintKey ? { hintKey } : {}),
+        items: [item],
+      };
+      groups.push(group);
+    } else {
+      group.items.push(item);
+      if (item.todayDedupKey && !group.todayDedupKey) {
+        group.todayDedupKey = item.todayDedupKey;
+        group.key = item.todayDedupKey;
+      }
+      if (item.historicalDedupKey && !group.historicalDedupKey) {
+        group.historicalDedupKey = item.historicalDedupKey;
+      }
+      if (hintKey && !group.hintKey) {
+        group.hintKey = hintKey;
+      }
+    }
+
+    if (item.todayDedupKey) byDedupKey.set(item.todayDedupKey, group);
+    if (item.historicalDedupKey && !byDedupKey.has(item.historicalDedupKey)) {
+      byDedupKey.set(item.historicalDedupKey, group);
+    }
+    if (hintKey && !byHintKey.has(hintKey)) {
+      byHintKey.set(hintKey, group);
+    }
+    if (unidentifiedKey && !byUnidentifiedKey.has(unidentifiedKey)) {
+      byUnidentifiedKey.set(unidentifiedKey, group);
+    }
+  }
+
+  const accounts: UnifiedCheckinAccountRow[] = [];
+  const claimedTotals = new Map<string, number>();
+  const pendingTotals = new Map<string, number>();
+  const balanceTotals = new Map<string, number>();
+  let doneAgents = 0;
+  let pendingAgents = 0;
+
+  for (const group of groups) {
+    const { record, winner } = mergeGroupRecords(group.items);
+
+    const primaryLabel = winner.label;
+    const seenLabels = new Set<string>([primaryLabel.trim().toLowerCase()]);
+    const aliasLabels: string[] = [];
+    for (const item of group.items) {
+      const normalized = item.label.trim().toLowerCase();
+      if (normalized && !seenLabels.has(normalized)) {
+        seenLabels.add(normalized);
+        aliasLabels.push(item.label);
+      }
+    }
+
+    const hostServerIds: string[] = [];
+    const hostLabels: string[] = [];
+    const seenServerIds = new Set<string>();
+    for (const item of group.items) {
+      if (seenServerIds.has(item.serverId)) continue;
+      seenServerIds.add(item.serverId);
+      hostServerIds.push(item.serverId);
+      hostLabels.push(item.hostLabel);
+    }
+
+    const accountHint =
+      winner.accountHint ?? group.items.find((item) => Boolean(item.accountHint))?.accountHint;
+    const providerKind =
+      record?.providerKind ??
+      winner.providerKind ??
+      group.items.find((item) => item.providerKind !== null)?.providerKind ??
+      null;
+
+    accounts.push({
+      key: group.key,
+      label: primaryLabel,
+      aliasLabels,
+      providerKind,
+      ...(accountHint ? { accountHint } : {}),
+      record,
+      primaryHostServerId: winner.serverId,
+      primaryHostLabel: winner.hostLabel,
+      hostLabels,
+      hostServerIds,
+    });
+
+    if (!record) continue;
+    if (record.status === "claimed" || record.status === "already_checked_in") {
+      doneAgents += 1;
+      if (record.rewardAmount !== undefined && record.rewardAmount > 0) {
+        const unit = record.rewardUnit || "credits";
+        claimedTotals.set(unit, (claimedTotals.get(unit) ?? 0) + record.rewardAmount);
+      }
+    } else if (record.status === "pending") {
+      pendingAgents += 1;
+      if (record.rewardAmount !== undefined && record.rewardAmount > 0) {
+        const unit = record.rewardUnit || "credits";
+        pendingTotals.set(unit, (pendingTotals.get(unit) ?? 0) + record.rewardAmount);
+      }
+    }
+
+    const bal = record.balanceAfter ?? record.balanceBefore;
+    if (bal !== undefined && bal >= 0) {
+      const unit = record.balanceUnit || "credits";
+      balanceTotals.set(unit, (balanceTotals.get(unit) ?? 0) + bal);
+    }
+  }
+
+  return {
+    hostStatuses,
+    accounts,
+    onlineHostCount: opts.hosts.filter((h) => h.status === "online").length,
+    totalHostCount: opts.hosts.length,
+    totalAgents: accounts.length,
+    doneAgents,
+    pendingAgents,
+    pendingTotals,
+    claimedTotals,
+    balanceTotals,
+    totalUnconfiguredRelays,
+  };
+}
+
+/**
+ * Deduplicates raw per-host check-in results by unique (agent + account) for toast counts,
+ * preferring the highest-priority real status (e.g. `claimed` over cross-host `already_checked_in`).
+ */
+export function deduplicateCheckinResults(
+  results: readonly FleetAccountCheckinEntry[],
+): FleetAccountCheckinEntry[] {
+  const byKey = new Map<string, FleetAccountCheckinEntry>();
+  const order: string[] = [];
+
+  for (const rec of results) {
+    const key = rec.dedupKey || `${rec.providerKind ?? "unknown"}:${rec.providerId}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      order.push(key);
+      byKey.set(key, rec);
+    } else if (compareRecords(rec, existing) > 0) {
+      byKey.set(key, rec);
+    }
+  }
+
+  return order.map((key) => byKey.get(key)!);
+}

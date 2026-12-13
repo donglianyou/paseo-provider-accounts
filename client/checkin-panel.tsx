@@ -7,8 +7,8 @@ import {
   CHECKIN_TIME_REGEX,
   type CheckinStateOutput,
   type FleetAccountCheckinEntry,
-  type FleetHostCheckinSnapshot,
 } from "../shared/contracts";
+import { buildFleetCheckinOverview } from "./checkin-summary";
 import { messages, type Translate } from "./messages";
 import type { FleetCheckinHostCatalog, FleetHostEntryLike } from "./remote-checkin";
 import { ActionButton, MetaChip, StatusPill, type PillTone } from "./ui-kit";
@@ -122,25 +122,27 @@ const panelStyles = StyleSheet.create({
   hostList: {
     gap: 8,
   },
+  hostStrip: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+  },
+  hostChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    maxWidth: "100%",
+  },
   hostCard: {
     borderRadius: 9,
     borderWidth: 1,
     padding: 9,
     gap: 7,
-  },
-  hostHeaderRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 6,
-  },
-  hostTitleWrap: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    flexShrink: 1,
-    minWidth: 0,
   },
   fleetDot: {
     width: 7,
@@ -149,17 +151,12 @@ const panelStyles = StyleSheet.create({
     flexShrink: 0,
   },
   hostName: {
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: "600",
     flexShrink: 1,
   },
-  hostMeta: {
-    fontSize: 11,
-    fontWeight: "500",
-    flexShrink: 1,
-  },
   agentList: {
-    gap: 5,
+    gap: 6,
   },
   agentRow: {
     flexDirection: "row",
@@ -167,8 +164,12 @@ const panelStyles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     gap: 6,
-    paddingTop: 4,
+    paddingTop: 6,
     borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  agentRowFirst: {
+    paddingTop: 0,
+    borderTopWidth: 0,
   },
   agentLeft: {
     flexDirection: "row",
@@ -181,6 +182,10 @@ const panelStyles = StyleSheet.create({
   agentLabel: {
     fontSize: 12,
     fontWeight: "500",
+    flexShrink: 1,
+  },
+  agentHint: {
+    fontSize: 11,
     flexShrink: 1,
   },
   agentDetail: {
@@ -233,28 +238,6 @@ function formatUnitTotals(totals: Map<string, number>, locale: string, prefix = 
     parts.push(`${prefix}${formatAmount(amount, unit, locale)}`);
   }
   return parts.join(" · ");
-}
-
-function dedupKeyForRecord(serverId: string, rec: FleetAccountCheckinEntry): string {
-  return rec.dedupKey || `${serverId}:${rec.providerId}`;
-}
-
-interface FleetAgentRowDisplay {
-  providerId: string;
-  label: string;
-  record: FleetAccountCheckinEntry | null;
-}
-
-interface FleetHostRowDisplay {
-  serverId: string;
-  hostLabel: string;
-  hostStatus: string;
-  snapshotStatus: FleetHostCheckinSnapshot["status"] | null;
-  snapshotError?: string;
-  agents: FleetAgentRowDisplay[];
-  doneCount: number;
-  pendingCount: number;
-  rewardSummary: string | null;
 }
 
 function resolveAgentVisual(
@@ -341,26 +324,6 @@ function resolveAgentVisual(
   }
 }
 
-function summarizeHostRewards(
-  agents: readonly FleetAgentRowDisplay[],
-  locale: string,
-): string | null {
-  const totals = new Map<string, number>();
-  const seen = new Set<string>();
-  for (const agent of agents) {
-    const rec = agent.record;
-    if (!rec) continue;
-    if (rec.status !== "claimed" && rec.status !== "already_checked_in") continue;
-    if (rec.rewardAmount === undefined || rec.rewardAmount <= 0) continue;
-    const key = rec.dedupKey || agent.providerId;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const unit = rec.rewardUnit || "credits";
-    totals.set(unit, (totals.get(unit) ?? 0) + rec.rewardAmount);
-  }
-  return formatUnitTotals(totals, locale, "+");
-}
-
 export interface CheckinPanelProps {
   hosts: readonly FleetHostEntryLike[];
   fleetCatalog: readonly FleetCheckinHostCatalog[];
@@ -417,7 +380,9 @@ export function CheckinPanel({
   const todayKey = state?.todayKey;
 
   const {
-    hostRows,
+    hostStatuses,
+    uniqueAccounts,
+    kindCounts,
     onlineHostCount,
     totalHostCount,
     totalAgents,
@@ -428,131 +393,45 @@ export function CheckinPanel({
     totalBalanceSummary,
     totalUnconfiguredRelays,
   } = useMemo(() => {
-    const catalogById = new Map(fleetCatalog.map((item) => [item.serverId, item]));
-    const rows: FleetHostRowDisplay[] = [];
-
-    const claimedTotals = new Map<string, number>();
-    const seenClaimedKeys = new Set<string>();
-    const pendingTotals = new Map<string, number>();
-    const seenPendingKeys = new Set<string>();
-    const balanceTotals = new Map<string, number>();
-    const seenBalanceKeys = new Set<string>();
-
-    let allAgentsCount = 0;
-    let allDoneCount = 0;
-    let allPendingCount = 0;
-    let unconfiguredRelays = 0;
-
-    for (const hostItem of hosts) {
-      const cat = catalogById.get(hostItem.serverId);
-      const snap = state?.fleetHosts?.[hostItem.serverId];
-      unconfiguredRelays += cat?.relayUnconfiguredCount ?? 0;
-
-      // Build today's record lookup for this host.
-      const recordById = new Map<string, FleetAccountCheckinEntry>();
-      if (snap && (!todayKey || snap.dayKey === todayKey)) {
-        for (const rec of snap.records) {
-          recordById.set(rec.providerId, rec);
-        }
+    const overview = buildFleetCheckinOverview({
+      hosts,
+      fleetCatalog,
+      state,
+      pluginHostId,
+      todayKey,
+    });
+    const countsByKind = new Map<string, number>();
+    for (const acc of overview.accounts) {
+      if (acc.providerKind) {
+        countsByKind.set(acc.providerKind, (countsByKind.get(acc.providerKind) ?? 0) + 1);
       }
-      // Plugin host's live records overlay persisted fleet snapshot so scheduled/single runs show immediately.
-      if (hostItem.serverId === pluginHostId && state?.records) {
-        for (const [id, rec] of Object.entries(state.records)) {
-          if (todayKey && rec.dayKey !== todayKey) continue;
-          const prev = recordById.get(id);
-          recordById.set(id, {
-            ...rec,
-            ...(prev?.label ? { label: prev.label } : {}),
-            ...(prev?.sharedWithHostLabel ? { sharedWithHostLabel: prev.sharedWithHostLabel } : {}),
-          });
-        }
-      }
-
-      const agents: FleetAgentRowDisplay[] = [];
-      const seenAgentIds = new Set<string>();
-      if (cat && cat.agents.length > 0) {
-        for (const agent of cat.agents) {
-          seenAgentIds.add(agent.providerId);
-          agents.push({
-            providerId: agent.providerId,
-            label: agent.label,
-            record: recordById.get(agent.providerId) ?? null,
-          });
-        }
-      }
-      // If catalog hasn't loaded yet (or host is offline), show records from today's snapshot.
-      if (!cat) {
-        for (const [providerId, rec] of recordById) {
-          if (seenAgentIds.has(providerId)) continue;
-          seenAgentIds.add(providerId);
-          agents.push({
-            providerId,
-            label: rec.label || providerId,
-            record: rec,
-          });
-        }
-      }
-
-      let hostDone = 0;
-      let hostPending = 0;
-      for (const agent of agents) {
-        const rec = agent.record;
-        if (!rec) continue;
-        const dKey = dedupKeyForRecord(hostItem.serverId, rec);
-        if (rec.status === "claimed" || rec.status === "already_checked_in") {
-          hostDone += 1;
-          if (rec.rewardAmount !== undefined && rec.rewardAmount > 0 && !seenClaimedKeys.has(dKey)) {
-            seenClaimedKeys.add(dKey);
-            const unit = rec.rewardUnit || "credits";
-            claimedTotals.set(unit, (claimedTotals.get(unit) ?? 0) + rec.rewardAmount);
-          }
-        } else if (rec.status === "pending") {
-          hostPending += 1;
-          if (rec.rewardAmount !== undefined && rec.rewardAmount > 0 && !seenPendingKeys.has(dKey)) {
-            seenPendingKeys.add(dKey);
-            const unit = rec.rewardUnit || "credits";
-            pendingTotals.set(unit, (pendingTotals.get(unit) ?? 0) + rec.rewardAmount);
-          }
-        }
-        const bal = rec.balanceAfter ?? rec.balanceBefore;
-        if (bal !== undefined && bal >= 0 && !seenBalanceKeys.has(dKey)) {
-          seenBalanceKeys.add(dKey);
-          const unit = rec.balanceUnit || "credits";
-          balanceTotals.set(unit, (balanceTotals.get(unit) ?? 0) + bal);
-        }
-      }
-
-      allAgentsCount += agents.length;
-      allDoneCount += hostDone;
-      allPendingCount += hostPending;
-
-      const snapIsToday = Boolean(snap && (!todayKey || snap.dayKey === todayKey));
-      rows.push({
-        serverId: hostItem.serverId,
-        hostLabel: hostItem.label,
-        hostStatus: hostItem.status,
-        snapshotStatus: snapIsToday ? (snap?.status ?? null) : null,
-        snapshotError: snapIsToday ? snap?.error : undefined,
-        agents,
-        doneCount: hostDone,
-        pendingCount: hostPending,
-        rewardSummary: summarizeHostRewards(agents, locale),
-      });
     }
-
     return {
-      hostRows: rows,
-      onlineHostCount: hosts.filter((h) => h.status === "online").length,
-      totalHostCount: hosts.length,
-      totalAgents: allAgentsCount,
-      doneAgents: allDoneCount,
-      pendingAgents: allPendingCount,
-      pendingRewardSummary: formatUnitTotals(pendingTotals, locale, "+"),
-      claimedRewardSummary: formatUnitTotals(claimedTotals, locale, "+"),
-      totalBalanceSummary: formatUnitTotals(balanceTotals, locale),
-      totalUnconfiguredRelays: unconfiguredRelays,
+      hostStatuses: overview.hostStatuses,
+      uniqueAccounts: overview.accounts,
+      kindCounts: countsByKind,
+      onlineHostCount: overview.onlineHostCount,
+      totalHostCount: overview.totalHostCount,
+      totalAgents: overview.totalAgents,
+      doneAgents: overview.doneAgents,
+      pendingAgents: overview.pendingAgents,
+      pendingRewardSummary: formatUnitTotals(overview.pendingTotals, locale, "+"),
+      claimedRewardSummary: formatUnitTotals(overview.claimedTotals, locale, "+"),
+      totalBalanceSummary: formatUnitTotals(overview.balanceTotals, locale),
+      totalUnconfiguredRelays: overview.totalUnconfiguredRelays,
     };
   }, [hosts, fleetCatalog, state, pluginHostId, todayKey, locale]);
+
+  const hostErrors = useMemo(
+    () =>
+      hostStatuses.filter(
+        (h) => h.hostStatus === "online" && h.snapshotStatus === "error" && Boolean(h.snapshotError),
+      ),
+    [hostStatuses],
+  );
+  const showHostStrip =
+    hostStatuses.length > 1 ||
+    hostStatuses.some((h) => h.hostStatus !== "online" || h.snapshotStatus === "error");
 
   const nextRunText = useMemo(
     () => formatCheckinDateTime(state?.nextRunAt, locale, state?.timezone),
@@ -810,7 +689,7 @@ export function CheckinPanel({
             </Text>
           ) : null}
 
-          {hostRows.length > 0 ? (
+          {hostStatuses.length > 0 || uniqueAccounts.length > 0 ? (
             <View
               style={[
                 panelStyles.fleetBox,
@@ -853,148 +732,178 @@ export function CheckinPanel({
 
               {detailsExpanded ? (
                 <View style={panelStyles.hostList}>
-                {hostRows.map((row) => {
-                  const selected = row.serverId === activeHostId;
-                  const isOffline = row.hostStatus !== "online";
-                  const hasError = !isOffline && row.snapshotStatus === "error";
-                  const dotColor = isOffline
-                    ? theme.colors.foregroundMuted
-                    : hasError
-                      ? theme.colors.statusDanger
-                      : theme.colors.statusSuccess;
+                  {showHostStrip ? (
+                    <View style={panelStyles.hostStrip}>
+                      {hostStatuses.map((hostItem) => {
+                        const selected = hostItem.serverId === activeHostId;
+                        const isOffline = hostItem.hostStatus !== "online";
+                        const hasError = !isOffline && hostItem.snapshotStatus === "error";
+                        const dotColor = isOffline
+                          ? theme.colors.foregroundMuted
+                          : hasError
+                            ? theme.colors.statusDanger
+                            : theme.colors.statusSuccess;
+                        const chipSuffix = isOffline
+                          ? ` · ${t("checkin.fleetHostOffline")}`
+                          : hasError
+                            ? ` · ${t("checkin.fleetHostError")}`
+                            : "";
+                        return (
+                          <Pressable
+                            key={hostItem.serverId}
+                            accessibilityRole="button"
+                            onPress={() => onSelectHost?.(hostItem.serverId)}
+                            style={({ pressed }) => [
+                              panelStyles.hostChip,
+                              compact && { minHeight: 34 },
+                              {
+                                backgroundColor: selected
+                                  ? theme.colors.surface2
+                                  : theme.colors.surface1,
+                                borderColor: selected
+                                  ? theme.colors.accent
+                                  : hasError
+                                    ? theme.colors.statusDanger
+                                    : theme.colors.border,
+                                opacity: pressed ? 0.78 : 1,
+                              },
+                            ]}
+                          >
+                            <View style={[panelStyles.fleetDot, { backgroundColor: dotColor }]} />
+                            <Text
+                              accessibilityLanguage={locale}
+                              style={[
+                                panelStyles.hostName,
+                                {
+                                  color: hasError
+                                    ? theme.colors.statusDanger
+                                    : isOffline
+                                      ? theme.colors.foregroundMuted
+                                      : theme.colors.foreground,
+                                },
+                              ]}
+                            >
+                              {`${hostItem.hostLabel}${chipSuffix}`}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  ) : null}
 
-                  const summaryParts: string[] = [];
-                  if (isOffline) {
-                    summaryParts.push(t("checkin.fleetHostOffline"));
-                  } else if (hasError) {
-                    summaryParts.push(t("checkin.fleetHostError"));
-                  }
-                  if (row.agents.length > 0) {
-                    summaryParts.push(
-                      t("checkin.fleetHostSummary", {
-                        done: row.doneCount,
-                        total: row.agents.length,
-                      }),
-                    );
-                    if (row.pendingCount > 0) {
-                      summaryParts.push(t("checkin.pendingSummary", { count: row.pendingCount }));
-                    }
-                    if (row.rewardSummary) {
-                      summaryParts.push(row.rewardSummary);
-                    }
-                  } else if (!isOffline && !hasError) {
-                    summaryParts.push(t("checkin.fleetNoAgentsOnHost"));
-                  }
+                  {hostErrors.map((errHost) => (
+                    <Text
+                      key={`err:${errHost.serverId}`}
+                      accessibilityLanguage={locale}
+                      numberOfLines={3}
+                      style={[panelStyles.emptyHostText, { color: theme.colors.statusDanger }]}
+                    >
+                      {`${errHost.hostLabel}: ${errHost.snapshotError}`}
+                    </Text>
+                  ))}
 
-                  return (
+                  {uniqueAccounts.length > 0 ? (
                     <View
-                      key={row.serverId}
                       style={[
                         panelStyles.hostCard,
                         {
-                          backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
-                          borderColor: selected ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: theme.colors.border,
                         },
                       ]}
                     >
-                      <Pressable
-                        accessibilityRole="button"
-                        onPress={() => onSelectHost?.(row.serverId)}
-                        style={({ pressed }) => [
-                          panelStyles.hostHeaderRow,
-                          { opacity: pressed ? 0.78 : 1 },
-                        ]}
-                      >
-                        <View style={panelStyles.hostTitleWrap}>
-                          <View style={[panelStyles.fleetDot, { backgroundColor: dotColor }]} />
-                          <Text
-                            accessibilityLanguage={locale}
-                            style={[panelStyles.hostName, { color: theme.colors.foreground }]}
-                          >
-                            {row.hostLabel}
-                          </Text>
-                        </View>
-                        <Text
-                          accessibilityLanguage={locale}
-                          style={[
-                            panelStyles.hostMeta,
-                            {
-                              color: hasError
-                                ? theme.colors.statusDanger
-                                : theme.colors.foregroundMuted,
-                            },
-                          ]}
-                        >
-                          {summaryParts.join(" · ")}
-                        </Text>
-                      </Pressable>
+                      <View style={panelStyles.agentList}>
+                        {uniqueAccounts.map((accountRow, index) => {
+                          const visual = resolveAgentVisual(accountRow.record, locale, t);
+                          const displayLabel =
+                            accountRow.aliasLabels.length > 0
+                              ? `${accountRow.label} / ${accountRow.aliasLabels.join(" / ")}`
+                              : accountRow.label;
+                          const multipleOfKind =
+                            accountRow.providerKind !== null &&
+                            (kindCounts.get(accountRow.providerKind) ?? 0) > 1;
+                          const showHint =
+                            multipleOfKind &&
+                            Boolean(accountRow.accountHint) &&
+                            !displayLabel
+                              .toLowerCase()
+                              .includes(accountRow.accountHint!.toLowerCase());
+                          const hostTag =
+                            totalHostCount > 1 && accountRow.hostLabels.length > 0
+                              ? accountRow.hostLabels.join(" / ")
+                              : null;
+                          const detailText =
+                            [visual.detail, hostTag].filter(Boolean).join(" · ") || null;
 
-                      {hasError && row.snapshotError ? (
-                        <Text
-                          accessibilityLanguage={locale}
-                          numberOfLines={3}
-                          style={[panelStyles.emptyHostText, { color: theme.colors.statusDanger }]}
-                        >
-                          {row.snapshotError}
-                        </Text>
-                      ) : null}
-
-                      {row.agents.length > 0 ? (
-                        <View style={panelStyles.agentList}>
-                          {row.agents.map((agent) => {
-                            const visual = resolveAgentVisual(agent.record, locale, t);
-                            return (
-                              <View
-                                key={`${row.serverId}:${agent.providerId}`}
-                                style={[
-                                  panelStyles.agentRow,
-                                  { borderTopColor: theme.colors.border },
-                                ]}
-                              >
-                                <View style={panelStyles.agentLeft}>
+                          return (
+                            <View
+                              key={accountRow.key}
+                              style={[
+                                panelStyles.agentRow,
+                                index === 0 && panelStyles.agentRowFirst,
+                                { borderTopColor: theme.colors.border },
+                              ]}
+                            >
+                              <View style={panelStyles.agentLeft}>
+                                <Text
+                                  accessibilityLanguage={locale}
+                                  style={[
+                                    panelStyles.agentLabel,
+                                    { color: theme.colors.foreground },
+                                  ]}
+                                >
+                                  {displayLabel}
+                                </Text>
+                                {showHint ? (
                                   <Text
                                     accessibilityLanguage={locale}
                                     style={[
-                                      panelStyles.agentLabel,
-                                      { color: theme.colors.foreground },
+                                      panelStyles.agentHint,
+                                      { color: theme.colors.foregroundMuted },
                                     ]}
                                   >
-                                    {agent.label}
-                                  </Text>
-                                  <StatusPill
-                                    label={visual.label}
-                                    tone={visual.tone}
-                                    theme={theme}
-                                  />
-                                </View>
-                                {visual.detail ? (
-                                  <Text
-                                    accessibilityLanguage={locale}
-                                    numberOfLines={2}
-                                    style={[
-                                      panelStyles.agentDetail,
-                                      {
-                                        color:
-                                          visual.tone === "danger"
-                                            ? theme.colors.statusDanger
-                                            : visual.tone === "warning"
-                                              ? theme.colors.statusWarning
-                                              : theme.colors.foregroundMuted,
-                                      },
-                                    ]}
-                                  >
-                                    {visual.detail}
+                                    {accountRow.accountHint}
                                   </Text>
                                 ) : null}
+                                <StatusPill
+                                  label={visual.label}
+                                  tone={visual.tone}
+                                  theme={theme}
+                                />
                               </View>
-                            );
-                          })}
-                        </View>
-                      ) : null}
+                              {detailText ? (
+                                <Text
+                                  accessibilityLanguage={locale}
+                                  numberOfLines={2}
+                                  style={[
+                                    panelStyles.agentDetail,
+                                    {
+                                      color:
+                                        visual.tone === "danger"
+                                          ? theme.colors.statusDanger
+                                          : visual.tone === "warning"
+                                            ? theme.colors.statusWarning
+                                            : theme.colors.foregroundMuted,
+                                    },
+                                  ]}
+                                >
+                                  {detailText}
+                                </Text>
+                              ) : null}
+                            </View>
+                          );
+                        })}
+                      </View>
                     </View>
-                  );
-                })}
-              </View>
+                  ) : (
+                    <Text
+                      accessibilityLanguage={locale}
+                      style={[panelStyles.emptyHostText, { color: theme.colors.foregroundMuted }]}
+                    >
+                      {t("checkin.fleetNoAgentsOnHost")}
+                    </Text>
+                  )}
+                </View>
               ) : null}
             </View>
           ) : null}

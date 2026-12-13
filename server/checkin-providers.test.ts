@@ -304,6 +304,7 @@ describe("executeAccountCheckin", () => {
     expect(res.balanceAfter).toBe(2200);
     expect(res.balanceUnit).toBe("credits");
     expect(res.streakDays).toBe(4);
+    expect(res.dedupKey).toBe("minimax:cn:mm-u-1");
 
     // Global "en" auth dir + mcode-region.json selects https://agent.minimax.io
     const globalHome = await makeTempDir("paseo-mm-en-");
@@ -421,6 +422,182 @@ describe("executeAccountCheckin", () => {
     expect(res.balanceAfter).toBe(250);
     expect(res.balanceUnit).toBe("credits");
     expect(res.providerKind).toBe("qoder-cn");
+  });
+
+  test("Qoder ignores VIEW_DETAILS promo banners, validates CLAIM_BENEFIT credit campaigns, and uses real API uid", async () => {
+    const home = await makeTempDir("paseo-qoder-real-");
+    const now = () => new Date("2026-12-14T00:30:00+08:00");
+
+    // 1) Real Qoder response with only VIEW_DETAILS banners marked CLAIMED -> must report no_campaign, NEVER already_checked_in.
+    const promoOnlyCalls: CheckinHttpRequest[] = [];
+    const promoOnlyHttp = vi.fn(async (req: CheckinHttpRequest): Promise<CheckinHttpResponse> => {
+      promoOnlyCalls.push(req);
+      if (req.url.endsWith("/api/v1/me/usage")) {
+        return okJson({
+          user_id: "e9f13e50-2436-405d-a90a-4586a303ab0d",
+          plan_tier: "free",
+          user_quota: { remaining: 0 },
+          add_on_quota: { remaining: 500 },
+        });
+      }
+      if (req.url.endsWith("/sash/api/v1/me/campaigns")) {
+        return okJson({
+          shouldShowCampaignPopup: false,
+          uid: "e9f13e50-2436-405d-a90a-4586a303ab0d",
+          showCampaign: true,
+          claimable: false,
+          campaigns: [
+            {
+              campaignId: "01a23bc1-9334-7e51-8b9a-c55903ce9a36",
+              campaignKey: "act-20261203-361",
+              actionType: "VIEW_DETAILS",
+              startAt: 1796227200,
+              endAt: 1797955140,
+              claimStatus: "CLAIMED",
+            },
+            {
+              campaignId: "01a22bce-0a0d-767f-95c3-54b9edefc711",
+              campaignKey: "act-20261130-993",
+              actionType: "VIEW_DETAILS",
+              startAt: 1796090400,
+              endAt: 1798732740,
+              claimStatus: "CLAIMABLE",
+            },
+          ],
+        });
+      }
+      return okJson({}, 404);
+    });
+
+    const promoRes = await executeAccountCheckin({
+      account: makeAccount({ id: "qoder", domesticPreset: "qoder", codebuddyRegion: null }),
+      config: { env: { QODER_PERSONAL_ACCESS_TOKEN: "qoder-pat-1" } },
+      dayKey: "2026-12-14",
+      timezone: "Asia/Shanghai",
+      mode: "claim",
+      deps: { httpRequest: promoOnlyHttp, homedir: () => home, platform: "darwin", now },
+    });
+    expect(promoRes.status).toBe("no_campaign");
+    expect(promoRes.balanceBefore).toBe(500);
+    expect(promoRes.balanceAfter).toBe(500);
+    expect(promoRes.dedupKey).toBe("qoder:e9f13e50-2436-405d-a90a-4586a303ab0d");
+    expect(promoOnlyCalls.some((c) => c.url.endsWith("/claim"))).toBe(false);
+
+    // 2) Real Qoder CLAIM_BENEFIT CREDITS campaign vs NOT_ELIGIBLE / REDEMPTION_CODE / failed claim status
+    let claimed = false;
+    const benefitHttp = vi.fn(async (req: CheckinHttpRequest): Promise<CheckinHttpResponse> => {
+      if (req.url.endsWith("/api/v1/me/usage")) {
+        return okJson({
+          user_id: "uid-pro-1",
+          add_on_quota: { remaining: claimed ? 600 : 500 },
+        });
+      }
+      if (req.url.endsWith("/sash/api/v1/me/campaigns")) {
+        return okJson({
+          showCampaign: true,
+          claimable: !claimed,
+          campaigns: [
+            {
+              campaignId: "camp-promo",
+              actionType: "VIEW_DETAILS",
+              claimStatus: "CLAIMED",
+            },
+            {
+              campaignId: "camp-giftcard",
+              actionType: "CLAIM_BENEFIT",
+              claimStatus: "CLAIMABLE",
+              benefit: { kind: "REDEMPTION_CODE" },
+            },
+            {
+              campaignId: "camp-ineligible",
+              actionType: "CLAIM_BENEFIT",
+              claimStatus: "NOT_ELIGIBLE",
+              unavailableReason: "GITHUB_VERIFICATION_REQUIRED",
+              benefit: { kind: "CREDITS", amount: 200 },
+            },
+            {
+              campaignId: "camp-daily-credits",
+              actionType: "CLAIM_BENEFIT",
+              claimStatus: claimed ? "CLAIMED" : "CLAIMABLE",
+              startAt: 1796227200,
+              endAt: 1798732740,
+              benefit: { kind: "CREDITS", amount: 100 },
+            },
+          ],
+        });
+      }
+      if (req.url.endsWith("/campaigns/camp-daily-credits/claim")) {
+        claimed = true;
+        return okJson({ status: "CLAIMED" });
+      }
+      return okJson({}, 404);
+    });
+
+    const inspectBenefit = await executeAccountCheckin({
+      account: makeAccount({ id: "qoder", domesticPreset: "qoder", codebuddyRegion: null }),
+      config: { env: { QODER_PERSONAL_ACCESS_TOKEN: "qoder-pat-2" } },
+      dayKey: "2026-12-14",
+      timezone: "Asia/Shanghai",
+      mode: "inspect",
+      deps: { httpRequest: benefitHttp, homedir: () => home, platform: "darwin", now },
+    });
+    expect(inspectBenefit.status).toBe("pending");
+    expect(inspectBenefit.rewardAmount).toBe(100);
+    expect(inspectBenefit.balanceBefore).toBe(500);
+
+    const claimBenefit = await executeAccountCheckin({
+      account: makeAccount({ id: "qoder", domesticPreset: "qoder", codebuddyRegion: null }),
+      config: { env: { QODER_PERSONAL_ACCESS_TOKEN: "qoder-pat-2" } },
+      dayKey: "2026-12-14",
+      timezone: "Asia/Shanghai",
+      mode: "claim",
+      deps: { httpRequest: benefitHttp, homedir: () => home, platform: "darwin", now },
+    });
+    expect(claimBenefit.status).toBe("claimed");
+    expect(claimBenefit.rewardAmount).toBe(100);
+    expect(claimBenefit.balanceBefore).toBe(500);
+    expect(claimBenefit.balanceAfter).toBe(600);
+
+    const afterBenefit = await executeAccountCheckin({
+      account: makeAccount({ id: "qoder", domesticPreset: "qoder", codebuddyRegion: null }),
+      config: { env: { QODER_PERSONAL_ACCESS_TOKEN: "qoder-pat-2" } },
+      dayKey: "2026-12-14",
+      timezone: "Asia/Shanghai",
+      mode: "inspect",
+      deps: { httpRequest: benefitHttp, homedir: () => home, platform: "darwin", now },
+    });
+    expect(afterBenefit.status).toBe("already_checked_in");
+    expect(afterBenefit.rewardAmount).toBe(100);
+    expect(afterBenefit.balanceAfter).toBe(600);
+
+    // 3) HTTP 200 claim response with non-CLAIMED status must report error, never claimed.
+    const badClaimHttp = vi.fn(async (req: CheckinHttpRequest): Promise<CheckinHttpResponse> => {
+      if (req.url.endsWith("/api/v1/me/usage")) return okJson({ user_id: "uid-err", add_on_quota: { remaining: 500 } });
+      if (req.url.endsWith("/sash/api/v1/me/campaigns")) {
+        return okJson({
+          showCampaign: true,
+          campaigns: [
+            {
+              campaignId: "camp-bad",
+              actionType: "CLAIM_BENEFIT",
+              claimStatus: "CLAIMABLE",
+              benefit: { kind: "CREDITS", amount: 100 },
+            },
+          ],
+        });
+      }
+      return okJson({ status: "NOT_ELIGIBLE", message: "Account not eligible" });
+    });
+    const badRes = await executeAccountCheckin({
+      account: makeAccount({ id: "qoder", domesticPreset: "qoder", codebuddyRegion: null }),
+      config: { env: { QODER_PERSONAL_ACCESS_TOKEN: "qoder-pat-3" } },
+      dayKey: "2026-12-14",
+      timezone: "Asia/Shanghai",
+      mode: "claim",
+      deps: { httpRequest: badClaimHttp, homedir: () => home, platform: "darwin", now },
+    });
+    expect(badRes.status).toBe("error");
+    expect(badRes.message).toContain("Account not eligible");
   });
 
   test("TRAE CN reads storage.json, supports inspect/claim with balance delta, already_checked_in, and device-limit 9095", async () => {
@@ -607,5 +784,28 @@ describe("executeAccountCheckin", () => {
     });
     expect(blocked.status).toBe("blocked");
     expect(challengeHttp.mock.calls[0]?.[0].headers?.Authorization).toBe("Bearer sys-token-xyz");
+
+    // 4) SPA HTML 200 fallback on relay check-in paths must NOT falsely report claimed.
+    const spaFallbackHttp = vi.fn(async (req: CheckinHttpRequest): Promise<CheckinHttpResponse> => {
+      if (req.url.endsWith("/api/user/self")) {
+        return okJson({ success: true, data: { id: 99, quota: 500_000 } });
+      }
+      return {
+        status: 200,
+        body: null,
+        rawText: "<!doctype html><html><body>SPA Index</body></html>",
+        isChallenge: false,
+      };
+    });
+    const spaRes = await executeAccountCheckin({
+      account: relayAccount,
+      config: { env: { [RELAY_CHECKIN_TOKEN_ENV]: "sys-tok" } },
+      dayKey: "2026-12-06",
+      timezone: "Asia/Shanghai",
+      mode: "claim",
+      deps: { httpRequest: spaFallbackHttp },
+    });
+    expect(spaRes.status).toBe("unsupported");
+    expect(spaRes.dedupKey).toBe("relay:https://relay.example.com:99");
   });
 });

@@ -1,0 +1,638 @@
+import { describe, expect, test } from "vitest";
+import type { CheckinStateOutput, FleetAccountCheckinEntry } from "../shared/contracts";
+import { buildFleetCheckinOverview, deduplicateCheckinResults } from "./checkin-summary";
+import type { FleetCheckinHostCatalog, FleetHostEntryLike } from "./remote-checkin";
+
+function makeState(overrides: Partial<CheckinStateOutput> = {}): CheckinStateOutput {
+  return {
+    enabled: true,
+    scheduleTime: "10:05",
+    timezone: "Asia/Shanghai",
+    todayKey: "2026-12-14",
+    lastSweepAt: "2026-12-14T02:05:00.000Z",
+    nextRunAt: "2026-12-15T02:05:00.000Z",
+    disabledAccountIds: [],
+    records: {},
+    fleetLastRunAt: "2026-12-14T02:05:00.000Z",
+    fleetHosts: {},
+    ...overrides,
+  };
+}
+
+describe("buildFleetCheckinOverview", () => {
+  test("deduplicates same agent and same account across multiple hosts and keeps real claimed status", () => {
+    const hosts: FleetHostEntryLike[] = [
+      { serverId: "srv_mac", label: "Mac", status: "online" },
+      { serverId: "srv_idc", label: "IDC服务器", status: "online" },
+      { serverId: "srv_win", label: "Windows", status: "online" },
+    ];
+    const fleetCatalog: FleetCheckinHostCatalog[] = [
+      {
+        serverId: "srv_mac",
+        hostLabel: "Mac",
+        hostStatus: "online",
+        relayUnconfiguredCount: 0,
+        agents: [
+          { providerId: "minimax-code", label: "MiniMax Code", providerKind: "minimax" },
+          { providerId: "qoder", label: "Qoder CLI", providerKind: "qoder" },
+          { providerId: "qoder-cn", label: "Qoder CLI CN", providerKind: "qoder-cn" },
+        ],
+      },
+      {
+        serverId: "srv_idc",
+        hostLabel: "IDC服务器",
+        hostStatus: "online",
+        relayUnconfiguredCount: 0,
+        agents: [
+          { providerId: "minimax-code", label: "MiniMax Code", providerKind: "minimax" },
+          { providerId: "qoder", label: "Qoder CLI", providerKind: "qoder" },
+          { providerId: "qoder-cn", label: "Qoder CLI CN", providerKind: "qoder-cn" },
+        ],
+      },
+      {
+        serverId: "srv_win",
+        hostLabel: "Windows",
+        hostStatus: "online",
+        relayUnconfiguredCount: 0,
+        agents: [
+          { providerId: "minimax-code", label: "MiniMax Code", providerKind: "minimax" },
+          { providerId: "qoder", label: "Qoder CLI", providerKind: "qoder" },
+        ],
+      },
+    ];
+
+    const state = makeState({
+      records: {
+        "minimax-code": {
+          providerId: "minimax-code",
+          providerKind: "minimax",
+          status: "claimed",
+          checkedAt: "2026-12-14T02:05:00.000Z",
+          dayKey: "2026-12-14",
+          rewardAmount: 400,
+          rewardUnit: "credits",
+          balanceBefore: 1000,
+          balanceAfter: 1400,
+          balanceUnit: "credits",
+          streakDays: 3,
+          dedupKey: "minimax:cn:346085681017077765",
+        },
+        qoder: {
+          providerId: "qoder",
+          providerKind: "qoder",
+          status: "no_campaign",
+          checkedAt: "2026-12-14T02:05:01.000Z",
+          dayKey: "2026-12-14",
+          balanceBefore: 500,
+          balanceAfter: 500,
+          balanceUnit: "credits",
+          dedupKey: "qoder:uid-intl",
+        },
+        "qoder-cn": {
+          providerId: "qoder-cn",
+          providerKind: "qoder-cn",
+          status: "no_campaign",
+          checkedAt: "2026-12-14T02:05:02.000Z",
+          dayKey: "2026-12-14",
+          balanceBefore: 300,
+          balanceAfter: 300,
+          balanceUnit: "credits",
+          dedupKey: "qoder-cn:uid-cn",
+        },
+      },
+      fleetHosts: {
+        srv_idc: {
+          serverId: "srv_idc",
+          hostLabel: "IDC服务器",
+          status: "ok",
+          checkedAt: "2026-12-14T02:06:00.000Z",
+          dayKey: "2026-12-14",
+          records: [
+            {
+              providerId: "minimax-code",
+              label: "MiniMax Code",
+              providerKind: "minimax",
+              status: "already_checked_in",
+              checkedAt: "2026-12-14T02:06:00.000Z",
+              dayKey: "2026-12-14",
+              rewardAmount: 400,
+              rewardUnit: "credits",
+              balanceBefore: 1000,
+              balanceAfter: 1400,
+              balanceUnit: "credits",
+              dedupKey: "minimax:cn:346085681017077765",
+              sharedWithHostLabel: "Mac",
+            },
+            {
+              providerId: "qoder",
+              label: "Qoder CLI",
+              providerKind: "qoder",
+              status: "no_campaign",
+              checkedAt: "2026-12-14T02:06:01.000Z",
+              dayKey: "2026-12-14",
+              balanceBefore: 500,
+              balanceAfter: 500,
+              balanceUnit: "credits",
+              dedupKey: "qoder:uid-intl",
+            },
+            {
+              providerId: "qoder-cn",
+              label: "Qoder CLI CN",
+              providerKind: "qoder-cn",
+              status: "no_campaign",
+              checkedAt: "2026-12-14T02:06:02.000Z",
+              dayKey: "2026-12-14",
+              balanceBefore: 300,
+              balanceAfter: 300,
+              balanceUnit: "credits",
+              dedupKey: "qoder-cn:uid-cn",
+            },
+          ],
+        },
+        srv_win: {
+          serverId: "srv_win",
+          hostLabel: "Windows",
+          status: "ok",
+          checkedAt: "2026-12-14T02:07:00.000Z",
+          dayKey: "2026-12-14",
+          records: [
+            {
+              providerId: "minimax-code",
+              label: "MiniMax Code",
+              providerKind: "minimax",
+              status: "already_checked_in",
+              checkedAt: "2026-12-14T02:07:00.000Z",
+              dayKey: "2026-12-14",
+              rewardAmount: 400,
+              rewardUnit: "credits",
+              balanceBefore: 1000,
+              balanceAfter: 1450,
+              balanceUnit: "credits",
+              dedupKey: "minimax:cn:346085681017077765",
+              sharedWithHostLabel: "Mac",
+            },
+            {
+              providerId: "qoder",
+              label: "Qoder CLI",
+              providerKind: "qoder",
+              status: "no_campaign",
+              checkedAt: "2026-12-14T02:07:01.000Z",
+              dayKey: "2026-12-14",
+              balanceBefore: 500,
+              balanceAfter: 500,
+              balanceUnit: "credits",
+              dedupKey: "qoder:uid-intl",
+            },
+          ],
+        },
+      },
+    });
+
+    const overview = buildFleetCheckinOverview({
+      hosts,
+      fleetCatalog,
+      state,
+      pluginHostId: "srv_mac",
+      todayKey: "2026-12-14",
+    });
+
+    // 8 per-host entries collapse to exactly 3 unique (agent + account) rows.
+    expect(overview.accounts).toHaveLength(3);
+    expect(overview.totalAgents).toBe(3);
+    // Only MiniMax actually checked in; Qoder CLI & Qoder CLI CN are no_campaign so NOT counted as done.
+    expect(overview.doneAgents).toBe(1);
+    expect(overview.pendingAgents).toBe(0);
+    expect(overview.claimedTotals.get("credits")).toBe(400);
+    // 1450 (freshest MiniMax balance) + 500 (Qoder) + 300 (Qoder CN) = 2250, counted once each.
+    expect(overview.balanceTotals.get("credits")).toBe(2250);
+
+    const mm = overview.accounts[0]!;
+    expect(mm.label).toBe("MiniMax Code");
+    expect(mm.record?.status).toBe("claimed");
+    expect(mm.record?.sharedWithHostLabel).toBeUndefined();
+    expect(mm.record?.balanceBefore).toBe(1000);
+    expect(mm.record?.balanceAfter).toBe(1450);
+    expect(mm.record?.rewardAmount).toBe(400);
+    expect(mm.hostLabels).toEqual(["Mac", "IDC服务器", "Windows"]);
+
+    expect(overview.accounts[1]?.record?.status).toBe("no_campaign");
+    expect(overview.accounts[1]?.hostLabels).toEqual(["Mac", "IDC服务器", "Windows"]);
+    expect(overview.accounts[2]?.record?.status).toBe("no_campaign");
+    expect(overview.accounts[2]?.hostLabels).toEqual(["Mac", "IDC服务器"]);
+  });
+
+  test("keeps different accounts of the same agent separate and merges shared Tencent UID aliases", () => {
+    const hosts: FleetHostEntryLike[] = [
+      { serverId: "srv_mac", label: "Mac", status: "online" },
+      { serverId: "srv_idc", label: "IDC", status: "online" },
+    ];
+    const fleetCatalog: FleetCheckinHostCatalog[] = [
+      {
+        serverId: "srv_mac",
+        hostLabel: "Mac",
+        hostStatus: "online",
+        relayUnconfiguredCount: 0,
+        agents: [
+          { providerId: "workbuddy", label: "WorkBuddy", providerKind: "codebuddy" },
+          { providerId: "codebuddy-code", label: "Codebuddy Code", providerKind: "codebuddy" },
+          {
+            providerId: "qoder",
+            label: "Qoder CLI",
+            providerKind: "qoder",
+            accountHint: "user1@example.com",
+          },
+          {
+            providerId: "qoder-cn",
+            label: "Qoder CLI CN",
+            providerKind: "qoder-cn",
+            accountHint: "user1@example.com",
+          },
+        ],
+      },
+      {
+        serverId: "srv_idc",
+        hostLabel: "IDC",
+        hostStatus: "online",
+        relayUnconfiguredCount: 0,
+        agents: [
+          {
+            providerId: "qoder",
+            label: "Qoder CLI",
+            providerKind: "qoder",
+            accountHint: "user2@example.com",
+          },
+        ],
+      },
+    ];
+
+    const state = makeState({
+      records: {
+        workbuddy: {
+          providerId: "workbuddy",
+          providerKind: "codebuddy",
+          status: "claimed",
+          checkedAt: "2026-12-14T02:05:00.000Z",
+          dayKey: "2026-12-14",
+          rewardAmount: 100,
+          rewardUnit: "credits",
+          balanceBefore: 200,
+          balanceAfter: 300,
+          balanceUnit: "credits",
+          dedupKey: "codebuddy:same-uid",
+        },
+        "codebuddy-code": {
+          providerId: "codebuddy-code",
+          providerKind: "codebuddy",
+          status: "already_checked_in",
+          checkedAt: "2026-12-14T02:05:01.000Z",
+          dayKey: "2026-12-14",
+          rewardAmount: 100,
+          rewardUnit: "credits",
+          balanceBefore: 200,
+          balanceAfter: 300,
+          balanceUnit: "credits",
+          dedupKey: "codebuddy:same-uid",
+        },
+        qoder: {
+          providerId: "qoder",
+          providerKind: "qoder",
+          status: "claimed",
+          checkedAt: "2026-12-14T02:05:02.000Z",
+          dayKey: "2026-12-14",
+          rewardAmount: 100,
+          rewardUnit: "credits",
+          balanceBefore: 500,
+          balanceAfter: 600,
+          balanceUnit: "credits",
+          dedupKey: "qoder:uid-account-1",
+        },
+        "qoder-cn": {
+          providerId: "qoder-cn",
+          providerKind: "qoder-cn",
+          status: "no_campaign",
+          checkedAt: "2026-12-14T02:05:03.000Z",
+          dayKey: "2026-12-14",
+          balanceBefore: 300,
+          balanceAfter: 300,
+          balanceUnit: "credits",
+          dedupKey: "qoder-cn:uid-cn-1",
+        },
+      },
+      fleetHosts: {
+        srv_idc: {
+          serverId: "srv_idc",
+          hostLabel: "IDC",
+          status: "ok",
+          checkedAt: "2026-12-14T02:06:00.000Z",
+          dayKey: "2026-12-14",
+          records: [
+            {
+              providerId: "qoder",
+              label: "Qoder CLI",
+              providerKind: "qoder",
+              status: "pending",
+              checkedAt: "2026-12-14T02:06:00.000Z",
+              dayKey: "2026-12-14",
+              rewardAmount: 100,
+              rewardUnit: "credits",
+              balanceBefore: 400,
+              balanceAfter: 400,
+              balanceUnit: "credits",
+              dedupKey: "qoder:uid-account-2",
+            },
+          ],
+        },
+      },
+    });
+
+    const overview = buildFleetCheckinOverview({
+      hosts,
+      fleetCatalog,
+      state,
+      pluginHostId: "srv_mac",
+      todayKey: "2026-12-14",
+    });
+
+    // WorkBuddy + Codebuddy Code merged into 1; Qoder account 1, Qoder CN, and Qoder account 2 stay distinct => 4 rows.
+    expect(overview.accounts).toHaveLength(4);
+    expect(overview.accounts[0]?.label).toBe("WorkBuddy");
+    expect(overview.accounts[0]?.aliasLabels).toEqual(["Codebuddy Code"]);
+    expect(overview.accounts[0]?.record?.status).toBe("claimed");
+
+    const qoderRows = overview.accounts.filter((a) => a.providerKind === "qoder");
+    expect(qoderRows).toHaveLength(2);
+    expect(qoderRows.map((a) => a.accountHint)).toEqual(["user1@example.com", "user2@example.com"]);
+    expect(overview.accounts.filter((a) => a.providerKind === "qoder-cn")).toHaveLength(1);
+    expect(overview.doneAgents).toBe(2);
+    expect(overview.pendingAgents).toBe(1);
+    expect(overview.balanceTotals.get("credits")).toBe(300 + 600 + 300 + 400);
+  });
+
+  test("deduplicates offline host using historical dedupKey or synced accountHint regardless of host order", () => {
+    const hosts: FleetHostEntryLike[] = [
+      { serverId: "srv_win", label: "Windows", status: "offline" },
+      { serverId: "srv_mac", label: "Mac", status: "online" },
+    ];
+    const fleetCatalog: FleetCheckinHostCatalog[] = [
+      {
+        serverId: "srv_win",
+        hostLabel: "Windows",
+        hostStatus: "offline",
+        relayUnconfiguredCount: 0,
+        agents: [
+          { providerId: "codebuddy-code", label: "Codebuddy Code", providerKind: "codebuddy" },
+          {
+            providerId: "minimax-code",
+            label: "MiniMax Code",
+            providerKind: "minimax",
+            accountHint: "mm@example.com",
+          },
+        ],
+      },
+      {
+        serverId: "srv_mac",
+        hostLabel: "Mac",
+        hostStatus: "online",
+        relayUnconfiguredCount: 0,
+        agents: [
+          { providerId: "codebuddy-code", label: "Codebuddy Code", providerKind: "codebuddy" },
+          {
+            providerId: "minimax-code",
+            label: "MiniMax Code",
+            providerKind: "minimax",
+            accountHint: "mm@example.com",
+          },
+        ],
+      },
+    ];
+
+    const state = makeState({
+      records: {
+        "codebuddy-code": {
+          providerId: "codebuddy-code",
+          providerKind: "codebuddy",
+          status: "already_checked_in",
+          checkedAt: "2026-12-14T02:05:00.000Z",
+          dayKey: "2026-12-14",
+          rewardAmount: 100,
+          rewardUnit: "credits",
+          balanceBefore: 231.53,
+          balanceAfter: 231.53,
+          balanceUnit: "credits",
+          dedupKey: "codebuddy:uid-566",
+        },
+        "minimax-code": {
+          providerId: "minimax-code",
+          providerKind: "minimax",
+          status: "claimed",
+          checkedAt: "2026-12-14T02:05:01.000Z",
+          dayKey: "2026-12-14",
+          rewardAmount: 400,
+          rewardUnit: "credits",
+          dedupKey: "minimax:cn:346085681017077765",
+        },
+      },
+      fleetHosts: {
+        // Yesterday's snapshot on offline Windows host carries historical dedupKey
+        srv_win: {
+          serverId: "srv_win",
+          hostLabel: "Windows",
+          status: "offline",
+          checkedAt: "2026-12-13T02:05:00.000Z",
+          dayKey: "2026-12-13",
+          records: [
+            {
+              providerId: "codebuddy-code",
+              label: "Codebuddy Code",
+              providerKind: "codebuddy",
+              status: "already_checked_in",
+              checkedAt: "2026-12-13T02:05:00.000Z",
+              dayKey: "2026-12-13",
+              dedupKey: "codebuddy:uid-566",
+            },
+            {
+              providerId: "minimax-code",
+              label: "MiniMax Code",
+              providerKind: "minimax",
+              status: "claimed",
+              checkedAt: "2026-12-13T02:05:00.000Z",
+              dayKey: "2026-12-13",
+              // Old token-hash dedupKey from previous version, bridged by accountHint!
+              dedupKey: "minimax:cn:oldhash1234",
+            },
+          ],
+        },
+      },
+    });
+
+    const overview = buildFleetCheckinOverview({
+      hosts,
+      fleetCatalog,
+      state,
+      pluginHostId: "srv_mac",
+      todayKey: "2026-12-14",
+    });
+
+    expect(overview.accounts).toHaveLength(2);
+    expect(overview.doneAgents).toBe(2);
+    expect(overview.accounts[0]?.hostLabels).toEqual(["Windows", "Mac"]);
+    expect(overview.accounts[0]?.primaryHostLabel).toBe("Mac");
+    expect(overview.accounts[1]?.hostLabels).toEqual(["Windows", "Mac"]);
+    expect(overview.accounts[1]?.primaryHostLabel).toBe("Mac");
+    expect(overview.accounts[1]?.record?.status).toBe("claimed");
+  });
+
+  test("deduplicateCheckinResults keeps real claimed status over cross-host already_checked_in for toast summaries", () => {
+    const raw: FleetAccountCheckinEntry[] = [
+      {
+        providerId: "minimax-code",
+        providerKind: "minimax",
+        status: "claimed",
+        checkedAt: "2026-12-14T02:05:00.000Z",
+        dayKey: "2026-12-14",
+        rewardAmount: 400,
+        dedupKey: "minimax:cn:34608",
+      },
+      {
+        providerId: "minimax-code",
+        providerKind: "minimax",
+        status: "already_checked_in",
+        checkedAt: "2026-12-14T02:05:02.000Z",
+        dayKey: "2026-12-14",
+        rewardAmount: 400,
+        dedupKey: "minimax:cn:34608",
+        sharedWithHostLabel: "Mac",
+      },
+      {
+        providerId: "qoder",
+        providerKind: "qoder",
+        status: "no_campaign",
+        checkedAt: "2026-12-14T02:05:03.000Z",
+        dayKey: "2026-12-14",
+        dedupKey: "qoder:uid-1",
+      },
+      {
+        providerId: "qoder",
+        providerKind: "qoder",
+        status: "no_campaign",
+        checkedAt: "2026-12-14T02:05:04.000Z",
+        dayKey: "2026-12-14",
+        dedupKey: "qoder:uid-1",
+      },
+    ];
+
+    const deduped = deduplicateCheckinResults(raw);
+    expect(deduped).toHaveLength(2);
+    expect(deduped[0]?.status).toBe("claimed");
+    expect(deduped[1]?.status).toBe("no_campaign");
+  });
+
+  test("verified Qoder no_campaign supersedes stale legacy already_checked_in without rewardAmount", () => {
+    const hosts: FleetHostEntryLike[] = [
+      { serverId: "srv_mac", label: "Mac", status: "online" },
+      { serverId: "srv_idc", label: "IDC", status: "online" },
+    ];
+    const fleetCatalog: FleetCheckinHostCatalog[] = [
+      {
+        serverId: "srv_mac",
+        hostLabel: "Mac",
+        hostStatus: "online",
+        relayUnconfiguredCount: 0,
+        agents: [
+          { providerId: "qoder", label: "Qoder CLI", providerKind: "qoder" },
+          { providerId: "qoder-cn", label: "Qoder CLI CN", providerKind: "qoder-cn" },
+        ],
+      },
+      {
+        serverId: "srv_idc",
+        hostLabel: "IDC",
+        hostStatus: "online",
+        relayUnconfiguredCount: 0,
+        agents: [
+          { providerId: "qoder", label: "Qoder CLI", providerKind: "qoder" },
+          { providerId: "qoder-cn", label: "Qoder CLI CN", providerKind: "qoder-cn" },
+        ],
+      },
+    ];
+
+    const state = makeState({
+      records: {
+        qoder: {
+          providerId: "qoder",
+          providerKind: "qoder",
+          status: "no_campaign",
+          checkedAt: "2026-12-14T03:00:00.000Z",
+          dayKey: "2026-12-14",
+          balanceBefore: 500,
+          balanceAfter: 500,
+          balanceUnit: "credits",
+          dedupKey: "qoder:uid-intl",
+        },
+        "qoder-cn": {
+          providerId: "qoder-cn",
+          providerKind: "qoder-cn",
+          status: "no_campaign",
+          checkedAt: "2026-12-14T03:00:00.000Z",
+          dayKey: "2026-12-14",
+          balanceBefore: 300,
+          balanceAfter: 300,
+          balanceUnit: "credits",
+          dedupKey: "qoder-cn:uid-cn",
+        },
+      },
+      fleetHosts: {
+        srv_idc: {
+          serverId: "srv_idc",
+          hostLabel: "IDC",
+          status: "ok",
+          checkedAt: "2026-12-14T02:00:00.000Z",
+          dayKey: "2026-12-14",
+          records: [
+            {
+              // Stale v1.3.4 promo-banner false positive (no rewardAmount)
+              providerId: "qoder",
+              label: "Qoder CLI",
+              providerKind: "qoder",
+              status: "already_checked_in",
+              checkedAt: "2026-12-14T02:00:00.000Z",
+              dayKey: "2026-12-14",
+              balanceBefore: 500,
+              balanceAfter: 500,
+              balanceUnit: "credits",
+              dedupKey: "qoder:uid-intl",
+            },
+            {
+              // Genuine CLAIM_BENEFIT already_checked_in WITH rewardAmount
+              providerId: "qoder-cn",
+              label: "Qoder CLI CN",
+              providerKind: "qoder-cn",
+              status: "already_checked_in",
+              checkedAt: "2026-12-14T02:00:00.000Z",
+              dayKey: "2026-12-14",
+              rewardAmount: 100,
+              rewardUnit: "credits",
+              balanceBefore: 300,
+              balanceAfter: 300,
+              balanceUnit: "credits",
+              dedupKey: "qoder-cn:uid-cn",
+            },
+          ],
+        },
+      },
+    });
+
+    const overview = buildFleetCheckinOverview({
+      hosts,
+      fleetCatalog,
+      state,
+      pluginHostId: "srv_mac",
+      todayKey: "2026-12-14",
+    });
+
+    expect(overview.accounts).toHaveLength(2);
+    expect(overview.accounts[0]?.record?.status).toBe("no_campaign");
+    expect(overview.accounts[1]?.record?.status).toBe("already_checked_in");
+    expect(overview.accounts[1]?.record?.rewardAmount).toBe(100);
+    expect(overview.doneAgents).toBe(1);
+  });
+});
