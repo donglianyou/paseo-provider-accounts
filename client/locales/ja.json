@@ -863,6 +863,13 @@
     "fleetHostSummary": "{{done}}/{{total}} 完了",
     "toastInspectSummary": "確認完了: 受取可能 {{pending}} 件、済 {{done}} 件、異常 {{failed}} 件。",
     "toastFleetSummary": "全ホスト完了 ({{ok}}/{{total}} 台): 新規 {{claimed}} 件、済 {{already}} 件、失敗 {{failed}} 件。",
-    "toastAccountPending": "{{label}} は本日のポイントを受け取れます{{detail}}。"
+    "toastFleetInspectSummary": "全ホスト確認完了 ({{ok}}/{{total}} 台): 受取可能 {{pending}} 件、済 {{done}} 件、異常 {{failed}} 件。",
+    "toastAccountPending": "{{label}} は本日のポイントを受け取れます{{detail}}。",
+    "fleetSupportedSummary": "全ホスト {{count}} 件対応 ({{online}}/{{hosts}} 台オンライン)",
+    "fleetTotalBalance": "合計残高 {{balance}}",
+    "fleetPendingWithReward": "受取待ち {{count}} 件 ({{reward}})",
+    "fleetNoAgentsOnHost": "チェックイン対応アカウントなし",
+    "fleetInspectAll": "全ホストのポイント確認",
+    "fleetAgentsTitle": "全ホスト・全エージェントのチェックイン状況"
   }
 }

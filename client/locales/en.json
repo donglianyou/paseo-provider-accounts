@@ -863,6 +863,13 @@
     "fleetHostSummary": "{{done}}/{{total}} done",
     "toastInspectSummary": "Points check done: {{pending}} ready to claim, {{done}} already done, {{failed}} failed.",
     "toastFleetSummary": "Fleet check-in finished ({{ok}}/{{total}} hosts): {{claimed}} claimed, {{already}} already done, {{failed}} failed.",
-    "toastAccountPending": "{{label}} is ready to claim today's check-in{{detail}}."
+    "toastFleetInspectSummary": "Fleet points check done ({{ok}}/{{total}} hosts): {{pending}} ready, {{done}} done, {{failed}} failed.",
+    "toastAccountPending": "{{label}} is ready to claim today's check-in{{detail}}.",
+    "fleetSupportedSummary": "{{count}} check-in accounts ({{online}}/{{hosts}} hosts online)",
+    "fleetTotalBalance": "Total balance {{balance}}",
+    "fleetPendingWithReward": "{{count}} ready ({{reward}})",
+    "fleetNoAgentsOnHost": "No check-in accounts",
+    "fleetInspectAll": "Check all points",
+    "fleetAgentsTitle": "All hosts & agents check-in"
   }
 }

@@ -2,10 +2,15 @@ import { getPaseoClient } from "@getpaseo/plugin/client";
 import { z } from "zod";
 import {
   DEFAULT_CHECKIN_TIMEZONE,
+  DOMESTIC_ACP_PRESETS,
   FleetAccountCheckinEntrySchema,
+  RELAY_CHECKIN_TOKEN_ENV,
+  classifyProviderMeta,
   getAccountCheckinCapability,
+  isRelayAccountKind,
   type AccountCheckinRecord,
   type CheckinMode,
+  type CheckinProviderKind,
   type CheckinStateOutput,
   type FleetAccountCheckinEntry,
   type FleetHostCheckinSnapshot,
@@ -38,6 +43,194 @@ export interface FleetHostEntryLike {
   serverId: string;
   label: string;
   status: string;
+}
+
+export interface FleetCheckinAgentSummary {
+  providerId: string;
+  label: string;
+  providerKind: CheckinProviderKind;
+}
+
+export interface FleetCheckinHostCatalog {
+  serverId: string;
+  hostLabel: string;
+  hostStatus: string;
+  agents: FleetCheckinAgentSummary[];
+  relayUnconfiguredCount: number;
+}
+
+function asStringMap(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+export function extractHostCheckinCatalogFromAccounts(
+  serverId: string,
+  hostLabel: string,
+  hostStatus: string,
+  accounts: readonly ManagedAccount[],
+): FleetCheckinHostCatalog {
+  const agents: FleetCheckinAgentSummary[] = [];
+  let relayUnconfiguredCount = 0;
+  for (const account of accounts) {
+    if (!account.enabled) continue;
+    const cap = getAccountCheckinCapability(account);
+    if (cap.supported && cap.kind) {
+      agents.push({
+        providerId: account.id,
+        label: account.label || account.id,
+        providerKind: cap.kind,
+      });
+    } else if (isRelayAccountKind(account) && !account.hasRelayCheckinConfig) {
+      relayUnconfiguredCount += 1;
+    }
+  }
+  return { serverId, hostLabel, hostStatus, agents, relayUnconfiguredCount };
+}
+
+function fallbackCatalogFromSnapshot(
+  hostItem: FleetHostEntryLike,
+  snapshot: FleetHostCheckinSnapshot | undefined,
+): FleetCheckinHostCatalog {
+  const agents: FleetCheckinAgentSummary[] = [];
+  const seen = new Set<string>();
+  for (const rec of snapshot?.records ?? []) {
+    if (!rec.providerKind || seen.has(rec.providerId)) continue;
+    seen.add(rec.providerId);
+    agents.push({
+      providerId: rec.providerId,
+      label: rec.label || rec.providerId,
+      providerKind: rec.providerKind,
+    });
+  }
+  return {
+    serverId: hostItem.serverId,
+    hostLabel: hostItem.label,
+    hostStatus: hostItem.status,
+    agents,
+    relayUnconfiguredCount: 0,
+  };
+}
+
+/**
+ * Pure read-only discovery of all check-in capable agents across every configured host.
+ * Uses loaded accounts for the active host, reads config+snapshot in parallel for other
+ * online hosts (without mutating anything), and falls back to saved snapshots when offline.
+ */
+export async function discoverFleetCheckinCatalog(opts: {
+  hosts: readonly FleetHostEntryLike[];
+  activeHostId: string;
+  activeHostAccounts: readonly ManagedAccount[] | null;
+  currentState: CheckinStateOutput | null;
+}): Promise<FleetCheckinHostCatalog[]> {
+  return Promise.all(
+    opts.hosts.map(async (hostItem): Promise<FleetCheckinHostCatalog> => {
+      if (hostItem.serverId === opts.activeHostId && opts.activeHostAccounts !== null) {
+        return extractHostCheckinCatalogFromAccounts(
+          hostItem.serverId,
+          hostItem.label,
+          hostItem.status,
+          opts.activeHostAccounts,
+        );
+      }
+      const existingSnap = opts.currentState?.fleetHosts?.[hostItem.serverId];
+      if (hostItem.status !== "online") {
+        return fallbackCatalogFromSnapshot(hostItem, existingSnap);
+      }
+      try {
+        const client = getPaseoClient(hostItem.serverId);
+        const [{ config }, snapshot] = await Promise.all([
+          client.config.get(),
+          client.providers?.snapshot
+            ? client.providers.snapshot().catch(() => ({ entries: [] }))
+            : Promise.resolve({ entries: [] }),
+        ]);
+        const rawProviders = ((config as { providers?: Record<string, Record<string, unknown>> })
+          ?.providers ?? {}) as Record<string, Record<string, unknown>>;
+        const snapEntries = (
+          snapshot as { entries?: Array<{ provider?: string; label?: string; enabled?: boolean }> }
+        )?.entries ?? [];
+        const snapById = new Map<string, { label?: string; enabled?: boolean }>();
+        for (const entry of snapEntries) {
+          if (typeof entry?.provider === "string" && entry.provider.trim()) {
+            snapById.set(entry.provider.trim(), entry);
+          }
+        }
+        const allIds = new Set<string>([...Object.keys(rawProviders), ...snapById.keys()]);
+        const agents: FleetCheckinAgentSummary[] = [];
+        let relayUnconfiguredCount = 0;
+
+        for (const id of allIds) {
+          const cfg = rawProviders[id] ?? {};
+          const snapEntry = snapById.get(id);
+          const enabled =
+            typeof cfg.enabled === "boolean"
+              ? cfg.enabled
+              : typeof snapEntry?.enabled === "boolean"
+                ? snapEntry.enabled
+                : true;
+          if (!enabled) continue;
+
+          const env = asStringMap(cfg.env);
+          const meta = classifyProviderMeta(id, {
+            extends: typeof cfg.extends === "string" ? cfg.extends : undefined,
+            command: Array.isArray(cfg.command)
+              ? cfg.command.filter((v): v is string => typeof v === "string")
+              : undefined,
+            env,
+          });
+          let baseUrl: string | null = null;
+          if (meta.kind === "claude-relay") {
+            baseUrl = env.ANTHROPIC_BASE_URL ?? null;
+          } else if (meta.kind === "codex-relay") {
+            baseUrl = env.OPENAI_BASE_URL ?? null;
+          } else if (meta.kind === "antigravity" && meta.antigravityMode === "relay") {
+            baseUrl = env.ANTHROPIC_BASE_URL || env.OPENAI_BASE_URL || null;
+          }
+          const hasRelayCheckinConfig = Boolean(
+            isRelayAccountKind(meta) && env[RELAY_CHECKIN_TOKEN_ENV]?.trim(),
+          );
+          const cap = getAccountCheckinCapability({
+            id,
+            kind: meta.kind,
+            antigravityMode: meta.antigravityMode,
+            domesticPreset: meta.domesticPreset,
+            codebuddyRegion: meta.codebuddyRegion,
+            baseUrl,
+            hasRelayCheckinConfig,
+          });
+          if (cap.supported && cap.kind) {
+            const rawLabel =
+              (typeof cfg.label === "string" && cfg.label.trim()) ||
+              (typeof snapEntry?.label === "string" && snapEntry.label.trim()) ||
+              (meta.domesticPreset ? DOMESTIC_ACP_PRESETS[meta.domesticPreset]?.title : "") ||
+              id;
+            agents.push({
+              providerId: id,
+              label: rawLabel,
+              providerKind: cap.kind,
+            });
+          } else if (isRelayAccountKind(meta) && !hasRelayCheckinConfig) {
+            relayUnconfiguredCount += 1;
+          }
+        }
+
+        return {
+          serverId: hostItem.serverId,
+          hostLabel: hostItem.label,
+          hostStatus: hostItem.status,
+          agents,
+          relayUnconfiguredCount,
+        };
+      } catch {
+        return fallbackCatalogFromSnapshot(hostItem, existingSnap);
+      }
+    }),
+  );
 }
 
 const REMOTE_CHECKIN_TERMINAL_SCRIPT = `
@@ -380,12 +573,14 @@ export async function runFleetCheckin(opts: {
             ...(labelById.get(rec.providerId) ? { label: labelById.get(rec.providerId) } : {}),
           });
         }
-        for (const entry of localEntries) {
-          if (
-            !ranIds.has(entry.providerId) &&
-            (entry.status === "claimed" || entry.status === "already_checked_in")
-          ) {
-            allResults.push({ ...entry, status: "already_checked_in" });
+        if (opts.mode === "claim") {
+          for (const entry of localEntries) {
+            if (
+              !ranIds.has(entry.providerId) &&
+              (entry.status === "claimed" || entry.status === "already_checked_in")
+            ) {
+              allResults.push({ ...entry, status: "already_checked_in" });
+            }
           }
         }
         hostSnapshots.push({

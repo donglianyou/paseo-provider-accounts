@@ -863,6 +863,13 @@
     "fleetHostSummary": "{{done}}/{{total}} faits",
     "toastInspectSummary": "Vérification terminée : {{pending}} à réclamer, {{done}} déjà fait(s), {{failed}} échec(s).",
     "toastFleetSummary": "Enregistrement global terminé ({{ok}}/{{total}} hôtes) : {{claimed}} réclamé(s), {{already}} déjà fait(s), {{failed}} échec(s).",
-    "toastAccountPending": "{{label}} peut réclamer les points du jour{{detail}}."
+    "toastFleetInspectSummary": "Vérification globale terminée ({{ok}}/{{total}} hôtes) : {{pending}} à réclamer, {{done}} fait(s), {{failed}} échec(s).",
+    "toastAccountPending": "{{label}} peut réclamer les points du jour{{detail}}.",
+    "fleetSupportedSummary": "{{count}} comptes éligibles ({{online}}/{{hosts}} hôtes en ligne)",
+    "fleetTotalBalance": "Solde total {{balance}}",
+    "fleetPendingWithReward": "{{count}} en attente ({{reward}})",
+    "fleetNoAgentsOnHost": "Aucun compte éligible",
+    "fleetInspectAll": "Vérifier tous les points",
+    "fleetAgentsTitle": "Enregistrement et points de tous les hôtes et agents"
   }
 }

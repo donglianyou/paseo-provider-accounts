@@ -863,6 +863,13 @@
     "fleetHostSummary": "{{done}}/{{total}} 已签",
     "toastInspectSummary": "查询完成：可领 {{pending}} 个，已签 {{done}} 个，异常 {{failed}} 个。",
     "toastFleetSummary": "全主机签到完成（{{ok}}/{{total}} 台在线）：新领取 {{claimed}} 个，已签过 {{already}} 个，失败 {{failed}} 个。",
-    "toastAccountPending": "{{label}} 今日可签到领积分{{detail}}。"
+    "toastFleetInspectSummary": "全主机查询完成（{{ok}}/{{total}} 台在线）：可领 {{pending}} 个，已签 {{done}} 个，异常 {{failed}} 个。",
+    "toastAccountPending": "{{label}} 今日可签到领积分{{detail}}。",
+    "fleetSupportedSummary": "全机 {{count}} 个可签到（{{online}}/{{hosts}} 台在线）",
+    "fleetTotalBalance": "当前总余额 {{balance}}",
+    "fleetPendingWithReward": "待领取 {{count}} 个（可领 {{reward}}）",
+    "fleetNoAgentsOnHost": "暂无可签到账号",
+    "fleetInspectAll": "查询全机积分",
+    "fleetAgentsTitle": "全机全 Agent 签到与积分"
   }
 }

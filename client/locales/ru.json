@@ -863,6 +863,13 @@
     "fleetHostSummary": "{{done}}/{{total}} готово",
     "toastInspectSummary": "Проверка завершена: доступно {{pending}}, уже отмечено {{done}}, ошибок {{failed}}.",
     "toastFleetSummary": "Чек-ин всех хостов завершён ({{ok}}/{{total}}): получено {{claimed}}, уже было {{already}}, ошибок {{failed}}.",
-    "toastAccountPending": "{{label}}: сегодня можно получить баллы{{detail}}."
+    "toastFleetInspectSummary": "Проверка всех хостов завершена ({{ok}}/{{total}}): доступно {{pending}}, отмечено {{done}}, ошибок {{failed}}.",
+    "toastAccountPending": "{{label}}: сегодня можно получить баллы{{detail}}.",
+    "fleetSupportedSummary": "{{count}} аккаунтов ({{online}}/{{hosts}} хостов в сети)",
+    "fleetTotalBalance": "Общий баланс {{balance}}",
+    "fleetPendingWithReward": "Ожидают: {{count}} ({{reward}})",
+    "fleetNoAgentsOnHost": "Нет аккаунтов для чек-ина",
+    "fleetInspectAll": "Проверить все баллы",
+    "fleetAgentsTitle": "Чек-ин и баллы по всем хостам и агентам"
   }
 }

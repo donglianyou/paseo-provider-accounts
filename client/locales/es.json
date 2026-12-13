@@ -863,6 +863,13 @@
     "fleetHostSummary": "{{done}}/{{total}} hechos",
     "toastInspectSummary": "Consulta lista: {{pending}} por reclamar, {{done}} ya hechos, {{failed}} con error.",
     "toastFleetSummary": "Registro global completado ({{ok}}/{{total}} hosts): {{claimed}} reclamados, {{already}} ya hechos, {{failed}} fallidos.",
-    "toastAccountPending": "{{label}} tiene puntos disponibles para reclamar hoy{{detail}}."
+    "toastFleetInspectSummary": "Consulta global lista ({{ok}}/{{total}} hosts): {{pending}} por reclamar, {{done}} hechos, {{failed}} con error.",
+    "toastAccountPending": "{{label}} tiene puntos disponibles para reclamar hoy{{detail}}.",
+    "fleetSupportedSummary": "{{count}} cuentas elegibles ({{online}}/{{hosts}} hosts en línea)",
+    "fleetTotalBalance": "Saldo total {{balance}}",
+    "fleetPendingWithReward": "{{count}} pendientes ({{reward}})",
+    "fleetNoAgentsOnHost": "Sin cuentas de registro",
+    "fleetInspectAll": "Consultar todos los puntos",
+    "fleetAgentsTitle": "Registro y puntos en todos los hosts y agentes"
   }
 }

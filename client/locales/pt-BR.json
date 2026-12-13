@@ -863,6 +863,13 @@
     "fleetHostSummary": "{{done}}/{{total}} feitos",
     "toastInspectSummary": "Consulta concluída: {{pending}} prontos para resgate, {{done}} já feitos, {{failed}} falhas.",
     "toastFleetSummary": "Check-in geral concluído ({{ok}}/{{total}} hosts): {{claimed}} resgatados, {{already}} já feitos, {{failed}} falhas.",
-    "toastAccountPending": "{{label}} tem pontos prontos para resgatar hoje{{detail}}."
+    "toastFleetInspectSummary": "Consulta geral concluída ({{ok}}/{{total}} hosts): {{pending}} prontos, {{done}} feitos, {{failed}} falhas.",
+    "toastAccountPending": "{{label}} tem pontos prontos para resgatar hoje{{detail}}.",
+    "fleetSupportedSummary": "{{count}} contas compatíveis ({{online}}/{{hosts}} hosts online)",
+    "fleetTotalBalance": "Saldo total {{balance}}",
+    "fleetPendingWithReward": "{{count}} pendentes ({{reward}})",
+    "fleetNoAgentsOnHost": "Nenhuma conta compatível",
+    "fleetInspectAll": "Consultar todos os pontos",
+    "fleetAgentsTitle": "Check-in e pontos em todos os hosts e agentes"
   }
 }

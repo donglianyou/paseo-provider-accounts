@@ -49,6 +49,7 @@ import {
 import { utf8ToBase64 } from "../shared/encoding";
 import {
   buildDedupSeedFromState,
+  discoverFleetCheckinCatalog,
   mergeHostCheckinRecords,
   runFleetCheckin,
   runRemoteHostCheckinViaPaseoClient,
@@ -676,5 +677,203 @@ describe("remote check-in client & standalone runner", () => {
     // 4) Zero secret leakage in serialized outputs.
     const serialized = JSON.stringify({ inspectResults, claimResults, deduped });
     expect(serialized).not.toMatch(/secret-(cb|mm|qoder|trae|relay)/);
+  });
+
+  test("discoverFleetCheckinCatalog discovers capable agents across active, remote online, and offline hosts read-only", async () => {
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        providers: {
+          "minimax-code": {
+            extends: "acp",
+            label: "MiniMax Code",
+            enabled: true,
+            env: { PASEO_ACP_PRESET: "minimax-code" },
+          },
+          "claude-relay-1": {
+            extends: "claude",
+            label: "Relay One",
+            enabled: true,
+            env: {
+              ANTHROPIC_BASE_URL: "https://relay.example.com",
+              [RELAY_CHECKIN_TOKEN_ENV]: "tok-1",
+            },
+          },
+          "claude-relay-no-token": {
+            extends: "claude",
+            label: "Relay Unconfigured",
+            enabled: true,
+            env: {
+              ANTHROPIC_BASE_URL: "https://relay2.example.com",
+            },
+          },
+          "disabled-qoder": {
+            extends: "acp",
+            label: "Disabled Qoder",
+            enabled: false,
+            env: { PASEO_ACP_PRESET: "qoder-cn" },
+          },
+        },
+      },
+    });
+    mockClient.providers.snapshot.mockResolvedValue({
+      entries: [{ provider: "traecli", label: "TRAE CN", enabled: true }],
+    });
+
+    const currentState: CheckinStateOutput = {
+      enabled: true,
+      scheduleTime: "10:05",
+      timezone: "Asia/Shanghai",
+      todayKey: "2026-12-06",
+      lastSweepAt: null,
+      nextRunAt: null,
+      disabledAccountIds: [],
+      records: {},
+      fleetLastRunAt: "2026-12-06T02:00:00.000Z",
+      fleetHosts: {
+        srv_win: {
+          serverId: "srv_win",
+          hostLabel: "Windows",
+          status: "offline",
+          checkedAt: "2026-12-06T02:00:00.000Z",
+          dayKey: "2026-12-06",
+          records: [
+            {
+              providerId: "qoder-cn",
+              label: "Qoder CN",
+              providerKind: "qoder-cn",
+              status: "pending",
+              checkedAt: "2026-12-06T02:00:00.000Z",
+              dayKey: "2026-12-06",
+              rewardAmount: 50,
+              rewardUnit: "credits",
+            },
+          ],
+        },
+      },
+    };
+
+    const catalog = await discoverFleetCheckinCatalog({
+      hosts: [
+        { serverId: "srv_idc", label: "IDC美国服务器", status: "online" },
+        { serverId: "srv_mac", label: "Mac", status: "online" },
+        { serverId: "srv_win", label: "Windows", status: "offline" },
+      ],
+      activeHostId: "srv_idc",
+      activeHostAccounts: [makeAccount({ id: "workbuddy", label: "WorkBuddy" })],
+      currentState,
+    });
+
+    // Never mutates remote config.
+    expect(mockClient.config.patch).not.toHaveBeenCalled();
+
+    // Active host uses loaded accounts synchronously.
+    expect(catalog[0]?.agents).toEqual([
+      { providerId: "workbuddy", label: "WorkBuddy", providerKind: "codebuddy" },
+    ]);
+
+    // Remote online host discovers config + snapshot built-in providers and counts unconfigured relays.
+    expect(catalog[1]?.agents).toEqual([
+      { providerId: "minimax-code", label: "MiniMax Code", providerKind: "minimax" },
+      { providerId: "claude-relay-1", label: "Relay One", providerKind: "relay" },
+      { providerId: "traecli", label: "TRAE CN", providerKind: "trae-cn" },
+    ]);
+    expect(catalog[1]?.relayUnconfiguredCount).toBe(1);
+
+    // Offline host falls back to saved snapshot.
+    expect(catalog[2]?.agents).toEqual([
+      { providerId: "qoder-cn", label: "Qoder CN", providerKind: "qoder-cn" },
+    ]);
+  });
+
+  test("runFleetCheckin in inspect mode queries all online hosts without claiming or seeding dedup", async () => {
+    mockClient.workspaces.list.mockResolvedValue({
+      entries: [{ id: "wks_mac", workspaceDirectory: "/Users/test/repo" }],
+    });
+    let nonce = "";
+    const macInspectOutput: FleetAccountCheckinEntry[] = [
+      {
+        providerId: "minimax-code",
+        label: "MiniMax Code",
+        providerKind: "minimax",
+        status: "pending",
+        checkedAt: "2026-12-06T03:00:00.000Z",
+        dayKey: "2026-12-06",
+        rewardAmount: 400,
+        rewardUnit: "credits",
+        balanceBefore: 1000,
+        balanceAfter: 1000,
+        balanceUnit: "credits",
+      },
+    ];
+    const term = {
+      write: vi.fn((chunk: string) => {
+        const m = chunk.match(/const n='([a-z0-9]+)'/i);
+        if (m?.[1]) nonce = m[1];
+      }),
+      capture: vi.fn(async () => ({
+        lines: [
+          `RN_R_${nonce}`,
+          `RN_O_${nonce}`,
+          utf8ToBase64(JSON.stringify(macInspectOutput)),
+          `RN_OE_${nonce}`,
+        ],
+      })),
+      kill: vi.fn(async () => undefined),
+    };
+    mockClient.terminals.create.mockResolvedValue(term);
+    listAccountsViaPaseoClientMock.mockResolvedValue({
+      accounts: [makeAccount({ id: "minimax-code", label: "MiniMax Code", domesticPreset: "minimax-code", codebuddyRegion: null })],
+    });
+
+    const localInspectRec = {
+      providerId: "workbuddy",
+      providerKind: "codebuddy" as const,
+      status: "pending" as const,
+      checkedAt: "2026-12-06T03:00:00.000Z",
+      dayKey: "2026-12-06",
+      rewardAmount: 100,
+      rewardUnit: "credits",
+      balanceBefore: 500,
+      balanceAfter: 500,
+      balanceUnit: "credits",
+    };
+    const localState: CheckinStateOutput = {
+      enabled: true,
+      scheduleTime: "10:05",
+      timezone: "Asia/Shanghai",
+      todayKey: "2026-12-06",
+      lastSweepAt: null,
+      nextRunAt: null,
+      disabledAccountIds: [],
+      records: { workbuddy: localInspectRec },
+      fleetLastRunAt: null,
+      fleetHosts: {},
+    };
+    const runLocalCheckin = vi.fn(async () => ({
+      results: [localInspectRec],
+      state: localState,
+    }));
+
+    const fleet = await runFleetCheckin({
+      hosts: [
+        { serverId: "srv_idc", label: "IDC美国服务器", status: "online" },
+        { serverId: "srv_mac", label: "Mac", status: "online" },
+      ],
+      pluginHostId: "srv_idc",
+      pluginHostLabel: "IDC美国服务器",
+      activeHostId: "srv_idc",
+      activeHostAccounts: [makeAccount({ id: "workbuddy", label: "WorkBuddy" })],
+      currentState: localState,
+      mode: "inspect",
+      runLocalCheckin,
+      listLocalAccounts: async () => ({ accounts: [makeAccount({ id: "workbuddy", label: "WorkBuddy" })] }),
+      ensureRuntime: async () => undefined,
+    });
+
+    expect(runLocalCheckin).toHaveBeenCalledWith({ force: true, mode: "inspect" });
+    expect(fleet.allResults.map((r) => `${r.providerId}:${r.status}`)).toEqual([
+      "workbuddy:pending",
+      "minimax-code:pending",
+    ]);
   });
 });

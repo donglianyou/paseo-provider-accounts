@@ -863,6 +863,13 @@
     "fleetHostSummary": "{{done}}/{{total}} 완료",
     "toastInspectSummary": "조회 완료: 수령 가능 {{pending}}건, 완료 {{done}}건, 오류 {{failed}}건.",
     "toastFleetSummary": "전체 호스트 완료 ({{ok}}/{{total}}대): 신규 {{claimed}}건, 완료됨 {{already}}건, 실패 {{failed}}건.",
-    "toastAccountPending": "{{label}} 오늘 포인트를 수령할 수 있습니다{{detail}}."
+    "toastFleetInspectSummary": "전체 호스트 조회 완료 ({{ok}}/{{total}}대): 수령 가능 {{pending}}건, 완료 {{done}}건, 오류 {{failed}}건.",
+    "toastAccountPending": "{{label}} 오늘 포인트를 수령할 수 있습니다{{detail}}.",
+    "fleetSupportedSummary": "전체 {{count}}개 지원 ({{online}}/{{hosts}}대 온라인)",
+    "fleetTotalBalance": "총 잔액 {{balance}}",
+    "fleetPendingWithReward": "수령 대기 {{count}}개 ({{reward}})",
+    "fleetNoAgentsOnHost": "출석 지원 계정 없음",
+    "fleetInspectAll": "전체 포인트 조회",
+    "fleetAgentsTitle": "전체 호스트·에이전트 출석 및 포인트"
   }
 }

@@ -863,6 +863,13 @@
     "fleetHostSummary": "{{done}}/{{total}} مكتمل",
     "toastInspectSummary": "اكتمل الفحص: {{pending}} جاهز للاستلام، {{done}} مكتمل، {{failed}} فشل.",
     "toastFleetSummary": "اكتمل تسجيل جميع المضيفين ({{ok}}/{{total}}): {{claimed}} جديد، {{already}} مسجّل مسبقاً، {{failed}} فشل.",
-    "toastAccountPending": "{{label}} جاهز لاستلام نقاط اليوم{{detail}}."
+    "toastFleetInspectSummary": "اكتمل فحص جميع المضيفين ({{ok}}/{{total}}): {{pending}} جاهز، {{done}} مكتمل، {{failed}} فشل.",
+    "toastAccountPending": "{{label}} جاهز لاستلام نقاط اليوم{{detail}}.",
+    "fleetSupportedSummary": "{{count}} حسابات مدعومة ({{online}}/{{hosts}} مضيفين متصلين)",
+    "fleetTotalBalance": "إجمالي الرصيد {{balance}}",
+    "fleetPendingWithReward": "{{count}} جاهز ({{reward}})",
+    "fleetNoAgentsOnHost": "لا توجد حسابات تسجيل حضور",
+    "fleetInspectAll": "فحص جميع النقاط",
+    "fleetAgentsTitle": "تسجيل الحضور والنقاط لجميع المضيفين والوكلاء"
   }
 }
