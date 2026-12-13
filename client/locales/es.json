@@ -870,6 +870,8 @@
     "fleetPendingWithReward": "{{count}} pendientes ({{reward}})",
     "fleetNoAgentsOnHost": "Sin cuentas de registro",
     "fleetInspectAll": "Consultar todos los puntos",
-    "fleetAgentsTitle": "Registro y puntos en todos los hosts y agentes"
+    "fleetAgentsTitle": "Registro y puntos en todos los hosts y agentes",
+    "expandDetails": "Ver detalles",
+    "collapseDetails": "Ocultar detalles"
   }
 }

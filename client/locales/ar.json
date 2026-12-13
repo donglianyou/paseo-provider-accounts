@@ -870,6 +870,8 @@
     "fleetPendingWithReward": "{{count}} جاهز ({{reward}})",
     "fleetNoAgentsOnHost": "لا توجد حسابات تسجيل حضور",
     "fleetInspectAll": "فحص جميع النقاط",
-    "fleetAgentsTitle": "تسجيل الحضور والنقاط لجميع المضيفين والوكلاء"
+    "fleetAgentsTitle": "تسجيل الحضور والنقاط لجميع المضيفين والوكلاء",
+    "expandDetails": "عرض التفاصيل",
+    "collapseDetails": "إخفاء التفاصيل"
   }
 }

@@ -870,6 +870,8 @@
     "fleetPendingWithReward": "수령 대기 {{count}}개 ({{reward}})",
     "fleetNoAgentsOnHost": "출석 지원 계정 없음",
     "fleetInspectAll": "전체 포인트 조회",
-    "fleetAgentsTitle": "전체 호스트·에이전트 출석 및 포인트"
+    "fleetAgentsTitle": "전체 호스트·에이전트 출석 및 포인트",
+    "expandDetails": "상세 보기",
+    "collapseDetails": "상세 접기"
   }
 }

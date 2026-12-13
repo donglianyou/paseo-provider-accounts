@@ -106,12 +106,18 @@ const panelStyles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 6,
   },
+  fleetHeaderRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
   fleetTitle: {
     fontSize: 12,
     fontWeight: "600",
   },
-  fleetTime: {
+  fleetToggleLabel: {
     fontSize: 11,
+    fontWeight: "500",
   },
   hostList: {
     gap: 8,
@@ -400,6 +406,7 @@ export function CheckinPanel({
 }: CheckinPanelProps) {
   const { t, locale } = useTranslation(messages);
   const [timeDraft, setTimeDraft] = useState(state?.scheduleTime ?? "10:05");
+  const [detailsExpanded, setDetailsExpanded] = useState(false);
 
   useEffect(() => {
     if (state?.scheduleTime) {
@@ -812,24 +819,39 @@ export function CheckinPanel({
                 },
               ]}
             >
-              <View style={panelStyles.fleetHeader}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: detailsExpanded }}
+                onPress={() => setDetailsExpanded((expanded) => !expanded)}
+                style={({ pressed }) => [
+                  panelStyles.fleetHeader,
+                  compact && { minHeight: 36 },
+                  { opacity: pressed ? 0.78 : 1 },
+                ]}
+              >
                 <Text
                   accessibilityLanguage={locale}
                   style={[panelStyles.fleetTitle, { color: theme.colors.foreground }]}
                 >
                   {t("checkin.fleetAgentsTitle")}
                 </Text>
-                {lastRunText ? (
+                <View style={panelStyles.fleetHeaderRight}>
                   <Text
                     accessibilityLanguage={locale}
-                    style={[panelStyles.fleetTime, { color: theme.colors.foregroundMuted }]}
+                    style={[panelStyles.fleetToggleLabel, { color: theme.colors.accent }]}
                   >
-                    {t("checkin.lastSweep", { time: lastRunText })}
+                    {detailsExpanded ? t("checkin.collapseDetails") : t("checkin.expandDetails")}
                   </Text>
-                ) : null}
-              </View>
+                  <Icon
+                    name={detailsExpanded ? "ChevronUp" : "ChevronDown"}
+                    size={14}
+                    color={theme.colors.accent}
+                  />
+                </View>
+              </Pressable>
 
-              <View style={panelStyles.hostList}>
+              {detailsExpanded ? (
+                <View style={panelStyles.hostList}>
                 {hostRows.map((row) => {
                   const selected = row.serverId === activeHostId;
                   const isOffline = row.hostStatus !== "online";
@@ -970,6 +992,7 @@ export function CheckinPanel({
                   );
                 })}
               </View>
+              ) : null}
             </View>
           ) : null}
         </>

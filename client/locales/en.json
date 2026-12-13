@@ -870,6 +870,8 @@
     "fleetPendingWithReward": "{{count}} ready ({{reward}})",
     "fleetNoAgentsOnHost": "No check-in accounts",
     "fleetInspectAll": "Check all points",
-    "fleetAgentsTitle": "All hosts & agents check-in"
+    "fleetAgentsTitle": "All hosts & agents check-in",
+    "expandDetails": "Show details",
+    "collapseDetails": "Hide details"
   }
 }

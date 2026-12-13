@@ -870,6 +870,8 @@
     "fleetPendingWithReward": "Ожидают: {{count}} ({{reward}})",
     "fleetNoAgentsOnHost": "Нет аккаунтов для чек-ина",
     "fleetInspectAll": "Проверить все баллы",
-    "fleetAgentsTitle": "Чек-ин и баллы по всем хостам и агентам"
+    "fleetAgentsTitle": "Чек-ин и баллы по всем хостам и агентам",
+    "expandDetails": "Показать детали",
+    "collapseDetails": "Скрыть детали"
   }
 }

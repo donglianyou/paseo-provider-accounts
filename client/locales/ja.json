@@ -870,6 +870,8 @@
     "fleetPendingWithReward": "受取待ち {{count}} 件 ({{reward}})",
     "fleetNoAgentsOnHost": "チェックイン対応アカウントなし",
     "fleetInspectAll": "全ホストのポイント確認",
-    "fleetAgentsTitle": "全ホスト・全エージェントのチェックイン状況"
+    "fleetAgentsTitle": "全ホスト・全エージェントのチェックイン状況",
+    "expandDetails": "詳細を表示",
+    "collapseDetails": "詳細を閉じる"
   }
 }

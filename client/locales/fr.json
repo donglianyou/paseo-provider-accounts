@@ -870,6 +870,8 @@
     "fleetPendingWithReward": "{{count}} en attente ({{reward}})",
     "fleetNoAgentsOnHost": "Aucun compte éligible",
     "fleetInspectAll": "Vérifier tous les points",
-    "fleetAgentsTitle": "Enregistrement et points de tous les hôtes et agents"
+    "fleetAgentsTitle": "Enregistrement et points de tous les hôtes et agents",
+    "expandDetails": "Afficher les détails",
+    "collapseDetails": "Masquer les détails"
   }
 }

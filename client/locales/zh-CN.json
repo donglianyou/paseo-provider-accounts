@@ -870,6 +870,8 @@
     "fleetPendingWithReward": "待领取 {{count}} 个（可领 {{reward}}）",
     "fleetNoAgentsOnHost": "暂无可签到账号",
     "fleetInspectAll": "查询全机积分",
-    "fleetAgentsTitle": "全机全 Agent 签到与积分"
+    "fleetAgentsTitle": "全机全 Agent 签到与积分",
+    "expandDetails": "展开明细",
+    "collapseDetails": "收起明细"
   }
 }
