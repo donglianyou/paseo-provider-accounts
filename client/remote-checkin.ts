@@ -22,6 +22,7 @@ import {
 } from "../shared/contracts";
 import { utf8ToBase64 } from "../shared/encoding";
 import {
+  delay,
   detectRemoteIsWindows,
   pickRemoteWorkspaceId,
   randomNonce,
@@ -620,6 +621,18 @@ export async function runRemoteHostCheckinViaPaseoClient(opts: {
   return RemoteCheckinResultArraySchema.parse(rawResult);
 }
 
+function isTransientTransportError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /transport closed|code 1006|host is disconnected|socket hang up|econnreset|connection closed/i.test(
+    msg,
+  );
+}
+
+function isDisconnectedHostError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /host is disconnected/i.test(msg);
+}
+
 export async function runFleetCheckin(opts: {
   hosts: readonly FleetHostEntryLike[];
   pluginHostId: string;
@@ -634,6 +647,7 @@ export async function runFleetCheckin(opts: {
   }) => Promise<{ results: AccountCheckinRecord[]; state: CheckinStateOutput }>;
   listLocalAccounts: () => Promise<{ accounts: ManagedAccount[] }>;
   ensureRuntime: (serverId: string) => Promise<void>;
+  retryDelayMs?: number;
 }): Promise<{
   checkedAt: string;
   hosts: FleetHostCheckinSnapshot[];
@@ -751,12 +765,12 @@ export async function runFleetCheckin(opts: {
       continue;
     }
 
-    try {
+    const runOneRemoteHost = async () => {
       const remoteAccounts =
         hostItem.serverId === opts.activeHostId
           ? opts.activeHostAccounts
           : await readRemoteCheckinAccounts(hostItem.serverId);
-      const runResults = await runRemoteHostCheckinViaPaseoClient({
+      return runRemoteHostCheckinViaPaseoClient({
         serverId: hostItem.serverId,
         hostLabel: hostItem.label,
         accounts: remoteAccounts,
@@ -766,6 +780,18 @@ export async function runFleetCheckin(opts: {
         completedByDedupKey: dedupSeed,
         ensureRuntime: () => opts.ensureRuntime(hostItem.serverId),
       });
+    };
+
+    try {
+      let runResults: FleetAccountCheckinEntry[];
+      try {
+        runResults = await runOneRemoteHost();
+      } catch (firstErr) {
+        if (!isTransientTransportError(firstErr)) throw firstErr;
+        const backoff = opts.retryDelayMs ?? 1_500;
+        if (backoff > 0) await delay(backoff);
+        runResults = await runOneRemoteHost();
+      }
       const merged = mergeHostCheckinRecords(existingRecords, runResults, dayKey, opts.mode);
       for (const rec of merged) {
         registerCompleted(rec, hostItem.label);
@@ -780,15 +806,26 @@ export async function runFleetCheckin(opts: {
         records: merged,
       });
     } catch (err) {
-      hostSnapshots.push({
-        serverId: hostItem.serverId,
-        hostLabel: hostItem.label,
-        status: "error",
-        checkedAt,
-        dayKey,
-        error: err instanceof Error ? err.message.slice(0, 200) : String(err),
-        records: existingRecords,
-      });
+      if (isDisconnectedHostError(err)) {
+        hostSnapshots.push({
+          serverId: hostItem.serverId,
+          hostLabel: hostItem.label,
+          status: "offline",
+          checkedAt,
+          dayKey,
+          records: existingRecords,
+        });
+      } else {
+        hostSnapshots.push({
+          serverId: hostItem.serverId,
+          hostLabel: hostItem.label,
+          status: "error",
+          checkedAt,
+          dayKey,
+          error: err instanceof Error ? err.message.slice(0, 200) : String(err),
+          records: existingRecords,
+        });
+      }
     }
   }
 

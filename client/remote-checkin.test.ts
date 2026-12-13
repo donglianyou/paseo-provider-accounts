@@ -965,12 +965,12 @@ describe("remote check-in client & standalone runner", () => {
     expect(mockClient.config.patch).toHaveBeenCalledWith({ removeProviders: [tempId] });
   });
 
-  test("stageRuntimeBundleViaPaseoClient splits large bundles into <=14KB chunks on Windows to stay under CreateProcess env limit", async () => {
+  test("stageRuntimeBundleViaPaseoClient uses check-first and <=14KB idempotent chunks on macOS/Linux and Windows", async () => {
     mockClient.config.get.mockResolvedValue({
       config: { providers: {} },
     });
     mockClient.workspaces.list.mockResolvedValue({
-      entries: [{ id: "wks_win", workspaceDirectory: "C:\\Users\\dong\\repo" }],
+      entries: [{ id: "wks_mac", workspaceDirectory: "/Users/dong/repo" }],
     });
 
     const patchEnvSizes: number[] = [];
@@ -1007,13 +1007,88 @@ describe("remote check-in client & standalone runner", () => {
 
     const bigGzipB64 = "A".repeat(45_000);
     await stageRuntimeBundleViaPaseoClient(
-      "srv_win",
+      "srv_macbook",
       { version: "1234567890abcdef12345678", gzipBase64: bigGzipB64 },
       { forceWhenPluginEnabled: true },
     );
 
-    // 1 check + 4 chunks (45000 / 14000 = 4)
+    // 1 check (PASEO_RT_MISS settled without extra refresh) + 4 chunks (45000 / 14000 = 4)
     expect(patchEnvSizes).toHaveLength(5);
     expect(Math.max(...patchEnvSizes)).toBeLessThan(16_000);
+    expect(mockClient.providers.refresh).not.toHaveBeenCalled();
+  });
+
+  test("runFleetCheckin retries transient code 1006 once and marks persistently disconnected hosts offline", async () => {
+    let macbookAttempts = 0;
+    const macbookClient = {
+      ...mockClient,
+      config: {
+        ...mockClient.config,
+        get: vi.fn(async () => {
+          macbookAttempts += 1;
+          if (macbookAttempts === 1) {
+            throw new Error("Transport closed (code 1006)");
+          }
+          return { config: { providers: {} } };
+        }),
+      },
+      providers: {
+        ...mockClient.providers,
+        snapshot: vi.fn(async () => ({ entries: [] })),
+      },
+    };
+    const disconnectedClient = {
+      ...mockClient,
+      config: {
+        ...mockClient.config,
+        get: vi.fn(async () => {
+          throw new Error("Paseo host is disconnected: srv_Vb1Oqk12DGss");
+        }),
+      },
+    };
+    getPaseoClientMock.mockImplementation((serverId?: string) => {
+      if (serverId === "srv_macbook") return macbookClient;
+      if (serverId === "srv_Vb1Oqk12DGss") return disconnectedClient;
+      return mockClient;
+    });
+
+    const localState: CheckinStateOutput = {
+      enabled: true,
+      scheduleTime: "10:05",
+      timezone: "Asia/Shanghai",
+      todayKey: "2026-12-13",
+      lastSweepAt: null,
+      nextRunAt: null,
+      disabledAccountIds: [],
+      records: {},
+      fleetLastRunAt: null,
+      fleetHosts: {},
+    };
+
+    const fleet = await runFleetCheckin({
+      hosts: [
+        { serverId: "srv_idc", label: "IDC美国服务器", status: "online" },
+        { serverId: "srv_macbook", label: "macbook", status: "online" },
+        { serverId: "srv_Vb1Oqk12DGss", label: "总控电脑", status: "online" },
+      ],
+      pluginHostId: "srv_idc",
+      pluginHostLabel: "IDC美国服务器",
+      activeHostId: "srv_idc",
+      activeHostAccounts: [],
+      currentState: localState,
+      mode: "inspect",
+      runLocalCheckin: async () => ({ results: [], state: localState }),
+      listLocalAccounts: async () => ({ accounts: [] }),
+      ensureRuntime: async () => undefined,
+      retryDelayMs: 0,
+    });
+
+    expect(fleet.hosts.map((h) => `${h.serverId}:${h.status}`)).toEqual([
+      "srv_idc:ok",
+      "srv_macbook:ok",
+      "srv_Vb1Oqk12DGss:offline",
+    ]);
+    expect(macbookAttempts).toBe(2);
+    expect(disconnectedClient.config.get).toHaveBeenCalledTimes(2);
   });
 });
