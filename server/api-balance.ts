@@ -117,6 +117,51 @@ function parseGlmLimitWindows(body: unknown): NonNullable<AccountQuotaResult["wi
   return windows;
 }
 
+const MIN_PLAN_EXPIRY_MS = Date.UTC(2000, 0, 1);
+
+function parsePlanExpiryDate(value: unknown): string | undefined {
+  const iso = parseIsoDate(value);
+  if (!iso) return undefined;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms >= MIN_PLAN_EXPIRY_MS ? iso : undefined;
+}
+
+function pickBestZaiSubscription(
+  data: unknown,
+): { expired: boolean; planExpiresAt?: string } | null {
+  if (!Array.isArray(data) || data.length === 0) return null;
+  let best: { inactive: boolean; expiryMs: number; planExpiresAt?: string } | null = null;
+  for (const item of data) {
+    const sub = asRow(item);
+    if (!Object.keys(sub).length) continue;
+    const statusText = typeof sub.status === "string" ? sub.status.trim().toUpperCase() : "";
+    const inactive =
+      statusText === "EXPIRED" ||
+      statusText === "INVALID" ||
+      statusText === "CANCELLED" ||
+      statusText === "CANCELED" ||
+      statusText === "INACTIVE";
+    const planExpiresAt = parsePlanExpiryDate(
+      sub.endTime ??
+        sub.expireTime ??
+        sub.validUntil ??
+        sub.end_time ??
+        sub.expires_at ??
+        sub.expire_at,
+    );
+    const expiryMs = planExpiresAt ? Date.parse(planExpiresAt) : -Infinity;
+    if (
+      !best ||
+      (best.inactive && !inactive) ||
+      (best.inactive === inactive && expiryMs > best.expiryMs)
+    ) {
+      best = { inactive, expiryMs, planExpiresAt };
+    }
+  }
+  if (!best) return null;
+  return { expired: best.inactive, ...(best.planExpiresAt ? { planExpiresAt: best.planExpiresAt } : {}) };
+}
+
 export async function readGlmOrZaiQuota(
   account: AccountQuotaRoute,
   token: string,
@@ -128,6 +173,7 @@ export async function readGlmOrZaiQuota(
       ? "https://z.ai/manage-apikey/subscription"
       : "https://bigmodel.cn/usercenter/glm-coding/usage";
   const emptyResult = { ...noValue, usageUrl };
+  let limitResult: AccountQuotaResult | null = null;
   try {
     const res = await getQuotaJson(
       `${origin}/api/monitor/usage/quota/limit`,
@@ -160,7 +206,7 @@ export async function readGlmOrZaiQuota(
                 .sort()
                 .at(-1) ?? null)
             : null;
-        return {
+        limitResult = {
           status: remainingPct === 0 ? "exhausted" : "available",
           remainingPct,
           resetsAt,
@@ -181,33 +227,30 @@ export async function readGlmOrZaiQuota(
         account,
       );
       if (subRes.status === 401 || subRes.status === 403) {
-        return { ...emptyResult, status: "unavailable" };
+        return limitResult ?? { ...emptyResult, status: "unavailable" };
       }
       if (subRes.status >= 200 && subRes.status < 300) {
-        const data = (subRes.body as { data?: Array<Record<string, unknown>> } | null)?.data;
-        const sub = Array.isArray(data) ? data[0] : null;
-        if (!sub) return { ...emptyResult, status: "unavailable" };
-        const statusText = typeof sub.status === "string" ? sub.status.toUpperCase() : "";
-        const expired = statusText === "EXPIRED" || statusText === "INVALID";
-        const planExpiresAt = parseIsoDate(
-          sub.endTime ??
-            sub.expireTime ??
-            sub.validUntil ??
-            sub.end_time ??
-            sub.expires_at ??
-            sub.expire_at,
-        );
+        const data = (subRes.body as { data?: unknown } | null)?.data;
+        const picked = pickBestZaiSubscription(data);
+        if (limitResult) {
+          return picked?.planExpiresAt
+            ? { ...limitResult, planExpiresAt: picked.planExpiresAt }
+            : limitResult;
+        }
+        if (!picked) return { ...emptyResult, status: "unavailable" };
         return {
           ...emptyResult,
-          status: expired ? "exhausted" : "available",
-          ...(planExpiresAt ? { planExpiresAt } : {}),
+          status: picked.expired ? "exhausted" : "available",
+          ...(picked.planExpiresAt ? { planExpiresAt: picked.planExpiresAt } : {}),
         };
       }
     } catch {
+      if (limitResult) return limitResult;
       return { ...emptyResult, status: "unknown" };
     }
   }
 
+  if (limitResult) return limitResult;
   return { ...emptyResult, status: "unknown" };
 }
 
@@ -491,8 +534,14 @@ function parseRelayTokenUsage(body: unknown, usageUrl: string): AccountQuotaResu
   const root = asRow(body);
   if (root.code === false || root.success === false) return null;
   const data = asRow(root.data ?? root);
+  const planExpiresAt = parsePlanExpiryDate(data.expires_at);
   if (data.unlimited_quota === true) {
-    return { ...noValue, status: "available", usageUrl };
+    return {
+      ...noValue,
+      status: "available",
+      usageUrl,
+      ...(planExpiresAt ? { resetsAt: planExpiresAt, planExpiresAt } : {}),
+    };
   }
   const available = asFiniteNumber(data.total_available);
   const granted = asFiniteNumber(data.total_granted);
@@ -510,18 +559,14 @@ function parseRelayTokenUsage(body: unknown, usageUrl: string): AccountQuotaResu
     totalUnits !== undefined
       ? Math.max(0, Math.min(100, Number(((remainingUnits * 100) / totalUnits).toFixed(2))))
       : null;
-  const expiresRaw = asFiniteNumber(data.expires_at);
-  const resetsAt =
-    expiresRaw && expiresRaw > 0
-      ? new Date(expiresRaw > 1e12 ? expiresRaw : expiresRaw * 1000).toISOString()
-      : null;
+  const resetsAt = planExpiresAt ?? null;
   return {
     status: remainingUnits > 0 ? "available" : "exhausted",
     remainingPct,
     resetsAt,
     balances: [{ currency: "USD", amount: usd }],
     usageUrl,
-    ...(resetsAt ? { planExpiresAt: resetsAt } : {}),
+    ...(planExpiresAt ? { planExpiresAt } : {}),
   };
 }
 
@@ -538,12 +583,14 @@ function parseRelaySelfQuota(body: unknown, usageUrl: string): AccountQuotaResul
     total && total > 0
       ? Math.max(0, Math.min(100, Number(((quota * 100) / total).toFixed(2))))
       : null;
+  const planExpiresAt = parsePlanExpiryDate(data.expires_at ?? data.expired_time);
   return {
     status: quota > 0 ? "available" : "exhausted",
     remainingPct,
     resetsAt: null,
     balances: [{ currency: "USD", amount: usd }],
     usageUrl,
+    ...(planExpiresAt ? { planExpiresAt } : {}),
   };
 }
 
@@ -630,7 +677,7 @@ function parseSub2ApiUsage(body: unknown, usageUrl: string): AccountQuotaResult 
   const exhausted =
     (remaining !== undefined && remaining <= 0) ||
     (remaining === undefined && remainingPct === 0);
-  const planExpiresAt = parseIsoDate(
+  const planExpiresAt = parsePlanExpiryDate(
     sub.expires_at ??
       sub.expire_at ??
       sub.end_time ??
@@ -782,9 +829,15 @@ export async function readRelayAccountQuota(
       if (subRes.status >= 200 && subRes.status < 300) {
         const sub = asRow(subRes.body);
         const hardLimit = asFiniteNumber(sub.hard_limit_usd ?? sub.system_hard_limit_usd);
+        const planExpiresAt = parsePlanExpiryDate(sub.access_until ?? sub.expires_at ?? sub.expire_at);
         if (hardLimit !== undefined && hardLimit >= 0) {
           if (hardLimit >= 1e8) {
-            return { ...noValue, status: "available", usageUrl };
+            return {
+              ...noValue,
+              status: "available",
+              usageUrl,
+              ...(planExpiresAt ? { planExpiresAt } : {}),
+            };
           }
           const now = new Date();
           const start = new Date(now.getTime() - 99 * 86400_000).toISOString().slice(0, 10);
@@ -810,6 +863,7 @@ export async function readRelayAccountQuota(
             resetsAt: null,
             balances: [{ currency: "USD", amount: remainingUsd }],
             usageUrl,
+            ...(planExpiresAt ? { planExpiresAt } : {}),
           };
         }
       }

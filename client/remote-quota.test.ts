@@ -311,13 +311,25 @@ describe("remote account quota lookup across all agents", () => {
           if (url === "https://sub2.example.com/v1/usage") {
             return Response.json({
               remaining: 19.5,
-              subscription: { daily_usage_usd: 2, daily_limit_usd: 10 },
+              subscription: {
+                daily_usage_usd: 2,
+                daily_limit_usd: 10,
+                expires_at: "2027-01-20T08:00:00Z",
+              },
             });
           }
           if (url === "https://api.z.ai/api/monitor/usage/quota/limit") {
             return Response.json({
               success: true,
               data: { limits: [{ type: "TOKENS_LIMIT", number: 5, percentage: 15 }] },
+            });
+          }
+          if (url === "https://api.z.ai/api/biz/subscription/list") {
+            return Response.json({
+              data: [
+                { status: "EXPIRED", endTime: "2026-12-01T00:00:00Z" },
+                { status: "ACTIVE", endTime: "2027-01-25T10:30:00Z" },
+              ],
             });
           }
           if (url === "https://api.deepseek.com/user/balance") {
@@ -363,6 +375,7 @@ describe("remote account quota lookup across all agents", () => {
         status: "available",
         remainingPct: 80,
         balances: [{ currency: "USD", amount: 19.5 }],
+        planExpiresAt: "2027-01-20T08:00:00.000Z",
       });
 
       expect(
@@ -378,6 +391,7 @@ describe("remote account quota lookup across all agents", () => {
       ).toMatchObject({
         status: "available",
         remainingPct: 85,
+        planExpiresAt: "2027-01-25T10:30:00.000Z",
       });
 
       expect(

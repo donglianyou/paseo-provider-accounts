@@ -102,6 +102,66 @@ function parseIsoDate(value) {
   return undefined;
 }
 
+const MIN_PLAN_EXPIRY_MS = Date.UTC(2000, 0, 1);
+
+function parsePlanExpiryDate(value) {
+  const iso = parseIsoDate(value);
+  if (!iso) return undefined;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms >= MIN_PLAN_EXPIRY_MS ? iso : undefined;
+}
+
+function decodeJwtPayload(token) {
+  if (typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length < 2 || !parts[1]) return null;
+  try {
+    const norm = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    return JSON.parse(
+      Buffer.from(norm + "=".repeat((4 - (norm.length % 4)) % 4), "base64").toString("utf8"),
+    );
+  } catch {
+    return null;
+  }
+}
+
+function pickBestZaiSubscription(data) {
+  if (!Array.isArray(data) || data.length === 0) return null;
+  let best = null;
+  for (const item of data) {
+    const sub = asRow(item);
+    if (!Object.keys(sub).length) continue;
+    const statusText = typeof sub.status === "string" ? sub.status.trim().toUpperCase() : "";
+    const inactive =
+      statusText === "EXPIRED" ||
+      statusText === "INVALID" ||
+      statusText === "CANCELLED" ||
+      statusText === "CANCELED" ||
+      statusText === "INACTIVE";
+    const planExpiresAt = parsePlanExpiryDate(
+      sub.endTime ??
+        sub.expireTime ??
+        sub.validUntil ??
+        sub.end_time ??
+        sub.expires_at ??
+        sub.expire_at,
+    );
+    const expiryMs = planExpiresAt ? Date.parse(planExpiresAt) : -Infinity;
+    if (
+      !best ||
+      (best.inactive && !inactive) ||
+      (best.inactive === inactive && expiryMs > best.expiryMs)
+    ) {
+      best = { inactive, expiryMs, planExpiresAt };
+    }
+  }
+  if (!best) return null;
+  return {
+    expired: best.inactive,
+    ...(best.planExpiresAt ? { planExpiresAt: best.planExpiresAt } : {}),
+  };
+}
+
 function expandHome(rawPath) {
   const trimmed = (rawPath || "").trim();
   if (!trimmed) return "";
@@ -355,6 +415,7 @@ async function readGlmOrZaiQuota(route, token, region) {
     region === "intl"
       ? "https://z.ai/manage-apikey/subscription"
       : "https://bigmodel.cn/usercenter/glm-coding/usage";
+  let limitResult = null;
   try {
     const res = await getQuotaJson(`${origin}/api/monitor/usage/quota/limit`, token, route);
     if (res.status === 401 || res.status === 403) return empty("unavailable", usageUrl);
@@ -368,7 +429,7 @@ async function readGlmOrZaiQuota(route, token, region) {
         }
       }
       const windows = parseGlmLimitWindows(res.body);
-      if (windows && windows.length > 0) return summarizeWindows(windows, usageUrl);
+      if (windows && windows.length > 0) limitResult = summarizeWindows(windows, usageUrl);
     }
   } catch {
     // Fall through to Z.AI subscription list fallback.
@@ -376,19 +437,28 @@ async function readGlmOrZaiQuota(route, token, region) {
   if (region === "intl") {
     try {
       const subRes = await getQuotaJson("https://api.z.ai/api/biz/subscription/list", token, route);
-      if (subRes.status === 401 || subRes.status === 403) return empty("unavailable", usageUrl);
+      if (subRes.status === 401 || subRes.status === 403) {
+        return limitResult ?? empty("unavailable", usageUrl);
+      }
       if (subRes.status >= 200 && subRes.status < 300) {
-        const data = asRow(subRes.body).data;
-        const sub = Array.isArray(data) ? asRow(data[0]) : null;
-        if (!sub || !Object.keys(sub).length) return empty("unavailable", usageUrl);
-        const statusText = typeof sub.status === "string" ? sub.status.toUpperCase() : "";
-        const expired = statusText === "EXPIRED" || statusText === "INVALID";
-        return empty(expired ? "exhausted" : "available", usageUrl);
+        const picked = pickBestZaiSubscription(asRow(subRes.body).data);
+        if (limitResult) {
+          return picked?.planExpiresAt
+            ? { ...limitResult, planExpiresAt: picked.planExpiresAt }
+            : limitResult;
+        }
+        if (!picked) return empty("unavailable", usageUrl);
+        return {
+          ...empty(picked.expired ? "exhausted" : "available", usageUrl),
+          ...(picked.planExpiresAt ? { planExpiresAt: picked.planExpiresAt } : {}),
+        };
       }
     } catch {
+      if (limitResult) return limitResult;
       return empty("unknown", usageUrl);
     }
   }
+  if (limitResult) return limitResult;
   return empty("unknown", usageUrl);
 }
 
@@ -660,7 +730,13 @@ function parseRelayTokenUsage(body, usageUrl) {
   const root = asRow(body);
   if (root.code === false || root.success === false) return null;
   const data = asRow(root.data ?? root);
-  if (data.unlimited_quota === true) return empty("available", usageUrl);
+  const planExpiresAt = parsePlanExpiryDate(data.expires_at);
+  if (data.unlimited_quota === true) {
+    return {
+      ...empty("available", usageUrl),
+      ...(planExpiresAt ? { resetsAt: planExpiresAt, planExpiresAt } : {}),
+    };
+  }
   const available = asNum(data.total_available);
   const granted = asNum(data.total_granted);
   const used = asNum(data.total_used);
@@ -676,13 +752,14 @@ function parseRelayTokenUsage(body, usageUrl) {
     granted !== undefined && granted > 0
       ? Math.max(0, Math.min(100, Number(((remainingUnits * 100) / granted).toFixed(2))))
       : null;
-  const resetsAt = parseIsoDate(data.expires_at) ?? null;
+  const resetsAt = planExpiresAt ?? null;
   return {
     status: remainingUnits > 0 ? "available" : "exhausted",
     remainingPct,
     resetsAt,
     balances: [{ currency: "USD", amount: usd }],
     usageUrl,
+    ...(planExpiresAt ? { planExpiresAt } : {}),
   };
 }
 
@@ -697,12 +774,14 @@ function parseRelaySelfQuota(body, usageUrl) {
   const total = used !== undefined && used >= 0 ? quota + used : undefined;
   const remainingPct =
     total && total > 0 ? Math.max(0, Math.min(100, Number(((quota * 100) / total).toFixed(2)))) : null;
+  const planExpiresAt = parsePlanExpiryDate(data.expires_at ?? data.expired_time);
   return {
     status: quota > 0 ? "available" : "exhausted",
     remainingPct,
     resetsAt: null,
     balances: [{ currency: "USD", amount: usd }],
     usageUrl,
+    ...(planExpiresAt ? { planExpiresAt } : {}),
   };
 }
 
@@ -753,6 +832,14 @@ function parseSub2ApiUsage(body, usageUrl) {
   const exhausted =
     (remaining !== undefined && remaining <= 0) ||
     (remaining === undefined && remainingPct === 0);
+  const planExpiresAt = parsePlanExpiryDate(
+    sub.expires_at ??
+      sub.expire_at ??
+      sub.end_time ??
+      sub.valid_until ??
+      data.expires_at ??
+      data.expire_at,
+  );
   return {
     status: exhausted ? "exhausted" : "available",
     remainingPct,
@@ -760,6 +847,7 @@ function parseSub2ApiUsage(body, usageUrl) {
     ...(balances ? { balances } : {}),
     ...(windows.length ? { windows } : {}),
     usageUrl,
+    ...(planExpiresAt ? { planExpiresAt } : {}),
   };
 }
 
@@ -877,8 +965,14 @@ async function readRelayAccountQuota(baseUrl, apiKey, route, env = {}) {
       if (subRes.status >= 200 && subRes.status < 300) {
         const sub = asRow(subRes.body);
         const hardLimit = asNum(sub.hard_limit_usd ?? sub.system_hard_limit_usd);
+        const planExpiresAt = parsePlanExpiryDate(sub.access_until ?? sub.expires_at ?? sub.expire_at);
         if (hardLimit !== undefined && hardLimit >= 0) {
-          if (hardLimit >= 1e8) return empty("available", usageUrl);
+          if (hardLimit >= 1e8) {
+            return {
+              ...empty("available", usageUrl),
+              ...(planExpiresAt ? { planExpiresAt } : {}),
+            };
+          }
           const now = new Date();
           const start = new Date(now.getTime() - 99 * 86400_000).toISOString().slice(0, 10);
           const end = new Date(now.getTime() + 86400_000).toISOString().slice(0, 10);
@@ -903,6 +997,7 @@ async function readRelayAccountQuota(baseUrl, apiKey, route, env = {}) {
             resetsAt: null,
             balances: [{ currency: "USD", amount: remainingUsd }],
             usageUrl,
+            ...(planExpiresAt ? { planExpiresAt } : {}),
           };
         }
       }
@@ -1096,6 +1191,138 @@ function summarizeCodexRateLimits(result) {
   return empty("unknown");
 }
 
+async function fetchCodexLivePlanExpiry(codexHome, route) {
+  const auth = asRow(await readJsonSafe(path.join(codexHome, "auth.json")));
+  const tokens = asRow(auth.tokens);
+  const accessToken = typeof tokens.access_token === "string" ? tokens.access_token.trim() : "";
+  if (!accessToken) return { planExpiresAt: undefined, authExpired: false, accessTokenExpired: false };
+  const accJwt = decodeJwtPayload(accessToken);
+  const idJwt = decodeJwtPayload(tokens.id_token);
+  const expSec = typeof accJwt?.exp === "number" ? accJwt.exp : null;
+  const accessTokenExpired =
+    expSec !== null && Number.isFinite(expSec) && expSec * 1000 <= Date.now() + 30_000;
+  const accountId =
+    (typeof tokens.account_id === "string" && tokens.account_id.trim()) ||
+    (typeof accJwt?.["https://api.openai.com/auth"]?.chatgpt_account_id === "string" &&
+      accJwt["https://api.openai.com/auth"].chatgpt_account_id.trim()) ||
+    (typeof idJwt?.["https://api.openai.com/auth"]?.chatgpt_account_id === "string" &&
+      idJwt["https://api.openai.com/auth"].chatgpt_account_id.trim()) ||
+    "";
+  const headers = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    ...(accountId ? { "ChatGPT-Account-Id": accountId } : {}),
+  };
+  const subUrl = accountId
+    ? `https://chatgpt.com/backend-api/subscriptions?account_id=${encodeURIComponent(accountId)}`
+    : "https://chatgpt.com/backend-api/subscriptions";
+  try {
+    const subRes = await getQuotaJson(subUrl, accessToken, route, headers);
+    if (subRes.status === 401) {
+      return { planExpiresAt: undefined, authExpired: true, accessTokenExpired };
+    }
+    if (subRes.status >= 200 && subRes.status < 300) {
+      const body = asRow(subRes.body);
+      const ent = asRow(body.entitlement);
+      const planExpiresAt =
+        parsePlanExpiryDate(body.active_until) ??
+        parsePlanExpiryDate(ent.renews_at) ??
+        parsePlanExpiryDate(ent.cancels_at) ??
+        parsePlanExpiryDate(ent.expires_at);
+      if (planExpiresAt || body.is_active === false) {
+        return { planExpiresAt, authExpired: false, accessTokenExpired };
+      }
+    }
+  } catch {
+    // Fall through to accounts/check fallback.
+  }
+  try {
+    const checkRes = await getQuotaJson(
+      "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27",
+      accessToken,
+      route,
+      headers,
+    );
+    if (checkRes.status === 401) {
+      return { planExpiresAt: undefined, authExpired: true, accessTokenExpired };
+    }
+    if (checkRes.status >= 200 && checkRes.status < 300) {
+      const accounts = asRow(asRow(checkRes.body).accounts);
+      const entry = asRow(
+        (accountId && accounts[accountId]) || accounts.default || Object.values(accounts)[0],
+      );
+      const ent = asRow(entry.entitlement);
+      const planExpiresAt =
+        parsePlanExpiryDate(ent.renews_at) ??
+        parsePlanExpiryDate(ent.cancels_at) ??
+        parsePlanExpiryDate(ent.expires_at);
+      return { planExpiresAt, authExpired: false, accessTokenExpired };
+    }
+  } catch {
+    // Ignore live subscription lookup failures.
+  }
+  return { planExpiresAt: undefined, authExpired: false, accessTokenExpired };
+}
+
+async function runCodexAppServerProbe(baseCommand, childEnv, { refreshToken = false, includeSourceSubscription = false } = {}) {
+  let rateLimitsResult = null;
+  let sourcePlanExpiresAt;
+  let sourceSubDone = !includeSourceSubscription;
+  const res = await runJsonLineControl(
+    [...baseCommand, "app-server"],
+    childEnv,
+    { id: 1, method: "initialize", params: { clientInfo: { name: "paseo_quota", version: "1.0" } } },
+    (msg, send) => {
+      if (msg.id !== 1 && msg.id !== 2 && msg.id !== 3 && msg.id !== 4) return undefined;
+      if (msg.id === 4) {
+        sourceSubDone = true;
+        if (!msg.error) {
+          sourcePlanExpiresAt = parsePlanExpiryDate(asRow(msg.result).planExpiresAt);
+        }
+        if (rateLimitsResult) {
+          return sourcePlanExpiresAt
+            ? { ...rateLimitsResult, planExpiresAt: sourcePlanExpiresAt }
+            : rateLimitsResult;
+        }
+        return undefined;
+      }
+      if (msg.error) {
+        const em = String(asRow(msg.error).message || "");
+        return empty(
+          /(?:\b401\b|not authenticated|not logged in|authentication required)/i.test(em)
+            ? "unavailable"
+            : "unknown",
+        );
+      }
+      if (msg.id === 1) {
+        send({ method: "initialized" });
+        send({ id: 2, method: "account/read", params: { refreshToken } });
+      } else if (msg.id === 2) {
+        if (asRow(asRow(msg.result).account).type !== "chatgpt") return empty("unavailable");
+        send({ id: 3, method: "account/rateLimits/read" });
+        if (includeSourceSubscription) {
+          send({ id: 4, method: "paseo/subscription/read" });
+        }
+      } else {
+        rateLimitsResult = summarizeCodexRateLimits(msg.result);
+        if (sourceSubDone) {
+          return sourcePlanExpiresAt
+            ? { ...rateLimitsResult, planExpiresAt: sourcePlanExpiresAt }
+            : rateLimitsResult;
+        }
+      }
+    },
+    undefined,
+    os.tmpdir(),
+    18_000,
+  ).catch(() => empty("unknown"));
+  if (res.status === "unknown" && rateLimitsResult) {
+    return sourcePlanExpiresAt
+      ? { ...rateLimitsResult, planExpiresAt: sourcePlanExpiresAt }
+      : rateLimitsResult;
+  }
+  return res;
+}
+
 async function probeCodexOfficial(providerId, account, config, providers, route) {
   const env = asStringRecord(config.env);
   const codexHome = expandHome(env.CODEX_HOME || process.env.CODEX_HOME || path.join(os.homedir(), ".codex"));
@@ -1141,39 +1368,38 @@ async function probeCodexOfficial(providerId, account, config, providers, route)
         ? builtin.command
         : [findCli(process.platform === "win32" ? ["codex.exe", "codex.cmd", "codex"] : ["codex"])];
 
-  const appServerRes = await runJsonLineControl(
-    [...baseCommand, "app-server"],
-    childEnv,
-    { id: 1, method: "initialize", params: { clientInfo: { name: "paseo_quota", version: "1.0" } } },
-    (msg, send) => {
-      if (msg.id !== 1 && msg.id !== 2 && msg.id !== 3) return undefined;
-      if (msg.error) {
-        const em = String(asRow(msg.error).message || "");
-        return empty(
-          /(?:\b401\b|not authenticated|not logged in|authentication required)/i.test(em)
-            ? "unavailable"
-            : "unknown",
-        );
-      }
-      if (msg.id === 1) {
-        send({ method: "initialized" });
-        send({ id: 2, method: "account/read", params: { refreshToken: false } });
-      } else if (msg.id === 2) {
-        if (asRow(asRow(msg.result).account).type !== "chatgpt") return empty("unavailable");
-        send({ id: 3, method: "account/rateLimits/read" });
-      } else {
-        return summarizeCodexRateLimits(msg.result);
-      }
-    },
-    undefined,
-    os.tmpdir(),
-    18_000,
-  ).catch(() => empty("unknown"));
+  if (env.PASEO_CODEX_SOURCE_SERVER) {
+    return runCodexAppServerProbe(baseCommand, childEnv, {
+      refreshToken: false,
+      includeSourceSubscription: true,
+    });
+  }
 
-  if (appServerRes.status !== "unknown") return appServerRes;
+  const preTokens = asRow(auth.tokens);
+  const preAccess = typeof preTokens.access_token === "string" ? preTokens.access_token.trim() : "";
+  const preExp = typeof decodeJwtPayload(preAccess)?.exp === "number" ? decodeJwtPayload(preAccess).exp : null;
+  const preExpired = preExp !== null && Number.isFinite(preExp) && preExp * 1000 <= Date.now() + 30_000;
 
-  if (!env.PASEO_CODEX_SOURCE_SERVER) {
-    const tokens = asRow(auth.tokens);
+  let appServerRes;
+  let subInfo;
+  if (preExpired) {
+    appServerRes = await runCodexAppServerProbe(baseCommand, childEnv, { refreshToken: true });
+    subInfo = await fetchCodexLivePlanExpiry(codexHome, route);
+  } else {
+    [appServerRes, subInfo] = await Promise.all([
+      runCodexAppServerProbe(baseCommand, childEnv, { refreshToken: false }),
+      fetchCodexLivePlanExpiry(codexHome, route),
+    ]);
+    if (subInfo.authExpired) {
+      const refreshed = await runCodexAppServerProbe(baseCommand, childEnv, { refreshToken: true });
+      if (refreshed.status !== "unknown") appServerRes = refreshed;
+      subInfo = await fetchCodexLivePlanExpiry(codexHome, route);
+    }
+  }
+
+  if (appServerRes.status === "unknown") {
+    const freshAuth = asRow(await readJsonSafe(path.join(codexHome, "auth.json")));
+    const tokens = asRow(freshAuth.tokens);
     const accessToken = typeof tokens.access_token === "string" ? tokens.access_token.trim() : "";
     if (accessToken) {
       const accountId = typeof tokens.account_id === "string" ? tokens.account_id.trim() : "";
@@ -1187,17 +1413,20 @@ async function probeCodexOfficial(providerId, account, config, providers, route)
             ...(accountId ? { "ChatGPT-Account-Id": accountId } : {}),
           },
         );
-        if (res.status === 401 || res.status === 403) return empty("unavailable");
-        if (res.status >= 200 && res.status < 300) {
+        if (res.status === 401 || res.status === 403) appServerRes = empty("unavailable");
+        else if (res.status >= 200 && res.status < 300) {
           const parsed = parseWhamUsageBody(res.body);
-          if (parsed) return parsed;
+          if (parsed) appServerRes = parsed;
         }
       } catch {
         // Keep appServerRes.
       }
     }
   }
-  return appServerRes;
+
+  return subInfo?.planExpiresAt
+    ? { ...appServerRes, planExpiresAt: subInfo.planExpiresAt }
+    : appServerRes;
 }
 
 function parseClaudeUsageBody(raw) {

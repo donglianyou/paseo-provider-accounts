@@ -1,8 +1,9 @@
-const { spawn } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
 const { existsSync, readFileSync } = require("node:fs");
 const { createConnection, createServer } = require("node:net");
 const { homedir } = require("node:os");
 const path = require("node:path");
+const readline = require("node:readline");
 
 const [socket, paseoHome, sourceId, providerId, ...args] = process.argv.slice(1);
 const identity = readFileSync(path.join(paseoHome, "server-id"), "utf8").trim();
@@ -190,6 +191,114 @@ const server = createServer((incoming) => {
   incoming.pipe(executor).pipe(incoming);
 });
 
+function decodeJwtPayload(token) {
+  if (typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length < 2 || !parts[1]) return null;
+  try {
+    const norm = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    return JSON.parse(Buffer.from(norm + "=".repeat((4 - (norm.length % 4)) % 4), "base64").toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function parseIsoTime(value) {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return new Date(value > 1e12 ? value : value * 1000).toISOString();
+  }
+  if (typeof value === "string" && value.trim()) {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms) && ms > 0) return new Date(ms).toISOString();
+  }
+  return null;
+}
+
+function fetchJsonForQuota(endpoint, headers, proxy) {
+  if (proxy) {
+    return new Promise((resolve) => {
+      const childProc = execFile(
+        process.platform === "win32" ? "curl.exe" : "curl",
+        ["--disable", "--proto", "=https", "--silent", "--max-time", "6", "--noproxy", "", "--header", "@-", "--write-out", "\n%{http_code}", endpoint],
+        { env: { ...process.env, https_proxy: proxy, HTTPS_PROXY: proxy }, timeout: 8000, maxBuffer: 256 * 1024 },
+        (err, stdout) => {
+          if (err || typeof stdout !== "string") return resolve({ status: 0, body: null });
+          const end = stdout.lastIndexOf("\n");
+          const status = Number(stdout.slice(end + 1));
+          if (status < 200 || status >= 300) return resolve({ status, body: null });
+          try {
+            resolve({ status, body: JSON.parse(stdout.slice(0, end)) });
+          } catch {
+            resolve({ status, body: null });
+          }
+        },
+      );
+      childProc.stdin?.on("error", () => {});
+      childProc.stdin?.end(Object.entries(headers).map(([k, v]) => `${k}: ${v}\n`).join(""));
+    });
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  return fetch(endpoint, { redirect: "error", signal: controller.signal, headers })
+    .then(async (res) => ({ status: res.status, body: res.ok ? await res.json().catch(() => null) : null }))
+    .catch(() => ({ status: 0, body: null }))
+    .finally(() => clearTimeout(timer));
+}
+
+async function readSourceSubscription() {
+  try {
+    const raw = JSON.parse(readFileSync(path.join(rawCodexHome, "auth.json"), "utf8"));
+    const token = typeof raw?.tokens?.access_token === "string" ? raw.tokens.access_token.trim() : "";
+    if (!token) return { isActive: false, planType: null, planExpiresAt: null };
+    const accJwt = decodeJwtPayload(token);
+    const idJwt = decodeJwtPayload(raw?.tokens?.id_token);
+    const accountId =
+      (typeof raw?.tokens?.account_id === "string" && raw.tokens.account_id.trim()) ||
+      (typeof accJwt?.["https://api.openai.com/auth"]?.chatgpt_account_id === "string" &&
+        accJwt["https://api.openai.com/auth"].chatgpt_account_id.trim()) ||
+      (typeof idJwt?.["https://api.openai.com/auth"]?.chatgpt_account_id === "string" &&
+        idJwt["https://api.openai.com/auth"].chatgpt_account_id.trim()) ||
+      "";
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/json",
+      "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      ...(accountId ? { "ChatGPT-Account-Id": accountId } : {}),
+    };
+    const proxy = env.HTTPS_PROXY || env.ALL_PROXY || env.https_proxy || env.all_proxy || "";
+    const subUrl = accountId
+      ? `https://chatgpt.com/backend-api/subscriptions?account_id=${encodeURIComponent(accountId)}`
+      : "https://chatgpt.com/backend-api/subscriptions";
+    const subRes = await fetchJsonForQuota(subUrl, headers, proxy);
+    if (subRes.status >= 200 && subRes.status < 300 && subRes.body && typeof subRes.body === "object") {
+      const b = subRes.body;
+      const ent = b.entitlement && typeof b.entitlement === "object" ? b.entitlement : {};
+      const planExpiresAt =
+        parseIsoTime(b.active_until) ||
+        parseIsoTime(ent.renews_at) ||
+        parseIsoTime(ent.cancels_at) ||
+        parseIsoTime(ent.expires_at);
+      const isActive = b.is_active === true || ent.has_active_subscription === true;
+      const planType = typeof b.plan_type === "string" && b.plan_type.trim() ? b.plan_type.trim() : null;
+      if (planExpiresAt || !isActive) return { isActive, planType, planExpiresAt };
+    }
+    const checkRes = await fetchJsonForQuota("https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27", headers, proxy);
+    if (checkRes.status >= 200 && checkRes.status < 300 && checkRes.body && typeof checkRes.body === "object") {
+      const accounts = checkRes.body.accounts && typeof checkRes.body.accounts === "object" ? checkRes.body.accounts : {};
+      const entry = (accountId && accounts[accountId]) || accounts.default || Object.values(accounts)[0];
+      const ent = entry?.entitlement && typeof entry.entitlement === "object" ? entry.entitlement : {};
+      return {
+        isActive: ent.has_active_subscription === true,
+        planType: typeof entry?.account?.plan_type === "string" ? entry.account.plan_type : null,
+        planExpiresAt: parseIsoTime(ent.renews_at) || parseIsoTime(ent.cancels_at) || parseIsoTime(ent.expires_at),
+      };
+    }
+  } catch {
+    // Non-fatal: quota still returns rate limits.
+  }
+  return { isActive: false, planType: null, planExpiresAt: null };
+}
+
 function startCodex() {
   // Emit the bridge port line before piping child output, and isolate child stdio
   // through dedicated pipes so Node's O_NONBLOCK flag on process.stdout/stderr is
@@ -200,7 +309,16 @@ function startCodex() {
     stdio: ["pipe", "pipe", "pipe"],
     env,
   });
-  child.stdout.pipe(process.stdout, { end: false });
+  if (socket === "quota") {
+    const childLines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    childLines.on("line", (line) => {
+      if (!shuttingDown && !process.stdout.destroyed) {
+        process.stdout.write(`${line}\n`);
+      }
+    });
+  } else {
+    child.stdout.pipe(process.stdout, { end: false });
+  }
   child.stderr.pipe(process.stderr, { end: false });
   child.stdout.on("end", () => {
     if (shuttingDown || !child || child.exitCode !== null || child.signalCode !== null) return;
@@ -214,9 +332,33 @@ function startCodex() {
   });
   process.stdout.on("error", () => shutdown(1));
   process.stderr.on("error", () => shutdown(1));
-  process.stdin.pipe(child.stdin);
-  process.stdin.on("end", () => shutdown(0));
-  process.stdin.on("close", () => shutdown(0));
+  if (socket === "quota") {
+    const stdinLines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    stdinLines.on("line", (line) => {
+      let msg = null;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        // Forward non-JSON lines unchanged.
+      }
+      if (msg && msg.method === "paseo/subscription/read" && msg.id !== undefined) {
+        void readSourceSubscription().then((result) => {
+          if (!shuttingDown && !process.stdout.destroyed) {
+            process.stdout.write(`${JSON.stringify({ id: msg.id, result })}\n`);
+          }
+        });
+        return;
+      }
+      if (child && !child.stdin.destroyed) {
+        child.stdin.write(`${line}\n`);
+      }
+    });
+    stdinLines.on("close", () => shutdown(0));
+  } else {
+    process.stdin.pipe(child.stdin);
+    process.stdin.on("end", () => shutdown(0));
+    process.stdin.on("close", () => shutdown(0));
+  }
   process.stdin.on("error", () => shutdown(1));
   child.stdin.on("error", () => shutdown(1));
   process.on("SIGINT", () => shutdown(0));

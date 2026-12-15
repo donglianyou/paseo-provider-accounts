@@ -256,9 +256,11 @@ export default function contribute(server: PluginServerContext) {
     return readCodexQuota(provider, config.providers ?? {});
   });
 
-  server.handle(listAccountsRpc, async (_input, { paseo }) => {
+  server.handle(listAccountsRpc, async (input, { paseo }) => {
     ensureReconciledOnce(paseo);
-    return modelMonitor.withUpdates(await listAccounts(paseo));
+    return modelMonitor.withUpdates(
+      await listAccounts(paseo, { refreshExpiry: input.refreshExpiry }),
+    );
   });
 
   server.handle(getCheckinStateRpc, async (_input, { paseo }) => {

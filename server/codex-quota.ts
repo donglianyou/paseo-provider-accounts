@@ -7,6 +7,7 @@ import { z } from "zod";
 import {
   PROVIDER_ID_REGEX,
   readCodexSourceBinding,
+  tryNormalizePlanExpiresAt,
   type AccountQuotaResult,
   type CodexQuota,
 } from "../shared/contracts";
@@ -17,6 +18,7 @@ import {
   resolveCodexExecutable,
   type RawProviderConfig,
 } from "./accounts";
+import { fetchCodexLiveSubscription, readCodexAuthTokens } from "./codex-subscription";
 import { getQuotaJson, type AccountQuotaRoute } from "./quota-http";
 
 const unknownQuota: CodexQuota = { status: "unknown", remainingPct: null, resetsAt: null };
@@ -287,14 +289,56 @@ export async function readCodexAccountQuota(
   const pending = inFlight.get(key);
   if (pending) return pending;
   const task = (async (): Promise<AccountQuotaResult> => {
-    const appServerResult = await queryAppServer(launch).catch(() => unknownQuota);
-    if (appServerResult.status !== "unknown") return appServerResult;
-    // Fallback to ChatGPT's direct usage endpoint when codex app-server is unavailable or times out.
-    if (!launch.env.PASEO_CODEX_SOURCE_SERVER && launch.env.CODEX_HOME) {
-      const httpFallback = await queryCodexWhamHttp(launch.env.CODEX_HOME, route);
-      if (httpFallback && httpFallback.status !== "unknown") return httpFallback;
+    const isSourceBound = Boolean(launch.env.PASEO_CODEX_SOURCE_SERVER);
+    const localCodexHome = !isSourceBound ? launch.env.CODEX_HOME : undefined;
+
+    if (localCodexHome) {
+      const tokens = await readCodexAuthTokens(localCodexHome);
+      let appServerResult: AccountQuotaResult;
+      let subResult: Awaited<ReturnType<typeof fetchCodexLiveSubscription>>;
+
+      if (tokens?.accessTokenExpired) {
+        // Refresh the expired OAuth token via codex app-server first so the live
+        // subscription query uses the updated access token from auth.json.
+        appServerResult = await queryAppServer(launch, { refreshToken: true }).catch(
+          () => unknownQuota,
+        );
+        subResult = await fetchCodexLiveSubscription(localCodexHome, route).catch(() => ({
+          subscription: null,
+        }));
+      } else {
+        [appServerResult, subResult] = await Promise.all([
+          queryAppServer(launch, { refreshToken: false }).catch(() => unknownQuota),
+          fetchCodexLiveSubscription(localCodexHome, route).catch(() => ({
+            subscription: null,
+          })),
+        ]);
+        if (subResult.authExpired) {
+          const refreshed = await queryAppServer(launch, { refreshToken: true }).catch(
+            () => unknownQuota,
+          );
+          if (refreshed.status !== "unknown") appServerResult = refreshed;
+          subResult = await fetchCodexLiveSubscription(localCodexHome, route).catch(() => ({
+            subscription: null,
+          }));
+        }
+      }
+
+      if (appServerResult.status === "unknown") {
+        const httpFallback = await queryCodexWhamHttp(localCodexHome, route);
+        if (httpFallback && httpFallback.status !== "unknown") {
+          appServerResult = httpFallback;
+        }
+      }
+
+      const planExpiresAt = subResult.subscription?.planExpiresAt ?? undefined;
+      return planExpiresAt ? { ...appServerResult, planExpiresAt } : appServerResult;
     }
-    return appServerResult;
+
+    return queryAppServer(launch, {
+      refreshToken: false,
+      includeSourceSubscription: isSourceBound,
+    }).catch(() => unknownQuota);
   })().finally(() => inFlight.delete(key));
   inFlight.set(key, task);
   return task;
@@ -310,13 +354,18 @@ export async function readCodexQuota(provider: string, providers: Providers): Pr
 }
 
 const replySchema = z.object({
-  id: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+  id: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
   error: z.object({ message: z.string() }).optional(),
   result: z.unknown().optional(),
 });
 const accountResultSchema = z.object({ account: z.object({ type: z.string() }).nullable() });
 
-async function queryAppServer({ command, env }: Launch): Promise<AccountQuotaResult> {
+async function queryAppServer(
+  { command, env }: Launch,
+  options: { refreshToken?: boolean; includeSourceSubscription?: boolean } = {},
+): Promise<AccountQuotaResult> {
+  const refreshToken = Boolean(options.refreshToken);
+  const includeSourceSubscription = Boolean(options.includeSourceSubscription);
   const child = spawnProcess(command[0]!, [...command.slice(1), "app-server"], {
     env,
     stdio: "pipe",
@@ -325,6 +374,10 @@ async function queryAppServer({ command, env }: Launch): Promise<AccountQuotaRes
   child.stderr.resume();
   const stop = () => lines.close();
   const timeout = setTimeout(stop, 18_000);
+  let subGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  let rateLimitsResult: AccountQuotaResult | null = null;
+  let sourcePlanExpiresAt: string | undefined;
+  let sourceSubDone = !includeSourceSubscription;
   const send = (message: object) => child.stdin.write(JSON.stringify(message) + "\n");
   child.once("error", stop);
   child.stdin.on("error", stop);
@@ -344,6 +397,21 @@ async function queryAppServer({ command, env }: Launch): Promise<AccountQuotaRes
       const result = replySchema.safeParse(json);
       if (!result.success) continue;
       const reply = result.data;
+      if (reply.id === 4) {
+        sourceSubDone = true;
+        if (!reply.error && reply.result && typeof reply.result === "object") {
+          const rawExpiry = (reply.result as Record<string, unknown>).planExpiresAt;
+          if (typeof rawExpiry === "string") {
+            sourcePlanExpiresAt = tryNormalizePlanExpiresAt(rawExpiry) ?? undefined;
+          }
+        }
+        if (rateLimitsResult) {
+          return sourcePlanExpiresAt
+            ? { ...rateLimitsResult, planExpiresAt: sourcePlanExpiresAt }
+            : rateLimitsResult;
+        }
+        continue;
+      }
       if (reply.error) {
         return /(?:\b401\b|not authenticated|not logged in|authentication required)/i.test(
           reply.error.message,
@@ -353,19 +421,34 @@ async function queryAppServer({ command, env }: Launch): Promise<AccountQuotaRes
       }
       if (reply.id === 1) {
         send({ method: "initialized" });
-        send({ id: 2, method: "account/read", params: { refreshToken: false } });
+        send({ id: 2, method: "account/read", params: { refreshToken } });
       } else if (reply.id === 2) {
         const auth = accountResultSchema.safeParse(reply.result);
         if (!auth.success) return unknownQuota;
         if (auth.data.account?.type !== "chatgpt") return unavailable;
         send({ id: 3, method: "account/rateLimits/read" });
+        if (includeSourceSubscription) {
+          send({ id: 4, method: "paseo/subscription/read" });
+        }
       } else {
-        return summarizeCodexAccountQuota(reply.result);
+        rateLimitsResult = summarizeCodexAccountQuota(reply.result);
+        if (sourceSubDone) {
+          return sourcePlanExpiresAt
+            ? { ...rateLimitsResult, planExpiresAt: sourcePlanExpiresAt }
+            : rateLimitsResult;
+        }
+        subGraceTimer = setTimeout(stop, 5_000);
       }
+    }
+    if (rateLimitsResult) {
+      return sourcePlanExpiresAt
+        ? { ...rateLimitsResult, planExpiresAt: sourcePlanExpiresAt }
+        : rateLimitsResult;
     }
     return unknownQuota;
   } finally {
     clearTimeout(timeout);
+    if (subGraceTimer) clearTimeout(subGraceTimer);
     lines.close();
     child.stdin.end();
     if (child.exitCode === null && child.signalCode === null) {

@@ -25,6 +25,7 @@ export async function getQuotaJson(
   extraHeaders: Record<string, string> = {},
   method: "GET" | "POST" = "GET",
   body?: unknown,
+  timeoutMs = 8500,
 ): Promise<QuotaResponse> {
   const url = new URL(endpoint);
   if (url.protocol !== "https:" || url.username || url.password)
@@ -41,10 +42,11 @@ export async function getQuotaJson(
     if (!/^[a-z0-9-]+$/i.test(name) || /[\r\n]/.test(value))
       throw new Error("Invalid quota header");
   }
+  const effectiveTimeoutMs = Math.max(1000, Math.trunc(timeoutMs));
   const proxy = await accountProxy(route);
-  if (proxy) return getThroughProxy(endpoint, headers, proxy, method, serializedBody);
+  if (proxy) return getThroughProxy(endpoint, headers, proxy, method, serializedBody, effectiveTimeoutMs);
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8500);
+  const timeout = setTimeout(() => controller.abort(), effectiveTimeoutMs);
   try {
     const response = await fetch(endpoint, {
       redirect: "error",
@@ -70,6 +72,7 @@ async function getThroughProxy(
   proxy: string,
   method: "GET" | "POST",
   serializedBody?: string,
+  timeoutMs = 8500,
 ): Promise<QuotaResponse> {
   if (
     !["https:", "http:", "socks:", "socks5:", "socks5h:", "socks4:", "socks4a:"].includes(
@@ -77,6 +80,7 @@ async function getThroughProxy(
     )
   )
     throw new Error("Invalid account proxy");
+  const maxSecs = String(Math.max(2, Math.ceil(timeoutMs / 1000)));
   // curl handles the SOCKS and HTTP routes supported by the plugin. Credentials travel on stdin.
   const launch = promisify(execFile)(
     process.platform === "win32" ? "curl.exe" : "curl",
@@ -86,7 +90,7 @@ async function getThroughProxy(
       "=https",
       "--silent",
       "--max-time",
-      "9",
+      maxSecs,
       "--noproxy",
       "",
       "--header",
@@ -98,7 +102,7 @@ async function getThroughProxy(
     ],
     {
       env: { ...process.env, https_proxy: proxy, HTTPS_PROXY: proxy },
-      timeout: 11000,
+      timeout: timeoutMs + 2500,
       maxBuffer: 256 * 1024,
     },
   );

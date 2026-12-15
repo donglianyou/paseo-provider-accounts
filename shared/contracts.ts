@@ -1440,6 +1440,69 @@ export function classifyPlanExpiration(
   return "active";
 }
 
+export function resolveAccountPlanExpiration(
+  manualRaw: string | null | undefined,
+  detectedRaw: string | null | undefined,
+  nowMs = Date.now(),
+): { planExpiresAt: string | null; planExpiresAtSource: "manual" | "auto" | null } {
+  const manual = tryNormalizePlanExpiresAt(manualRaw);
+  const detected = tryNormalizePlanExpiresAt(detectedRaw);
+  if (manual && detected) {
+    const manualMs = Date.parse(manual);
+    const detectedMs = Date.parse(detected);
+    // When a saved manual/synced expiration is already in the past but live detection reports
+    // an active future expiration (e.g. after renewing or topping up), prefer the live date.
+    if (
+      Number.isFinite(manualMs) &&
+      Number.isFinite(detectedMs) &&
+      manualMs <= nowMs &&
+      detectedMs > nowMs
+    ) {
+      return { planExpiresAt: detected, planExpiresAtSource: "auto" };
+    }
+    return { planExpiresAt: manual, planExpiresAtSource: "manual" };
+  }
+  if (manual) return { planExpiresAt: manual, planExpiresAtSource: "manual" };
+  if (detected) return { planExpiresAt: detected, planExpiresAtSource: "auto" };
+  return { planExpiresAt: null, planExpiresAtSource: null };
+}
+
+export function resolveDisplayPlanExpiration(
+  account: Pick<ManagedAccount, "planExpiresAt" | "planExpiresAtSource">,
+  livePlanExpiresAt: string | null | undefined,
+  nowMs = Date.now(),
+): { planExpiresAt: string | null; planExpiresAtSource: "manual" | "auto" | null } {
+  const stored = tryNormalizePlanExpiresAt(account.planExpiresAt);
+  const live = tryNormalizePlanExpiresAt(livePlanExpiresAt);
+  const storedSource: "manual" | "auto" | null = stored
+    ? account.planExpiresAtSource === "auto"
+      ? "auto"
+      : "manual"
+    : null;
+  if (!stored) {
+    return live
+      ? { planExpiresAt: live, planExpiresAtSource: "auto" }
+      : { planExpiresAt: null, planExpiresAtSource: null };
+  }
+  if (!live) {
+    return { planExpiresAt: stored, planExpiresAtSource: storedSource };
+  }
+  if (storedSource === "auto") {
+    return { planExpiresAt: live, planExpiresAtSource: "auto" };
+  }
+  const storedMs = Date.parse(stored);
+  const liveMs = Date.parse(live);
+  if (
+    Number.isFinite(storedMs) &&
+    Number.isFinite(liveMs) &&
+    storedMs <= nowMs &&
+    liveMs > nowMs
+  ) {
+    return { planExpiresAt: live, planExpiresAtSource: "auto" };
+  }
+  return { planExpiresAt: stored, planExpiresAtSource: storedSource };
+}
+
 export function formatAntigravityPlanType(authMethod: string | null | undefined): string | null {
   const trimmed = authMethod?.trim() ?? "";
   if (!trimmed) return null;
@@ -1678,7 +1741,9 @@ export const codexPoolMembersRpc = defineRpc({
 
 export const listAccountsRpc = defineRpc({
   name: "accounts.list",
-  input: z.object({}),
+  input: z.object({
+    refreshExpiry: z.boolean().optional(),
+  }),
   output: ListAccountsOutputSchema,
 });
 

@@ -1,4 +1,11 @@
 import { codexPoolMembers, readCodexQuota, summarizeCodexQuota } from "./codex-quota";
+import {
+  fetchCodexLiveSubscription,
+  parseCodexAccountsCheckPayload,
+  parseCodexSubscriptionPayload,
+} from "./codex-subscription";
+import { resetPlanExpiryCacheForTest } from "./plan-expiry-cache";
+import { readAccountQuota } from "./account-quota";
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -2418,5 +2425,233 @@ process.exit(0);
     expect(summary.email).toBe("pro@example.com");
     expect(summary.planType).toBe("pro");
     expect(summary.planExpiresAt).toBe("2027-01-04T03:30:42.000Z");
+  });
+
+  test("parseCodexSubscriptionPayload and fetchCodexLiveSubscription parse renewed ChatGPT subscriptions and fallback", async () => {
+    expect(
+      parseCodexSubscriptionPayload({
+        plan_type: "pro",
+        is_active: true,
+        active_until: "2027-01-15T06:28:14Z",
+        entitlement: {
+          has_active_subscription: true,
+          renews_at: "2027-01-15T06:28:14+00:00",
+          expires_at: "2027-01-15T12:28:14+00:00",
+        },
+      }),
+    ).toEqual({
+      isActive: true,
+      planType: "pro",
+      planExpiresAt: "2027-01-15T06:28:14.000Z",
+    });
+
+    expect(
+      parseCodexAccountsCheckPayload(
+        {
+          accounts: {
+            "acc-team": {
+              account: { plan_type: "self_serve_business_prolite" },
+              entitlement: {
+                has_active_subscription: true,
+                renews_at: "2027-01-10T17:13:42+00:00",
+              },
+            },
+          },
+        },
+        "acc-team",
+      ),
+    ).toEqual({
+      isActive: true,
+      planType: "self_serve_business_prolite",
+      planExpiresAt: "2027-01-10T17:13:42.000Z",
+    });
+
+    const sandbox = await mkdtemp(path.join(os.tmpdir(), "paseo-codex-sub-"));
+    try {
+      await writeFile(
+        path.join(sandbox, "auth.json"),
+        JSON.stringify({
+          auth_mode: "chatgpt",
+          tokens: {
+            access_token: "live-access-token",
+            account_id: "acc-123",
+          },
+        }),
+      );
+      const fetchMock = vi.fn(async (url: string) => {
+        if (url === "https://chatgpt.com/backend-api/subscriptions?account_id=acc-123") {
+          return Response.json({
+            plan_type: "pro",
+            is_active: true,
+            active_until: "2027-01-15T06:28:14Z",
+          });
+        }
+        return new Response(null, { status: 404 });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      try {
+        const res = await fetchCodexLiveSubscription(sandbox);
+        expect(res.subscription).toEqual({
+          isActive: true,
+          planType: "pro",
+          planExpiresAt: "2027-01-15T06:28:14.000Z",
+        });
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("listAccounts refreshes stale expired Codex JWT expiry from live subscription and caches across reloads", async () => {
+    resetPlanExpiryCacheForTest();
+    const sandbox = await mkdtemp(path.join(os.tmpdir(), "paseo-codex-live-list-"));
+    try {
+      const codexHome = path.join(sandbox, ".codex-renewed");
+      await mkdir(codexHome, { recursive: true });
+      const staleIdPayload = Buffer.from(
+        JSON.stringify({
+          email: "renewed@example.com",
+          "https://api.openai.com/auth": {
+            chatgpt_account_id: "acc-renewed",
+            chatgpt_plan_type: "pro",
+            chatgpt_subscription_active_until: "2020-01-01T00:00:00+00:00",
+          },
+        }),
+      ).toString("base64url");
+      await writeFile(
+        path.join(codexHome, "auth.json"),
+        JSON.stringify({
+          auth_mode: "chatgpt",
+          tokens: {
+            access_token: "tok_access",
+            id_token: `hdr.${staleIdPayload}.sig`,
+            account_id: "acc-renewed",
+          },
+        }),
+      );
+
+      const futureExpiry = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+      const renewedAgainExpiry = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
+      const fakePaseo = {
+        config: {
+          get: async () => ({
+            config: {
+              providers: {
+                "codex-renewed": {
+                  extends: "codex",
+                  label: "Codex Renewed",
+                  env: {
+                    CODEX_HOME: codexHome,
+                    PASEO_ACCOUNT_PLAN_EXPIRES_AT: "2020-01-01T00:00:00.000Z",
+                  },
+                },
+              },
+            },
+          }),
+        },
+        providers: {
+          snapshot: async () => ({ entries: [{ provider: "codex-renewed", status: "ready" }] }),
+        },
+      } as unknown as PluginHandlerContext["paseo"];
+
+      let callCount = 0;
+      const fetchSub = vi.fn(async () => {
+        callCount += 1;
+        return {
+          subscription: {
+            isActive: true,
+            planType: "pro",
+            planExpiresAt: callCount === 1 ? futureExpiry : renewedAgainExpiry,
+          },
+        };
+      });
+
+      const first = await listAccounts(fakePaseo, { fetchCodexSubscription: fetchSub });
+      const acc1 = first.accounts.find((a) => a.id === "codex-renewed");
+      expect(acc1?.planExpiresAt).toBe(futureExpiry);
+      expect(acc1?.planExpiresAtSource).toBe("auto");
+      expect(fetchSub).toHaveBeenCalledTimes(1);
+
+      // Second normal load hits the 5-minute cache for active future expiry without re-querying.
+      const second = await listAccounts(fakePaseo, { fetchCodexSubscription: fetchSub });
+      const acc2 = second.accounts.find((a) => a.id === "codex-renewed");
+      expect(acc2?.planExpiresAt).toBe(futureExpiry);
+      expect(fetchSub).toHaveBeenCalledTimes(1);
+
+      // Explicit refresh bypasses the cache and picks up the newer renewal date.
+      const third = await listAccounts(fakePaseo, {
+        refreshExpiry: true,
+        fetchCodexSubscription: fetchSub,
+      });
+      const acc3 = third.accounts.find((a) => a.id === "codex-renewed");
+      expect(acc3?.planExpiresAt).toBe(renewedAgainExpiry);
+      expect(fetchSub).toHaveBeenCalledTimes(2);
+    } finally {
+      resetPlanExpiryCacheForTest();
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  });
+
+  test("readAccountQuota caches renewed relay planExpiresAt so listAccounts stops showing expired manual expiry", async () => {
+    resetPlanExpiryCacheForTest();
+    const renewedIso = new Date(Date.now() + 45 * 24 * 60 * 60 * 1000).toISOString();
+    const fakePaseo = {
+      config: {
+        get: async () => ({
+          config: {
+            providers: {
+              "relay-renewed": {
+                extends: "claude",
+                label: "Sub2API Renewed",
+                env: {
+                  ANTHROPIC_BASE_URL: "https://sub2-renewed.example.com",
+                  ANTHROPIC_AUTH_TOKEN: "sk-renewed",
+                  PASEO_ACCOUNT_PLAN_EXPIRES_AT: "2020-01-01T00:00:00.000Z",
+                },
+              },
+            },
+          },
+        }),
+      },
+      providers: {
+        snapshot: async () => ({ entries: [{ provider: "relay-renewed", status: "ready" }] }),
+      },
+    } as unknown as PluginHandlerContext["paseo"];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "https://sub2-renewed.example.com/v1/usage") {
+          return Response.json({
+            remaining: 50,
+            subscription: {
+              daily_usage_usd: 1,
+              daily_limit_usd: 10,
+              expires_at: renewedIso,
+            },
+          });
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+    try {
+      const before = await listAccounts(fakePaseo);
+      expect(before.accounts.find((a) => a.id === "relay-renewed")?.planExpiresAt).toBe(
+        "2020-01-01T00:00:00.000Z",
+      );
+
+      const quota = await readAccountQuota(fakePaseo, "relay-renewed");
+      expect(quota.planExpiresAt).toBe(renewedIso);
+
+      const after = await listAccounts(fakePaseo);
+      const refreshed = after.accounts.find((a) => a.id === "relay-renewed");
+      expect(refreshed?.planExpiresAt).toBe(renewedIso);
+      expect(refreshed?.planExpiresAtSource).toBe("auto");
+    } finally {
+      vi.unstubAllGlobals();
+      resetPlanExpiryCacheForTest();
+    }
   });
 });

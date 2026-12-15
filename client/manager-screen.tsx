@@ -47,6 +47,7 @@ import {
   logoutAccountRpc,
   pollLoginRpc,
   remoteRelayQuotaRpc,
+  resolveDisplayPlanExpiration,
   runCheckinRpc,
   saveAccountRpc,
   saveFleetCheckinRpc,
@@ -434,6 +435,16 @@ export function AccountsManagerView({
     generation: number;
     data: ListAccountsOutput;
   } | null>(null);
+  const [livePlanExpiryByKey, setLivePlanExpiryByKey] = useState<Record<string, string>>({});
+  const clearLivePlanExpiry = useCallback((serverId: string, accountId: string) => {
+    const key = `${serverId}:${accountId}`;
+    setLivePlanExpiryByKey((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
   const loadGeneration = useRef(0);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -536,21 +547,31 @@ export function AccountsManagerView({
   );
   const readQuotaForActiveHost = useCallback(
     async ({ provider }: { provider: string }) => {
-      if (isLocalPluginHost) {
-        return readQuota({ provider });
+      const targetServerId = activeHost.serverId;
+      const result = isLocalPluginHost
+        ? await readQuota({ provider })
+        : await (async () => {
+            const targetAccount = loadedAccounts?.data.accounts.find((a) => a.id === provider);
+            if (!targetAccount) {
+              return { status: "unavailable" as const, remainingPct: null, resetsAt: null };
+            }
+            return readRemoteAccountQuotaViaPaseoClient({
+              serverId: targetServerId,
+              pluginHostId: host.id,
+              account: targetAccount,
+              readLocalQuota: readQuota,
+              readRemoteRelayQuota,
+              ensureRuntime: () => ensureRemoteRuntime(targetServerId, { forceWhenPluginEnabled: true }),
+            });
+          })();
+      if (result.planExpiresAt) {
+        const key = `${targetServerId}:${provider}`;
+        const nextExpiry = result.planExpiresAt;
+        setLivePlanExpiryByKey((prev) =>
+          prev[key] === nextExpiry ? prev : { ...prev, [key]: nextExpiry },
+        );
       }
-      const targetAccount = loadedAccounts?.data.accounts.find((a) => a.id === provider);
-      if (!targetAccount) {
-        return { status: "unavailable" as const, remainingPct: null, resetsAt: null };
-      }
-      return readRemoteAccountQuotaViaPaseoClient({
-        serverId: activeHost.serverId,
-        pluginHostId: host.id,
-        account: targetAccount,
-        readLocalQuota: readQuota,
-        readRemoteRelayQuota,
-        ensureRuntime: () => ensureRemoteRuntime(activeHost.serverId, { forceWhenPluginEnabled: true }),
-      });
+      return result;
     },
     [
       isLocalPluginHost,
@@ -584,7 +605,7 @@ export function AccountsManagerView({
         }
         if (isLocalPluginHost) {
           const [result, nextCheckin] = await Promise.all([
-            listAccounts({}),
+            listAccounts(modelCheck === "manual" ? { refreshExpiry: true } : {}),
             getCheckinState({}).catch(() => null),
           ]);
           if (generation === loadGeneration.current) {
@@ -737,7 +758,26 @@ export function AccountsManagerView({
     };
   }, [loginJob?.jobId, loginJob?.status, pollLogin, acceptLoginUpdate]);
 
-  const accounts = data?.accounts ?? [];
+  const accounts = useMemo(() => {
+    const raw = data?.accounts ?? [];
+    if (!Object.keys(livePlanExpiryByKey).length) return raw;
+    return raw.map((acc) => {
+      const liveExpiry = livePlanExpiryByKey[`${activeHost.serverId}:${acc.id}`];
+      if (!liveExpiry) return acc;
+      const resolved = resolveDisplayPlanExpiration(acc, liveExpiry);
+      if (
+        resolved.planExpiresAt === acc.planExpiresAt &&
+        resolved.planExpiresAtSource === (acc.planExpiresAtSource ?? null)
+      ) {
+        return acc;
+      }
+      return {
+        ...acc,
+        planExpiresAt: resolved.planExpiresAt,
+        planExpiresAtSource: resolved.planExpiresAtSource,
+      };
+    });
+  }, [data?.accounts, livePlanExpiryByKey, activeHost.serverId]);
   const existingAccountIds = useMemo(() => new Set(accounts.map((a) => a.id)), [accounts]);
 
   useEffect(() => {
@@ -1998,6 +2038,14 @@ export function AccountsManagerView({
           variant: "warning",
         });
       }
+      if (input.planExpiresAt !== undefined) {
+        const savedId = input.id || editing?.id;
+        if (savedId) {
+          for (const targetId of targets) {
+            clearLivePlanExpiry(targetId, savedId);
+          }
+        }
+      }
       await load(true);
       if (options.postCreateLogin && originSavedAccount) {
         await handleTriggerLogin(originSavedAccount, options.postCreateLogin);
@@ -2129,6 +2177,7 @@ export function AccountsManagerView({
         ? await logoutAccount({ id: account.id })
         : await logoutAccountViaPaseoClient(activeHost.serverId, account.id);
       toast.show(translateDiagnostic(t, res.message), { variant: "success" });
+      clearLivePlanExpiry(activeHost.serverId, account.id);
       await load(true);
     } catch (err) {
       toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
@@ -2145,6 +2194,7 @@ export function AccountsManagerView({
       } else {
         await deleteAccountViaPaseoClient(activeHost.serverId, account.id);
       }
+      clearLivePlanExpiry(activeHost.serverId, account.id);
       toast.show(t("manager.removedFrom", { label: activeHost.label, label2: account.label }), { variant: "success" });
       await load(true);
     } catch (err) {

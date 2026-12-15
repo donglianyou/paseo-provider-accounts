@@ -3,6 +3,8 @@ import {
   classifyPlanExpiration,
   formatPlanExpiresAt,
   normalizePlanExpiresAt,
+  resolveAccountPlanExpiration,
+  resolveDisplayPlanExpiration,
 } from "../shared/contracts";
 import { quotaLines, safeUsageUrl } from "./quota-display";
 import { openBrowserHostAccounts } from "./web";
@@ -80,4 +82,56 @@ it("parses, formats (with hours and minutes), classifies, and displays paid plan
       t,
     ),
   ).toEqual(["80% quota remaining", "Plan expires 2027-01-04 11:30"]);
+});
+
+it("prefers live renewed expiration over stale auto or expired manual/synced expiration", () => {
+  const now = Date.parse("2026-12-15T07:00:00.000Z");
+
+  // Stale auto JWT expiry is superseded by live active expiry.
+  expect(
+    resolveDisplayPlanExpiration(
+      { planExpiresAt: "2026-12-10T07:00:25.000Z", planExpiresAtSource: "auto" },
+      "2027-01-15T06:28:14.000Z",
+      now,
+    ),
+  ).toEqual({
+    planExpiresAt: "2027-01-15T06:28:14.000Z",
+    planExpiresAtSource: "auto",
+  });
+
+  // Expired manual/deployed expiry is superseded when live quota confirms an active future expiry.
+  expect(
+    resolveDisplayPlanExpiration(
+      { planExpiresAt: "2026-12-10T07:00:25.000Z", planExpiresAtSource: "manual" },
+      "2027-01-15T06:28:14.000Z",
+      now,
+    ),
+  ).toEqual({
+    planExpiresAt: "2027-01-15T06:28:14.000Z",
+    planExpiresAtSource: "auto",
+  });
+
+  // Active manual override is preserved even if live quota reports another future date.
+  expect(
+    resolveDisplayPlanExpiration(
+      { planExpiresAt: "2027-02-01T00:00:00.000Z", planExpiresAtSource: "manual" },
+      "2027-01-15T06:28:14.000Z",
+      now,
+    ),
+  ).toEqual({
+    planExpiresAt: "2027-02-01T00:00:00.000Z",
+    planExpiresAtSource: "manual",
+  });
+
+  // Server-side merge also lets an active auto-detected expiry supersede an expired manual date.
+  expect(
+    resolveAccountPlanExpiration(
+      "2026-12-10T07:00:25.000Z",
+      "2027-01-15T06:28:14.000Z",
+      now,
+    ),
+  ).toEqual({
+    planExpiresAt: "2027-01-15T06:28:14.000Z",
+    planExpiresAtSource: "auto",
+  });
 });

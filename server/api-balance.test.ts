@@ -418,4 +418,58 @@ describe("account balances", () => {
       await rm(xdgDir, { recursive: true, force: true });
     }
   });
+
+  test("picks active Z.AI subscription over expired history and extracts relay renewal expirations", async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "https://api.z.ai/api/monitor/usage/quota/limit") {
+        return new Response(null, { status: 404 });
+      }
+      if (url === "https://api.z.ai/api/biz/subscription/list") {
+        return Response.json({
+          data: [
+            { status: "EXPIRED", endTime: "2026-12-01T00:00:00Z" },
+            { status: "ACTIVE", endTime: "2027-01-15T06:28:14Z" },
+          ],
+        });
+      }
+      if (url === "https://unlimited-relay.example.com/api/usage/token") {
+        return Response.json({
+          code: true,
+          data: { unlimited_quota: true, expires_at: Math.floor(Date.parse("2027-02-01T00:00:00Z") / 1000) },
+        });
+      }
+      if (url === "https://billing-relay.example.com/v1/dashboard/billing/subscription") {
+        return Response.json({
+          hard_limit_usd: 100,
+          access_until: Math.floor(Date.parse("2027-03-01T12:00:00Z") / 1000),
+        });
+      }
+      if (url.startsWith("https://billing-relay.example.com/v1/dashboard/billing/usage?")) {
+        return Response.json({ total_usage: 2500 });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(await readApiBalance(relay("https://api.z.ai/api/anthropic"), "zai-key")).toMatchObject({
+      status: "available",
+      planExpiresAt: "2027-01-15T06:28:14.000Z",
+    });
+
+    expect(
+      await readRelayAccountQuota(relay("https://unlimited-relay.example.com/v1"), "sk-unlim"),
+    ).toMatchObject({
+      status: "available",
+      planExpiresAt: "2027-02-01T00:00:00.000Z",
+    });
+
+    expect(
+      await readRelayAccountQuota(relay("https://billing-relay.example.com/v1"), "sk-bill"),
+    ).toMatchObject({
+      status: "available",
+      remainingPct: 75,
+      balances: [{ currency: "USD", amount: 75 }],
+      planExpiresAt: "2027-03-01T12:00:00.000Z",
+    });
+  });
 });

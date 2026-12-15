@@ -3,7 +3,14 @@ import { ANTIGRAVITY_SYNC_ENV_KEYS, clearAntigravitySnapshot, readLocalAntigravi
 import { clearAntigravityKeyring, ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
 import { inspectDeepSeekHarness } from "./deepseek-account";
 import { readProvidersFromDisk } from "./account-storage";
-import { randomBytes, randomUUID } from "node:crypto";
+import { fetchCodexLiveSubscription } from "./codex-subscription";
+import {
+  clearCachedPlanExpiry,
+  computePlanExpiryFingerprint,
+  getCachedPlanExpiry,
+  setCachedPlanExpiry,
+} from "./plan-expiry-cache";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import net from "node:net";
@@ -30,6 +37,7 @@ import {
   RELAY_CHECKIN_PATH_ENV,
   RELAY_CHECKIN_TOKEN_ENV,
   RELAY_CHECKIN_USER_ENV,
+  classifyPlanExpiration,
   classifyProviderMeta,
   miniMaxLoginCommand,
   usesCopiedMiniMaxLogin,
@@ -45,6 +53,7 @@ import {
   normalizePortableAcpCommand,
   normalizeRelayCheckinPath,
   parseDiscoveredModelsPayload,
+  resolveAccountPlanExpiration,
   resolveAcpEnvironment,
   tryNormalizePlanExpiresAt,
   isManagedDomesticPreset,
@@ -264,6 +273,30 @@ export function decodeJwtPayload(token: string): Record<string, unknown> | null 
   }
 }
 
+function extractCodexAccountId(rawJson: unknown): string | null {
+  if (!rawJson || typeof rawJson !== "object" || Array.isArray(rawJson)) return null;
+  const obj = rawJson as Record<string, unknown>;
+  const tokens =
+    obj.tokens && typeof obj.tokens === "object" && !Array.isArray(obj.tokens)
+      ? (obj.tokens as Record<string, unknown>)
+      : null;
+  if (typeof tokens?.account_id === "string" && tokens.account_id.trim()) {
+    return tokens.account_id.trim();
+  }
+  for (const key of ["access_token", "id_token"] as const) {
+    if (typeof tokens?.[key] !== "string") continue;
+    const claims = decodeJwtPayload(tokens[key]);
+    const authClaim = claims?.["https://api.openai.com/auth"];
+    if (authClaim && typeof authClaim === "object" && !Array.isArray(authClaim)) {
+      const candidate = (authClaim as Record<string, unknown>).chatgpt_account_id;
+      if (typeof candidate === "string" && candidate.trim()) {
+        return candidate.trim();
+      }
+    }
+  }
+  return null;
+}
+
 export function extractCodexAuthSummary(rawJson: unknown): DecodedCodexAuth {
   if (!rawJson || typeof rawJson !== "object" || Array.isArray(rawJson)) {
     return {
@@ -395,7 +428,9 @@ export function updateCodexTomlBaseUrl(tomlContent: string, baseUrl: string | nu
   return normalized ? `${normalized}\n` : "";
 }
 
-export async function inspectCodexAuth(codexHome: string): Promise<DecodedCodexAuth & { modelProvider: string | null }> {
+export async function inspectCodexAuth(
+  codexHome: string,
+): Promise<DecodedCodexAuth & { modelProvider: string | null; accountId: string | null }> {
   const authPath = path.join(codexHome, "auth.json");
   const tomlPath = path.join(codexHome, "config.toml");
 
@@ -411,12 +446,15 @@ export async function inspectCodexAuth(codexHome: string): Promise<DecodedCodexA
 
   try {
     const content = await readFile(authPath, "utf8");
-    const parsed = extractCodexAuthSummary(JSON.parse(content));
-    return { ...parsed, configBaseUrl, modelProvider };
+    const rawJson: unknown = JSON.parse(content);
+    const parsed = extractCodexAuthSummary(rawJson);
+    const accountId = extractCodexAccountId(rawJson);
+    return { ...parsed, accountId, configBaseUrl, modelProvider };
   } catch {
     return {
       loggedIn: false,
       authMode: null,
+      accountId: null,
       email: null,
       planType: null,
       planExpiresAt: null,
@@ -2135,7 +2173,14 @@ async function buildManagedAccount(
       thinkingOptions?: unknown;
     }>;
   },
-  inspection: { onApiKey?: (apiKey: string) => void; readQoderStatus?: boolean } = {},
+  inspection: {
+    onApiKey?: (apiKey: string) => void;
+    onExpiryFingerprint?: (fingerprint: string) => void;
+    readQoderStatus?: boolean;
+    refreshCodexSubscription?: boolean;
+    forceRefreshExpiry?: boolean;
+    fetchCodexSubscription?: typeof fetchCodexLiveSubscription;
+  } = {},
 ): Promise<ManagedAccount> {
   const env = asStringRecord(cfg.env);
   const meta = classifyProviderMeta(id, cfg);
@@ -2182,6 +2227,8 @@ async function buildManagedAccount(
   let authState: AuthState = "unknown";
   let authSummary = "";
   let accountEmail: string | null = null;
+  let codexAccountId: string | null = null;
+  let codexLoggedInLocal = false;
   let antigravityPortableOAuth = false;
   let planType: string | null = null;
   let detectedPlanExpiresAt: string | null = null;
@@ -2236,6 +2283,8 @@ async function buildManagedAccount(
       supportsDeviceLogin = true;
       canLogout = true;
       authState = "logged_in";
+      codexLoggedInLocal = true;
+      codexAccountId = auth.accountId;
       accountEmail = auth.email;
       planType = formatPlanLabel(auth.planType);
       detectedPlanExpiresAt = auth.planExpiresAt;
@@ -2510,14 +2559,123 @@ async function buildManagedAccount(
       ? env[ACCOUNT_PLAN_ENV]?.trim() || null
       : null;
   const finalAccountEmail = accountEmail ?? syncedEmailFallback;
-  const finalPlanType = planType ?? syncedPlanFallback;
+  let finalPlanType = planType ?? syncedPlanFallback;
   const manualPlanExpiresAt = tryNormalizePlanExpiresAt(env[ACCOUNT_PLAN_EXPIRES_AT_ENV]);
-  const finalPlanExpiresAt = manualPlanExpiresAt ?? detectedPlanExpiresAt;
-  const planExpiresAtSource: "manual" | "auto" | null = manualPlanExpiresAt
-    ? "manual"
-    : detectedPlanExpiresAt
-      ? "auto"
-      : null;
+
+  const credentialHint = rawKey?.trim()
+    ? createHash("sha256").update(rawKey.trim(), "utf8").digest("hex").slice(0, 16)
+    : null;
+  const expiryFingerprint = computePlanExpiryFingerprint([
+    kind,
+    isolatedDir,
+    baseUrl,
+    codexSource?.serverId ?? null,
+    codexSource?.providerId ?? null,
+    codexAccountId,
+    finalAccountEmail,
+    credentialHint,
+  ]);
+  inspection.onExpiryFingerprint?.(expiryFingerprint);
+
+  const cachedExpiry = await getCachedPlanExpiry(id, expiryFingerprint).catch(() => null);
+  const nowMs = Date.now();
+
+  if (codexLoggedInLocal && isolatedDir) {
+    const allowLiveProbe =
+      Boolean(inspection.fetchCodexSubscription) ||
+      (inspection.refreshCodexSubscription !== false && !process.env.VITEST);
+    const detectedState = classifyPlanExpiration(detectedPlanExpiresAt, nowMs);
+    const manualState = classifyPlanExpiration(manualPlanExpiresAt, nowMs);
+    const needsLiveProbe =
+      Boolean(inspection.forceRefreshExpiry) ||
+      !detectedPlanExpiresAt ||
+      detectedState === "expired" ||
+      detectedState === "soon" ||
+      manualState === "expired";
+
+    const cachedAgeMs = cachedExpiry ? Math.max(0, nowMs - cachedExpiry.fetchedAt) : Infinity;
+    const cachedFutureMs =
+      cachedExpiry?.planExpiresAt ? Date.parse(cachedExpiry.planExpiresAt) - nowMs : -Infinity;
+    const cacheFreshEnough =
+      !inspection.forceRefreshExpiry &&
+      Boolean(cachedExpiry) &&
+      ((cachedFutureMs > 24 * 60 * 60 * 1000 && cachedAgeMs < 5 * 60_000) ||
+        (cachedExpiry?.isActive === true && cachedExpiry.planExpiresAt === null && cachedAgeMs < 5 * 60_000) ||
+        cachedAgeMs < 5_000);
+
+    let appliedLive = false;
+    if (allowLiveProbe && needsLiveProbe && !cacheFreshEnough) {
+      const fetchSub = inspection.fetchCodexSubscription ?? fetchCodexLiveSubscription;
+      const liveRes = await fetchSub(
+        isolatedDir,
+        { proxyUrl, proxySource },
+        { timeoutMs: 5_000 },
+      ).catch(() => ({ subscription: null }));
+      if (liveRes.subscription) {
+        appliedLive = true;
+        const liveSub = liveRes.subscription;
+        await setCachedPlanExpiry(id, {
+          planExpiresAt: liveSub.planExpiresAt,
+          isActive: liveSub.isActive,
+          planType: liveSub.planType,
+          fingerprint: expiryFingerprint,
+          fetchedAt: Date.now(),
+        }).catch(() => undefined);
+        if (liveSub.planExpiresAt) {
+          detectedPlanExpiresAt = liveSub.planExpiresAt;
+        } else if (liveSub.isActive) {
+          // Active subscription with no end date (e.g. enterprise/gratis) must not show a stale expired JWT claim.
+          detectedPlanExpiresAt = null;
+        }
+        if (
+          liveSub.isActive &&
+          liveSub.planType &&
+          liveSub.planType.toLowerCase() !== "free" &&
+          (!finalPlanType || finalPlanType.toLowerCase() === "free")
+        ) {
+          finalPlanType = formatPlanLabel(liveSub.planType);
+          if (accountEmail) {
+            authSummary = finalPlanType ? `${accountEmail} · ${finalPlanType}` : accountEmail;
+          }
+        }
+      }
+    }
+
+    if (!appliedLive && cachedExpiry) {
+      if (cachedExpiry.planExpiresAt) {
+        const detectedMs = detectedPlanExpiresAt ? Date.parse(detectedPlanExpiresAt) : -Infinity;
+        const cachedMs = Date.parse(cachedExpiry.planExpiresAt);
+        if (!detectedPlanExpiresAt || (Number.isFinite(cachedMs) && cachedMs >= detectedMs)) {
+          detectedPlanExpiresAt = cachedExpiry.planExpiresAt;
+        }
+      } else if (cachedExpiry.isActive === true) {
+        detectedPlanExpiresAt = null;
+      }
+      if (
+        cachedExpiry.isActive &&
+        cachedExpiry.planType &&
+        cachedExpiry.planType.toLowerCase() !== "free" &&
+        (!finalPlanType || finalPlanType.toLowerCase() === "free")
+      ) {
+        finalPlanType = formatPlanLabel(cachedExpiry.planType);
+        if (accountEmail) {
+          authSummary = finalPlanType ? `${accountEmail} · ${finalPlanType}` : accountEmail;
+        }
+      }
+    }
+  } else if (cachedExpiry?.planExpiresAt) {
+    const detectedMs = detectedPlanExpiresAt ? Date.parse(detectedPlanExpiresAt) : -Infinity;
+    const cachedMs = Date.parse(cachedExpiry.planExpiresAt);
+    if (!detectedPlanExpiresAt || (Number.isFinite(cachedMs) && cachedMs > detectedMs)) {
+      detectedPlanExpiresAt = cachedExpiry.planExpiresAt;
+    }
+  }
+
+  const { planExpiresAt: finalPlanExpiresAt, planExpiresAtSource } = resolveAccountPlanExpiration(
+    manualPlanExpiresAt,
+    detectedPlanExpiresAt,
+    nowMs,
+  );
 
   return {
     id,
@@ -2582,16 +2740,25 @@ export async function inspectQuotaAccount(paseo: PaseoApi, id: string) {
   const entry = snapshot.entries.find(item => item.provider === id);
   if (isManagedBuiltinId(id) ? !cfg && !entry : !cfg?.extends) return null;
   let apiKey: string | undefined;
+  let expiryFingerprint: string | undefined;
   // daemon.get_usage_info authenticates the selected Qoder account. Running a separate
   // CLI status check here can spend half of the plugin's 30-second RPC deadline.
   const account = await buildManagedAccount(id, cfg ?? {}, entry, {
     onApiKey: value => { apiKey = value; },
+    onExpiryFingerprint: value => { expiryFingerprint = value; },
     readQoderStatus: false,
+    refreshCodexSubscription: false,
   });
-  return { account, apiKey, providers };
+  return { account, apiKey, expiryFingerprint, providers };
 }
 
-export async function listAccounts(paseo: PaseoApi): Promise<ListAccountsOutput> {
+export async function listAccounts(
+  paseo: PaseoApi,
+  options: {
+    refreshExpiry?: boolean;
+    fetchCodexSubscription?: typeof fetchCodexLiveSubscription;
+  } = {},
+): Promise<ListAccountsOutput> {
   await healMissingAccountDirs(paseo);
 
   const [{ config }, snapshot] = await Promise.all([
@@ -2607,7 +2774,12 @@ export async function listAccounts(paseo: PaseoApi): Promise<ListAccountsOutput>
   const managedIds = modelProviderIds(rawProviders, snapshot.entries ?? []);
 
   const accounts = await Promise.all(
-    managedIds.map((id) => buildManagedAccount(id, rawProviders[id] ?? {}, snapshotMap.get(id))),
+    managedIds.map((id) =>
+      buildManagedAccount(id, rawProviders[id] ?? {}, snapshotMap.get(id), {
+        forceRefreshExpiry: options.refreshExpiry,
+        fetchCodexSubscription: options.fetchCodexSubscription,
+      }),
+    ),
   );
 
   const builtinOrder: Record<string, number> = { codex: 0, claude: 1, antigravity: 2 };
@@ -3448,6 +3620,9 @@ export async function saveAccount(
       },
     });
   }
+  if (input.planExpiresAt !== undefined) {
+    await clearCachedPlanExpiry(id).catch(() => undefined);
+  }
   await paseo.providers.refresh({ providers: [id] }).catch(() => undefined);
   if (
     id === "antigravity" ||
@@ -3498,6 +3673,7 @@ export async function deleteAccount(
   }
 
   await paseo.config.patch({ removeProviders: [id] });
+  await clearCachedPlanExpiry(id).catch(() => undefined);
 
   if (deleteCredentialsDir) {
     const env = asStringRecord(existing.env);
@@ -3556,6 +3732,7 @@ export async function logoutAccount(
   if (readCodexSourceBinding(env)) {
     throw new Error("Manage sign-in on the selected Codex source host, or open Edit to unlink it.");
   }
+  await clearCachedPlanExpiry(id).catch(() => undefined);
 
   const clearSyncedMetaEnv = async (extraKeysToRemove: readonly string[] = []) => {
     const keysToRemove = [ACCOUNT_EMAIL_ENV, ACCOUNT_PLAN_ENV, ...extraKeysToRemove];

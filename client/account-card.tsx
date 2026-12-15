@@ -13,6 +13,7 @@ import {
   formatPlanExpiresAt,
   getAccountCheckinCapability,
   isAccountQuotaEligible,
+  resolveDisplayPlanExpiration,
   type AccountCheckinRecord,
   type AccountQuotaResult,
   type CheckinStateOutput,
@@ -628,7 +629,8 @@ export function AccountCard({
             <MetaChip icon="Sparkles" text={translateDiagnostic(t, account.planType)} theme={theme} />
           ) : null}
           {(() => {
-            const effectiveExpiry = account.planExpiresAt ?? quota?.planExpiresAt ?? null;
+            const resolvedExpiry = resolveDisplayPlanExpiration(account, quota?.planExpiresAt);
+            const effectiveExpiry = resolvedExpiry.planExpiresAt;
             const formattedExpiry = formatPlanExpiresAt(effectiveExpiry);
             if (!formattedExpiry) return null;
             const expiryState = classifyPlanExpiration(effectiveExpiry);
@@ -644,7 +646,32 @@ export function AccountCard({
                 : expiryState === "soon"
                   ? t("account.planExpiringSoonAt", { time: formattedExpiry })
                   : t("account.planExpiresAt", { time: formattedExpiry });
-            return <MetaChip icon="Clock" text={expiryText} tone={expiryTone} theme={theme} />;
+            const chip = <MetaChip icon="Clock" text={expiryText} tone={expiryTone} theme={theme} />;
+            if (expiryState !== "expired" && expiryState !== "soon") {
+              return chip;
+            }
+            const shouldRecheckQuota =
+              expiryState === "expired" &&
+              resolvedExpiry.planExpiresAtSource === "auto" &&
+              eligible &&
+              !quota;
+            return (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={expiryText}
+                disabled={busy || checkingQuota}
+                style={{ maxWidth: "100%", justifyContent: "center", minHeight: compact ? 44 : 0 }}
+                onPress={() => {
+                  if (shouldRecheckQuota) {
+                    void checkQuota();
+                  } else {
+                    onEdit(account);
+                  }
+                }}
+              >
+                {chip}
+              </Pressable>
+            );
           })()}
           {account.isolatedDir ? (
             <MetaChip

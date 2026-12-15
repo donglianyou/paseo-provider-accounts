@@ -14,6 +14,7 @@ import { readApiBalance, readGlmOrZaiQuota, readRelayAccountQuota } from "./api-
 import { readCodexAccountQuota } from "./codex-quota";
 import { readDomesticQuota } from "./domestic-quota";
 import { readMiniMaxQuota } from "./minimax-quota";
+import { setCachedPlanExpiry } from "./plan-expiry-cache";
 import { readVendorQuota } from "./vendor-quota";
 
 function isGlmOrZaiProvider(id: string, config: RawProviderConfig): boolean {
@@ -150,15 +151,26 @@ export async function readAccountQuota(
     selected?.account.kind === "domestic-acp" && isQoderPreset(selected.account.domesticPreset);
   if (!selected || (!verifiesQoderLogin && !isAccountQuotaEligible(selected.account)))
     return { ...empty, status: "unavailable" };
-  const { account, providers, apiKey } = selected;
+  const { account, providers, apiKey, expiryFingerprint } = selected;
   const config = providers[id] ?? {};
   const env = asStringRecord(config.env);
+  const recordExpiry = async (result: AccountQuotaResult): Promise<AccountQuotaResult> => {
+    if (result.planExpiresAt && expiryFingerprint) {
+      await setCachedPlanExpiry(id, {
+        planExpiresAt: result.planExpiresAt,
+        isActive: result.status === "available",
+        fingerprint: expiryFingerprint,
+        fetchedAt: Date.now(),
+      }).catch(() => undefined);
+    }
+    return result;
+  };
   if (apiKey) {
     const balance = await readApiBalance(account, apiKey);
-    if (balance) return balance;
+    if (balance) return recordExpiry(balance);
   }
   if (isRelayAccountKind(account)) {
-    return readRelayAccountQuota(account, apiKey, env);
+    return recordExpiry(await readRelayAccountQuota(account, apiKey, env));
   }
   if (account.kind === "codex-official") {
     if (account.authState === "api_key") {
@@ -169,22 +181,24 @@ export async function readAccountQuota(
       };
     }
     // The enable switch controls agent launch/pool selection. A manual read may inspect a saved login.
-    return readCodexAccountQuota(
-      id,
-      config.enabled === false ? { ...providers, [id]: { ...config, enabled: true } } : providers,
-      account,
+    return recordExpiry(
+      await readCodexAccountQuota(
+        id,
+        config.enabled === false ? { ...providers, [id]: { ...config, enabled: true } } : providers,
+        account,
+      ),
     );
   }
   if (account.kind === "claude-official" || account.kind === "antigravity")
-    return readVendorQuota(account, config);
+    return recordExpiry(await readVendorQuota(account, config));
   if (account.kind === "domestic-acp") {
     if (account.domesticPreset === "custom-acp") {
       const customResult = await readGenericCustomAccountQuota(account, config, apiKey, env);
-      if (customResult) return customResult;
+      if (customResult) return recordExpiry(customResult);
     }
-    return readDomesticQuota(account, config);
+    return recordExpiry(await readDomesticQuota(account, config));
   }
   const otherResult = await readGenericCustomAccountQuota(account, config, apiKey, env);
-  if (otherResult) return otherResult;
+  if (otherResult) return recordExpiry(otherResult);
   return { ...empty, status: "unsupported" };
 }
