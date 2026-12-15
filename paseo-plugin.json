@@ -1,44 +1,45 @@
 {
   "id": "provider-accounts",
   "name": "Provider Accounts & Relay Manager",
-  "description": "Manage built-in and isolated agent accounts, switch between official and relay endpoints, and sync SSH or LAN proxy routes across Paseo hosts.",
+  "description": "Manage agent accounts, switch between official and relay endpoints, and use a signed-in Codex account across Paseo hosts.",
   "translations": {
     "zh-CN": {
       "name": "账号与中转管理",
-      "description": "统一管理内置与隔离 Agent 账号、切换官方与中转站端点，并跨主机同步 SSH 链路与局域网代理配置。"
+      "description": "管理助手账号，切换官方与中转服务，跨 Paseo 主机复用已登录的 Codex 账号。"
     },
     "ja": {
       "name": "プロバイダーアカウントと中継管理",
-      "description": "組み込みおよび分離されたエージェントアカウントの管理、公式と中継エンドポイントの切り替え、ホスト間の SSH や LAN プロキシ経路の同期を行います。"
+      "description": "エージェントのアカウント管理、公式と中継エンドポイントの切り替え、ログイン済みの Codex アカウントの複数の Paseo ホストでの利用ができます。"
     },
     "ko": {
       "name": "프로바이더 계정 및 릴레이 관리",
-      "description": "내장 및 격리된 에이전트 계정을 관리하고, 공식 및 릴레이 엔드포인트를 전환하며, 호스트 간 SSH 및 LAN 프록시 경로를 동기화합니다."
+      "description": "에이전트 계정을 관리하고 공식 엔드포인트와 릴레이 간에 전환하며 여러 Paseo 호스트에서 로그인한 Codex 계정을 사용하세요."
     },
     "es": {
       "name": "Gestor de cuentas y relays de proveedores",
-      "description": "Gestiona cuentas de agentes integradas y aisladas, cambia entre endpoints oficiales y relay, y sincroniza rutas proxy SSH o LAN entre hosts de Paseo."
+      "description": "Gestiona cuentas de agentes, alterna entre servicios oficiales y relés y usa una sesión de Codex en varios hosts de Paseo."
     },
     "fr": {
       "name": "Gestionnaire de comptes et relais de fournisseurs",
-      "description": "Gérez les comptes d'agents intégrés et isolés, basculez entre les endpoints officiels et relais, et synchronisez les routes proxy SSH ou LAN entre les hôtes Paseo."
+      "description": "Gérez les comptes des agents, passez des services officiels aux relais et utilisez une session Codex sur plusieurs hôtes Paseo."
     },
     "pt-BR": {
       "name": "Gerenciador de contas e relays de provedores",
-      "description": "Gerencie contas de agentes integradas e isoladas, alterne entre endpoints oficiais e relay e sincronize rotas de proxy SSH ou LAN entre hosts do Paseo."
+      "description": "Gerencie contas de agentes, alterne entre serviços oficiais e relays e use uma sessão do Codex em vários hosts do Paseo."
     },
     "ru": {
       "name": "Управление аккаунтами и релеями провайдеров",
-      "description": "Управляйте встроенными и изолированными аккаунтами агентов, переключайтесь между официальными и релейными эндпоинтами и синхронизируйте маршруты SSH- и LAN-прокси между хостами Paseo."
+      "description": "Управляйте аккаунтами агентов, переключайтесь между официальными сервисами и ретрансляторами и используйте один сеанс Codex на нескольких хостах Paseo."
     },
     "ar": {
       "name": "مدير حسابات المزودين والوسيط",
-      "description": "إدارة حسابات الوكلاء المدمجة والمعزولة، والتبديل بين نقاط النهاية الرسمية ونقاط الوسيط، ومزامنة مسارات وكيل SSH أو الشبكة المحلية عبر مضيفي Paseo."
+      "description": "أدِر حسابات الوكلاء وتبدّل بين الخدمات الرسمية والوسطاء واستخدم جلسة Codex عبر عدة مضيفين في Paseo."
     }
   },
   "requirements": {
-    "paseo": ">=0.15.0"
+    "paseo": ">=0.21.4"
   },
+  "build": [["npm", "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"]],
   "media": [
     "assets/screenshot.png"
   ]

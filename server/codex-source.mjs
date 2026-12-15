@@ -102,7 +102,8 @@ function shouldPassthroughToLocalCodex() {
   return false;
 }
 
-if (shouldPassthroughToLocalCodex()) {
+const usePaseo = process.env.PASEO_CODEX_SOURCE_TRANSPORT === "paseo";
+if (!usePaseo && shouldPassthroughToLocalCodex()) {
   const localBin = resolveLocalCodexBinary();
   const childEnv = { ...process.env };
   for (const key of Object.keys(childEnv)) {
@@ -159,6 +160,7 @@ if (shouldPassthroughToLocalCodex()) {
   let creatingSourceDirectory;
   let idleTracker;
   let stopping;
+  const lifetime = new AbortController();
 
   function waitForLine(lines, childProc, prefix) {
     return new Promise((resolve, reject) => {
@@ -277,6 +279,7 @@ if (shouldPassthroughToLocalCodex()) {
 
   async function cleanup() {
     idleTracker?.dispose();
+    lifetime.abort();
     executor?.kill();
     app?.stdin.end();
     app?.kill();
@@ -292,10 +295,59 @@ if (shouldPassthroughToLocalCodex()) {
 
   async function main() {
     const args = process.argv.slice(2);
-    const settings = await route();
-    sshHost = settings.sshHost;
-    const sourceHome = `${settings.containerHome}/.paseo`;
-    const containerExec = [
+    const version = args.length === 1 && args[0] === "--version";
+    const quota = process.env.PASEO_CODEX_SOURCE_QUOTA_PROBE === "1";
+    if (!version && args[0] !== "app-server") {
+      throw new Error("This provider launches Codex app-server from the selected source host.");
+    }
+    const environmentId =
+      usePaseo || (!version && !quota)
+        ? (await readFile(path.join(home, "server-id"), "utf8")).trim()
+        : null;
+    if (environmentId !== null && (!safeId.test(environmentId) || environmentId === sourceServer)) {
+      throw new Error("Invalid Codex source host and execution host configuration.");
+    }
+
+    async function connectPaseo(mode, executorPort) {
+      const { connectPaseoCodexTarget } = await import("./codex-paseo-target.mjs");
+      return connectPaseoCodexTarget({
+        home,
+        sourceId: sourceServer,
+        targetId: environmentId,
+        providerId: provider,
+        coordinatorId: process.env.PASEO_CODEX_SOURCE_COORDINATOR,
+        mode,
+        executorPort,
+        signal: lifetime.signal,
+      });
+    }
+
+    if (usePaseo && (version || quota)) {
+      app = await connectPaseo(version ? "version" : "quota");
+      if (!version) process.stdin.pipe(app.stdin);
+      let versionLine = "";
+      let received = false;
+      for await (const chunk of app.stdout) {
+        received ||= chunk.length > 0;
+        if (version) {
+          versionLine += chunk.toString("utf8");
+          if (versionLine.length > 2048) throw new Error("Invalid Paseo Codex version response.");
+        } else if (!process.stdout.write(chunk)) {
+          await once(process.stdout, "drain");
+        }
+      }
+      const error = await app.finished;
+      if (error) throw error;
+      if (!received || (version && !versionLine.trim()))
+        throw new Error("The Paseo Codex source returned no response.");
+      if (version) process.stdout.write(versionLine);
+      return;
+    }
+
+    const settings = usePaseo ? null : await route();
+    sshHost = settings?.sshHost;
+    const sourceHome = settings && `${settings.containerHome}/.paseo`;
+    const containerExec = settings && [
       "docker",
       "exec",
       "-i",
@@ -307,7 +359,7 @@ if (shouldPassthroughToLocalCodex()) {
       `HOME=${settings.containerHome}`,
       settings.container,
     ];
-    if (args.length === 1 && args[0] === "--version") {
+    if (version) {
       const result = await runSsh(
         shell([
           ...containerExec,
@@ -321,10 +373,7 @@ if (shouldPassthroughToLocalCodex()) {
       process.stdout.write(result);
       return;
     }
-    if (args[0] !== "app-server")
-      throw new Error("This provider launches Codex app-server from the selected source host.");
-
-    if (process.env.PASEO_CODEX_SOURCE_QUOTA_PROBE === "1") {
+    if (quota) {
       // The quota reader only exchanges account RPCs. It needs the source login but no executor.
       const bridge = await readFile(new URL("./codex-source-bridge.cjs", import.meta.url), "utf8");
       if (stopping) return;
@@ -339,18 +388,13 @@ if (shouldPassthroughToLocalCodex()) {
       return;
     }
 
-    const environmentId = (await readFile(path.join(home, "server-id"), "utf8")).trim();
-    if (!safeId.test(environmentId) || environmentId === sourceServer) {
-      throw new Error("Invalid Codex source host and execution host configuration.");
-    }
-
     const authToken = randomBytes(32).toString("base64url");
     const digest = createHash("sha256").update(authToken).digest("hex");
     if (stopping) return;
     creatingExecutorHome = mkdtemp(path.join(tmpdir(), "paseo-codex-exec-"));
     executorHome = await creatingExecutorHome;
     if (stopping) return;
-    const localExecutor = resolveLocalCodexBinary(settings.executor);
+    const localExecutor = resolveLocalCodexBinary(settings?.executor);
     executor = spawn(
       localExecutor,
       [
@@ -437,7 +481,12 @@ if (shouldPassthroughToLocalCodex()) {
       pendingSourceDirectory = undefined;
       return { upstream, bridgePort };
     }
-    const connection = await startBridgeConnection(true);
+    async function startPaseoConnection() {
+      app = await connectPaseo("app", Number(port));
+      const upstream = createInterface({ input: app.stdout, crlfDelay: Infinity });
+      return { upstream, bridgePort: app.bridgePort };
+    }
+    const connection = usePaseo ? await startPaseoConnection() : await startBridgeConnection(true);
     if (!connection || stopping) return;
     const { upstream, bridgePort } = connection;
 
@@ -672,6 +721,11 @@ if (shouldPassthroughToLocalCodex()) {
           await write(process.stdout, line);
         }
       }
+      if (usePaseo) {
+        const error = await app.finished;
+        if (error) throw error;
+        if (stopping) return;
+      }
       throw new Error("Disconnected from the selected Codex source host.");
     };
 
@@ -708,7 +762,7 @@ if (shouldPassthroughToLocalCodex()) {
     async function forwardRequest(message, originalLine) {
       let request;
       try {
-        // The source app-server serializes images on the SSH host, outside the
+        // The source app-server serializes images on the source host, outside the
         // filesystem of this executor. Send bytes while the local file is available.
         request = await prepareCodexSourceRequest(message);
       } catch (error) {

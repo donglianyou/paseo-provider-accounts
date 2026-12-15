@@ -934,6 +934,8 @@ function stripSourceBindingEnv(env: Record<string, string>): void {
   delete env.PASEO_CODEX_SOURCE_PROVIDER;
   delete env.PASEO_CODEX_SOURCE_LABEL;
   delete env.PASEO_CODEX_SOURCE_FOR_BUILTIN;
+  delete env.PASEO_CODEX_SOURCE_TRANSPORT;
+  delete env.PASEO_CODEX_SOURCE_COORDINATOR;
   delete env.PASEO_PROXY_SOURCE_SERVER;
   delete env.PASEO_PROXY_SOURCE_LABEL;
   delete env.PASEO_PROXY_SOURCE_AGENT;

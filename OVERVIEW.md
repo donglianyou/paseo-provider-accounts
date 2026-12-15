@@ -1,6 +1,6 @@
 # Provider accounts and relay manager
 
-Manage built-in and isolated coding agent accounts from Paseo. Switch between official services and compatible third-party relays, and configure account, login, quota, and proxy settings across all connected hosts from a single host installation.
+Manage built-in and isolated coding agent accounts from Paseo. Switch between official services and compatible third-party relays, check quotas, and manage sign-ins and proxy settings on connected hosts.
 
 The plugin reads the selected host's provider configuration and login status, including remote hosts where this plugin is not installed. It updates the provider entries and CLI settings used to start agents, stages standalone cross-host launcher scripts under `$PASEO_HOME/plugin-data/provider-accounts/runtime/` when needed, and manages SSH routes, proxy connectivity checks, and interactive CLI login or sign-out on the selected host. Isolated accounts can use separate configuration directories. Depending on the CLI, you can sign in with a browser or device code, configure an API key or personal access token, or use a CLI login command in a terminal.
 
@@ -22,13 +22,23 @@ Each installed host follows its own schedule. Hosts without the plugin must be o
 
 ## Setup
 
-- Use Paseo 0.15.0 or later. Install the relevant CLI on each host that runs it. The manager supports Codex, Claude Code, Antigravity, TRAE, Qoder International, Qoder CN, WorkBuddy, CodeBuddy, ZCode, Kimi Code, Qwen Code, and custom ACP agents. CLI availability and login methods vary by operating system.
+- Use Paseo 0.21.4 or later. Install the relevant CLI on each host that runs it. The manager supports Codex, Claude Code, Antigravity, TRAE, Qoder International, Qoder CN, WorkBuddy, CodeBuddy, ZCode, Kimi Code, Qwen Code, and custom ACP agents. CLI availability and login methods vary by operating system.
 - For a relay, supply its API base URL and key or token. For a Codex relay, select or enter model IDs supported by its OpenAI Responses API. For Antigravity, the available modes include Google sign-in, a Gemini API key, and a compatible reverse proxy.
-- For optional cross-host routing, configure a reachable LAN proxy or an SSH host alias and credentials on the target daemon. Claude and Antigravity can use an existing proxy or an SSH SOCKS tunnel. Codex source-host mode also needs a signed-in source account, a compatible Codex installation, and the source Docker container and volume details.
+- Claude and Antigravity can use a reachable LAN proxy or an SSH SOCKS tunnel. For SSH, configure the host alias and credentials on the target daemon.
+
+### Use Codex across hosts
+
+Install and enable Provider Accounts 1.4.0 on the source and target, and on the connecting host if you use one. Install compatible Codex CLIs on both endpoints. Sign in with ChatGPT on the source, choose **Send to other hosts** on that account, and select the target where your workspace lives.
+
+New links prefer an existing Paseo connection. Either daemon can have the other registered, or a third daemon can have both registered. For example, a MacBook with connections to both servers can carry the session between them. Each connection needs `daemon.manage` permission. Saving both hosts in the app alone does not register them with a daemon.
+
+Keep the source, target, and any connecting host online throughout the session. You can close the Accounts page. If the connection fails, check the plugin version, permissions, and connection status on each host before retrying. An established Paseo link does not switch to SSH on failure.
+
+Existing working SSH links keep their configuration. If no eligible Paseo connection is available for a new link, the plugin can use a verified SSH route. That route requires SSH access from the target and the source Docker container and volume details.
 
 ## Data, permissions, and limits
 
 - The daemon reads and can update local configuration and authentication files, including those under `~/.paseo` (or `PASEO_HOME`), `~/.codex`, `~/.claude`, `~/.gemini`, `~/.qoder`, `~/.qoder-cn`, and configured account directories. The app can display account email addresses, subscription plans, login status, and CLI output. Logging out clears local login state for the selected account. Deleting an isolated account can also remove its credential directory when selected.
-- The CLI sends credentials, prompts, and tool results to its configured official service or third-party relay. Model discovery sends the configured API key to the relay's model endpoint. Proxy traffic traverses the configured LAN proxy or SSH tunnel. In Codex source-host mode the source host handles model requests and its account session, while commands and file operations run on the target host.
+- The CLI sends credentials, prompts, and tool results to its configured official service or third-party relay. Model discovery sends the configured API key to the relay's model endpoint. Proxy traffic traverses the configured LAN proxy or SSH tunnel. For cross-host Codex, the source handles model requests and session renewal. The plugin does not export Codex sign-in files. Commands and file operations run in the target workspace. Prompts, attachments, and tool results travel over the selected connection, so use trusted hosts.
 - Syncing updates provider or proxy settings on selected remote Paseo daemons. Codex source-host mode can replace the target host's built-in `codex` command when you choose to overwrite it. When requested, supported sync flows can transfer a model key or Qoder login files and machine ID to the destination; Qoder login sync writes the auth files through a temporary provider that is removed afterwards. The receiving daemon stores the transferred data in its provider configuration or account directory.
 - The plugin runs installed CLIs and, for optional routing, SSH and Docker commands with the daemon's OS permissions. Browser callback login may require a browser on the target host. Some providers share a system credential store or require a separate login on the destination. Relays and proxy routes are limited to compatible providers and endpoints.

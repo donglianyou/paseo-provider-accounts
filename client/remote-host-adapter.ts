@@ -5,6 +5,7 @@ import {
   ANTIGRAVITY_PROVIDER_ID_ENV, ANTIGRAVITY_AUTH_SOURCE_SERVER_ENV, ANTIGRAVITY_AUTH_SOURCE_HOME_ENV,
 } from "../shared/contracts";
 import { getPaseoClient } from "@getpaseo/plugin/client";
+import { CODEX_BRIDGE_ERROR, type PreparePaseoLink } from "./codex-paseo-link";
 import {
   ACCOUNT_EMAIL_ENV,
   ACCOUNT_PLAN_ENV,
@@ -241,6 +242,8 @@ function stripSourceBindingEnv(env: Record<string, string>): void {
   delete env.PASEO_CODEX_SOURCE_PROVIDER;
   delete env.PASEO_CODEX_SOURCE_LABEL;
   delete env.PASEO_CODEX_SOURCE_FOR_BUILTIN;
+  delete env.PASEO_CODEX_SOURCE_TRANSPORT;
+  delete env.PASEO_CODEX_SOURCE_COORDINATOR;
   delete env.PASEO_PROXY_SOURCE_SERVER;
   delete env.PASEO_PROXY_SOURCE_LABEL;
   delete env.PASEO_PROXY_SOURCE_AGENT;
@@ -2074,42 +2077,11 @@ async function refreshCodexSources(client: HostPaseoClient, providers: string[])
   return pending ? { status: "pending" as const, warning: pending } : { status: "ready" as const };
 }
 
-export async function saveCodexSourceViaPaseoClient(
-  serverId: string,
+function requireCodexSshRoute(
+  { route, reason }: EnsureRemoteSshRouteResult,
   source: CodexSourceBinding,
-  account: ManagedAccount,
-  input: SaveAccountInput,
-  options: {
-    targetLabel?: string;
-    ensureRuntime?: () => Promise<void>;
-    ensureRoute?: () => Promise<EnsureRemoteSshRouteResult>;
-    inspectLocalCodexAuth?: (codexHome: string) => Promise<RemoteCodexLocalAuthInfo>;
-    skipRefresh?: boolean;
-    retryDelaysMs?: readonly number[];
-  } = {},
-): Promise<{ id: string; label: string; warning?: string }> {
-  const retryOpts = options.retryDelaysMs ? { delaysMs: options.retryDelaysMs } : undefined;
-  const { config, isWindowsTarget } = await withFreshPaseoClient(
-    serverId,
-    async (client) => {
-      const { config: currentConfig } = await client.config.get();
-      const isWin = await detectRemoteIsWindows(client, currentConfig);
-      return { config: currentConfig, isWindowsTarget: isWin };
-    },
-    retryOpts,
-  );
-  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
-  const nodeBin = isWindowsTarget ? "node.exe" : "node";
-
-  // Ensure the Codex container SSH route is discovered and persisted BEFORE
-  // patching config so the daemon's initial provider probe has volumeHome/owner ready.
-  const { route, reason } = options.ensureRoute
-    ? await options.ensureRoute()
-    : await ensureRemoteSshRouteViaPaseoClient(serverId, source.serverId, {
-        requireCodexContainer: true,
-        retryDelaysMs: options.retryDelaysMs,
-      });
-  const target = options.targetLabel ?? serverId;
+  target: string,
+): void {
   if (reason === "no-alias") {
     throw new Error(
       `${target} has no SSH alias for ${source.hostLabel}. Configure SSH access for the Paseo user on ${target}, then retry.`,
@@ -2130,7 +2102,93 @@ export async function saveCodexSourceViaPaseoClient(
       !verified.containerHome || !verified.volumeHome || !verified.owner) {
     throw new Error(`Target host needs a complete Codex SSH route (container & volume paths) for ${source.hostLabel} (${source.serverId}). Open SSH Routes on the target host to verify it.`);
   }
-  await options.ensureRuntime?.();
+}
+
+interface CodexSourceOptions {
+  targetLabel?: string;
+  preparePaseoLink?: PreparePaseoLink;
+  ensureRuntime?: () => Promise<void>;
+  ensureRoute?: () => Promise<EnsureRemoteSshRouteResult>;
+  inspectLocalCodexAuth?: (codexHome: string) => Promise<RemoteCodexLocalAuthInfo>;
+  skipRefresh?: boolean;
+  retryDelaysMs?: readonly number[];
+}
+
+// Only reuse an SSH binding for the same source and provider. Otherwise the
+// route must be prepared before replacing any part of the account on target.
+async function prepareCodexSourceTransport(
+  serverId: string,
+  source: CodexSourceBinding,
+  previous: Array<RawProviderConfig | undefined>,
+  options: CodexSourceOptions,
+): ReturnType<PreparePaseoLink> {
+  const matching = previous
+    .map((entry) => asStringRecord(entry?.env))
+    .filter(
+      (env) =>
+        env.PASEO_CODEX_SOURCE_SERVER === source.serverId &&
+        env.PASEO_CODEX_SOURCE_PROVIDER === source.providerId,
+    );
+  const wasPaseo = matching.some((env) => env.PASEO_CODEX_SOURCE_TRANSPORT === "paseo");
+  const ensureRoute =
+    options.ensureRoute ??
+    (() =>
+      ensureRemoteSshRouteViaPaseoClient(serverId, source.serverId, {
+        requireCodexContainer: true,
+        retryDelaysMs: options.retryDelaysMs,
+      }));
+  const target = options.targetLabel ?? serverId;
+  const prepare = options.preparePaseoLink;
+  if (!prepare) {
+    requireCodexSshRoute(await ensureRoute(), source, target);
+    return null;
+  }
+
+  const ids = { sourceId: source.serverId, targetId: serverId, providerId: source.providerId };
+  if (matching.length && !wasPaseo) {
+    // An interrupted lookup does not prove a saved route is unusable.
+    const result = await ensureRoute();
+    try {
+      requireCodexSshRoute(result, source, target);
+      return null;
+    } catch (error) {
+      const repaired = await prepare(ids);
+      if (!repaired) throw error;
+      return repaired;
+    }
+  }
+  const link = await prepare(ids);
+  if (link) return link;
+  if (wasPaseo || link !== null) throw new Error(CODEX_BRIDGE_ERROR);
+  const route = await ensureRoute();
+  if (!route.route && (!route.reason || route.reason === "no-alias")) {
+    throw new Error(
+      "No Paseo connection is available for Codex. Connect the hosts directly or keep a host with management access to both online.",
+    );
+  }
+  requireCodexSshRoute(route, source, target);
+  return null;
+}
+
+export async function saveCodexSourceViaPaseoClient(
+  serverId: string,
+  source: CodexSourceBinding,
+  account: ManagedAccount,
+  input: SaveAccountInput,
+  options: CodexSourceOptions = {},
+): Promise<{ id: string; label: string; warning?: string; paseoVia?: string }> {
+  const retryOpts = options.retryDelaysMs ? { delaysMs: options.retryDelaysMs } : undefined;
+  const { config, isWindowsTarget } = await withFreshPaseoClient(
+    serverId,
+    async (client) => {
+      const { config: currentConfig } = await client.config.get();
+      const isWin = await detectRemoteIsWindows(client, currentConfig);
+      return { config: currentConfig, isWindowsTarget: isWin };
+    },
+    retryOpts,
+  );
+  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  const nodeBin = isWindowsTarget ? "node.exe" : "node";
 
   const suffixedId = slugifyProviderId(`${source.providerId}-from-${source.serverId}`, "codex-from-host");
   const suffixedPrevious = rawProviders[suffixedId];
@@ -2186,6 +2244,23 @@ export async function saveCodexSourceViaPaseoClient(
     }
   }
 
+  const derivedId = canRebindSameId ? source.providerId : suffixedId;
+  if (
+    !input.overwriteTargetBuiltin &&
+    !canRebindSameId &&
+    suffixedPrevious &&
+    !suffixedMatchesSameSource
+  ) {
+    throw new Error(`Provider ID ${derivedId} is already in use on the target host.`);
+  }
+
+  const previousBindings = input.overwriteTargetBuiltin
+    ? [rawProviders.codex, ...(canRebindSameId ? [sameIdPrevious] : [])]
+    : [rawProviders[derivedId]];
+  if (canRebindSameId && suffixedMatchesSameSource) previousBindings.push(suffixedPrevious);
+  const paseoVia = await prepareCodexSourceTransport(serverId, source, previousBindings, options);
+  await options.ensureRuntime?.();
+
   let savedId: string;
   let savedLabel: string;
   const explicitModels = input.models && input.models.length > 0 ? input.models : undefined;
@@ -2195,7 +2270,21 @@ export async function saveCodexSourceViaPaseoClient(
     PASEO_CODEX_SOURCE_PROVIDER: source.providerId,
     PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
     PASEO_CODEX_SOURCE_FOR_BUILTIN: "0",
+    ...(paseoVia
+      ? {
+          PASEO_CODEX_SOURCE_TRANSPORT: "paseo",
+          PASEO_CODEX_SOURCE_COORDINATOR: paseoVia.coordinatorId,
+        }
+      : {}),
   };
+  // A separate account still needs the target's local exec-server. Do not
+  // carry over provider arguments, which may configure the local login.
+  if (paseoVia) {
+    const executor = resolveRestoredCommand(rawProviders.codex ?? {})?.[0];
+    if (executor && /(?:^|[\\/])(?:paseo-)?codex(?:\.exe)?$/i.test(executor)) {
+      derivedCodexSourceEnv.PASEO_ORIGINAL_COMMAND = JSON.stringify([executor]);
+    }
+  }
   const syncedPlanExpiresAt =
     input.planExpiresAt !== undefined
       ? input.planExpiresAt === null || !input.planExpiresAt.trim()
@@ -2216,16 +2305,9 @@ export async function saveCodexSourceViaPaseoClient(
     const linkedEnabled = input.enabled ?? sameIdPrevious?.enabled ?? true;
     const originalCmd = resolveRestoredCommand(previous);
     const nextEnv: Record<string, string> = {
-      PASEO_CODEX_SOURCE_SERVER: source.serverId,
-      PASEO_CODEX_SOURCE_PROVIDER: source.providerId,
-      PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
+      ...derivedCodexSourceEnv,
       PASEO_CODEX_SOURCE_FOR_BUILTIN: "1",
     };
-    applySyncedAccountMetaEnv(nextEnv, {
-      email: account.accountEmail,
-      planType: account.planType,
-      ...(syncedPlanExpiresAt ? { planExpiresAt: syncedPlanExpiresAt } : {}),
-    });
     if (originalCmd && originalCmd.length > 0) {
       nextEnv.PASEO_ORIGINAL_COMMAND = JSON.stringify(originalCmd);
     }
@@ -2269,15 +2351,9 @@ export async function saveCodexSourceViaPaseoClient(
     if (builtinEnabled) providersToRefresh.push("codex");
     if (canRebindSameId && linkedEnabled) providersToRefresh.push(source.providerId);
   } else {
-    const id = canRebindSameId ? source.providerId : suffixedId;
+    const id = derivedId;
     const previous = rawProviders[id];
     const enabled = input.enabled ?? previous?.enabled ?? true;
-    if (!canRebindSameId && previous) {
-      const existing = readCodexSourceBinding(asStringRecord(previous.env));
-      if (existing?.serverId !== source.serverId || existing.providerId !== source.providerId) {
-        throw new Error(`Provider ID ${id} is already in use on the target host.`);
-      }
-    }
     savedId = id;
     savedLabel = derivedLabel;
     const idsToRemove: string[] = [];
@@ -2307,16 +2383,21 @@ export async function saveCodexSourceViaPaseoClient(
     if (enabled) providersToRefresh.push(id);
   }
 
+  const saved = {
+    id: savedId,
+    label: savedLabel,
+    ...(paseoVia ? { paseoVia: paseoVia.label || paseoVia.coordinatorId } : {}),
+  };
   if (!options.skipRefresh && providersToRefresh.length > 0) {
     const check = await withFreshPaseoClient(
       serverId,
       (client) => refreshCodexSources(client, providersToRefresh),
       retryOpts,
     );
-    if (check.status !== "ready") return { id: savedId, label: savedLabel, warning: check.warning };
+    if (check.status !== "ready") return { ...saved, warning: check.warning };
   }
 
-  return { id: savedId, label: savedLabel };
+  return saved;
 }
 
 export async function syncCodexSourceDependentsViaPaseoClient(

@@ -2,6 +2,7 @@ import { exportClaudeAuthRpc, importClaudeAuthRpc, type ClaudeSyncedAuth } from 
 import { portableLoginEntry } from "../shared/portable-login.mjs";
 import { detectRemoteBrowserAccess } from "./web";
 import { codexSyncFeedback, translateDiagnostic } from "./diagnostics";
+import { prepareCodexPaseoLink } from "./codex-paseo-link";
 import { messages, type Translate } from "./messages";
 import { useTranslation } from "@getpaseo/plugin/client";
 import type { PluginScreenProps, PluginSurfaceProps } from "@getpaseo/plugin/client";
@@ -1506,7 +1507,7 @@ export function AccountsManagerView({
       let originPreSavedResult: { label: string; warning?: string } | null = null;
 
       let pushCodexSource:
-        | ((target: string) => Promise<{ id: string; label: string; warning?: string }>)
+        | ((target: string) => ReturnType<typeof saveCodexSourceViaPaseoClient>)
         | undefined;
       if (
         input.kind === "codex-official" &&
@@ -1533,6 +1534,7 @@ export function AccountsManagerView({
             input,
             {
               targetLabel: hostEntries.find((entry) => entry.serverId === target)?.label,
+              preparePaseoLink: (link) => prepareCodexPaseoLink(link, hostEntries),
               ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }),
             },
           );
@@ -1620,6 +1622,7 @@ export function AccountsManagerView({
             {
               ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }),
               targetLabel: hostEntries.find((entry) => entry.serverId === target)?.label,
+              preparePaseoLink: (link) => prepareCodexPaseoLink(link, hostEntries),
               skipRefresh: skipPreLoginRefresh,
             },
           );
@@ -1903,6 +1906,9 @@ export function AccountsManagerView({
           } else if (input.mode === "create") {
             message = t("manager.addedTo2", { targetLabel, label: saved.label });
           }
+          if ("paseoVia" in saved && typeof saved.paseoVia === "string") {
+            message += " " + t("manager.codexPaseoVia", { host: saved.paseoVia });
+          }
           toast.show(message, { variant: savedWarning ? "warning" : "success" });
           await load(true);
           if (options.postCreateLogin && !isDeployToAnotherHost) {
@@ -1919,8 +1925,13 @@ export function AccountsManagerView({
         return;
       }
 
+      interface DeployResult {
+        label: string;
+        warning?: string;
+        paseoVia?: string;
+      }
       const results = await Promise.allSettled(
-        targets.map(async (serverId): Promise<{ label: string; warning?: string }> => {
+        targets.map(async (serverId): Promise<DeployResult> => {
           const targetLabel = hostEntries.find((h) => h.serverId === serverId)?.label ?? serverId;
           const isDeployTarget = serverId !== deployOriginId;
           if (!isDeployTarget && originPreSavedResult) {
@@ -1944,6 +1955,7 @@ export function AccountsManagerView({
             const codexRes = await pushCodexSource(serverId);
             return {
               label: targetLabel,
+              paseoVia: codexRes.paseoVia,
               ...(codexRes.warning ? { warning: translateDiagnostic(t, codexRes.warning) } : {}),
             };
           }
@@ -2004,9 +2016,13 @@ export function AccountsManagerView({
       );
 
       const fulfilled = results
-        .filter((r): r is PromiseFulfilledResult<{ label: string; warning?: string }> => r.status === "fulfilled")
+        .filter((r): r is PromiseFulfilledResult<DeployResult> => r.status === "fulfilled")
         .map((r) => r.value);
       const succeeded = fulfilled.length;
+      const via = [...new Set(fulfilled.flatMap((item) => (item.paseoVia ? [item.paseoVia] : [])))];
+      const viaMessage = via.length
+        ? " " + t("manager.codexPaseoVia", { host: via.join(", ") })
+        : "";
       const warnedHosts = fulfilled.filter((item) => item.warning).map((item) => item.label);
       const warnedSummary = fulfilled
         .filter((item) => item.warning)
@@ -2027,7 +2043,7 @@ export function AccountsManagerView({
           t("manager.hostsUpdatedFailed", {
             succeeded,
             count: failed.length,
-            value: [...failed, warnedSummary].filter(Boolean).join("\n"),
+            value: [...failed, warnedSummary].filter(Boolean).join("\n") + viaMessage,
           }),
           targets.filter((_, index) => results[index].status === "rejected"),
         );
@@ -2035,7 +2051,7 @@ export function AccountsManagerView({
       setModalOpen(false);
       if (failed.length === 0) {
         const proxyOriginLabel = options.deployProxySource?.hostLabel ?? deployOriginLabel;
-        toast.show(
+        const message =
           warnedHosts.length > 0
             ? t("manager.hostsUpdatedWithWarnings", { succeeded, value: warnedSummary })
             : pushCodexSource
@@ -2053,11 +2069,12 @@ export function AccountsManagerView({
                     syncedMiniMaxApiKey ||
                     exportedAntigravityAuth
                   ? t("manager.hostsUpdatedSignInSyncedFrom", { succeeded, deployOriginLabel })
-                  : t("manager.syncedToAllSelectedHosts", { succeeded }),
-          { variant: warnedHosts.length > 0 ? "warning" : "success" },
-        );
+                  : t("manager.syncedToAllSelectedHosts", { succeeded });
+        toast.show(message + viaMessage, {
+          variant: warnedHosts.length > 0 ? "warning" : "success",
+        });
       } else {
-        toast.show(t("manager.hostsUpdatedFailed", { succeeded, count: failed.length, value: failed[0] }), {
+        toast.show(t("manager.hostsUpdatedFailed", { succeeded, count: failed.length, value: failed[0] }) + viaMessage, {
           variant: "warning",
         });
       }

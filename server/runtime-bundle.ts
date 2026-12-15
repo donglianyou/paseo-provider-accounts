@@ -13,6 +13,7 @@ type PaseoApi = PluginHandlerContext["paseo"];
 export const RUNTIME_LAUNCHER_FILES = [
   "codex-source.mjs",
   "codex-source-input.mjs",
+  "codex-paseo-target.mjs",
   "codex-source-bridge.cjs",
   "antigravity-storage.mjs",
   "ssh-proxy-launcher.mjs",
