@@ -75,9 +75,11 @@ import { exportWorkBuddyAuth, importWorkBuddyAuth } from "./server/workbuddy-aut
 import { LoginManager } from "./server/login-manager";
 import { buildRuntimeBundle, ensureLocalStandaloneRuntime } from "./server/runtime-bundle";
 import { deleteSshRoute, listSshRoutes, saveSshRoute, testSshRoute } from "./server/ssh-routes";
+import { startCodexLinks } from "./server/codex-paseo-service";
 import { SshTunnelManager } from "./server/ssh-tunnel-manager";
 
 export default function contribute(server: PluginServerContext) {
+  const stopLinks = startCodexLinks(server);
   const loginManager = new LoginManager();
   const tunnelManager = new SshTunnelManager();
   const checkinManager = new CheckinManager();
@@ -409,6 +411,7 @@ export default function contribute(server: PluginServerContext) {
     resets.dispose();
     modelMonitor.dispose();
     await Promise.all([
+      stopLinks(),
       loginManager.disposeAll(),
       tunnelManager.disposeAll(),
       checkinManager.dispose(),

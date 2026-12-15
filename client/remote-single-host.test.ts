@@ -258,6 +258,255 @@ describe("single-host remote pluginless operations", () => {
     expect(ensureRuntime).not.toHaveBeenCalled();
   });
 
+  describe("Paseo link deployment", () => {
+    const source = { serverId: "source", providerId: baseCodexAccount.id, hostLabel: "Source" };
+    const input = { mode: "edit", kind: "codex-official", label: "Codex" } as const;
+    const link = { coordinatorId: "mac", label: "MacBook" };
+    const suffixId = `${source.providerId}-from-source`;
+    const env = {
+      PASEO_CODEX_SOURCE_SERVER: source.serverId,
+      PASEO_CODEX_SOURCE_PROVIDER: source.providerId,
+      PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
+    };
+    const patched = () => mockClient.config.patch.mock.calls.at(-1)?.[0].providers;
+
+    test("uses a paired host before SSH for a new binding and reports it with readiness warnings", async () => {
+      const ensureRoute = vi.fn();
+      const preparePaseoLink = vi.fn().mockResolvedValue(link);
+      const result = await saveCodexSourceViaPaseoClient(
+        "target",
+        source,
+        baseCodexAccount,
+        input,
+        {
+          preparePaseoLink,
+          ensureRoute,
+        },
+      );
+      expect(preparePaseoLink).toHaveBeenCalledExactlyOnceWith({
+        sourceId: "source",
+        targetId: "target",
+        providerId: source.providerId,
+      });
+      expect(ensureRoute).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        id: suffixId,
+        paseoVia: "MacBook",
+        warning: expect.any(String),
+      });
+      expect(patched()[suffixId].env).toEqual({
+        ...env,
+        PASEO_CODEX_SOURCE_FOR_BUILTIN: "0",
+        PASEO_CODEX_SOURCE_TRANSPORT: "paseo",
+        PASEO_CODEX_SOURCE_COORDINATOR: link.coordinatorId,
+      });
+    });
+
+    test("uses the target's configured Codex executor for a separate Paseo account", async () => {
+      const executable = "/opt/agents/paseo-codex";
+      mockClient.config.get.mockResolvedValue({
+        config: {
+          providers: {
+            codex: { enabled: true, command: [executable, "--config", "local-only"] },
+          },
+        },
+      });
+      await saveCodexSourceViaPaseoClient("target", source, baseCodexAccount, input, {
+        preparePaseoLink: async () => link,
+        skipRefresh: true,
+      });
+      expect(patched()[suffixId].env.PASEO_ORIGINAL_COMMAND).toBe(JSON.stringify([executable]));
+      expect(patched().codex).toBeUndefined();
+    });
+
+    test("marks both built-in and repaired local entries without copying secrets or SSH settings", async () => {
+      mockClient.config.get.mockResolvedValue({
+        config: {
+          providers: {
+            codex: { enabled: true, env: { OPENAI_API_KEY: "old" } },
+            [source.providerId]: { extends: "codex", env: { CODEX_HOME: "/stub" } },
+          },
+        },
+      });
+      const ensureRoute = vi.fn();
+      const saved = await saveCodexSourceViaPaseoClient(
+        "target",
+        source,
+        baseCodexAccount,
+        { ...input, overwriteTargetBuiltin: true },
+        {
+          preparePaseoLink: async () => link,
+          ensureRoute,
+          skipRefresh: true,
+          inspectLocalCodexAuth: async () => ({ hasAuth: false, email: null }),
+        },
+      );
+      expect(saved).toMatchObject({ id: "codex", paseoVia: "MacBook" });
+      expect(ensureRoute).not.toHaveBeenCalled();
+      for (const [id, builtin] of [
+        ["codex", "1"],
+        [source.providerId, "0"],
+      ]) {
+        expect(patched()[id].env).toEqual({
+          ...env,
+          PASEO_CODEX_SOURCE_FOR_BUILTIN: builtin,
+          PASEO_CODEX_SOURCE_TRANSPORT: "paseo",
+          PASEO_CODEX_SOURCE_COORDINATOR: link.coordinatorId,
+        });
+      }
+    });
+
+    test("does not overwrite a target or attempt SSH after a failed bridge setup", async () => {
+      mockClient.config.get.mockResolvedValue({
+        config: { providers: { codex: { enabled: true } } },
+      });
+      const ensureRuntime = vi.fn();
+      const ensureRoute = vi.fn();
+      await expect(
+        saveCodexSourceViaPaseoClient(
+          "target",
+          source,
+          baseCodexAccount,
+          { ...input, overwriteTargetBuiltin: true },
+          {
+            preparePaseoLink: vi.fn().mockRejectedValue(new Error("Setup failed")),
+            ensureRoute,
+            ensureRuntime,
+          },
+        ),
+      ).rejects.toThrow("Setup failed");
+      expect(ensureRoute).not.toHaveBeenCalled();
+      expect(ensureRuntime).not.toHaveBeenCalled();
+      expect(mockClient.config.patch).not.toHaveBeenCalled();
+    });
+
+    test("preserves an existing usable SSH deployment on update", async () => {
+      mockClient.config.get.mockResolvedValue({ config: { providers: { [suffixId]: { env } } } });
+      const preparePaseoLink = vi.fn().mockResolvedValue(link);
+      const saved = await saveCodexSourceViaPaseoClient("target", source, baseCodexAccount, input, {
+        preparePaseoLink,
+        ensureRoute: async () => configuredCodexRoute("source"),
+        skipRefresh: true,
+      });
+      expect(preparePaseoLink).not.toHaveBeenCalled();
+      expect(saved.paseoVia).toBeUndefined();
+      expect(patched()[suffixId].env.PASEO_CODEX_SOURCE_TRANSPORT).toBeUndefined();
+      expect(patched()[suffixId].env.PASEO_CODEX_SOURCE_COORDINATOR).toBeUndefined();
+    });
+
+    test("keeps the existing SSH route when consolidating a duplicate into a local stub", async () => {
+      mockClient.config.get.mockResolvedValue({
+        config: {
+          providers: {
+            [source.providerId]: { extends: "codex", env: { CODEX_HOME: "/stub" } },
+            [suffixId]: { env },
+          },
+        },
+      });
+      const preparePaseoLink = vi.fn().mockResolvedValue(link);
+      await saveCodexSourceViaPaseoClient("target", source, baseCodexAccount, input, {
+        preparePaseoLink,
+        ensureRoute: async () => configuredCodexRoute("source"),
+        skipRefresh: true,
+        inspectLocalCodexAuth: async () => ({ hasAuth: false, email: null }),
+      });
+      expect(preparePaseoLink).not.toHaveBeenCalled();
+      expect(patched()[source.providerId].env.PASEO_CODEX_SOURCE_TRANSPORT).toBeUndefined();
+    });
+
+    test("repairs an existing broken SSH route when a paired host is available", async () => {
+      mockClient.config.get.mockResolvedValue({ config: { providers: { [suffixId]: { env } } } });
+      const saved = await saveCodexSourceViaPaseoClient("target", source, baseCodexAccount, input, {
+        preparePaseoLink: async () => link,
+        ensureRoute: async () => ({ status: "missing", reason: "no-alias" }),
+        skipRefresh: true,
+      });
+      expect(saved.paseoVia).toBe("MacBook");
+      expect(patched()[suffixId].env.PASEO_CODEX_SOURCE_TRANSPORT).toBe("paseo");
+    });
+
+    test("uses an existing SSH route when no paired route exists for a new binding", async () => {
+      const ensureRoute = vi.fn().mockResolvedValue(configuredCodexRoute("source"));
+      await saveCodexSourceViaPaseoClient("target", source, baseCodexAccount, input, {
+        preparePaseoLink: async () => null,
+        ensureRoute,
+        skipRefresh: true,
+      });
+      expect(ensureRoute).toHaveBeenCalledOnce();
+      expect(patched()[suffixId].env.PASEO_CODEX_SOURCE_TRANSPORT).toBeUndefined();
+      expect(patched()[suffixId].env.PASEO_CODEX_SOURCE_COORDINATOR).toBeUndefined();
+    });
+
+    test("explains the SSH-free route when no direct or common host is online", async () => {
+      await expect(
+        saveCodexSourceViaPaseoClient("target", source, baseCodexAccount, input, {
+          preparePaseoLink: async () => null,
+          ensureRoute: async () => ({ status: "missing", reason: "no-alias" }),
+        }),
+      ).rejects.toThrow(/Connect the hosts directly/);
+      expect(mockClient.config.patch).not.toHaveBeenCalled();
+    });
+
+    test("never silently downgrades an existing Paseo deployment to SSH", async () => {
+      mockClient.config.get.mockResolvedValue({
+        config: {
+          providers: {
+            [suffixId]: { env: { ...env, PASEO_CODEX_SOURCE_TRANSPORT: "paseo" } },
+          },
+        },
+      });
+      const ensureRoute = vi.fn();
+      await expect(
+        saveCodexSourceViaPaseoClient("target", source, baseCodexAccount, input, {
+          preparePaseoLink: async () => null,
+          ensureRoute,
+        }),
+      ).rejects.toThrow(/Codex bridge/);
+      expect(ensureRoute).not.toHaveBeenCalled();
+      expect(mockClient.config.patch).not.toHaveBeenCalled();
+    });
+
+    test("checks provider ID conflicts before preparing the route", async () => {
+      mockClient.config.get.mockResolvedValue({
+        config: { providers: { [suffixId]: { enabled: true } } },
+      });
+      const preparePaseoLink = vi.fn();
+      await expect(
+        saveCodexSourceViaPaseoClient("target", source, baseCodexAccount, input, {
+          preparePaseoLink,
+        }),
+      ).rejects.toThrow(/already in use/);
+      expect(preparePaseoLink).not.toHaveBeenCalled();
+      expect(mockClient.config.patch).not.toHaveBeenCalled();
+    });
+
+    test("clears the transport marker when reverting to the built-in local account", async () => {
+      mockClient.config.get.mockResolvedValue({
+        config: {
+          providers: {
+            codex: {
+              env: {
+                ...env,
+                PASEO_CODEX_SOURCE_TRANSPORT: "paseo",
+                PASEO_CODEX_SOURCE_COORDINATOR: "mac",
+                OTHER: "keep",
+              },
+            },
+          },
+        },
+      });
+      await saveAccountViaPaseoClient("target", {
+        ...input,
+        id: "codex",
+        clearSourceBinding: true,
+      });
+      expect(patched().codex.env).toMatchObject({ OTHER: "keep" });
+      expect(patched().codex.env.PASEO_CODEX_SOURCE_TRANSPORT).toBeUndefined();
+      expect(patched().codex.env.PASEO_CODEX_SOURCE_COORDINATOR).toBeUndefined();
+      expect(patched().codex.env.PASEO_CODEX_SOURCE_SERVER).toBeUndefined();
+    });
+  });
+
   test("saveCodexSourceViaPaseoClient works without provider-accounts installed on target and invokes ensureRuntime", async () => {
     mockClient.workspaces.list.mockResolvedValue({ entries: [{ id: "wks_1", cwd: "C:\\work\\repo" }] });
     const ensureRuntime = vi.fn(async () => undefined);

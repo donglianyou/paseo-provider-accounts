@@ -52,8 +52,17 @@ describe("plugin translations", () => {
       expect(translation.name.trim()).not.toBe("");
       expect(translation.description.trim()).not.toBe("");
     }
-    expect(manifest.requirements.paseo).toBe(">=0.15.0");
+    expect(manifest.requirements.paseo).toBe(">=0.21.4");
     expect(manifest).not.toHaveProperty("media", []);
+  });
+
+  test("names the Paseo bridge host and localizes connection failures", () => {
+    expect(placeholders(messages.resources.en.manager.codexPaseoVia)).toEqual(["host"]);
+    const t = vi.fn<Translate>().mockReturnValue("localized");
+    const error =
+      "Could not establish the Codex bridge. Check plugin versions, host permissions and connections.";
+    expect(translateDiagnostic(t, error)).toBe("localized");
+    expect(t).toHaveBeenCalledWith("diagnostics.codexBridgeFailed");
   });
 
   test("distinguishes failed, pending, ready and unrelated hosts after a Codex login", () => {

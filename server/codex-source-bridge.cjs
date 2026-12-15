@@ -5,80 +5,136 @@ const { homedir } = require("node:os");
 const path = require("node:path");
 const readline = require("node:readline");
 
-const [socket, paseoHome, sourceId, providerId, ...args] = process.argv.slice(1);
-const identity = readFileSync(path.join(paseoHome, "server-id"), "utf8").trim();
-if (identity !== sourceId) throw new Error("SSH connected to a different Paseo host.");
-
-const config = JSON.parse(readFileSync(path.join(paseoHome, "config.json"), "utf8"));
-const providers = config.agents?.providers ?? {};
-const isBuiltinCodex = providerId === "codex";
-const provider = providers[providerId] ?? (isBuiltinCodex ? {} : null);
-if (!provider || (!isBuiltinCodex && provider.extends !== "codex") || provider.enabled === false) {
-  throw new Error("The source Codex account is unavailable on the selected host.");
-}
-const providerEnv = provider.env ?? {};
-if (
-  providerEnv.PASEO_CODEX_SOURCE_SERVER ||
-  providerEnv.OPENAI_BASE_URL ||
-  providerEnv.OPENAI_API_KEY
+function resolveSourceProfile(
+  paseoHome,
+  sourceId,
+  providerId,
+  { strict = false, quota = false } = {},
 ) {
-  throw new Error("The source must be an official Codex account on the selected host.");
-}
-const home = homedir();
-const rawCodexHome =
-  typeof providerEnv.CODEX_HOME === "string" && providerEnv.CODEX_HOME.trim()
-    ? providerEnv.CODEX_HOME.trim().replace(/^~(?=\/|$)/, home)
+  const identity = readFileSync(path.join(paseoHome, "server-id"), "utf8").trim();
+  if (identity !== sourceId) throw new Error("Connected to a different Paseo host.");
+
+  const config = JSON.parse(readFileSync(path.join(paseoHome, "config.json"), "utf8"));
+  const providers = config.agents?.providers ?? {};
+  const isBuiltinCodex = providerId === "codex";
+  const provider = Object.hasOwn(providers, providerId)
+    ? providers[providerId]
     : isBuiltinCodex
-      ? path.join(home, ".codex")
-      : "";
-if (!rawCodexHome || !path.isAbsolute(rawCodexHome)) {
-  throw new Error("The source Codex account is missing an absolute CODEX_HOME path.");
-}
-
-// Guard against bridging a built-in codex directory that is configured as a custom relay in config.toml.
-const configTomlPath = path.join(rawCodexHome, "config.toml");
-if (existsSync(configTomlPath)) {
-  const toml = readFileSync(configTomlPath, "utf8");
-  const root = toml.split(/^\s*\[/m)[0];
-  const selectedProvider = root.match(/^\s*model_provider\s*=\s*["']([^"']+)["']/m)?.[1];
-  if (socket === "quota" && selectedProvider && selectedProvider !== "openai") {
-    throw new Error("The source Codex profile selects a different model provider.");
-  }
-  if (/^\s*openai_base_url\s*=\s*["'][^"']+["']/m.test(toml)) {
-    throw new Error("The source Codex directory is configured with a relay openai_base_url. Switch it back to official sign-in on the source host first.");
-  }
-}
-
-const env = { ...process.env, CODEX_HOME: rawCodexHome, CODEX_EXEC_SERVER_URL: "none" };
-for (const key of Object.keys(env)) {
+      ? {}
+      : null;
   if (
-    /^(openai_api_key|codex_api_key|codex_access_token|openai_base_url|codex_exec_server_noise_.*)$/i.test(
-      key,
-    )
+    !provider ||
+    (!isBuiltinCodex && provider.extends !== "codex") ||
+    provider.enabled === false
   ) {
-    delete env[key];
+    throw new Error("The source Codex account is unavailable on the selected host.");
   }
-}
-for (const key of [
-  "HTTP_PROXY",
-  "HTTPS_PROXY",
-  "ALL_PROXY",
-  "NO_PROXY",
-  "http_proxy",
-  "https_proxy",
-  "all_proxy",
-  "no_proxy",
-]) {
-  if (typeof providerEnv[key] === "string") env[key] = providerEnv[key];
+  const providerEnv = provider.env ?? {};
+  if (
+    providerEnv.PASEO_CODEX_SOURCE_SERVER ||
+    providerEnv.CODEX_API_KEY ||
+    providerEnv.CODEX_ACCESS_TOKEN ||
+    providerEnv.OPENAI_BASE_URL ||
+    providerEnv.OPENAI_API_KEY
+  ) {
+    throw new Error("The source must be an official Codex account on the selected host.");
+  }
+  const home = homedir();
+  const rawCodexHome =
+    typeof providerEnv.CODEX_HOME === "string" && providerEnv.CODEX_HOME.trim()
+      ? providerEnv.CODEX_HOME.trim().replace(/^~(?=\/|$)/, home)
+      : isBuiltinCodex
+        ? path.join(home, ".codex")
+        : "";
+  if (!rawCodexHome || !path.isAbsolute(rawCodexHome)) {
+    throw new Error("The source Codex account is missing an absolute CODEX_HOME path.");
+  }
+
+  // Guard against bridging a built-in codex directory that is configured as a custom relay in config.toml.
+  const configTomlPath = path.join(rawCodexHome, "config.toml");
+  if (existsSync(configTomlPath)) {
+    const toml = readFileSync(configTomlPath, "utf8");
+    if (
+      strict &&
+      /^\s*["']?(?:openai_base_url|chatgpt_base_url|model_providers\.openai|profile)["']?\s*=|^\s*\[\s*model_providers\.openai\s*\]/m.test(
+        toml,
+      )
+    ) {
+      throw new Error("The source Codex profile overrides the official account endpoint.");
+    }
+    const root = toml.split(/^\s*\[/m)[0];
+    const selectedProvider = root.match(
+      /^\s*["']?model_provider["']?\s*=\s*["']([^"']+)["']/m,
+    )?.[1];
+    if ((strict || quota) && selectedProvider && selectedProvider !== "openai") {
+      throw new Error("The source Codex profile selects a different model provider.");
+    }
+    if (/^\s*openai_base_url\s*=\s*["'][^"']+["']/m.test(toml)) {
+      throw new Error(
+        "The source Codex directory is configured with a relay openai_base_url. Switch it back to official sign-in on the source host first.",
+      );
+    }
+  }
+
+  const env = { ...process.env, CODEX_HOME: rawCodexHome, CODEX_EXEC_SERVER_URL: "none" };
+  for (const key of Object.keys(env)) {
+    if (
+      (strict &&
+        /^(paseo_|codex_exec_server_(?!url$)|openai_|codex_api_key|codex_access_token|node_options)/i.test(
+          key,
+        )) ||
+      /^(openai_api_key|codex_api_key|codex_access_token|openai_base_url|codex_exec_server_noise_.*)$/i.test(
+        key,
+      )
+    ) {
+      delete env[key];
+    }
+  }
+  for (const key of [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+  ]) {
+    if (typeof providerEnv[key] === "string") env[key] = providerEnv[key];
+  }
+
+  // Inherit built-in codex.command (e.g. ~/.local/opt/codex/paseo-codex) when derived provider omits command.
+  const command =
+    Array.isArray(provider.command) && provider.command.length > 0
+      ? provider.command
+      : Array.isArray(providers.codex?.command) && providers.codex.command.length > 0
+        ? providers.codex.command
+        : ["codex"];
+
+  if (strict) {
+    const executable = command[0];
+    if (
+      command.length !== 1 ||
+      typeof executable !== "string" ||
+      !/^(?:paseo-)?codex(?:\.exe)?$/i.test(path.basename(executable)) ||
+      (!path.isAbsolute(executable) && path.basename(executable) !== executable)
+    ) {
+      throw new Error(
+        "The selected source must use a local Codex executable without extra arguments.",
+      );
+    }
+  }
+  return { command, env, readSubscription: () => readSourceSubscription(rawCodexHome, env) };
 }
 
-// Inherit built-in codex.command (e.g. ~/.local/opt/codex/paseo-codex) when derived provider omits command.
-const command =
-  Array.isArray(provider.command) && provider.command.length > 0
-    ? provider.command
-    : Array.isArray(providers.codex?.command) && providers.codex.command.length > 0
-      ? providers.codex.command
-      : ["codex"];
+module.exports = { resolveSourceProfile };
+
+// The SSH launcher runs this file with node -e. Importing the profile helper must not open a socket.
+const [socket, paseoHome, sourceId, providerId, ...args] = process.argv.slice(1);
+const profile =
+  __filename === "[eval]" || require.main === module
+    ? resolveSourceProfile(paseoHome, sourceId, providerId, { quota: socket === "quota" })
+    : null;
 
 const activeSockets = new Set();
 let child = null;
@@ -171,7 +227,7 @@ function shutdown(exitCode) {
   }
 }
 
-const server = createServer((incoming) => {
+const server = profile && createServer((incoming) => {
   const executor = createConnection(socket);
   activeSockets.add(incoming);
   activeSockets.add(executor);
@@ -245,7 +301,7 @@ function fetchJsonForQuota(endpoint, headers, proxy) {
     .finally(() => clearTimeout(timer));
 }
 
-async function readSourceSubscription() {
+async function readSourceSubscription(rawCodexHome, env) {
   try {
     const raw = JSON.parse(readFileSync(path.join(rawCodexHome, "auth.json"), "utf8"));
     const token = typeof raw?.tokens?.access_token === "string" ? raw.tokens.access_token.trim() : "";
@@ -300,6 +356,7 @@ async function readSourceSubscription() {
 }
 
 function startCodex() {
+  const { command, env, readSubscription } = profile;
   // Emit the bridge port line before piping child output, and isolate child stdio
   // through dedicated pipes so Node's O_NONBLOCK flag on process.stdout/stderr is
   // never inherited by codex app-server (which expects blocking pipes and drops its
@@ -342,7 +399,7 @@ function startCodex() {
         // Forward non-JSON lines unchanged.
       }
       if (msg && msg.method === "paseo/subscription/read" && msg.id !== undefined) {
-        void readSourceSubscription().then((result) => {
+        void readSubscription().then((result) => {
           if (!shuttingDown && !process.stdout.destroyed) {
             process.stdout.write(`${JSON.stringify({ id: msg.id, result })}\n`);
           }
@@ -369,5 +426,5 @@ function startCodex() {
   });
 }
 
-if (socket === "quota") startCodex();
-else server.listen(0, "127.0.0.1", startCodex);
+if (profile && socket === "quota") startCodex();
+else if (server) server.listen(0, "127.0.0.1", startCodex);

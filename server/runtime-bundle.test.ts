@@ -30,6 +30,8 @@ describe("buildRuntimeBundle", () => {
     expect(first.version).toMatch(/^[a-f0-9]{24}$/);
     expect(second).toEqual(first);
     expect(RUNTIME_LAUNCHER_FILES).toContain("domestic-launcher.mjs");
+    expect(RUNTIME_LAUNCHER_FILES).toContain("codex-paseo-target.mjs");
+    expect(RUNTIME_LAUNCHER_FILES).not.toContain("codex-paseo-coordinator.mjs");
 
     const decoded = JSON.parse(
       gunzipSync(Buffer.from(first.gzipBase64, "base64")).toString("utf8"),

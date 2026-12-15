@@ -252,7 +252,7 @@
     "leaveBlankToSyncTheAccountSigned": "留空将直接同步来源主机当前已登录账号；如需改用 PAT 覆盖，可在下方粘贴{{value}}。",
     "leaveBlankToReuseTheSourceCredential": "留空则复用来源凭证 ({{maskedApiKey}})",
     "shareTheCodexAccountAcrossHostsModel": "Codex 免 VPN 跨主机下发（模型来源：{{targetHostLabel}}）",
-    "handlesModelRequestsAndSessionRenewalFiles": "下发到其他主机是让别的主机直接使用当前主机「{{targetHostLabel}}」的登录信息，无需开 VPN、无需重新登录；模型推理与续期留在「{{targetHostLabel}}」，文件读写与命令仍在目标主机本地执行。",
+    "handlesModelRequestsAndSessionRenewalFiles": "「{{targetHostLabel}}」负责模型请求和会话续期，Codex 登录文件留在该主机。命令和文件操作在目标主机执行。使用期间请保持参与 Paseo 桥接的主机在线。",
     "replaceBuiltInCodexOnTheTarget": "直接接管目标机的内置 codex",
     "offCreatesAsASeparateProviderOn": "关闭（推荐）：在目标机以独立入口「{{value}} · {{targetHostLabel}}」直接使用当前主机登录（若目标机已有同 ID 未登录空账号则直接升级绑定）；开启：直接替换目标机内置 codex（随时可一键解绑恢复）。",
     "overwriteBuiltInOnTheTarget": "直接覆盖目标机的内置 {{id}}",
@@ -380,6 +380,7 @@
     "sourceCredentialRequired": "来源账号缺少可下发的凭据。请在来源主机配置该账号的 API 密钥或可同步的登录方式，然后重新下发。",
     "signInToTheCodexAccountWith": "请先在右上角的「{{sourceLabel}}」完成对应 Codex 账号的 ChatGPT 官方登录，再下发到目标主机。",
     "isOfflineWaitForItToReconnect": "主机「{{label}}」当前离线，请等待上线后再管理。",
+    "codexPaseoVia": "Paseo 桥接由「{{host}}」提供，请保持该主机在线。",
     "codexSyncFailed": "{{hosts}} 上的 Codex 刷新失败。",
     "codexSyncPending": "{{hosts}} 上的 Codex 状态待验证。",
     "codexSyncReady": "{{hosts}} 上的 Codex 已就绪。",
@@ -456,6 +457,8 @@
     "hostsUpdatedWithWarnings": "已下发到 {{succeeded}} 台主机，但有以下告警：{{value}}"
   },
   "diagnostics": {
+    "codexBridgeUnavailable": "未找到可用于 Codex 的 Paseo 连接。请让两台主机直接连接，或让一台已连接两端且有管理权限的主机保持在线。",
+    "codexBridgeFailed": "无法建立 Codex 桥接。请检查插件版本、主机权限和连接状态。",
     "codexReadinessUnverified": "已保存 {{provider}} 的设置，尚未确认是否就绪。",
     "codexReadinessLoading": "已保存 {{provider}} 的设置，正在加载，尚未确认是否就绪。",
     "codexSourceNoAlias": "{{target}} 上没有可用的 SSH 别名。请在 {{target}} 的 Paseo 运行账号下配置到 {{label}} 的 SSH 免密访问和主机信任后重试。",

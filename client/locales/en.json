@@ -252,7 +252,7 @@
     "leaveBlankToSyncTheAccountSigned": "Leave blank to sync the account signed in on the source host, or paste a PAT below{{value}}.",
     "leaveBlankToReuseTheSourceCredential": "Leave blank to reuse the source credential ({{maskedApiKey}})",
     "shareTheCodexAccountAcrossHostsModel": "Share the Codex account across hosts (model source: {{targetHostLabel}})",
-    "handlesModelRequestsAndSessionRenewalFiles": "Sending to other hosts lets those hosts directly use {{targetHostLabel}}'s sign-in credentials without a VPN or another sign-in. {{targetHostLabel}} handles model requests and session renewal while files and commands stay on the target host.",
+    "handlesModelRequestsAndSessionRenewalFiles": "{{targetHostLabel}} handles model requests and session renewal. Codex sign-in files stay there. Commands and file operations run on the target host. Keep all hosts in the Paseo connection online.",
     "replaceBuiltInCodexOnTheTarget": "Replace built-in codex on the target",
     "offCreatesAsASeparateProviderOn": "Off creates {{value}} · {{targetHostLabel}} as a separate provider using this host's sign-in (or upgrades an existing unsigned same-ID entry). On binds built-in codex to the source. You can unlink it later.",
     "overwriteBuiltInOnTheTarget": "Overwrite built-in {{id}} on the target",
@@ -380,6 +380,7 @@
     "sourceCredentialRequired": "This account has no shareable source credential. Configure its API key or supported sign-in on the source host, then send it again.",
     "signInToTheCodexAccountWith": "Sign in to the Codex account with ChatGPT on {{sourceLabel}} before sending it to the target host.",
     "isOfflineWaitForItToReconnect": "{{label}} is offline. Wait for it to reconnect before making changes.",
+    "codexPaseoVia": "Keep {{host}} online for the Paseo bridge.",
     "codexSyncFailed": "Codex refresh failed on {{hosts}}.",
     "codexSyncPending": "Codex readiness is still unverified on {{hosts}}.",
     "codexSyncReady": "Codex is ready on {{hosts}}.",
@@ -456,6 +457,8 @@
     "hostsUpdatedWithWarnings": "Updated {{succeeded}} host(s), with warnings: {{value}}"
   },
   "diagnostics": {
+    "codexBridgeUnavailable": "No Paseo connection is available for Codex. Connect the hosts directly or keep a host with management access to both online.",
+    "codexBridgeFailed": "Could not establish the Codex bridge. Check plugin versions, host permissions and connections.",
     "codexReadinessUnverified": "Saved settings for {{provider}}, but readiness is not verified.",
     "codexReadinessLoading": "Saved settings for {{provider}}, but readiness is not verified (loading).",
     "codexSourceNoAlias": "{{target}} has no SSH alias for {{label}}. Configure SSH access for the Paseo user on {{target}}, then retry.",
