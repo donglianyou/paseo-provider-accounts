@@ -81,6 +81,166 @@ import { CodexModelMonitor } from "./codex-model-monitor";
 const execFileAsync = promisify(execFile);
 
 describe("account model catalogs", () => {
+  test("quick listing reads relay settings and auth files without repairs, CLI checks, LAN or subscription probes", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paseo-quick-list-"));
+    const missingDir = path.join(root, "uninitialized");
+    const connect = vi.spyOn(net, "createConnection");
+    try {
+      await writeFile(
+        path.join(root, "settings.json"),
+        JSON.stringify({
+          env: {
+            ANTHROPIC_BASE_URL: "https://relay.example",
+            ANTHROPIC_API_KEY: "secret-relay-key",
+          },
+        }),
+      );
+      await writeFile(
+        path.join(root, "config.toml"),
+        'openai_base_url = "https://codex.example/v1"\n',
+      );
+      await writeFile(
+        path.join(root, "auth.json"),
+        JSON.stringify({
+          auth_mode: "chatgpt",
+          tokens: { access_token: "secret-access-token" },
+        }),
+      );
+      const providers = {
+        claude: { env: { CLAUDE_CONFIG_DIR: root } },
+        codex: { env: { CODEX_HOME: root } },
+        personal: { extends: "codex", env: { CODEX_HOME: root } },
+        pending: { extends: "claude", env: { CLAUDE_CONFIG_DIR: missingDir } },
+        unsynced: {
+          extends: "acp",
+          env: {
+            PASEO_ACCOUNT_KIND: "antigravity-oauth",
+            PASEO_ANTIGRAVITY_PROVIDER_ID: "invalid/id",
+            ANTIGRAVITY_HOME: missingDir,
+          },
+        },
+      };
+      const get = vi.fn(async () => ({ config: { providers } }));
+      const snapshot = vi.fn(async () => ({ entries: [] }));
+      const refresh = vi.fn(async () => ({}));
+      const fetchCodexSubscription = vi.fn(async () => ({ subscription: null }));
+      const paseo = {
+        config: { get },
+        providers: { snapshot, refresh },
+      } as unknown as PluginHandlerContext["paseo"];
+      const result = await listAccounts(paseo, {
+        quick: true,
+        refreshExpiry: true,
+        fetchCodexSubscription,
+      });
+      const byId = Object.fromEntries(result.accounts.map((account) => [account.id, account]));
+      expect(byId.claude).toMatchObject({
+        kind: "claude-relay",
+        builtinRelaySource: "config-file",
+        hasApiKey: true,
+      });
+      expect(byId.codex).toMatchObject({ kind: "codex-relay", builtinRelaySource: "config-file" });
+      expect(byId.personal).toMatchObject({ kind: "codex-official", authState: "logged_in" });
+      expect(byId.pending).toMatchObject({ authState: "unknown" });
+      expect(byId.unsynced).toMatchObject({ kind: "antigravity", providerError: null });
+      expect(JSON.stringify(result)).not.toContain("secret-");
+      expect(result.network).toBeUndefined();
+      expect(existsSync(missingDir)).toBe(false);
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(snapshot).toHaveBeenCalledTimes(1);
+      expect(refresh).not.toHaveBeenCalled();
+      expect(connect).not.toHaveBeenCalled();
+      expect(fetchCodexSubscription).not.toHaveBeenCalled();
+    } finally {
+      connect.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("quick listing shows configuration after 2.5s without a provider snapshot and recovers on a later read", async () => {
+    const providers = {
+      healthy: { extends: "claude", env: { ANTHROPIC_BASE_URL: "https://relay.example" } },
+    };
+    const snapshot = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockRejectedValueOnce(new Error("provider snapshot failed"))
+      .mockResolvedValueOnce({ entries: [{ provider: "healthy", status: "ready" }] });
+    const paseo = {
+      config: { get: async () => ({ config: { providers } }) },
+      providers: { snapshot },
+    } as unknown as PluginHandlerContext["paseo"];
+    vi.useFakeTimers();
+    try {
+      const pending = listAccounts(paseo, { quick: true });
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(await pending).toMatchObject({
+        remoteCapability: "config-only",
+        accounts: [{ id: "healthy", providerStatus: "unavailable" }],
+      });
+      const failed = await listAccounts(paseo, { quick: true });
+      expect(failed.remoteCapability).toBe("config-only");
+      const recovered = await listAccounts(paseo, { quick: true });
+      expect(recovered.remoteCapability).toBeUndefined();
+      expect(recovered.accounts[0]?.providerStatus).toBe("ready");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("directory and OAuth repair failures stay on their cards and do not repeat a stable host snapshot", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paseo-account-isolation-"));
+    try {
+      const file = path.join(root, "private-path");
+      await writeFile(file, "not a directory");
+      const providers = {
+        blocked: {
+          extends: "codex",
+          env: { CODEX_HOME: path.join(file, "profile"), OPENAI_BASE_URL: "https://relay.example" },
+        },
+        unsynced: {
+          extends: "acp",
+          env: {
+            PASEO_ACCOUNT_KIND: "antigravity-oauth",
+            PASEO_ANTIGRAVITY_PROVIDER_ID: "invalid/id",
+            ANTIGRAVITY_HOME: root,
+          },
+        },
+        healthy: {
+          extends: "claude",
+          env: { ANTHROPIC_BASE_URL: "https://relay.example", ANTHROPIC_API_KEY: "test-only" },
+        },
+      };
+      const get = vi.fn(async () => ({ config: { providers } }));
+      const snapshot = vi.fn(async () => ({ entries: [{ provider: "healthy", status: "ready" }] }));
+      const paseo = {
+        config: { get },
+        providers: { snapshot },
+      } as unknown as PluginHandlerContext["paseo"];
+      const { accounts } = await listAccounts(paseo);
+      const byId = Object.fromEntries(accounts.map((account) => [account.id, account]));
+      expect(byId.healthy).toMatchObject({ providerStatus: "ready", authState: "api_key" });
+      expect(byId.blocked).toMatchObject({
+        kind: "codex-relay",
+        baseUrl: "https://relay.example",
+        providerStatus: "error",
+        providerError: "Could not prepare the account directory. Check the path and permissions.",
+      });
+      expect(byId.unsynced).toMatchObject({
+        kind: "antigravity",
+        isolatedDir: root,
+        providerStatus: "error",
+        authState: "unknown",
+        providerError: "Could not verify this account. Check its configuration and refresh.",
+      });
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(snapshot).toHaveBeenCalledTimes(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("a Codex source binding only confirms sign-in when the provider is ready", async () => {
     const linked = {
       extends: "codex",

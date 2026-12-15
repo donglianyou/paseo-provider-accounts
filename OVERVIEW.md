@@ -2,7 +2,9 @@
 
 Manage built-in and isolated coding agent accounts from Paseo. Switch between official services and compatible third-party relays, check quotas, and manage sign-ins and proxy settings on connected hosts.
 
-The plugin reads the selected host's provider configuration and login status, including remote hosts where this plugin is not installed. It updates the provider entries and CLI settings used to start agents, stages standalone cross-host launcher scripts under `$PASEO_HOME/plugin-data/provider-accounts/runtime/` when needed, and manages SSH routes, proxy connectivity checks, and interactive CLI login or sign-out on the selected host. Isolated accounts can use separate configuration directories. Depending on the CLI, you can sign in with a browser or device code, configure an API key or personal access token, or use a CLI login command in a terminal.
+Select a remote host to read its saved configuration, even if the plugin isn't installed there. If provider status is unavailable, choose **Retry** to read it again. **Refresh** updates the model list and can repair outdated launcher commands and synced Antigravity sign-ins.
+
+The plugin updates the provider entries and CLI settings used to start agents, stages standalone cross-host launcher scripts under `$PASEO_HOME/plugin-data/provider-accounts/runtime/` when needed, and manages SSH routes, proxy connectivity checks, and interactive CLI login or sign-out on the selected host. Isolated accounts can use separate configuration directories. Depending on the CLI, you can sign in with a browser or device code, configure an API key or personal access token, or use a CLI login command in a terminal.
 
 Choose **Send to other hosts** on the source account and select online targets. If some hosts fail, the dialog shows their errors and keeps only those hosts selected for retry. Sign in on each target if the account only supports copying settings.
 
@@ -28,7 +30,7 @@ Each installed host follows its own schedule. Hosts without the plugin must be o
 
 ### Use Codex across hosts
 
-Install and enable Provider Accounts 1.4.0 on the source and target, and on the connecting host if you use one. Install compatible Codex CLIs on both endpoints. Sign in with ChatGPT on the source, choose **Send to other hosts** on that account, and select the target where your workspace lives.
+Install and enable Provider Accounts 1.4.0 or later on the source and target, and on the connecting host if you use one. Install compatible Codex CLIs on both endpoints. Sign in with ChatGPT on the source, choose **Send to other hosts** on that account, and select the target where your workspace lives.
 
 New links prefer an existing Paseo connection. Either daemon can have the other registered, or a third daemon can have both registered. For example, a MacBook with connections to both servers can carry the session between them. Each connection needs `daemon.manage` permission. Saving both hosts in the app alone does not register them with a daemon.
 

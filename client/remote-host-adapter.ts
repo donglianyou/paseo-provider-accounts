@@ -395,15 +395,35 @@ function inferRemoteHome(
   return "";
 }
 
-async function collectRemoteHintPaths(client: HostPaseoClient): Promise<string[]> {
+// The SDK can wait a minute for a reply. Only optional, read-only calls may outlive the list.
+async function optionalRemoteRead<T>(
+  read: () => Promise<T>,
+  timeoutMs?: number,
+): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (timeoutMs === undefined) return await read();
+    return await Promise.race([
+      read(),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function collectRemoteHintPaths(
+  client: HostPaseoClient,
+  timeoutMs?: number,
+): Promise<string[]> {
   const paths: string[] = [];
   const [projectsRes, workspacesRes] = await Promise.all([
-    Promise.resolve()
-      .then(() => client.projects?.list?.())
-      .catch(() => null),
-    Promise.resolve()
-      .then(() => client.workspaces?.list?.())
-      .catch(() => null),
+    optionalRemoteRead(() => client.projects.list(), timeoutMs),
+    optionalRemoteRead(() => client.workspaces.list(), timeoutMs),
   ]);
 
   const extractList = (res: unknown): Array<Record<string, unknown>> => {
@@ -512,52 +532,75 @@ export function withNewRemoteModels(
   return { ...result, accounts };
 }
 
-export async function refreshAccountModels(serverId: string): Promise<void> {
+export async function refreshAccountModels(
+  serverId: string,
+  accounts?: readonly ManagedAccount[],
+): Promise<void> {
   await withFreshPaseoClient(serverId, async (client) => {
-    const { config } = await client.config.get();
-    const entries = extractProviderSnapshotEntries(await client.providers.snapshot());
-    const configured = config.providers ?? {};
-    const providers = modelProviderIds(configured, entries).filter(
-      (id) =>
-        (configured[id]?.enabled ?? entries.find((entry) => entry.provider === id)?.enabled) !==
-        false,
-    );
+    let providers: string[];
+    if (accounts) {
+      providers = accounts.filter((account) => account.enabled).map((account) => account.id);
+    } else {
+      const [{ config }, snapshot] = await Promise.all([
+        client.config.get(),
+        client.providers.snapshot(),
+      ]);
+      const entries = extractProviderSnapshotEntries(snapshot);
+      const configured = config.providers ?? {};
+      const enabled = new Map(entries.map((entry) => [entry.provider, entry.enabled]));
+      providers = modelProviderIds(configured, entries).filter(
+        (id) => (configured[id]?.enabled ?? enabled.get(id)) !== false,
+      );
+    }
     if (providers.length > 0) {
       await client.providers.refresh({ providers });
     }
   });
 }
 
-export async function listAccountsViaPaseoClient(
-  serverId: string,
-  options?: { ensureRuntime?: () => Promise<void> },
-): Promise<ListAccountsOutput> {
-  let { client, config, snapshot } = await withFreshPaseoClient(
-    serverId,
-    async (freshClient) => {
-      const [cfgRes, snap] = await Promise.all([
-        freshClient.config.get(),
-        freshClient.providers.snapshot().catch(() => ({ entries: [] })),
-      ]);
-      return { client: freshClient, config: cfgRes.config, snapshot: snap };
-    },
-    { delaysMs: [600, 1_200] },
-  );
+function readRemoteSnapshot(client: HostPaseoClient) {
+  return optionalRemoteRead(() => client.providers.snapshot(), 2_500);
+}
 
-  let rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+async function readRemoteAccounts(client: HostPaseoClient) {
+  const pendingSnapshot = readRemoteSnapshot(client);
+  const { config } = await client.config.get();
+  const providers = config.providers ?? {};
+  const pluginPath = config.plugins?.["provider-accounts"]?.path;
+  let inferredHome = inferRemoteHome(providers, pluginPath ? [pluginPath] : []);
+  if (!inferredHome) {
+    inferredHome = inferRemoteHome(providers, await collectRemoteHintPaths(client, 800));
+  }
+  return { client, config, snapshot: await pendingSnapshot, inferredHome };
+}
+
+async function repairRemoteAccounts(
+  serverId: string,
+  state: Awaited<ReturnType<typeof readRemoteAccounts>>,
+  ensureRuntime?: () => Promise<void>,
+) {
+  let { client, config, snapshot } = state;
+  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  let windows: Promise<boolean> | undefined;
+  function isWindows() {
+    return (windows ??= detectRemoteIsWindows(client, config));
+  }
   const syncedAntigravity = Object.values(rawProviders)
     .map((provider) => antigravityRepairEnv(asStringRecord(provider.env)))
     .filter((env) => env[ANTIGRAVITY_PROVIDER_ID_ENV]);
   if (syncedAntigravity.length) {
-    await options?.ensureRuntime?.();
+    await ensureRuntime?.();
     client = getPaseoClient(serverId);
-    await runRemoteAuthWrite(client, "agy-auth-verify", ANTIGRAVITY_REPAIR_SCRIPT,
-      { envs: syncedAntigravity }, await detectRemoteIsWindows(client, config));
+    await runRemoteAuthWrite(
+      client,
+      "agy-auth-verify",
+      ANTIGRAVITY_REPAIR_SCRIPT,
+      { envs: syncedAntigravity },
+      await isWindows(),
+    );
   }
-  let snapshotEntries = extractProviderSnapshotEntries(snapshot);
-  let snapshotMap = new Map(
-    snapshotEntries.map((entry) => [entry.provider, entry] as const),
-  );
+  const snapshotEntries = extractProviderSnapshotEntries(snapshot);
+  const snapshotMap = new Map(snapshotEntries.map((entry) => [entry.provider, entry] as const));
 
   // Reconcile remote host model thinkingOptions (e.g. Antigravity Carbon Low/Medium/High, Codex/Antigravity relays)
   // and upgrade any legacy wrapper `-e` scripts to standalone-capable loaders.
@@ -587,7 +630,7 @@ export async function listAccountsViaPaseoClient(
       workingCfg.command[1] === "server"
     ) {
       hasAnyWrapper = true;
-      const isWin = await detectRemoteIsWindows(client, config);
+      const isWin = await isWindows();
       const wrappedZcode = domesticLaunchCommand(workingCfg.command, "zcode", { isWindows: isWin });
       workingCfg = { ...workingCfg, command: wrappedZcode };
       patchProviders[id] = workingCfg;
@@ -605,7 +648,7 @@ export async function listAccountsViaPaseoClient(
         isLegacyNpxQoderCommand(workingCfg.command) ||
         isQoderEntryDispatcherPath(workingCfg.command[0], meta.domesticPreset);
       if (needsHeal) {
-        const isWin = await detectRemoteIsWindows(client, config);
+        const isWin = await isWindows();
         const wrappedQoder = domesticLaunchCommand(workingCfg.command, meta.domesticPreset, {
           isWindows: isWin,
         });
@@ -652,8 +695,8 @@ export async function listAccountsViaPaseoClient(
       }
     }
   }
-  if (hasAnyWrapper && !hasEnabledLocalPlugin(config)) {
-    await options?.ensureRuntime?.().catch(() => undefined);
+  if (hasAnyWrapper && !syncedAntigravity.length && !hasEnabledLocalPlugin(config)) {
+    await ensureRuntime?.();
     client = getPaseoClient(serverId);
   }
   if (snapshotMap.has("antigravity") || "antigravity" in rawProviders) {
@@ -696,26 +739,38 @@ export async function listAccountsViaPaseoClient(
     }
   }
   if (Object.keys(patchProviders).length > 0) {
-    const patched = await client.config.patch({ providers: patchProviders }).catch(() => null);
-    if (patched?.config) {
-      config = patched.config;
-      rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
-    }
+    const patched = await client.config.patch({ providers: patchProviders });
+    config = patched.config;
     if (toRefresh.length > 0) {
-      await client.providers.refresh({ providers: toRefresh }).catch(() => undefined);
-      snapshot = await client.providers.snapshot().catch(() => snapshot);
-      snapshotEntries = extractProviderSnapshotEntries(snapshot);
-      snapshotMap = new Map(
-        snapshotEntries.map((entry) => [entry.provider, entry] as const),
+      await client.providers.refresh({ providers: [...new Set(toRefresh)] });
+      snapshot = await readRemoteSnapshot(client);
+    }
+  }
+  return { config, snapshot };
+}
+
+export async function listAccountsViaPaseoClient(
+  serverId: string,
+  options?: { repair?: boolean; ensureRuntime?: () => Promise<void> },
+): Promise<ListAccountsOutput> {
+  const state = await withFreshPaseoClient(serverId, readRemoteAccounts, {
+    delaysMs: [600, 1_200],
+  });
+  const { inferredHome } = state;
+  let { config, snapshot } = state;
+  if (options?.repair) {
+    try {
+      ({ config, snapshot } = await repairRemoteAccounts(serverId, state, options.ensureRuntime));
+    } catch {
+      // A remote tool's stderr may include credentials or a serialized provider configuration.
+      throw new Error(
+        "Could not repair the remote account setup. Check permissions and the plugin runtime on that host.",
       );
     }
   }
-  let inferredHome = inferRemoteHome(rawProviders);
-  if (!inferredHome) {
-    const hintPaths = await collectRemoteHintPaths(getPaseoClient(serverId));
-    inferredHome = inferRemoteHome(rawProviders, hintPaths);
-  }
-
+  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  const snapshotEntries = extractProviderSnapshotEntries(snapshot);
+  const snapshotMap = new Map(snapshotEntries.map((entry) => [entry.provider, entry] as const));
   const managedIds = modelProviderIds(rawProviders, snapshotEntries);
 
   const defaultBuiltinLabels: Record<string, string> = {
@@ -853,7 +908,8 @@ export async function listAccountsViaPaseoClient(
         if (!isBuiltin) {
           isolatedDir = env.ANTIGRAVITY_HOME?.trim() || `~/.${id}`;
         }
-        authState = providerStatus === "ready" ? "logged_in" : isBuiltin ? "unknown" : "logged_out";
+        if (providerStatus === "ready") authState = "logged_in";
+        else if (!isBuiltin && entry) authState = "logged_out";
         authSummary = proxySource
           ? syncedEmail
             ? `${syncedEmail} · SSH route via ${proxySource.hostLabel}${providerStatus === "ready" ? " · Ready" : " (no VPN required)"}`
@@ -867,7 +923,9 @@ export async function listAccountsViaPaseoClient(
             : entry?.error ||
               (isBuiltin
                 ? "Official Google CLI (single account in system credential store)"
-                : "Signed out. Sign in with Google to authorize this isolated account.");
+                : !entry
+                  ? "Select this host to view sign-in status and account email."
+                  : "Signed out. Sign in with Google to authorize this isolated account.");
       }
     } else if (kind === "domestic-acp" && domesticPreset) {
       const presetMeta = DOMESTIC_ACP_PRESETS[domesticPreset];
@@ -1034,6 +1092,7 @@ export async function listAccountsViaPaseoClient(
 >([...Object.keys(rawProviders), ...RESERVED_BUILTIN_IDS]);
   return {
     hostHome: inferredHome,
+    ...(snapshot ? {} : { remoteCapability: "config-only" }),
     platform: inferredHome.includes("\\") ? "win32" : "remote",
     detectedProxy,
     suggestedNextCodexId: suggestNextId(allExisting, "codex-official"),

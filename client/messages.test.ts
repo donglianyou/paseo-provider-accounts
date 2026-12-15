@@ -65,6 +65,26 @@ describe("plugin translations", () => {
     expect(t).toHaveBeenCalledWith("diagnostics.codexBridgeFailed");
   });
 
+  test.each([
+    ["Checking sign-in status…", "checkingSignIn"],
+    [
+      "Could not prepare the account directory. Check the path and permissions.",
+      "accountDirectoryFailed",
+    ],
+    [
+      "Could not verify this account. Check its configuration and refresh.",
+      "accountInspectionFailed",
+    ],
+    [
+      "Could not repair the remote account setup. Check permissions and the plugin runtime on that host.",
+      "remoteRepairFailed",
+    ],
+  ])("localizes account loading diagnostics for %s", (message, key) => {
+    const t = vi.fn<Translate>().mockReturnValue("localized");
+    expect(translateDiagnostic(t, message)).toBe("localized");
+    expect(t).toHaveBeenCalledWith(`diagnostics.${key}`);
+  });
+
   test("distinguishes failed, pending, ready and unrelated hosts after a Codex login", () => {
     const t = vi.fn<Translate>().mockReturnValue("localized");
     const hosts = [

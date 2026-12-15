@@ -7,27 +7,44 @@ import {
 } from "./contracts";
 
 interface Provider {
+  label?: string;
+  command?: readonly string[];
   extends?: string;
   enabled?: boolean;
   models?: ModelEntry[];
   additionalModels?: ModelEntry[];
 }
 interface Snapshot {
+  label?: string;
   provider: string;
   enabled?: boolean;
   models?: readonly unknown[];
+}
+
+// One-shot sync providers can appear in a snapshot until the next daemon refresh.
+function isSyncHelper(id: string, cfg?: Provider, snapshotLabel?: string) {
+  const label = cfg?.label ?? snapshotLabel;
+  if (label === "Qoder Auth Sync") return id.startsWith("qoder-auth-sync-");
+  if (label === "WorkBuddy Auth Sync") return id.startsWith("workbuddy-auth-sync-");
+  if (label !== "Temporary Provider Accounts sync") return false;
+  return (
+    !cfg ||
+    (cfg.extends === "acp" && cfg.command?.[1] === "--input-type=module" && cfg.command[2] === "-e")
+  );
 }
 
 export function modelProviderIds(providers: Record<string, Provider>, entries: Snapshot[]) {
   const ids = new Set(
     Object.keys(providers).filter((id) => {
       const cfg = providers[id];
+      if (isSyncHelper(id, cfg)) return false;
       return (
         isManagedBuiltinId(id) || cfg.extends || cfg.models?.length || cfg.additionalModels?.length
       );
     }),
   );
   for (const entry of entries) {
+    if (isSyncHelper(entry.provider, providers[entry.provider], entry.label)) continue;
     if (isManagedBuiltinId(entry.provider) || entry.models?.length || entry.enabled !== false) {
       ids.add(entry.provider);
     }

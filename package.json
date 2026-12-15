@@ -1,6 +1,6 @@
 {
   "name": "paseo-provider-accounts",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Manage agent accounts, switch between official and relay endpoints, and use a signed-in Codex account across Paseo hosts.",
   "license": "MIT",
   "type": "module",

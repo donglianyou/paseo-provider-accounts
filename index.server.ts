@@ -262,7 +262,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(listAccountsRpc, async (input, { paseo }) => {
     ensureReconciledOnce(paseo);
     return modelMonitor.withUpdates(
-      await listAccounts(paseo, { refreshExpiry: input.refreshExpiry }),
+      await listAccounts(paseo, { quick: input.quick, refreshExpiry: input.refreshExpiry }),
     );
   });
 

@@ -377,6 +377,16 @@
     "done": "Listo"
   },
   "manager": {
+    "hostConnecting": "Conectando con {{label}}…",
+    "configTimedOut": "Se agotó el tiempo de espera al leer la configuración de {{label}}. Comprueba la conexión y vuelve a intentarlo.",
+    "configDenied": "No tienes permiso para leer la configuración de {{label}}. Revisa los permisos del host.",
+    "configDisconnected": "La conexión con {{label}} ha cambiado. Vuelve a conectarte e inténtalo de nuevo.",
+    "configUnavailable": "Comprueba la conexión con {{label}} y vuelve a intentarlo.",
+    "configOnly": "Se ha cargado la configuración. No se han podido obtener el estado de los proveedores ni los modelos. Vuelve a intentarlo.",
+    "refreshFailed": "No se pudo actualizar. Se muestra la última configuración cargada de {{label}}.",
+    "detailsPending": "Comprobando el estado de la sesión y las suscripciones…",
+    "checkinUnavailable": "No se pudo cargar el estado del registro diario.",
+    "modelsFailed": "No se pudieron actualizar los modelos. La configuración de tu cuenta sigue disponible.",
     "signInToTheCodexAccountWith": "Ingrese a la cuenta Codex con ChatGPT en {{sourceLabel}} antes de enviarla al host objetivo.",
     "isOfflineWaitForItToReconnect": "{{label}} está desconectado. Espera a que se vuelva a conectar antes de hacer cambios.",
     "codexPaseoVia": "Mantén {{host}} en línea para usar el puente de Paseo.",
@@ -457,6 +467,10 @@
     "hostsUpdatedWithWarnings": "Se actualizaron {{succeeded}} host(s), con advertencias: {{value}}"
   },
   "diagnostics": {
+    "checkingSignIn": "Comprobando el estado de la sesión…",
+    "accountDirectoryFailed": "No se pudo preparar el directorio de la cuenta. Comprueba la ruta y los permisos.",
+    "accountInspectionFailed": "No se pudo verificar esta cuenta. Revisa su configuración y vuelve a actualizar.",
+    "remoteRepairFailed": "No se pudo reparar la configuración de la cuenta remota. Revisa los permisos y el entorno de ejecución del complemento en el host de destino.",
     "builtInCodex": "Codex (integrado)",
     "builtInClaude": "Claude (integrado)",
     "modelRequestsUseFilesAndCommandsRun": "Las solicitudes de modelo utilizan {{hostLabel}} ({{providerId}}). Los archivos y comandos se ejecutan en este host.",

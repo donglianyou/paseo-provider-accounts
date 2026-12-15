@@ -1,3 +1,5 @@
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { accountListOptions, accountLoadErrorKey, type LoadReason } from "./account-loading";
 import { exportClaudeAuthRpc, importClaudeAuthRpc, type ClaudeSyncedAuth } from "../shared/contracts";
 import { portableLoginEntry } from "../shared/portable-login.mjs";
 import { detectRemoteBrowserAccess } from "./web";
@@ -70,7 +72,6 @@ import {
   type FleetAccountCheckinEntry,
   type FleetHostCheckinSnapshot,
   type LanProxyProfile,
-  type ListAccountsOutput,
   type LoginJobSnapshot,
   type LoginMethod,
   type ManagedAccount,
@@ -105,7 +106,6 @@ import {
   exportClaudeAuthViaPaseoClient,
   listAccountsViaPaseoClient,
   readSourceAccountSecretsViaPaseoClient,
-  refreshAccountModels,
   replaceProvidersForHost,
   type SourceAccountSecrets,
   saveAccountViaPaseoClient,
@@ -113,7 +113,6 @@ import {
   saveProxySourceViaPaseoClient,
   syncCodexSourceDependentsViaPaseoClient,
   toggleAccountViaPaseoClient,
-  withNewRemoteModels,
   type SyncedAccountMetadata,
 } from "./remote-host-adapter";
 import {
@@ -138,7 +137,6 @@ import {
   mergeHostCheckinRecords,
   runFleetCheckin,
   runRemoteHostCheckinViaPaseoClient,
-  type FleetCheckinHostCatalog,
 } from "./remote-checkin";
 import {
   deleteSshRouteViaPaseoClient,
@@ -368,6 +366,56 @@ const screenStyles = StyleSheet.create({
   },
 });
 
+function LoadNotice({
+  message,
+  theme,
+  retry,
+  pending = false,
+}: {
+  message: string;
+  theme: PluginSurfaceProps["theme"];
+  retry?: () => void;
+  pending?: boolean;
+}) {
+  const { t } = useTranslation(messages);
+  const noticeStyle = useMemo(
+    () => [
+      screenStyles.noticeCard,
+      {
+        alignItems: "center" as const,
+        backgroundColor: theme.colors.surface1,
+        borderColor: theme.colors.border,
+      },
+    ],
+    [theme],
+  );
+  const textStyle = useMemo(
+    () => [screenStyles.tipText, { color: theme.colors.foreground }],
+    [theme],
+  );
+  return (
+    <View style={noticeStyle}>
+      <Icon
+        name={retry ? "AlertTriangle" : "Info"}
+        size={15}
+        color={retry ? theme.colors.statusWarning : theme.colors.foregroundMuted}
+      />
+      <Text accessibilityLiveRegion="polite" style={textStyle}>
+        {message}
+      </Text>
+      {retry ? (
+        <ActionButton
+          label={t("manager.retry")}
+          icon="RefreshCw"
+          theme={theme}
+          loading={pending}
+          onPress={retry}
+        />
+      ) : null}
+    </View>
+  );
+}
+
 function selectCodexSourceAccount(
   accounts: ManagedAccount[],
   input: SaveAccountInput,
@@ -435,11 +483,6 @@ export function AccountsManagerView({
   const [selectedServerId, setSelectedServerId] = useState(initialServerId);
   const [pendingQuotaProvider, setPendingQuotaProvider] = useState(initialQuotaProvider);
   const clearPendingQuota = useCallback(() => setPendingQuotaProvider(undefined), []);
-  const [loadedAccounts, setLoadedAccounts] = useState<{
-    serverId: string;
-    generation: number;
-    data: ListAccountsOutput;
-  } | null>(null);
   const [livePlanExpiryByKey, setLivePlanExpiryByKey] = useState<Record<string, string>>({});
   const clearLivePlanExpiry = useCallback((serverId: string, accountId: string) => {
     const key = `${serverId}:${accountId}`;
@@ -450,20 +493,13 @@ export function AccountsManagerView({
       return next;
     });
   }, []);
-  const loadGeneration = useRef(0);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [loadError, setLoadError] = useState<null | string>(null);
   const [filter, setFilter] = useState<FilterTab>("all");
-  const [busyId, setBusyId] = useState<null | string>(null);
+  const [busyAccounts, setBusyAccounts] = useState<ReadonlySet<string>>(new Set());
 
-  const [checkinState, setCheckinState] = useState<CheckinStateOutput | null>(null);
-  const [checkinLoading, setCheckinLoading] = useState(false);
   const [savingCheckinSettings, setSavingCheckinSettings] = useState(false);
   const [inspectingFleetCheckin, setInspectingFleetCheckin] = useState(false);
   const [runningFleetCheckin, setRunningFleetCheckin] = useState(false);
   const [runningCheckinIds, setRunningCheckinIds] = useState<Record<string, boolean>>({});
-  const [rawFleetCatalog, setRawFleetCatalog] = useState<FleetCheckinHostCatalog[]>([]);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [modelTarget, setModelTarget] = useState<{ serverId: string; account: ManagedAccount } | null>(null);
@@ -519,20 +555,30 @@ export function AccountsManagerView({
     [hostEntries],
   );
 
-  const activeHost = useMemo(
-    () =>
-      hostEntries.find((h) => h.serverId === selectedServerId) ?? {
-        serverId: host.id,
-        label: host.label,
-        status: "online" as const,
-      },
-    [hostEntries, selectedServerId, host.id, host.label],
-  );
+  const activeHost = hostEntries.find((entry) => entry.serverId === selectedServerId) ?? {
+    serverId: selectedServerId,
+    label: selectedServerId,
+    status: "offline" as const,
+  };
 
+  const accountKey = useCallback(
+    (id: string) => JSON.stringify([activeHost.serverId, id]),
+    [activeHost.serverId],
+  );
+  const setAccountBusy = useCallback(
+    (id: string, busy: boolean) => {
+      setBusyAccounts((current) => {
+        const next = new Set(current);
+        if (busy) next.add(accountKey(id));
+        else next.delete(accountKey(id));
+        return next;
+      });
+    },
+    [accountKey],
+  );
   const isLocalPluginHost = activeHost.serverId === host.id;
   const isTargetOnline = activeHost.status === "online";
   const canDeployToOtherHosts = onlineHosts.some((h) => h.serverId !== activeHost.serverId);
-  const data = loadedAccounts?.serverId === activeHost.serverId ? loadedAccounts.data : null;
 
   const runtimeBundleRef = useRef<RuntimeBundleOutput | null>(null);
   const ensureRemoteRuntime = useCallback(
@@ -550,13 +596,92 @@ export function AccountsManagerView({
     (id: string) => ensureRemoteRuntime(id, { forceWhenPluginEnabled: true }),
     [ensureRemoteRuntime],
   );
+  const queryClient = useQueryClient();
+  const accountSource = useMemo(
+    () => ({
+      pluginHostId: host.id,
+      serverId: activeHost.serverId,
+      listLocal: listAccounts,
+      ensureRuntime: () => ensureRemoteRuntime(activeHost.serverId),
+    }),
+    [host.id, activeHost.serverId, listAccounts, ensureRemoteRuntime],
+  );
+  const accountQuery = useQuery({
+    ...accountListOptions(accountSource),
+    enabled: isTargetOnline,
+  });
+  const data = isTargetOnline ? accountQuery.data?.list : undefined;
+  const loading = isTargetOnline && accountQuery.isPending;
+  const refreshing = isTargetOnline && accountQuery.isFetching && !!data;
+  const loadErrorKey =
+    isTargetOnline && accountQuery.isError ? accountLoadErrorKey(accountQuery.error) : null;
+  const loadError = loadErrorKey ? t(loadErrorKey, { label: activeHost.label }) : null;
+
+  // Check-in settings belong to the installation, independent of the selected account host.
+  const checkinKey = useMemo(() => ["checkin", host.id] as const, [host.id]);
+  const checkinQuery = useQuery({
+    queryKey: checkinKey,
+    queryFn: () => getCheckinState({}),
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const checkinState = checkinQuery.data ?? null;
+  const setCheckinState = useCallback(
+    (next: CheckinStateOutput) => {
+      void queryClient.cancelQueries({ queryKey: checkinKey });
+      queryClient.setQueryData(checkinKey, next);
+    },
+    [queryClient, checkinKey],
+  );
+
+  const load = useCallback(
+    async (reason: Exclude<LoadReason, "open"> = "changed") => {
+      if (!isTargetOnline) return;
+      const options = accountListOptions(accountSource, reason);
+      if (reason === "changed") {
+        await queryClient.cancelQueries({ queryKey: options.queryKey });
+        // A deployment or proxy change can also affect hosts outside the current view.
+        void queryClient.invalidateQueries({
+          queryKey: ["accounts", host.id],
+          refetchType: "none",
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["checkin-catalog", host.id],
+          refetchType: "none",
+        });
+      }
+      if (reason === "manual") {
+        void queryClient.invalidateQueries({ queryKey: checkinKey });
+      }
+      // The observer keeps the last successful result and displays any fetch error.
+      await queryClient.fetchQuery(options).catch(() => undefined);
+    },
+    [isTargetOnline, accountSource, queryClient, checkinKey, host.id],
+  );
+
+  const retryRead = useCallback(() => void load("retry"), [load]);
+  const refresh = useCallback(() => void load("manual"), [load]);
+  const retryCheckin = checkinQuery.refetch;
+
+  useEffect(() => {
+    setModelTarget(null);
+  }, [activeHost.serverId]);
+
+  useEffect(() => {
+    if (!isTargetOnline || !data || loading || refreshing) return;
+    const timer = setTimeout(() => {
+      void load("scheduled");
+    }, data.modelCheckInMs ?? CODEX_MODEL_CHECK_INTERVAL_MS);
+    return () => clearTimeout(timer);
+  }, [data, isTargetOnline, loading, refreshing, load]);
+
   const readQuotaForActiveHost = useCallback(
     async ({ provider }: { provider: string }) => {
       const targetServerId = activeHost.serverId;
       const result = isLocalPluginHost
         ? await readQuota({ provider })
         : await (async () => {
-            const targetAccount = loadedAccounts?.data.accounts.find((a) => a.id === provider);
+            const targetAccount = data?.accounts.find((a) => a.id === provider);
             if (!targetAccount) {
               return { status: "unavailable" as const, remainingPct: null, resetsAt: null };
             }
@@ -581,101 +706,13 @@ export function AccountsManagerView({
     [
       isLocalPluginHost,
       readQuota,
-      loadedAccounts,
+      data,
       activeHost.serverId,
       host.id,
       readRemoteRelayQuota,
       ensureRemoteRuntime,
     ],
   );
-
-  const load = useCallback(
-    async (silent = false, modelCheck?: "manual" | "scheduled") => {
-      const generation = ++loadGeneration.current;
-      if (!isTargetOnline) {
-        setLoadedAccounts(null);
-        setCheckinLoading(false);
-        setLoading(false);
-        setRefreshing(false);
-        setLoadError(t("manager.isOfflineWaitForItToReconnect", { label: activeHost.label }));
-        return;
-      }
-      if (silent) setRefreshing(true);
-      else setLoading(true);
-      if (!silent) setCheckinLoading(true);
-      setLoadError(null);
-      try {
-        if (modelCheck) {
-          await refreshAccountModels(activeHost.serverId);
-        }
-        if (isLocalPluginHost) {
-          const [result, nextCheckin] = await Promise.all([
-            listAccounts(modelCheck === "manual" ? { refreshExpiry: true } : {}),
-            getCheckinState({}).catch(() => null),
-          ]);
-          if (generation === loadGeneration.current) {
-            setLoadedAccounts(previous => ({
-              serverId: activeHost.serverId, generation,
-              data: modelCheck && previous?.serverId === activeHost.serverId
-                ? withNewRemoteModels(previous.data, result) : result,
-            }));
-            if (nextCheckin) setCheckinState(nextCheckin);
-          }
-        } else {
-          const [result, nextCheckin] = await Promise.all([
-            listAccountsViaPaseoClient(activeHost.serverId, {
-              ensureRuntime: () => ensureRemoteRuntime(activeHost.serverId),
-            }),
-            getCheckinState({}).catch(() => null),
-          ]);
-          if (generation === loadGeneration.current) {
-            setLoadedAccounts((previous) => {
-              const sameHost = previous?.serverId === activeHost.serverId;
-              const nextData =
-                sameHost && modelCheck ? withNewRemoteModels(previous.data, result) : result;
-              return { serverId: activeHost.serverId, generation, data: nextData };
-            });
-            if (nextCheckin) setCheckinState(nextCheckin);
-          }
-        }
-      } catch (err) {
-        if (generation === loadGeneration.current && modelCheck !== "scheduled") {
-          setLoadError(err instanceof Error ? err.message : String(err));
-        }
-      } finally {
-        if (generation === loadGeneration.current) {
-          setLoading(false);
-          setRefreshing(false);
-          setCheckinLoading(false);
-        }
-      }
-    },
-    [
-      isTargetOnline,
-      isLocalPluginHost,
-      activeHost.label,
-      activeHost.serverId,
-      ensureRemoteRuntime,
-      listAccounts,
-      getCheckinState,
-    ],
-  );
-
-  useEffect(() => {
-    setModelTarget(null);
-  }, [activeHost.serverId]);
-
-  useEffect(() => {
-    void load(false);
-  }, [load]);
-
-  useEffect(() => {
-    if (!isTargetOnline || !data || loading || refreshing) return;
-    const timer = setTimeout(() => {
-      void load(true, "scheduled");
-    }, data.modelCheckInMs ?? CODEX_MODEL_CHECK_INTERVAL_MS);
-    return () => clearTimeout(timer);
-  }, [data, isTargetOnline, loading, refreshing, load]);
 
   const currentLogin = useRef<LoginJobSnapshot | null>(null);
   const loginContextRef = useRef<{ serverId: string; accountId: string } | null>(null);
@@ -694,9 +731,7 @@ export function AccountsManagerView({
         const listed =
           originServerId === host.id
             ? await listAccounts({})
-            : await listAccountsViaPaseoClient(originServerId, {
-                ensureRuntime: () => ensureRemoteRuntime(originServerId),
-              });
+            : await listAccountsViaPaseoClient(originServerId);
         const acc = listed.accounts.find((a) => a.id === originProviderId);
         if (acc) {
           isOfficialCodexOrigin = acc.kind === "codex-official" && !acc.codexSource;
@@ -723,7 +758,7 @@ export function AccountsManagerView({
         toast.error(t("manager.codexSyncCheckFailed"));
       }
     },
-    [hostEntries, host.id, listAccounts, ensureRemoteRuntime, toast, t],
+    [hostEntries, host.id, listAccounts, toast, t],
   );
 
   const acceptLoginUpdate = useCallback(
@@ -735,7 +770,7 @@ export function AccountsManagerView({
       setLoginJob(next);
       if (next.status === "succeeded") {
         toast.show(t("manager.accountSignedIn"), { variant: "success" });
-        void load(true);
+        void load();
         const ctx = loginContextRef.current;
         if (ctx) {
           void refreshCodexDependentsAfterLogin(ctx.serverId, ctx.accountId);
@@ -750,9 +785,8 @@ export function AccountsManagerView({
       clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
     }
-    if (!loginJob || loginJob.status !== "running") return;
-
-    const jobId = loginJob.jobId;
+    const jobId = loginJob?.jobId;
+    if (!jobId || loginJob?.status !== "running") return;
     pollTimerRef.current = setInterval(() => {
       const pollPromise = isRemoteLoginJobId(jobId)
         ? pollRemoteLogin(jobId)
@@ -792,40 +826,39 @@ export function AccountsManagerView({
   }, [data?.accounts, livePlanExpiryByKey, activeHost.serverId]);
   const existingAccountIds = useMemo(() => new Set(accounts.map((a) => a.id)), [accounts]);
 
-  useEffect(() => {
-    let cancelled = false;
-    void discoverFleetCheckinCatalog({
-      hosts: hostEntries,
-      activeHostId: activeHost.serverId,
-      activeHostAccounts: data ? data.accounts : null,
-      currentState: checkinState,
-    })
-      .then((catalog) => {
-        if (!cancelled) setRawFleetCatalog(catalog);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [hostEntries, activeHost.serverId, loadedAccounts?.generation, checkinState?.fleetLastRunAt]);
-
-  const fleetCatalog = useMemo<FleetCheckinHostCatalog[]>(() => {
-    const byId = new Map(rawFleetCatalog.map((item) => [item.serverId, item]));
-    if (data) {
-      byId.set(
-        activeHost.serverId,
+  // Discover each other host independently. The active host already has a list request.
+  const catalogs = useQueries({
+    queries: hostEntries.map((entry) => ({
+      queryKey: ["checkin-catalog", host.id, entry.serverId, entry.status],
+      enabled: entry.serverId !== activeHost.serverId && !checkinQuery.isPending,
+      staleTime: 60_000,
+      retry: false,
+      refetchOnWindowFocus: false,
+      queryFn: async () => {
+        const [catalog] = await discoverFleetCheckinCatalog({
+          hosts: [entry],
+          activeHostId: activeHost.serverId,
+          activeHostAccounts: null,
+          currentState: checkinState,
+        });
+        return catalog;
+      },
+    })),
+  });
+  const fleetCatalog = hostEntries.flatMap((entry, index) => {
+    if (entry.serverId === activeHost.serverId && data) {
+      return [
         extractHostCheckinCatalogFromAccounts(
-          activeHost.serverId,
-          activeHost.label,
-          activeHost.status,
+          entry.serverId,
+          entry.label,
+          entry.status,
           data.accounts,
         ),
-      );
+      ];
     }
-    return hostEntries
-      .map((hostItem) => byId.get(hostItem.serverId))
-      .filter((item): item is FleetCheckinHostCatalog => Boolean(item));
-  }, [rawFleetCatalog, data, activeHost.serverId, activeHost.label, activeHost.status, hostEntries]);
+    const catalog = catalogs[index]?.data;
+    return catalog ? [{ ...catalog, hostLabel: entry.label }] : [];
+  });
 
   const showCheckinPanel = useMemo(
     () =>
@@ -975,7 +1008,7 @@ export function AccountsManagerView({
       },
       method: LoginMethod,
     ) => {
-      setBusyId(account.id);
+      setAccountBusy(account.id, true);
       setLoginTarget(account);
       setLoginMethod(method);
       loginContextRef.current = { serverId: activeHost.serverId, accountId: account.id };
@@ -989,16 +1022,26 @@ export function AccountsManagerView({
         setLoginJob(snapshot);
         if (snapshot.status === "succeeded") {
           toast.show(t("manager.accountSignedIn"), { variant: "success" });
-          await load(true);
+          await load();
           void refreshCodexDependentsAfterLogin(activeHost.serverId, account.id);
         }
       } catch (err) {
         toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
       } finally {
-        setBusyId(null);
+        setAccountBusy(account.id, false);
       }
     },
-    [isLocalPluginHost, activeHost.serverId, startLogin, ensureRemoteRuntime, toast, load, t, refreshCodexDependentsAfterLogin],
+    [
+      isLocalPluginHost,
+      activeHost.serverId,
+      setAccountBusy,
+      startLogin,
+      ensureRemoteRuntime,
+      toast,
+      load,
+      t,
+      refreshCodexDependentsAfterLogin,
+    ],
   );
 
   const handleSubmitLoginCode = async (code: string) => {
@@ -1142,7 +1185,7 @@ export function AccountsManagerView({
           );
         setModalOpen(false);
         toast.show(t("manager.saved", { label: input.label }), { variant: "success" });
-        await load(true);
+        await load();
         return;
       }
 
@@ -1518,9 +1561,7 @@ export function AccountsManagerView({
         const { accounts: sourceAccounts } =
           deployOriginId === host.id
             ? await listAccounts({})
-            : await listAccountsViaPaseoClient(deployOriginId, {
-                ensureRuntime: () => ensureRemoteRuntime(deployOriginId),
-              });
+            : await listAccountsViaPaseoClient(deployOriginId);
         const sourceAccount = selectCodexSourceAccount(sourceAccounts, input, deployOriginLabel, t);
         pushCodexSource = (target) =>
           saveCodexSourceViaPaseoClient(
@@ -1835,7 +1876,7 @@ export function AccountsManagerView({
               : t("manager.saved", { label: result.account.label }),
             { variant: "success" },
           );
-          await load(true);
+          await load();
           if (options.postCreateLogin) {
             await handleTriggerLogin(result.account, options.postCreateLogin);
           }
@@ -1910,7 +1951,7 @@ export function AccountsManagerView({
             message += " " + t("manager.codexPaseoVia", { host: saved.paseoVia });
           }
           toast.show(message, { variant: savedWarning ? "warning" : "success" });
-          await load(true);
+          await load();
           if (options.postCreateLogin && !isDeployToAnotherHost) {
             await handleTriggerLogin(
               {
@@ -2086,7 +2127,7 @@ export function AccountsManagerView({
           }
         }
       }
-      await load(true);
+      await load();
       if (options.postCreateLogin && originSavedAccount) {
         await handleTriggerLogin(originSavedAccount, options.postCreateLogin);
       }
@@ -2152,7 +2193,7 @@ export function AccountsManagerView({
           variant: "warning",
         });
       }
-      await load(true);
+      await load();
     } finally {
       setApplyingLanProxy(false);
     }
@@ -2183,7 +2224,7 @@ export function AccountsManagerView({
   const closeModels = useCallback(() => setModelTarget(null), []);
   const modelsSaved = useCallback(() => {
     setModelTarget(null);
-    void load(true);
+    void load();
   }, [load]);
   const discoverForHost = useCallback(
     (input: Parameters<typeof discoverModels>[0]) =>
@@ -2192,7 +2233,7 @@ export function AccountsManagerView({
   );
 
   const handleToggle = async (account: ManagedAccount, enabled: boolean) => {
-    setBusyId(account.id);
+    setAccountBusy(account.id, true);
     try {
       if (isLocalPluginHost) {
         await toggleAccount({ id: account.id, enabled });
@@ -2202,32 +2243,32 @@ export function AccountsManagerView({
       toast.show(enabled ? t("manager.enabled", { label: account.label }) : t("manager.disabled", { label: account.label }), {
         variant: "info",
       });
-      await load(true);
+      await load();
     } catch (err) {
       toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
     } finally {
-      setBusyId(null);
+      setAccountBusy(account.id, false);
     }
   };
 
   const handleLogout = async (account: ManagedAccount) => {
-    setBusyId(account.id);
+    setAccountBusy(account.id, true);
     try {
       const res = isLocalPluginHost
         ? await logoutAccount({ id: account.id })
         : await logoutAccountViaPaseoClient(activeHost.serverId, account.id);
       toast.show(translateDiagnostic(t, res.message), { variant: "success" });
       clearLivePlanExpiry(activeHost.serverId, account.id);
-      await load(true);
+      await load();
     } catch (err) {
       toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
     } finally {
-      setBusyId(null);
+      setAccountBusy(account.id, false);
     }
   };
 
   const handleDelete = async (account: ManagedAccount, deleteCredentialsDir: boolean) => {
-    setBusyId(account.id);
+    setAccountBusy(account.id, true);
     try {
       if (isLocalPluginHost) {
         await deleteAccount({ id: account.id, deleteCredentialsDir });
@@ -2236,11 +2277,11 @@ export function AccountsManagerView({
       }
       clearLivePlanExpiry(activeHost.serverId, account.id);
       toast.show(t("manager.removedFrom", { label: activeHost.label, label2: account.label }), { variant: "success" });
-      await load(true);
+      await load();
     } catch (err) {
       toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
     } finally {
-      setBusyId(null);
+      setAccountBusy(account.id, false);
     }
   };
 
@@ -2358,7 +2399,7 @@ export function AccountsManagerView({
         setSavingCheckinSettings(false);
       }
     },
-    [isLocalPluginHost, updateCheckinSettings, toast, t],
+    [isLocalPluginHost, updateCheckinSettings, setCheckinState, toast, t],
   );
 
   const handleRunFleetCheckin = useCallback(
@@ -2435,6 +2476,7 @@ export function AccountsManagerView({
       activeHost.serverId,
       accounts,
       checkinState,
+      setCheckinState,
       runCheckin,
       listAccounts,
       ensureRemoteRuntime,
@@ -2447,7 +2489,7 @@ export function AccountsManagerView({
   const handleRunAccountCheckin = useCallback(
     async (account: ManagedAccount) => {
       if (!isTargetOnline) return;
-      setRunningCheckinIds((prev) => ({ ...prev, [account.id]: true }));
+      setRunningCheckinIds((prev) => ({ ...prev, [accountKey(account.id)]: true }));
       try {
         let rec: AccountCheckinRecord | undefined;
         if (isLocalPluginHost) {
@@ -2544,7 +2586,7 @@ export function AccountsManagerView({
       } finally {
         setRunningCheckinIds((prev) => {
           const next = { ...prev };
-          delete next[account.id];
+          delete next[accountKey(account.id)];
           return next;
         });
       }
@@ -2554,8 +2596,10 @@ export function AccountsManagerView({
       isLocalPluginHost,
       runCheckin,
       persistLocalHostFleetSnapshot,
+      accountKey,
       accounts,
       checkinState,
+      setCheckinState,
       activeHost.serverId,
       activeHost.label,
       ensureRemoteRuntime,
@@ -2579,6 +2623,33 @@ export function AccountsManagerView({
 
   const [narrow, setNarrow] = useState(false);
   const compact = layout.compact || narrow;
+  let notice;
+  if (data && loadError) {
+    const message = `${t("manager.refreshFailed", { label: activeHost.label })} ${loadError}`;
+    const retry = loadErrorKey === "diagnostics.remoteRepairFailed" ? refresh : retryRead;
+    notice = <LoadNotice theme={theme} message={message} pending={refreshing} retry={retry} />;
+  } else if (data && accountQuery.data?.preview && refreshing) {
+    notice = <LoadNotice theme={theme} message={t("manager.detailsPending")} />;
+  } else if (data?.remoteCapability === "config-only") {
+    notice = (
+      <LoadNotice
+        theme={theme}
+        message={t("manager.configOnly")}
+        pending={refreshing}
+        retry={retryRead}
+      />
+    );
+  } else if (data && accountQuery.data?.modelsFailed) {
+    notice = (
+      <LoadNotice
+        theme={theme}
+        message={t("manager.modelsFailed")}
+        pending={refreshing}
+        retry={refresh}
+      />
+    );
+  }
+  const empty = data && data.remoteCapability !== "config-only" && visibleAccounts.length === 0;
   const content = (
     <View
       onLayout={({ nativeEvent }) => setNarrow(nativeEvent.layout.width < 500)}
@@ -2593,7 +2664,7 @@ export function AccountsManagerView({
           : null,
       ]}
     >
-      {hostEntries.length > 1 ? (
+      {hostEntries.length > 1 || activeHost.serverId !== host.id ? (
         <View
           style={[
             screenStyles.hostBarCard,
@@ -2645,6 +2716,7 @@ export function AccountsManagerView({
             {hostEntries.map((item) => {
               const selected = item.serverId === activeHost.serverId;
               const online = item.status === "online";
+              const connecting = item.status === "connecting" || item.status === "idle";
               return (
                 <Pressable
                   key={item.serverId}
@@ -2678,7 +2750,7 @@ export function AccountsManagerView({
                     ]}
                   >
                     {item.label}
-                    {online ? "" : t("editor.offline")}
+                    {!online && (connecting ? "…" : t("editor.offline"))}
                   </Text>
                 </Pressable>
               );
@@ -2729,9 +2801,9 @@ export function AccountsManagerView({
               variant="outline"
               size="md"
               loading={refreshing}
-              disabled={!isTargetOnline}
+              disabled={loading || !isTargetOnline}
               theme={theme}
-              onPress={() => void load(true, "manual")}
+              onPress={refresh}
             />
             <ActionButton
               grid
@@ -2768,81 +2840,83 @@ export function AccountsManagerView({
               icon="Plus"
               variant="primary"
               size="md"
-              disabled={!isTargetOnline}
+              disabled={!data || loading || loadErrorKey === "manager.configDenied"}
               theme={theme}
               onPress={() => openCreate(defaultCreateKindForFilter)}
             />
           </View>
         </View>
 
-        <View style={screenStyles.statsRow}>
-          <View
-            style={[
-              screenStyles.statPill,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
-          >
-            <Icon name="Layers" size={13} color={theme.colors.accent} />
-            <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
-              {t("manager.builtInAgents", { builtin: counts.builtin })}
-            </Text>
+        {data ? (
+          <View style={screenStyles.statsRow}>
+            <View
+              style={[
+                screenStyles.statPill,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Layers" size={13} color={theme.colors.accent} />
+              <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
+                {t("manager.builtInAgents", { builtin: counts.builtin })}
+              </Text>
+            </View>
+            <View
+              style={[
+                screenStyles.statPill,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Sparkles" size={13} color={theme.colors.accent} />
+              <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
+                Codex {counts.codex}
+              </Text>
+            </View>
+            <View
+              style={[
+                screenStyles.statPill,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Bot" size={13} color={theme.colors.accent} />
+              <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
+                Claude {counts.claude}
+              </Text>
+            </View>
+            <View
+              style={[
+                screenStyles.statPill,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Orbit" size={13} color={theme.colors.accent} />
+              <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
+                Antigravity {counts.antigravity}
+              </Text>
+            </View>
+            <View
+              style={[
+                screenStyles.statPill,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Waypoints" size={13} color={theme.colors.statusSuccess} />
+              <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
+                {t("manager.relays", { relay: counts.relay })}
+              </Text>
+            </View>
+            <View
+              style={[
+                screenStyles.statPill,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="CheckCircle2" size={13} color={theme.colors.statusSuccess} />
+              <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
+                {t("manager.ready", { loggedIn: counts.loggedIn, all: counts.all })}
+              </Text>
+            </View>
           </View>
-          <View
-            style={[
-              screenStyles.statPill,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
-          >
-            <Icon name="Sparkles" size={13} color={theme.colors.accent} />
-            <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
-              Codex {counts.codex}
-            </Text>
-          </View>
-          <View
-            style={[
-              screenStyles.statPill,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
-          >
-            <Icon name="Bot" size={13} color={theme.colors.accent} />
-            <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
-              Claude {counts.claude}
-            </Text>
-          </View>
-          <View
-            style={[
-              screenStyles.statPill,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
-          >
-            <Icon name="Orbit" size={13} color={theme.colors.accent} />
-            <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
-              Antigravity {counts.antigravity}
-            </Text>
-          </View>
-          <View
-            style={[
-              screenStyles.statPill,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
-          >
-            <Icon name="Waypoints" size={13} color={theme.colors.statusSuccess} />
-            <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
-              {t("manager.relays", { relay: counts.relay })}
-            </Text>
-          </View>
-          <View
-            style={[
-              screenStyles.statPill,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
-          >
-            <Icon name="CheckCircle2" size={13} color={theme.colors.statusSuccess} />
-            <Text style={[screenStyles.statText, { color: theme.colors.foreground }]}>
-              {t("manager.ready", { loggedIn: counts.loggedIn, all: counts.all })}
-            </Text>
-          </View>
-        </View>
+        ) : null}
       </View>
 
       <View
@@ -2943,6 +3017,14 @@ export function AccountsManagerView({
         </View>
       ) : null}
 
+      {checkinQuery.isError ? (
+        <LoadNotice
+          theme={theme}
+          message={t("manager.checkinUnavailable")}
+          retry={retryCheckin}
+          pending={checkinQuery.isFetching}
+        />
+      ) : null}
       {showCheckinPanel ? (
         <CheckinPanel
           hosts={hostEntries}
@@ -2953,7 +3035,7 @@ export function AccountsManagerView({
           activeHostId={activeHost.serverId}
           activeHostLabel={activeHost.label}
           isLocalHost={isLocalPluginHost}
-          loading={checkinLoading}
+          loading={checkinQuery.isPending}
           savingSettings={savingCheckinSettings}
           inspectingFleet={inspectingFleetCheckin}
           runningFleet={runningFleetCheckin}
@@ -2967,30 +3049,45 @@ export function AccountsManagerView({
         />
       ) : null}
 
-      <FilterTabs
-        value={filter}
-        onChange={setFilter}
-        theme={theme}
-        options={[
-          { value: "all", label: t("manager.all"), count: counts.all },
-          { value: "builtin", label: t("manager.builtInAgents2"), count: counts.builtin },
-          { value: "codex", label: "Codex", count: counts.codex },
-          { value: "claude", label: "Claude", count: counts.claude },
-          { value: "antigravity", label: "Antigravity", count: counts.antigravity },
-          { value: "domestic", label: t("manager.regionalAcp"), count: counts.domestic },
-          { value: "relay", label: t("manager.relays2"), count: counts.relay },
-        ]}
-      />
+      {data ? (
+        <FilterTabs
+          value={filter}
+          onChange={setFilter}
+          theme={theme}
+          options={[
+            { value: "all", label: t("manager.all"), count: counts.all },
+            { value: "builtin", label: t("manager.builtInAgents2"), count: counts.builtin },
+            { value: "codex", label: "Codex", count: counts.codex },
+            { value: "claude", label: "Claude", count: counts.claude },
+            { value: "antigravity", label: "Antigravity", count: counts.antigravity },
+            { value: "domestic", label: t("manager.regionalAcp"), count: counts.domestic },
+            { value: "relay", label: t("manager.relays2"), count: counts.relay },
+          ]}
+        />
+      ) : null}
 
-      {loading && !data ? (
+      {notice}
+
+      {!isTargetOnline ? (
+        <LoadNotice
+          theme={theme}
+          message={
+            activeHost.status === "connecting" || activeHost.status === "idle"
+              ? t("manager.hostConnecting", { label: activeHost.label })
+              : t("manager.isOfflineWaitForItToReconnect", { label: activeHost.label })
+          }
+        />
+      ) : null}
+      {loading ? (
         <View style={{ paddingVertical: 40, alignItems: "center" }}>
           <Loading />
         </View>
-      ) : loadError ? (
+      ) : null}
+      {!data && loadError ? (
         <EmptyCard
           icon="AlertTriangle"
           title={t("manager.couldNotReadThisHostSSettings")}
-          hint={translateDiagnostic(t, loadError)}
+          hint={loadError}
           theme={theme}
           action={
             <ActionButton
@@ -2998,11 +3095,12 @@ export function AccountsManagerView({
               icon="RefreshCw"
               variant="secondary"
               theme={theme}
-              onPress={() => void load(false)}
+              onPress={retryRead}
             />
           }
         />
-      ) : visibleAccounts.length === 0 ? (
+      ) : null}
+      {empty ? (
         <EmptyCard
           icon="KeyRound"
           title={t("manager.noAccountsInThisCategory")}
@@ -3029,11 +3127,12 @@ export function AccountsManagerView({
             />
           }
         />
-      ) : (
+      ) : null}
+      {visibleAccounts.length > 0 ? (
         <View style={screenStyles.section}>
           {visibleAccounts.map((account) => (
             <AccountCard
-              key={`${activeHost.serverId}:${account.id}:${loadedAccounts?.generation}`}
+              key={`${activeHost.serverId}:${account.id}:${account.kind}:${account.accountEmail ?? ""}`}
               account={account}
               hostHome={data?.hostHome ?? ""}
               pluginHostId={host.id}
@@ -3046,14 +3145,17 @@ export function AccountsManagerView({
               targetHostLabel={activeHost.label}
               preferDeviceLogin={isRemoteBrowser || hostEntries.length > 1}
               canDeployToOtherHosts={canDeployToOtherHosts}
-              busy={busyId === account.id}
+              busy={
+                busyAccounts.has(accountKey(account.id)) || loadErrorKey === "manager.configDenied"
+              }
               theme={theme}
               checkinState={checkinState}
               checkinRecord={activeHostRecords[account.id] ?? null}
               checkinSupportedHost={isTargetOnline}
               checkinCanToggleAuto={isLocalPluginHost}
               checkinBusy={
-                Boolean(runningCheckinIds[account.id]) ||
+                savingCheckinSettings ||
+                Boolean(runningCheckinIds[accountKey(account.id)]) ||
                 inspectingFleetCheckin ||
                 runningFleetCheckin
               }
@@ -3076,7 +3178,7 @@ export function AccountsManagerView({
             />
           ))}
         </View>
-      )}
+      ) : null}
 
       <View
         style={[
@@ -3203,7 +3305,7 @@ export function AccountsManagerView({
         onClose={() => {
           currentLogin.current = null;
           setLoginJob(null);
-          void load(true);
+          void load();
         }}
       />
 

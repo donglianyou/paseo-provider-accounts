@@ -377,6 +377,16 @@
     "done": "Done"
   },
   "manager": {
+    "hostConnecting": "Connecting to {{label}}…",
+    "configTimedOut": "Reading settings from {{label}} timed out. Check the connection and retry.",
+    "configDenied": "You don’t have permission to read settings on {{label}}. Check host permissions.",
+    "configDisconnected": "The connection to {{label}} changed. Reconnect and retry.",
+    "configUnavailable": "Check the connection to {{label}} and retry.",
+    "configOnly": "Settings loaded. Provider status and models are unavailable. Retry to update them.",
+    "refreshFailed": "Refresh failed. Showing the last settings loaded for {{label}}.",
+    "detailsPending": "Checking sign-in status and subscriptions…",
+    "checkinUnavailable": "Could not load check-in status.",
+    "modelsFailed": "Could not refresh models. Your account settings are still available.",
     "sourceCredentialRequired": "This account has no shareable source credential. Configure its API key or supported sign-in on the source host, then send it again.",
     "signInToTheCodexAccountWith": "Sign in to the Codex account with ChatGPT on {{sourceLabel}} before sending it to the target host.",
     "isOfflineWaitForItToReconnect": "{{label}} is offline. Wait for it to reconnect before making changes.",
@@ -457,6 +467,10 @@
     "hostsUpdatedWithWarnings": "Updated {{succeeded}} host(s), with warnings: {{value}}"
   },
   "diagnostics": {
+    "checkingSignIn": "Checking sign-in status…",
+    "accountDirectoryFailed": "Could not prepare the account directory. Check the path and permissions.",
+    "accountInspectionFailed": "Could not verify this account. Check its configuration and refresh.",
+    "remoteRepairFailed": "Could not repair the remote account setup. Check permissions and the plugin runtime on that host.",
     "codexBridgeUnavailable": "No Paseo connection is available for Codex. Connect the hosts directly or keep a host with management access to both online.",
     "codexBridgeFailed": "Could not establish the Codex bridge. Check plugin versions, host permissions and connections.",
     "codexReadinessUnverified": "Saved settings for {{provider}}, but readiness is not verified.",

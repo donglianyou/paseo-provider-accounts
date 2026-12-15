@@ -16,6 +16,7 @@ import { utf8ToBase64 } from "../shared/encoding";
 import {
   exportQoderAuthViaPaseoClient,
   listAccountsViaPaseoClient,
+  refreshAccountModels,
   saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
   syncCodexSourceDependentsViaPaseoClient,
@@ -57,6 +58,111 @@ const linkedCodex = {
     PASEO_CODEX_SOURCE_LABEL: codexSource.hostLabel,
   },
 };
+
+test("opening a MacBook account list is read-only and uses the local plugin path for home", async () => {
+  host.config.get.mockResolvedValue({
+    config: {
+      plugins: { "provider-accounts": { path: "/Users/test/.paseo/plugins/provider-accounts" } },
+      providers: {
+        antigravity: { env: { PASEO_ANTIGRAVITY_PROVIDER_ID: "antigravity" } },
+        zcode: { extends: "acp", command: ["zcode-acp-server", "server"] },
+        codex: { enabled: true },
+      },
+    },
+  });
+  host.providers.snapshot.mockResolvedValue({ entries: [{ provider: "codex", status: "ready" }] });
+  const ensureRuntime = vi.fn().mockRejectedValue(new Error("No workspace"));
+  const result = await listAccountsViaPaseoClient("macbook", { ensureRuntime });
+
+  expect(result.hostHome).toBe("/Users/test");
+  expect(result.accounts.find((account) => account.id === "codex")).toMatchObject({
+    isolatedDir: "/Users/test/.codex",
+    providerStatus: "ready",
+  });
+  expect(ensureRuntime).not.toHaveBeenCalled();
+  expect(host.workspaces.list).not.toHaveBeenCalled();
+  expect(host.projects.list).not.toHaveBeenCalled();
+  expect(host.terminals.create).not.toHaveBeenCalled();
+  expect(host.config.patch).not.toHaveBeenCalled();
+  expect(host.providers.refresh).not.toHaveBeenCalled();
+});
+
+test("slow provider and workspace requests leave the configured accounts usable", async () => {
+  vi.useFakeTimers();
+  try {
+    host.config.get.mockResolvedValue({
+      config: {
+        providers: {
+          "antigravity-work": { extends: "acp", env: { PASEO_ACCOUNT_KIND: "antigravity-oauth" } },
+          claude: { enabled: false },
+        },
+      },
+    });
+    host.providers.snapshot.mockReturnValue(new Promise(() => {}));
+    host.workspaces.list.mockReturnValue(new Promise(() => {}));
+    host.projects.list.mockResolvedValue({ entries: [{ rootPath: "/Users/test/project" }] });
+    const pending = listAccountsViaPaseoClient("macbook");
+    await vi.advanceTimersByTimeAsync(2_500);
+    const result = await pending;
+    expect(result.remoteCapability).toBe("config-only");
+    expect(result.hostHome).toBe("/Users/test");
+    expect(result.accounts.find((account) => account.id === "antigravity-work")).toMatchObject({
+      authState: "unknown",
+      authSummary: "Select this host to view sign-in status and account email.",
+    });
+    expect(result.accounts.find((account) => account.id === "claude")?.providerStatus).toBe(
+      "disabled",
+    );
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a missing provider snapshot does not hide config errors or relabel configured keys", async () => {
+  host.config.get.mockResolvedValue({
+    config: { providers: { claude: { env: { ANTHROPIC_API_KEY: "example" } } } },
+  });
+  host.providers.snapshot.mockRejectedValue(new Error("No snapshot"));
+  const result = await listAccountsViaPaseoClient("target");
+  expect(result.remoteCapability).toBe("config-only");
+  expect(result.accounts[0]).toMatchObject({ id: "claude", authState: "api_key" });
+  host.config.get.mockRejectedValue(new Error("Missing daemon.read permission"));
+  await expect(listAccountsViaPaseoClient("target")).rejects.toThrow(
+    "Missing daemon.read permission",
+  );
+});
+
+test("failed manual repair reports a safe error and never refreshes a rejected patch", async () => {
+  host.config.get.mockResolvedValue({
+    config: { providers: { zcode: { extends: "acp", command: ["zcode-acp-server", "server"] } } },
+  });
+  host.config.patch.mockRejectedValue(new Error("Sensitive remote tool output"));
+  const ensureRuntime = vi.fn().mockResolvedValue(undefined);
+  await expect(
+    listAccountsViaPaseoClient("macbook", { repair: true, ensureRuntime }),
+  ).rejects.toThrow(
+    new Error(
+      "Could not repair the remote account setup. Check permissions and the plugin runtime on that host.",
+    ),
+  );
+  expect(ensureRuntime).toHaveBeenCalledTimes(1);
+  expect(host.config.patch).toHaveBeenCalledTimes(1);
+  expect(host.providers.refresh).not.toHaveBeenCalled();
+});
+
+test("refreshing loaded accounts sends only enabled IDs without reading settings a second time", async () => {
+  host.config.get.mockResolvedValue({
+    config: { providers: { codex: { enabled: true }, claude: { enabled: false } } },
+  });
+  host.providers.snapshot.mockResolvedValue({ entries: [] });
+  const { accounts } = await listAccountsViaPaseoClient("target");
+  await refreshAccountModels("target", accounts);
+  await refreshAccountModels("target", []);
+  expect(host.providers.refresh).toHaveBeenCalledExactlyOnceWith({ providers: ["codex"] });
+  expect(host.config.get).toHaveBeenCalledTimes(1);
+  expect(host.providers.snapshot).toHaveBeenCalledTimes(1);
+});
 
 test("a remote Codex source binding does not prove sign-in when its route fails", async () => {
   host.config.get.mockResolvedValue({
@@ -1361,7 +1467,7 @@ test("deploys IDC minimax-code and minimax-code-2 with synced OAuth, portable bo
   ).rejects.toThrow("Authentication required");
 });
 
-test("deploys bare Qoder / Qoder CN with domestic bootstrap, filters cross-host isolatedDir, and auto-heals unavailable targets", async () => {
+test("deploys bare Qoder / Qoder CN with domestic bootstrap, filters cross-host isolatedDir, and repairs unavailable targets on request", async () => {
   const ensureRuntime = vi.fn(async () => undefined);
   host.config.get.mockResolvedValue({
     config: {
@@ -1429,7 +1535,7 @@ test("deploys bare Qoder / Qoder CN with domestic bootstrap, filters cross-host 
   expect(patchedIsolated.command).toEqual(domesticLaunchCommand(["qoder", "--acp"], "qoder"));
   expect(patchedIsolated.env.QODER_CONFIG_DIR).toBe("/home/paseo/.qoder-2");
 
-  // 3. Listing a remote host where bare qoder / qoder-cn is unavailable auto-heals both to domesticBootstrap
+  // 3. Explicit repair upgrades both unavailable Qoder commands to domesticBootstrap
   host.config.patch.mockClear();
   host.config.patch.mockResolvedValue({ config: { providers: {} } });
   host.providers.refresh.mockClear();
@@ -1439,7 +1545,7 @@ test("deploys bare Qoder / Qoder CN with domestic bootstrap, filters cross-host 
       { provider: "qoder-cn", status: "unavailable", models: [] },
     ],
   });
-  await listAccountsViaPaseoClient("linux-host", { ensureRuntime });
+  await listAccountsViaPaseoClient("linux-host", { ensureRuntime, repair: true });
   const healPatch = host.config.patch.mock.calls[0]?.[0]?.providers;
   expect(healPatch?.qoder?.command).toEqual(domesticLaunchCommand(["qoder", "--acp"], "qoder"));
   expect(healPatch?.["qoder-cn"]?.command).toEqual(

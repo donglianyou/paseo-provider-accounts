@@ -377,6 +377,16 @@
     "done": "完成"
   },
   "manager": {
+    "hostConnecting": "正在连接「{{label}}」…",
+    "configTimedOut": "读取「{{label}}」的配置超时，请检查连接后重试。",
+    "configDenied": "无权读取「{{label}}」的配置，请检查主机权限。",
+    "configDisconnected": "与「{{label}}」的连接已变更，请重新连接后重试。",
+    "configUnavailable": "请检查与「{{label}}」的连接后重试。",
+    "configOnly": "配置已加载，暂时无法获取服务商状态和模型列表。请重试。",
+    "refreshFailed": "刷新失败，当前显示的是「{{label}}」上次加载的配置。",
+    "detailsPending": "正在检查登录状态和订阅信息…",
+    "checkinUnavailable": "无法加载签到状态。",
+    "modelsFailed": "模型列表刷新失败，仍可查看账号配置。",
     "sourceCredentialRequired": "来源账号缺少可下发的凭据。请在来源主机配置该账号的 API 密钥或可同步的登录方式，然后重新下发。",
     "signInToTheCodexAccountWith": "请先在右上角的「{{sourceLabel}}」完成对应 Codex 账号的 ChatGPT 官方登录，再下发到目标主机。",
     "isOfflineWaitForItToReconnect": "主机「{{label}}」当前离线，请等待上线后再管理。",
@@ -457,6 +467,10 @@
     "hostsUpdatedWithWarnings": "已下发到 {{succeeded}} 台主机，但有以下告警：{{value}}"
   },
   "diagnostics": {
+    "checkingSignIn": "正在检查登录状态…",
+    "accountDirectoryFailed": "无法准备账号目录，请检查路径和访问权限。",
+    "accountInspectionFailed": "无法验证此账号，请检查账号配置后刷新。",
+    "remoteRepairFailed": "无法修复远程账号配置，请检查目标主机的权限和插件运行环境。",
     "codexBridgeUnavailable": "未找到可用于 Codex 的 Paseo 连接。请让两台主机直接连接，或让一台已连接两端且有管理权限的主机保持在线。",
     "codexBridgeFailed": "无法建立 Codex 桥接。请检查插件版本、主机权限和连接状态。",
     "codexReadinessUnverified": "已保存 {{provider}} 的设置，尚未确认是否就绪。",

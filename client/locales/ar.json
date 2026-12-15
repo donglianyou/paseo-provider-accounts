@@ -377,6 +377,16 @@
     "done": "تم"
   },
   "manager": {
+    "hostConnecting": "جارٍ الاتصال بالمضيف {{label}}…",
+    "configTimedOut": "انتهت مهلة قراءة إعدادات {{label}}. تحقّق من الاتصال وأعِد المحاولة.",
+    "configDenied": "ليس لديك إذن بقراءة إعدادات {{label}}. تحقّق من أذونات المضيف.",
+    "configDisconnected": "تغيّر الاتصال بالمضيف {{label}}. أعِد الاتصال ثم حاول مرة أخرى.",
+    "configUnavailable": "تحقّق من الاتصال بالمضيف {{label}} وأعِد المحاولة.",
+    "configOnly": "تم تحميل الإعدادات. تعذّر جلب حالة مقدّمي الخدمة وقائمة النماذج. أعِد المحاولة لتحديثهما.",
+    "refreshFailed": "تعذّر التحديث. تُعرض آخر إعدادات تم تحميلها للمضيف {{label}}.",
+    "detailsPending": "جارٍ التحقّق من حالة تسجيل الدخول والاشتراكات…",
+    "checkinUnavailable": "تعذّر تحميل حالة تسجيل الحضور اليومي.",
+    "modelsFailed": "تعذّر تحديث النماذج. لا تزال إعدادات الحساب متاحة.",
     "signInToTheCodexAccountWith": "تسجيل الدخول إلى حساب Codex مع ChatGPT على {{sourceLabel}} قبل إرساله إلى المضيف المستهدف.",
     "isOfflineWaitForItToReconnect": "المضيف {{label}} غير متصل. انتظر حتى يعيد الاتصال قبل إجراء التغييرات.",
     "codexPaseoVia": "أبقِ {{host}} متصلاً بالإنترنت لاستخدام جسر Paseo.",
@@ -457,6 +467,10 @@
     "hostsUpdatedWithWarnings": "تم تحديث {{succeeded}} مضيفاً، مع تحذيرات: {{value}}"
   },
   "diagnostics": {
+    "checkingSignIn": "جارٍ التحقّق من حالة تسجيل الدخول…",
+    "accountDirectoryFailed": "تعذّر تجهيز مجلد الحساب. تحقّق من المسار والأذونات.",
+    "accountInspectionFailed": "تعذّر التحقّق من هذا الحساب. راجع إعداداته ثم أعِد التحديث.",
+    "remoteRepairFailed": "تعذّر إصلاح إعدادات الحساب البعيد. تحقّق من الأذونات وبيئة تشغيل الإضافة على المضيف المعني.",
     "builtInCodex": "Codex (مدمج)",
     "builtInClaude": "Claude (مدمج)",
     "modelRequestsUseFilesAndCommandsRun": "تستخدم طلبات النموذج {{hostLabel}} ({{providerId}}). يتم تشغيل الملفات والأوامر على هذا المضيف.",

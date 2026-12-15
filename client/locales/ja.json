@@ -377,6 +377,16 @@
     "done": "完了"
   },
   "manager": {
+    "hostConnecting": "{{label}} に接続しています…",
+    "configTimedOut": "{{label}} の設定の読み込みがタイムアウトしました。接続を確認して再試行してください。",
+    "configDenied": "{{label}} の設定を読み取る権限がありません。ホストの権限を確認してください。",
+    "configDisconnected": "{{label}} への接続が変更されました。接続し直して再試行してください。",
+    "configUnavailable": "{{label}} への接続を確認して再試行してください。",
+    "configOnly": "設定を読み込みました。プロバイダーの状態とモデル一覧を取得できませんでした。再試行してください。",
+    "refreshFailed": "更新できませんでした。前回読み込んだ {{label}} の設定を表示しています。",
+    "detailsPending": "ログイン状態とサブスクリプションを確認しています…",
+    "checkinUnavailable": "チェックインの状態を読み込めませんでした。",
+    "modelsFailed": "モデル一覧を更新できませんでした。アカウント設定は引き続き利用できます。",
     "signInToTheCodexAccountWith": "{{sourceLabel}}でCodexアカウントに ChatGPTでログインして,ターゲットホストに送信する前に.",
     "isOfflineWaitForItToReconnect": "{{label}}はオフラインだ 変更する前に再接続を待って",
     "codexPaseoVia": "Paseo ブリッジを使用する間は {{host}} をオンラインにしてください。",
@@ -457,6 +467,10 @@
     "hostsUpdatedWithWarnings": "{{succeeded}} 台のホストを更新しました（警告あり: {{value}}）"
   },
   "diagnostics": {
+    "checkingSignIn": "ログイン状態を確認しています…",
+    "accountDirectoryFailed": "アカウント用のディレクトリを準備できませんでした。パスと権限を確認してください。",
+    "accountInspectionFailed": "このアカウントを確認できませんでした。設定を確認してから更新してください。",
+    "remoteRepairFailed": "リモートアカウントの設定を修復できませんでした。対象ホストの権限とプラグインの実行環境を確認してください。",
     "builtInCodex": "Codex (組み込み)",
     "builtInClaude": "Claude (組み込み)",
     "modelRequestsUseFilesAndCommandsRun": "モデルリクエストでは {{hostLabel}} ({{providerId}}) を使用します. このホストでファイルとコマンドが実行されます.",

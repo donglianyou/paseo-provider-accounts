@@ -785,7 +785,7 @@ describe("single-host remote pluginless operations", () => {
     });
 
     const ensureRuntime = vi.fn(async () => undefined);
-    const res = await listAccountsViaPaseoClient("srv_mac", { ensureRuntime });
+    const res = await listAccountsViaPaseoClient("srv_mac", { ensureRuntime, repair: true });
 
     expect(ensureRuntime).toHaveBeenCalledTimes(1);
     const agy = res.accounts.find((a) => a.id === "antigravity");
@@ -918,7 +918,7 @@ describe("single-host remote pluginless operations", () => {
     });
 
     const ensureRuntime = vi.fn(async () => undefined);
-    await listAccountsViaPaseoClient("srv_mac", { ensureRuntime });
+    await listAccountsViaPaseoClient("srv_mac", { ensureRuntime, repair: true });
 
     expect(ensureRuntime).toHaveBeenCalledTimes(1);
     const upgradedPatch = mockClient.config.patch.mock.calls[0]?.[0] as {
@@ -1171,7 +1171,7 @@ describe("single-host remote pluginless operations", () => {
       expect(provider).toMatch(/^agy-auth-verify-/);
       return { entries: [{ provider, status: "error", error: `PASEO_AUTH_SYNC_OK:${env.PASEO_AUTH_SYNC_NONCE}` }] };
     });
-    const listed = await listAccountsViaPaseoClient("srv_win");
+    const listed = await listAccountsViaPaseoClient("srv_win", { repair: true });
     const remoteAgy = listed.accounts.find((a) => a.id === "antigravity-official");
     expect(remoteAgy?.accountEmail).toBe("iso@example.com");
     expect(remoteAgy?.planType).toBe("Google personal");

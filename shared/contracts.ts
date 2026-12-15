@@ -1768,6 +1768,7 @@ export const codexPoolMembersRpc = defineRpc({
 export const listAccountsRpc = defineRpc({
   name: "accounts.list",
   input: z.object({
+    quick: z.boolean().optional(),
     refreshExpiry: z.boolean().optional(),
   }),
   output: ListAccountsOutputSchema,

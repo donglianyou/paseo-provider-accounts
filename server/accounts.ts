@@ -553,7 +553,7 @@ async function patchClaudeSettingsEnv(
 
 async function inspectClaudeAuth(
   configDir: string,
-  binary: string,
+  binary: string | null,
   childEnv: NodeJS.ProcessEnv,
 ): Promise<InspectedClaudeState> {
   const settingsEnv = await readClaudeSettingsEnv(configDir);
@@ -595,6 +595,20 @@ async function inspectClaudeAuth(
       settingsBaseUrl: null,
       settingsApiKey,
       settingsOauthToken: null,
+    };
+  }
+
+  const credPath = path.join(configDir, ".credentials.json");
+  if (!binary) {
+    const hasCredentials = existsSync(credPath);
+    return {
+      authState: hasCredentials ? "logged_in" : "unknown",
+      summary: hasCredentials ? "Signed in (local credential file)" : "Checking sign-in status…",
+      email: null,
+      planType: null,
+      settingsBaseUrl,
+      settingsApiKey,
+      settingsOauthToken,
     };
   }
 
@@ -650,7 +664,6 @@ async function inspectClaudeAuth(
     // Fall back to filesystem probe when CLI is missing or slow.
   }
 
-  const credPath = path.join(configDir, ".credentials.json");
   if (existsSync(credPath)) {
     return {
       authState: "logged_in",
@@ -686,10 +699,9 @@ async function inspectClaudeAuth(
 }
 
 async function inspectAntigravityOAuthFile(isolatedHome?: string | null): Promise<{
-  loggedIn: boolean;
   email: string | null;
   authMethod: string | null;
-}> {
+} | null> {
   const candidates: string[] = [];
   const trimmedIsolated = isolatedHome?.trim();
   if (trimmedIsolated) {
@@ -727,12 +739,12 @@ async function inspectAntigravityOAuthFile(isolatedHome?: string | null): Promis
         typeof rec.auth_method === "string" && rec.auth_method.trim()
           ? rec.auth_method.trim()
           : null;
-      return { loggedIn: true, email, authMethod };
+      return { email, authMethod };
     } catch {
       // Try next candidate.
     }
   }
-  return { loggedIn: false, email: null, authMethod: null };
+  return null;
 }
 
 export interface InspectedQoderAuth {
@@ -1054,10 +1066,8 @@ export async function ensureProviderIsolatedDirsOnDisk(
     if (resolved !== rawVal.trim()) {
       expandedEnvOverrides[envKey] = resolved;
     }
-    if (!existsSync(resolved)) {
-      await mkdir(resolved, { recursive: true, mode: 0o700 });
-      createdAny = true;
-    }
+    const created = await mkdir(resolved, { recursive: true, mode: 0o700 });
+    if (created) createdAny = true;
   }
 
   const agyRel = extractAntigravityGeminiRelDir(cfg.command);
@@ -1089,22 +1099,49 @@ export async function bootstrapHealIsolatedDirsFromDisk(): Promise<void> {
   }
 }
 
-export async function healMissingAccountDirs(paseo: PaseoApi): Promise<string[]> {
-  const [{ config }, snapshot] = await Promise.all([
-    paseo.config.get(),
-    paseo.providers.snapshot().catch(() => ({ entries: [] })),
-  ]);
-
-  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
-  const snapshotMap = new Map(
-    (snapshot.entries ?? []).map((entry) => [entry.provider, entry] as const),
+async function readAccountProviders(paseo: PaseoApi, options?: { quick?: boolean }) {
+  const pending = Promise.resolve()
+    .then(() => paseo.providers.snapshot())
+    .catch(() => null);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const optionalSnapshot = options?.quick
+    ? Promise.race([
+        pending,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), 2_500);
+        }),
+      ])
+    : pending;
+  const [{ config }, snapshot] = await Promise.all([paseo.config.get(), optionalSnapshot]).finally(
+    () => clearTimeout(timer),
   );
 
+  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  const entries = snapshot?.entries ?? [];
+  const snapshotMap = new Map(entries.map((entry) => [entry.provider, entry] as const));
+  return { rawProviders, snapshotMap, entries, hasSnapshot: snapshot !== null };
+}
+
+export async function healMissingAccountDirs(paseo: PaseoApi): Promise<string[]> {
+  const result = await reconcileAccountProviders(paseo, await readAccountProviders(paseo));
+  return result.refreshList;
+}
+
+async function reconcileAccountProviders(
+  paseo: PaseoApi,
+  { rawProviders, snapshotMap }: Awaited<ReturnType<typeof readAccountProviders>>,
+) {
+  const directoryErrors = new Set<string>();
   const toRefresh = new Set<string>();
   const patchProviders: Record<string, RawProviderConfig> = {};
 
   for (const [id, cfg] of Object.entries(rawProviders)) {
-    const { createdAny, expandedEnvOverrides } = await ensureProviderIsolatedDirsOnDisk(id, cfg);
+    const directories = await ensureProviderIsolatedDirsOnDisk(id, cfg).catch(() => null);
+    if (!directories) {
+      directoryErrors.add(id);
+      continue;
+    }
+    const { createdAny, expandedEnvOverrides } = directories;
     const enabled = cfg.enabled ?? true;
     let nextCfg: RawProviderConfig | null = null;
 
@@ -1234,7 +1271,10 @@ export async function healMissingAccountDirs(paseo: PaseoApi): Promise<string[]>
 
   // Reconcile built-in `antigravity` per-model thinkingOptions (e.g. Gemini 4 Carbon Low/Medium/High without Extra)
   // and ensure any SSH-proxy wrapper command includes `acp --disable-telemetry` for usage quota & version checks.
-  if (snapshotMap.has("antigravity") || "antigravity" in rawProviders) {
+  if (
+    !directoryErrors.has("antigravity") &&
+    (snapshotMap.has("antigravity") || "antigravity" in rawProviders)
+  ) {
     const currentAgy = patchProviders.antigravity ?? rawProviders.antigravity ?? {};
     const agyMeta = classifyProviderMeta("antigravity", currentAgy);
     if (agyMeta.antigravityMode !== "relay") {
@@ -1285,7 +1325,8 @@ export async function healMissingAccountDirs(paseo: PaseoApi): Promise<string[]>
   }
 
   const refreshList = [...toRefresh];
-  if (Object.keys(patchProviders).length > 0) {
+  const hasPatches = Object.keys(patchProviders).length > 0;
+  if (hasPatches) {
     await paseo.config.patch({ providers: patchProviders }).catch(() => undefined);
   }
   if (refreshList.length > 0) {
@@ -1298,7 +1339,7 @@ export async function healMissingAccountDirs(paseo: PaseoApi): Promise<string[]>
       void refreshLocalUsageCache();
     }
   }
-  return refreshList;
+  return { refreshList, directoryErrors, changed: hasPatches || refreshList.length > 0 };
 }
 
 export async function ensureAntigravityCommandHealed(
@@ -2175,6 +2216,7 @@ async function buildManagedAccount(
     }>;
   },
   inspection: {
+    quick?: boolean;
     onApiKey?: (apiKey: string) => void;
     onExpiryFingerprint?: (fingerprint: string) => void;
     readQoderStatus?: boolean;
@@ -2297,19 +2339,23 @@ async function buildManagedAccount(
       canLogin = true;
       supportsDeviceLogin = true;
       canLogout = true;
-      authState = await inspectCodexCliLogin(
-        resolveExecutableForProvider(id, cfg),
-        {
-          ...process.env,
-          ...env,
-          CODEX_HOME: isolatedDir,
-        },
-        true,
-      );
+      authState = inspection.quick
+        ? "unknown"
+        : await inspectCodexCliLogin(
+            resolveExecutableForProvider(id, cfg),
+            {
+              ...process.env,
+              ...env,
+              CODEX_HOME: isolatedDir,
+            },
+            true,
+          );
       const summaries = {
         logged_in: "ChatGPT sign-in saved",
         logged_out: "Signed out. Sign in with a device code or browser.",
-        unknown: "Could not read Codex sign-in status",
+        unknown: inspection.quick
+          ? "Checking sign-in status…"
+          : "Could not read Codex sign-in status",
       };
       authSummary = summaries[authState];
     }
@@ -2322,7 +2368,9 @@ async function buildManagedAccount(
     canLogin = true;
     canLogout = true;
 
-    const claudeAuth = await inspectClaudeAuth(isolatedDir, resolveExecutableForProvider(id, cfg), {
+    const binary =
+      inspection.quick || rawKey || envOauthToken ? null : resolveExecutableForProvider(id, cfg);
+    const claudeAuth = await inspectClaudeAuth(isolatedDir, binary, {
       ...process.env,
       ...env,
     });
@@ -2388,13 +2436,13 @@ async function buildManagedAccount(
     } else {
       canLogin = true;
       canLogout = true;
-      await ensureSyncedAntigravityAuth(env);
+      if (!inspection.quick) await ensureSyncedAntigravityAuth(env);
       if (!isBuiltin) {
         isolatedDir = env.ANTIGRAVITY_HOME
           ? expandUserPath(env.ANTIGRAVITY_HOME)
           : path.join(os.homedir(), `.${id}`);
         const oauthInfo = await inspectAntigravityOAuthFile(isolatedDir);
-        if (oauthInfo.loggedIn) {
+        if (oauthInfo) {
           antigravityPortableOAuth = true;
           authState = "logged_in";
           accountEmail = oauthInfo.email;
@@ -2402,6 +2450,8 @@ async function buildManagedAccount(
           authSummary = oauthInfo.email
             ? `${oauthInfo.email} · Isolated Google OAuth`
             : "Signed in with isolated Google OAuth";
+        } else if (inspection.quick && env.PASEO_ANTIGRAVITY_PROVIDER_ID) {
+          authSummary = "Checking sign-in status…";
         } else {
           authState = "logged_out";
           authSummary =
@@ -2409,13 +2459,17 @@ async function buildManagedAccount(
             "Signed out. Sign in with Google to authorize this isolated account.";
         }
       } else {
-        const portable = await readLocalAntigravityAuth().catch(() => null);
-        const oauthInfo = { loggedIn: !!portable, email: portable?.email ?? null, authMethod: portable?.authMethod ?? null };
-        if (oauthInfo.loggedIn) {
+        const oauthInfo = inspection.quick
+          ? await inspectAntigravityOAuthFile()
+          : await readLocalAntigravityAuth().catch(() => null);
+        if (oauthInfo) {
           antigravityPortableOAuth = true;
           authState = "logged_in";
-          accountEmail = oauthInfo.email;
-          planType = oauthInfo.authMethod === "consumer" ? "Google personal" : oauthInfo.authMethod;
+          accountEmail = oauthInfo.email ?? null;
+          planType =
+            oauthInfo.authMethod === "consumer"
+              ? "Google personal"
+              : (oauthInfo.authMethod ?? null);
           authSummary = oauthInfo.email
             ? `${oauthInfo.email} · Google OAuth`
             : "Signed in with Google OAuth";
@@ -2452,20 +2506,21 @@ async function buildManagedAccount(
     }
     canLogin = presetMeta.supportsCliLogin;
     canLogout = presetMeta.supportsLogout;
-    terminalLoginCommand = buildTerminalLoginCommand(
-      domesticPreset,
-      restoredCommand,
-      rawDir ? isolatedDir : null,
-    );
+    terminalLoginCommand = inspection.quick
+      ? null
+      : buildTerminalLoginCommand(domesticPreset, restoredCommand, rawDir ? isolatedDir : null);
 
     if (isQoderPreset(domesticPreset)) {
       const isCn = domesticPreset === "qoder-cn";
       const dirEnvKey = isCn ? "QODERCN_CONFIG_DIR" : "QODER_CONFIG_DIR";
       const tokenEnvKey = isCn ? "QODERCN_PERSONAL_ACCESS_TOKEN" : "QODER_PERSONAL_ACCESS_TOKEN";
-      const qoderBinary = resolveExecutableForProvider(id, cfg);
       const qoderAuth =
-        inspection.readQoderStatus !== false && !rawKey && providerStatus !== "unavailable" && !process.env.VITEST
-          ? await inspectQoderAuth(qoderBinary, {
+        !inspection.quick &&
+        inspection.readQoderStatus !== false &&
+        !rawKey &&
+        providerStatus !== "unavailable" &&
+        !process.env.VITEST
+          ? await inspectQoderAuth(resolveExecutableForProvider(id, cfg), {
               ...process.env,
               ...env,
               ...(isolatedDir ? { [dirEnvKey]: isolatedDir } : {}),
@@ -2604,7 +2659,7 @@ async function buildManagedAccount(
         cachedAgeMs < 5_000);
 
     let appliedLive = false;
-    if (allowLiveProbe && needsLiveProbe && !cacheFreshEnough) {
+    if (!inspection.quick && allowLiveProbe && needsLiveProbe && !cacheFreshEnough) {
       const fetchSub = inspection.fetchCodexSubscription ?? fetchCodexLiveSubscription;
       const liveRes = await fetchSub(
         isolatedDir,
@@ -2752,34 +2807,93 @@ export async function inspectQuotaAccount(paseo: PaseoApi, id: string) {
   return { account, apiKey, expiryFingerprint, providers };
 }
 
+async function unreadableAccount(
+  id: string,
+  cfg: RawProviderConfig,
+  providerError: string,
+): Promise<ManagedAccount> {
+  // Retain editable settings when only a directory repair or a live inspection failed.
+  const settings = await buildManagedAccount(id, cfg, undefined, { quick: true }).catch(() => null);
+  if (settings) {
+    return {
+      ...settings,
+      canLogin: false,
+      canLogout: false,
+      hasPortableLogin: false,
+      authState: "unknown",
+      authSummary: "Configuration or sign-in required",
+      providerStatus: "error",
+      providerError,
+    };
+  }
+  return {
+    id,
+    label: cfg.label || id,
+    description: cfg.description ?? "",
+    kind: "other-custom",
+    enabled: cfg.enabled ?? true,
+    isBuiltin: RESERVED_BUILTIN_IDS.has(id),
+    extendsProvider: null,
+    canDelete: false,
+    canLogin: false,
+    supportsDeviceLogin: false,
+    authState: "unknown",
+    authSummary: "Configuration or sign-in required",
+    accountEmail: null,
+    planType: null,
+    isolatedDir: null,
+    baseUrl: null,
+    hasApiKey: false,
+    maskedApiKey: null,
+    proxyUrl: null,
+    noProxy: null,
+    disableWebSearch: false,
+    models: [],
+    providerStatus: "error",
+    providerError,
+  };
+}
+
 export async function listAccounts(
   paseo: PaseoApi,
   options: {
+    quick?: boolean;
     refreshExpiry?: boolean;
     fetchCodexSubscription?: typeof fetchCodexLiveSubscription;
   } = {},
 ): Promise<ListAccountsOutput> {
-  await healMissingAccountDirs(paseo);
-
-  const [{ config }, snapshot] = await Promise.all([
-    paseo.config.get(),
-    paseo.providers.snapshot().catch(() => ({ entries: [] })),
-  ]);
-
-  const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
-  const snapshotMap = new Map(
-    (snapshot.entries ?? []).map((entry) => [entry.provider, entry] as const),
-  );
-
-  const managedIds = modelProviderIds(rawProviders, snapshot.entries ?? []);
+  const initial = await readAccountProviders(paseo, options);
+  const repairs = options.quick ? null : await reconcileAccountProviders(paseo, initial);
+  const { rawProviders, entries, snapshotMap, hasSnapshot } = repairs?.changed
+    ? await readAccountProviders(paseo)
+    : initial;
+  const managedIds = modelProviderIds(rawProviders, entries);
 
   const accounts = await Promise.all(
-    managedIds.map((id) =>
-      buildManagedAccount(id, rawProviders[id] ?? {}, snapshotMap.get(id), {
-        forceRefreshExpiry: options.refreshExpiry,
-        fetchCodexSubscription: options.fetchCodexSubscription,
-      }),
-    ),
+    managedIds.map(async (id) => {
+      const cfg = rawProviders[id] ?? {};
+      if (repairs?.directoryErrors.has(id)) {
+        return unreadableAccount(
+          id,
+          cfg,
+          "Could not prepare the account directory. Check the path and permissions.",
+        );
+      }
+      try {
+        return await buildManagedAccount(id, cfg, snapshotMap.get(id), {
+          quick: options.quick,
+          forceRefreshExpiry: options.refreshExpiry,
+          fetchCodexSubscription: options.fetchCodexSubscription,
+        });
+      } catch {
+        // Provider errors may carry private paths, command arguments or credential data.
+        return unreadableAccount(
+          id,
+          cfg,
+          "Could not verify this account. Check its configuration and refresh.",
+        );
+      }
+    }),
   );
 
   const builtinOrder: Record<string, number> = { codex: 0, claude: 1, antigravity: 2 };
@@ -2816,10 +2930,13 @@ export async function listAccounts(
   const suggestedNextClaudeId = suggestNextProviderId(allExistingIds, "claude-official");
   const suggestedNextAntigravityId = suggestNextProviderId(allExistingIds, "antigravity-official");
 
-  const network = await detectHostNetworkInfo(detectedProxy);
+  const network = options.quick
+    ? undefined
+    : await detectHostNetworkInfo(detectedProxy).catch(() => undefined);
 
   return {
     hostHome: os.homedir(),
+    ...(!hasSnapshot && { remoteCapability: "config-only" }),
     platform: process.platform,
     detectedProxy,
     suggestedNextCodexId,

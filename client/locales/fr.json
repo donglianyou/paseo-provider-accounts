@@ -377,6 +377,16 @@
     "done": "Terminé"
   },
   "manager": {
+    "hostConnecting": "Connexion à {{label}}…",
+    "configTimedOut": "Le délai de lecture des paramètres de {{label}} a expiré. Vérifiez la connexion et réessayez.",
+    "configDenied": "Vous n’avez pas accès aux paramètres de {{label}}. Vérifiez les autorisations sur l’hôte.",
+    "configDisconnected": "La connexion à {{label}} a changé. Reconnectez-vous et réessayez.",
+    "configUnavailable": "Vérifiez la connexion à {{label}} et réessayez.",
+    "configOnly": "Paramètres chargés. L’état des fournisseurs et la liste des modèles sont indisponibles. Réessayez pour les actualiser.",
+    "refreshFailed": "Échec de l’actualisation. Les derniers paramètres chargés pour {{label}} sont affichés.",
+    "detailsPending": "Vérification de la connexion aux comptes et des abonnements…",
+    "checkinUnavailable": "Impossible de charger l’état de l’enregistrement quotidien.",
+    "modelsFailed": "Impossible d’actualiser les modèles. Les paramètres de votre compte restent accessibles.",
     "signInToTheCodexAccountWith": "Connectez-vous au compte Codex avec ChatGPT sur {{sourceLabel}} avant de l'envoyer à l'hôte cible.",
     "isOfflineWaitForItToReconnect": "{{label}} est hors ligne, attendez qu'il se reconnecte avant de modifier.",
     "codexPaseoVia": "Gardez {{host}} en ligne pour utiliser le pont Paseo.",
@@ -457,6 +467,10 @@
     "hostsUpdatedWithWarnings": "{{succeeded}} hôte(s) mis à jour, avec avertissements : {{value}}"
   },
   "diagnostics": {
+    "checkingSignIn": "Vérification de la connexion au compte…",
+    "accountDirectoryFailed": "Impossible de préparer le dossier du compte. Vérifiez le chemin et les autorisations.",
+    "accountInspectionFailed": "Impossible de vérifier ce compte. Vérifiez ses paramètres et actualisez la page.",
+    "remoteRepairFailed": "Impossible de réparer la configuration du compte distant. Vérifiez les autorisations et l’environnement d’exécution du plugin sur l’hôte concerné.",
     "builtInCodex": "Codex (intégré)",
     "builtInClaude": "Claude (intégré)",
     "modelRequestsUseFilesAndCommandsRun": "Les requêtes de modèle utilisent {{hostLabel}} ({{providerId}}). Les fichiers et commandes sont exécutés sur cet hôte.",

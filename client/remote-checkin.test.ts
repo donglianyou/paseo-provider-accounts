@@ -1,3 +1,5 @@
+import { QueryClient } from "@tanstack/react-query";
+import { accountListOptions, accountLoadErrorKey } from "./account-loading";
 import { createCipheriv } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -119,6 +121,175 @@ describe("remote check-in client & standalone runner", () => {
       const dir = tempDirs.pop()!;
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
+  });
+
+  test("shows a local preview while status is pending and retains it on a failed detail RPC", async () => {
+    const cache = new QueryClient();
+    const preview = {
+      accounts: [makeAccount({})],
+      hostHome: "/Users/local",
+      platform: "darwin",
+      detectedProxy: null,
+      suggestedNextCodexId: "codex-2",
+      suggestedNextClaudeId: "claude-2",
+    };
+    const listLocal = vi
+      .fn()
+      .mockResolvedValueOnce(preview)
+      .mockImplementationOnce(async () => {
+        expect(cache.getQueryData(options.queryKey)).toEqual({ list: preview, preview: true });
+        throw new Error("RPC timed out");
+      });
+    const options = accountListOptions({ pluginHostId: "home", serverId: "home", listLocal });
+    await expect(cache.fetchQuery(options)).rejects.toThrow("RPC timed out");
+    expect(listLocal.mock.calls).toEqual([[{ quick: true }], [{}]]);
+    expect(cache.getQueryData(options.queryKey)?.list).toEqual(preview);
+    cache.clear();
+  });
+
+  test("keeps hosts separate and reuses an in-flight list while the user switches hosts", async () => {
+    const cache = new QueryClient();
+    const settings = { pluginHostId: "home", listLocal: vi.fn() };
+    const mac = accountListOptions({ ...settings, serverId: "mac" });
+    const win = accountListOptions({ ...settings, serverId: "win" });
+    mockClient.config.get
+      .mockResolvedValueOnce({ config: { providers: { codex: { label: "Mac" } } } })
+      .mockResolvedValueOnce({ config: { providers: { claude: { label: "Windows" } } } });
+    await Promise.all([cache.fetchQuery(mac), cache.fetchQuery(win), cache.fetchQuery(mac)]);
+    expect(cache.getQueryData(mac.queryKey)?.list.accounts.map((a) => a.label)).toEqual(["Mac"]);
+    expect(cache.getQueryData(win.queryKey)?.list.accounts.map((a) => a.label)).toEqual([
+      "Windows",
+    ]);
+    expect(mockClient.config.get).toHaveBeenCalledTimes(2);
+    expect(settings.listLocal).not.toHaveBeenCalled();
+    cache.clear();
+  });
+
+  test("a failed model check does not suppress new account settings", async () => {
+    const cache = new QueryClient();
+    const settings = { pluginHostId: "home", serverId: "mac", listLocal: vi.fn() };
+    mockClient.config.get.mockResolvedValue({ config: { providers: { codex: { label: "Mac" } } } });
+    await cache.fetchQuery(accountListOptions(settings));
+    mockClient.providers.refresh.mockRejectedValueOnce(new Error("failed to refresh models"));
+    mockClient.config.get.mockResolvedValue({
+      config: { providers: { codex: { label: "Updated" } } },
+    });
+    const result = await cache.fetchQuery(accountListOptions(settings, "manual"));
+    expect(result.list.accounts.map((a) => a.label)).toEqual(["Updated"]);
+    expect(result.modelsFailed).toBe(true);
+    cache.clear();
+  });
+
+  test("ends a stalled read, recognizes permission failures, and never renders raw RPC payloads", async () => {
+    vi.useFakeTimers();
+    const cache = new QueryClient();
+    try {
+      const options = accountListOptions({
+        pluginHostId: "home",
+        serverId: "mac",
+        listLocal: vi.fn(),
+      });
+      mockClient.config.get.mockImplementationOnce(() => new Promise(() => {}));
+      const result = cache.fetchQuery(options).catch(accountLoadErrorKey);
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(await result).toBe("manager.configTimedOut");
+      expect(accountLoadErrorKey(new Error("Permission denied: daemon.manage"))).toBe(
+        "manager.configDenied",
+      );
+      expect(accountLoadErrorKey(new Error("Paseo host is disconnected: mac"))).toBe(
+        "manager.configDisconnected",
+      );
+      expect(accountLoadErrorKey(new Error("invalid token: secret"))).toBe(
+        "manager.configUnavailable",
+      );
+    } finally {
+      cache.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  test("late preview responses cannot overwrite an account change", async () => {
+    const cache = new QueryClient();
+    const preview = {
+      accounts: [makeAccount({})],
+      hostHome: "/Users/local",
+      platform: "darwin",
+      detectedProxy: null,
+      suggestedNextCodexId: "codex-2",
+      suggestedNextClaudeId: "claude-2",
+    };
+    let finishPreview!: (value: typeof preview) => void;
+    const listLocal = vi
+      .fn()
+      .mockReturnValueOnce(
+        new Promise<typeof preview>((resolve) => {
+          finishPreview = resolve;
+        }),
+      )
+      .mockResolvedValue({ ...preview, accounts: [] });
+    const source = { pluginHostId: "home", serverId: "home", listLocal };
+    const options = accountListOptions(source);
+    const pending = cache.fetchQuery(options).catch(() => undefined);
+    await cache.cancelQueries({ queryKey: options.queryKey });
+    await cache.fetchQuery(accountListOptions(source, "changed"));
+    finishPreview(preview);
+    await pending;
+    expect(cache.getQueryData(options.queryKey)?.list.accounts).toEqual([]);
+    expect(listLocal).toHaveBeenCalledTimes(3);
+    cache.clear();
+  });
+
+  test("manual repair failure keeps a readable host and never exposes the tool error", async () => {
+    const cache = new QueryClient();
+    const source = {
+      pluginHostId: "home",
+      serverId: "mac",
+      listLocal: vi.fn(),
+      ensureRuntime: vi.fn().mockRejectedValue(new Error("private path")),
+    };
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        providers: { antigravity: { env: { PASEO_ANTIGRAVITY_PROVIDER_ID: "antigravity" } } },
+      },
+    });
+    const options = accountListOptions(source);
+    await cache.fetchQuery(options);
+    const failure = await cache
+      .fetchQuery(accountListOptions(source, "manual"))
+      .catch(accountLoadErrorKey);
+    expect(failure).toBe("diagnostics.remoteRepairFailed");
+    expect(cache.getQueryData(options.queryKey)?.list.accounts[0]?.id).toBe("antigravity");
+    cache.clear();
+  });
+
+  test("temporary sync helpers are never listed or refreshed as accounts", async () => {
+    const cache = new QueryClient();
+    const source = { pluginHostId: "home", serverId: "mac", listLocal: vi.fn() };
+    const label = "Temporary Provider Accounts sync";
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        providers: {
+          "sync-job": {
+            extends: "acp",
+            label,
+            command: ["node", "--input-type=module", "-e", "script"],
+          },
+          codex: {},
+        },
+      },
+    });
+    mockClient.providers.snapshot.mockResolvedValue({
+      entries: [
+        { provider: "sync-job", label },
+        { provider: "cleanup-pending", label },
+        { provider: "codex" },
+      ],
+    });
+    const page = await cache.fetchQuery(accountListOptions(source));
+    expect(page.list.accounts.map((a) => a.id)).toEqual(["codex"]);
+    await cache.fetchQuery(accountListOptions(source, "manual"));
+    expect(mockClient.providers.refresh).toHaveBeenCalledExactlyOnceWith({ providers: ["codex"] });
+    cache.clear();
   });
 
   test("runRemoteHostCheckinViaPaseoClient executes via terminal runner when a workspace exists", async () => {

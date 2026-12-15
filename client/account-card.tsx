@@ -327,6 +327,9 @@ function resolveStatusPill(account: ManagedAccount, t: Translate): { label: stri
   if (account.codexSource) {
     return { label: t("account.sourceHost", { hostLabel: account.codexSource.hostLabel }), tone: "accent" };
   }
+  if (account.authState === "unknown" && account.providerStatus === "unavailable") {
+    return { label: t("account.signInStatusUnverified"), tone: "muted" };
+  }
   if (account.proxySource) {
     return {
       label:
@@ -1108,7 +1111,7 @@ export function AccountCard({
           <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500" }}>
             {t("account.removeFromPaseo", { label: account.label, id: account.id })}
           </Text>
-          {account.isolatedDir ? (
+          {activeHostId === pluginHostId && account.isolatedDir ? (
             <Pressable
               accessibilityRole="checkbox"
               onPress={() => setDeleteDir((prev) => !prev)}
@@ -1149,6 +1152,7 @@ export function AccountCard({
                 theme={theme}
                 onPress={() => {
                   setConfirmDelete(false);
+                  setDeleteDir(false);
                   onDelete(account, deleteDir);
                 }}
               />

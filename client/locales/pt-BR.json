@@ -377,6 +377,16 @@
     "done": "Concluir"
   },
   "manager": {
+    "hostConnecting": "Conectando a {{label}}…",
+    "configTimedOut": "O tempo de leitura das configurações de {{label}} se esgotou. Verifique a conexão e tente novamente.",
+    "configDenied": "Você não tem permissão para ler as configurações de {{label}}. Verifique as permissões do host.",
+    "configDisconnected": "A conexão com {{label}} mudou. Reconecte-se e tente novamente.",
+    "configUnavailable": "Verifique a conexão com {{label}} e tente novamente.",
+    "configOnly": "Configurações carregadas. O status dos provedores e a lista de modelos não estão disponíveis. Tente novamente para atualizá-los.",
+    "refreshFailed": "Falha ao atualizar. Você está vendo as últimas configurações carregadas de {{label}}.",
+    "detailsPending": "Verificando o status do login e as assinaturas…",
+    "checkinUnavailable": "Não foi possível carregar o status do check-in.",
+    "modelsFailed": "Não foi possível atualizar os modelos. As configurações da conta continuam disponíveis.",
     "signInToTheCodexAccountWith": "Inscreva-se na conta Codex com ChatGPT no {{sourceLabel}} antes de enviá-la para o host alvo.",
     "isOfflineWaitForItToReconnect": "O {{label}} está desconectado, espere que se reconecte antes de fazer alterações.",
     "codexPaseoVia": "Mantenha {{host}} online para usar a ponte do Paseo.",
@@ -457,6 +467,10 @@
     "hostsUpdatedWithWarnings": "{{succeeded}} host(s) atualizado(s), com avisos: {{value}}"
   },
   "diagnostics": {
+    "checkingSignIn": "Verificando o status do login…",
+    "accountDirectoryFailed": "Não foi possível preparar o diretório da conta. Verifique o caminho e as permissões.",
+    "accountInspectionFailed": "Não foi possível verificar esta conta. Confira as configurações e atualize a página.",
+    "remoteRepairFailed": "Não foi possível reparar as configurações da conta remota. Verifique as permissões e o ambiente de execução do plugin no host de destino.",
     "builtInCodex": "Codex (integrado)",
     "builtInClaude": "Claude (integrado)",
     "modelRequestsUseFilesAndCommandsRun": "As solicitações de modelo usam {{hostLabel}} ({{providerId}}). Os arquivos e comandos são executados neste host.",
