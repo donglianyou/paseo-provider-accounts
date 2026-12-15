@@ -380,6 +380,10 @@
     "sourceCredentialRequired": "This account has no shareable source credential. Configure its API key or supported sign-in on the source host, then send it again.",
     "signInToTheCodexAccountWith": "Sign in to the Codex account with ChatGPT on {{sourceLabel}} before sending it to the target host.",
     "isOfflineWaitForItToReconnect": "{{label}} is offline. Wait for it to reconnect before making changes.",
+    "codexSyncFailed": "Codex refresh failed on {{hosts}}.",
+    "codexSyncPending": "Codex readiness is still unverified on {{hosts}}.",
+    "codexSyncReady": "Codex is ready on {{hosts}}.",
+    "codexSyncCheckFailed": "Could not check Codex on linked hosts.",
     "accountSignedIn": "Account signed in",
     "isOffline": "{{label}} is offline.",
     "signInCurrentlyTargetsSelectInThe": "Sign-in currently targets {{label}}. Select {{label2}} in the host menu to sign in there.",
@@ -452,6 +456,11 @@
     "hostsUpdatedWithWarnings": "Updated {{succeeded}} host(s), with warnings: {{value}}"
   },
   "diagnostics": {
+    "codexReadinessUnverified": "Saved settings for {{provider}}, but readiness is not verified.",
+    "codexReadinessLoading": "Saved settings for {{provider}}, but readiness is not verified (loading).",
+    "codexSourceNoAlias": "{{target}} has no SSH alias for {{label}}. Configure SSH access for the Paseo user on {{target}}, then retry.",
+    "codexSourceSshFailed": "{{target}} could not connect to {{label}} over SSH. Check the SSH alias, trusted host key and login permissions on {{target}}.",
+    "codexSourceMismatch": "SSH from {{target}} did not identify {{label}} ({{serverId}}). Verify the source host and Docker access.",
     "codexSourceRouteRequired": "Target host needs a complete Codex SSH route (container & volume paths) for {{label}} ({{serverId}}). Open SSH Routes on the target host to verify it.",
     "builtInCodex": "Codex (built-in)",
     "builtInClaude": "Claude (built-in)",

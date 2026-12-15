@@ -32,6 +32,7 @@ import {
   RELAY_CHECKIN_USER_ENV,
   WORKBUDDY_AUTH_SNAPSHOT_FILENAME,
   classifyProviderMeta,
+  codexSourceAuth,
   miniMaxLoginCommand,
   usesCopiedMiniMaxLogin,
   deriveCodeBuddyRegion,
@@ -87,14 +88,18 @@ import {
 } from "../shared/encoding";
 import {
   detectRemoteIsWindows,
+  extractProviderSnapshotEntries,
   hasEnabledLocalPlugin,
+  isTransientHostError,
   pickRemoteWorkspaceId,
   runRemoteNodeJson,
   runRemoteOneShotProvider,
   runRemoteOneShotProviderJson,
+  withFreshPaseoClient,
 } from "./remote-exec";
 import {
   ensureRemoteSshRouteViaPaseoClient,
+  validateRemoteSshRoute,
   type EnsureRemoteSshRouteResult,
 } from "./remote-routes";
 
@@ -505,27 +510,36 @@ export function withNewRemoteModels(
 }
 
 export async function refreshAccountModels(serverId: string): Promise<void> {
-  const client = getPaseoClient(serverId);
-  const { config } = await client.config.get();
-  const { entries } = await client.providers.snapshot();
-  const configured = config.providers ?? {};
-  const providers = modelProviderIds(configured, entries).filter(id =>
-    (configured[id]?.enabled ?? entries.find(entry => entry.provider === id)?.enabled) !== false,
-  );
-  if (providers.length > 0) {
-    await client.providers.refresh({ providers });
-  }
+  await withFreshPaseoClient(serverId, async (client) => {
+    const { config } = await client.config.get();
+    const entries = extractProviderSnapshotEntries(await client.providers.snapshot());
+    const configured = config.providers ?? {};
+    const providers = modelProviderIds(configured, entries).filter(
+      (id) =>
+        (configured[id]?.enabled ?? entries.find((entry) => entry.provider === id)?.enabled) !==
+        false,
+    );
+    if (providers.length > 0) {
+      await client.providers.refresh({ providers });
+    }
+  });
 }
 
 export async function listAccountsViaPaseoClient(
   serverId: string,
   options?: { ensureRuntime?: () => Promise<void> },
 ): Promise<ListAccountsOutput> {
-  const client: HostPaseoClient = getPaseoClient(serverId);
-  let [{ config }, snapshot] = await Promise.all([
-    client.config.get(),
-    client.providers.snapshot().catch(() => ({ entries: [] })),
-  ]);
+  let { client, config, snapshot } = await withFreshPaseoClient(
+    serverId,
+    async (freshClient) => {
+      const [cfgRes, snap] = await Promise.all([
+        freshClient.config.get(),
+        freshClient.providers.snapshot().catch(() => ({ entries: [] })),
+      ]);
+      return { client: freshClient, config: cfgRes.config, snapshot: snap };
+    },
+    { delaysMs: [600, 1_200] },
+  );
 
   let rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
   const syncedAntigravity = Object.values(rawProviders)
@@ -533,11 +547,13 @@ export async function listAccountsViaPaseoClient(
     .filter((env) => env[ANTIGRAVITY_PROVIDER_ID_ENV]);
   if (syncedAntigravity.length) {
     await options?.ensureRuntime?.();
+    client = getPaseoClient(serverId);
     await runRemoteAuthWrite(client, "agy-auth-verify", ANTIGRAVITY_REPAIR_SCRIPT,
       { envs: syncedAntigravity }, await detectRemoteIsWindows(client, config));
   }
+  let snapshotEntries = extractProviderSnapshotEntries(snapshot);
   let snapshotMap = new Map(
-    (snapshot.entries ?? []).map((entry) => [entry.provider, entry] as const),
+    snapshotEntries.map((entry) => [entry.provider, entry] as const),
   );
 
   // Reconcile remote host model thinkingOptions (e.g. Antigravity Carbon Low/Medium/High, Codex/Antigravity relays)
@@ -635,6 +651,7 @@ export async function listAccountsViaPaseoClient(
   }
   if (hasAnyWrapper && !hasEnabledLocalPlugin(config)) {
     await options?.ensureRuntime?.().catch(() => undefined);
+    client = getPaseoClient(serverId);
   }
   if (snapshotMap.has("antigravity") || "antigravity" in rawProviders) {
     const currentAgy = patchProviders.antigravity ?? rawProviders.antigravity ?? {};
@@ -684,18 +701,19 @@ export async function listAccountsViaPaseoClient(
     if (toRefresh.length > 0) {
       await client.providers.refresh({ providers: toRefresh }).catch(() => undefined);
       snapshot = await client.providers.snapshot().catch(() => snapshot);
+      snapshotEntries = extractProviderSnapshotEntries(snapshot);
       snapshotMap = new Map(
-        (snapshot.entries ?? []).map((entry) => [entry.provider, entry] as const),
+        snapshotEntries.map((entry) => [entry.provider, entry] as const),
       );
     }
   }
   let inferredHome = inferRemoteHome(rawProviders);
   if (!inferredHome) {
-    const hintPaths = await collectRemoteHintPaths(client);
+    const hintPaths = await collectRemoteHintPaths(getPaseoClient(serverId));
     inferredHome = inferRemoteHome(rawProviders, hintPaths);
   }
 
-  const managedIds = modelProviderIds(rawProviders, snapshot.entries ?? []);
+  const managedIds = modelProviderIds(rawProviders, snapshotEntries);
 
   const defaultBuiltinLabels: Record<string, string> = {
     codex: "Codex (built-in)",
@@ -762,10 +780,7 @@ export async function listAccountsViaPaseoClient(
 
     if (kind === "codex-official") {
       if (codexSource) {
-        authState = "logged_in";
-        authSummary = syncedEmail
-          ? `${syncedEmail} · Model requests use ${codexSource.hostLabel} (${codexSource.providerId}). Files and commands run on this host.`
-          : `Model requests use ${codexSource.hostLabel} (${codexSource.providerId}). Files and commands run on this host.`;
+        ({ authState, authSummary } = codexSourceAuth(codexSource, providerStatus, syncedEmail));
       } else {
         isolatedDir = env.CODEX_HOME ?? (inferredHome ? joinRemoteHome(inferredHome, ".codex") : null);
         authState = providerStatus === "ready" ? "logged_in" : "unknown";
@@ -1300,7 +1315,9 @@ async function hydrateRemoteQoderBrowserAuth(
     const snap = await Promise.resolve()
       .then(() => client.providers.snapshot())
       .catch(() => null);
-    const syncEntry = snap?.entries?.find((entry) => entry.provider === syncId);
+    const syncEntry = extractProviderSnapshotEntries(snap).find(
+      (entry) => entry.provider === syncId,
+    );
     if (syncEntry) {
       const errText = syncEntry.error ?? "";
       const confirmedOk =
@@ -1529,7 +1546,9 @@ async function hydrateRemoteWorkBuddyAuth(
     const snap = await Promise.resolve()
       .then(() => client.providers.snapshot())
       .catch(() => null);
-    const syncEntry = snap?.entries?.find((entry) => entry.provider === syncId);
+    const syncEntry = extractProviderSnapshotEntries(snap).find(
+      (entry) => entry.provider === syncId,
+    );
     if (syncEntry) {
       const errText = syncEntry.error ?? "";
       const confirmedOk =
@@ -1867,37 +1886,56 @@ const INSPECT_CODEX_LOCAL_AUTH_ONESHOT_SCRIPT =
 export async function inspectRemoteCodexLocalAuthViaPaseoClient(
   serverId: string,
   codexHome: string,
-  options: { isWindows?: boolean } = {},
+  options: { isWindows?: boolean; retryDelaysMs?: readonly number[] } = {},
 ): Promise<RemoteCodexLocalAuthInfo> {
-  const client = getPaseoClient(serverId);
+  const retryOpts = options.retryDelaysMs ? { delaysMs: options.retryDelaysMs } : undefined;
   const isWindows =
     options.isWindows ??
-    (await detectRemoteIsWindows(client, (await client.config.get()).config));
+    (await withFreshPaseoClient(
+      serverId,
+      async (client) => detectRemoteIsWindows(client, (await client.config.get()).config),
+      retryOpts,
+    ));
   const nonce = randomNonce();
+  const cleanupIds = new Set<string>();
 
   try {
-    return await runRemoteOneShotProviderJson<RemoteCodexLocalAuthInfo>(client, {
-      idPrefix: "paseo-codex-auth",
-      script: INSPECT_CODEX_LOCAL_AUTH_ONESHOT_SCRIPT,
-      env: {
-        PASEO_CODEX_HOME_B64: utf8ToBase64(codexHome),
-        PASEO_AUTH_NONCE: nonce,
+    return await withFreshPaseoClient(
+      serverId,
+      (client) =>
+        runRemoteOneShotProviderJson<RemoteCodexLocalAuthInfo>(client, {
+          idPrefix: "paseo-codex-auth",
+          script: INSPECT_CODEX_LOCAL_AUTH_ONESHOT_SCRIPT,
+          env: {
+            PASEO_CODEX_HOME_B64: utf8ToBase64(codexHome),
+            PASEO_AUTH_NONCE: nonce,
+          },
+          beginMarker: `PASEO_CA_B:${nonce}:`,
+          endMarker: `:PASEO_CA_E:${nonce}`,
+          isWindows,
+          cleanupIds,
+          getClient: () => getPaseoClient(serverId),
+        }),
+      retryOpts,
+    );
+  } catch (err) {
+    if (isTransientHostError(err)) throw err;
+    return await withFreshPaseoClient(
+      serverId,
+      async (client) => {
+        const workspaceId = await pickRemoteWorkspaceId(client);
+        if (!workspaceId || typeof client.terminals?.create !== "function") {
+          throw new Error("Unable to inspect local Codex credentials on target host.");
+        }
+        return await runRemoteNodeJson<RemoteCodexLocalAuthInfo>(client, {
+          name: "provider-accounts-inspect-codex-auth",
+          script: INSPECT_CODEX_LOCAL_AUTH_TERMINAL_SCRIPT,
+          payload: { codexHome },
+          timeoutMs: 12_000,
+        });
       },
-      beginMarker: `PASEO_CA_B:${nonce}:`,
-      endMarker: `:PASEO_CA_E:${nonce}`,
-      isWindows,
-    });
-  } catch {
-    const workspaceId = await pickRemoteWorkspaceId(client);
-    if (!workspaceId || typeof client.terminals?.create !== "function") {
-      throw new Error("Unable to inspect local Codex credentials on target host.");
-    }
-    return await runRemoteNodeJson<RemoteCodexLocalAuthInfo>(client, {
-      name: "provider-accounts-inspect-codex-auth",
-      script: INSPECT_CODEX_LOCAL_AUTH_TERMINAL_SCRIPT,
-      payload: { codexHome },
-      timeoutMs: 12_000,
-    });
+      retryOpts,
+    );
   }
 }
 
@@ -1955,34 +1993,141 @@ export async function replaceProviders(
   }
 }
 
+export async function replaceProvidersForHost(
+  serverId: string,
+  config: TargetConfig,
+  removeProviders: string[],
+  providers: Record<string, RawProviderConfig>,
+  retryOpts?: { delaysMs?: readonly number[] },
+) {
+  if (!removeProviders.length) {
+    await withFreshPaseoClient(serverId, (client) => client.config.patch({ providers }), retryOpts);
+    return;
+  }
+  const metadata = config.metadataGeneration?.providers;
+  const restoreMetadata = metadata?.some(
+    ({ provider: id }) => removeProviders.includes(id) && id in providers,
+  )
+    ? {
+        metadataGeneration: {
+          providers: metadata.filter(
+            ({ provider: id }) => !removeProviders.includes(id) || id in providers,
+          ),
+        },
+      }
+    : {};
+  try {
+    await withFreshPaseoClient(
+      serverId,
+      (client) => client.config.patch({ removeProviders }),
+      retryOpts,
+    );
+    await withFreshPaseoClient(
+      serverId,
+      (client) => client.config.patch({ providers, ...restoreMetadata }),
+      retryOpts,
+    );
+  } catch (error) {
+    try {
+      await withFreshPaseoClient(
+        serverId,
+        async (client) => {
+          const { config: current } = await client.config.get();
+          const missing = removeProviders.filter(
+            (id) => config.providers?.[id] && !current.providers?.[id],
+          );
+          if (missing.length) {
+            const previous = Object.fromEntries(missing.map((id) => [id, config.providers![id]]));
+            await client.config.patch({
+              providers: previous,
+              ...(metadata?.some(({ provider: id }) => missing.includes(id))
+                ? { metadataGeneration: { providers: metadata } }
+                : {}),
+            });
+          }
+        },
+        retryOpts,
+      );
+    } catch {
+      throw new Error(
+        "Could not verify or restore the previous configuration. Check the target host before retrying.",
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+}
+
+async function refreshCodexSources(client: HostPaseoClient, providers: string[]) {
+  await client.providers.refresh({ providers });
+  const entries = extractProviderSnapshotEntries(await client.providers.snapshot());
+  let pending: string | undefined;
+  for (const provider of providers) {
+    const entry = entries.find((candidate) => candidate.provider === provider);
+    if (entry?.status === "error" || entry?.status === "unavailable") {
+      return { status: "failed" as const, warning: entry.error || entry.status };
+    }
+    if (entry?.status !== "ready" || entry.enabled === false) {
+      pending ??= `Saved settings for ${provider}, but readiness is not verified${entry?.status === "loading" ? " (loading)" : ""}.`;
+    }
+  }
+  return pending ? { status: "pending" as const, warning: pending } : { status: "ready" as const };
+}
+
 export async function saveCodexSourceViaPaseoClient(
   serverId: string,
   source: CodexSourceBinding,
   account: ManagedAccount,
   input: SaveAccountInput,
   options: {
+    targetLabel?: string;
     ensureRuntime?: () => Promise<void>;
     ensureRoute?: () => Promise<EnsureRemoteSshRouteResult>;
     inspectLocalCodexAuth?: (codexHome: string) => Promise<RemoteCodexLocalAuthInfo>;
     skipRefresh?: boolean;
+    retryDelaysMs?: readonly number[];
   } = {},
 ): Promise<{ id: string; label: string; warning?: string }> {
-  const client = getPaseoClient(serverId);
-  const { config } = await client.config.get();
+  const retryOpts = options.retryDelaysMs ? { delaysMs: options.retryDelaysMs } : undefined;
+  const { config, isWindowsTarget } = await withFreshPaseoClient(
+    serverId,
+    async (client) => {
+      const { config: currentConfig } = await client.config.get();
+      const isWin = await detectRemoteIsWindows(client, currentConfig);
+      return { config: currentConfig, isWindowsTarget: isWin };
+    },
+    retryOpts,
+  );
   const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
-
-  const isWindowsTarget = await detectRemoteIsWindows(client, config);
   const nodeBin = isWindowsTarget ? "node.exe" : "node";
 
   // Ensure the Codex container SSH route is discovered and persisted BEFORE
   // patching config so the daemon's initial provider probe has volumeHome/owner ready.
-  const { route } = options.ensureRoute
+  const { route, reason } = options.ensureRoute
     ? await options.ensureRoute()
     : await ensureRemoteSshRouteViaPaseoClient(serverId, source.serverId, {
         requireCodexContainer: true,
+        retryDelaysMs: options.retryDelaysMs,
       });
-  if (!route?.sshHost || !route.container || !route.containerUser || !route.containerHome ||
-      !route.volumeHome || !route.owner) {
+  const target = options.targetLabel ?? serverId;
+  if (reason === "no-alias") {
+    throw new Error(
+      `${target} has no SSH alias for ${source.hostLabel}. Configure SSH access for the Paseo user on ${target}, then retry.`,
+    );
+  }
+  if (reason === "ssh-failed") {
+    throw new Error(
+      `${target} could not connect to ${source.hostLabel} over SSH. Check the SSH alias, trusted host key and login permissions on ${target}.`,
+    );
+  }
+  if (reason === "source-mismatch") {
+    throw new Error(
+      `SSH from ${target} did not identify ${source.hostLabel} (${source.serverId}). Verify the source host and Docker access.`,
+    );
+  }
+  const verified = route && validateRemoteSshRoute(route);
+  if (verified?.serverId !== source.serverId || !verified.container || !verified.containerUser ||
+      !verified.containerHome || !verified.volumeHome || !verified.owner) {
     throw new Error(`Target host needs a complete Codex SSH route (container & volume paths) for ${source.hostLabel} (${source.serverId}). Open SSH Routes on the target host to verify it.`);
   }
   await options.ensureRuntime?.();
@@ -2024,6 +2169,7 @@ export async function saveCodexSourceViaPaseoClient(
           ? await options.inspectLocalCodexAuth(targetCodexHome)
           : await inspectRemoteCodexLocalAuthViaPaseoClient(serverId, targetCodexHome, {
               isWindows: isWindowsTarget,
+              retryDelaysMs: options.retryDelaysMs,
             });
         const sameEmail = Boolean(
           localAuth.email &&
@@ -2033,7 +2179,8 @@ export async function saveCodexSourceViaPaseoClient(
         if (!localAuth.hasAuth || sameEmail) {
           canRebindSameId = true;
         }
-      } catch {
+      } catch (err) {
+        if (isTransientHostError(err)) throw err;
         // Leave target's existing local entry intact if local auth status cannot be verified.
       }
     }
@@ -2065,6 +2212,8 @@ export async function saveCodexSourceViaPaseoClient(
 
   if (input.overwriteTargetBuiltin) {
     const previous = rawProviders.codex ?? {};
+    const builtinEnabled = input.enabled ?? previous.enabled ?? true;
+    const linkedEnabled = input.enabled ?? sameIdPrevious?.enabled ?? true;
     const originalCmd = resolveRestoredCommand(previous);
     const nextEnv: Record<string, string> = {
       PASEO_CODEX_SOURCE_SERVER: source.serverId,
@@ -2090,32 +2239,39 @@ export async function saveCodexSourceViaPaseoClient(
         idsToRemove.push(suffixedId);
       }
     }
-    await replaceProviders(client, config, idsToRemove, {
-      codex: {
-        enabled: input.enabled ?? previous.enabled ?? true,
-        command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
-        env: nextEnv,
-        ...(explicitModels ? { models: explicitModels } : {}),
+    await replaceProvidersForHost(
+      serverId,
+      config,
+      idsToRemove,
+      {
+        codex: {
+          enabled: builtinEnabled,
+          command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
+          env: nextEnv,
+          ...(explicitModels ? { models: explicitModels } : {}),
+        },
+        ...(canRebindSameId
+          ? {
+              [source.providerId]: {
+                extends: "codex",
+                label: derivedLabel,
+                description: `Model source ${source.hostLabel} · ${source.providerId}`,
+                enabled: linkedEnabled,
+                command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
+                env: derivedCodexSourceEnv,
+                ...(explicitModels ? { models: explicitModels } : {}),
+              },
+            }
+          : {}),
       },
-      ...(canRebindSameId
-        ? {
-            [source.providerId]: {
-              extends: "codex",
-              label: derivedLabel,
-              description: `Model source ${source.hostLabel} · ${source.providerId}`,
-              enabled: input.enabled ?? sameIdPrevious?.enabled ?? true,
-              command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
-              env: derivedCodexSourceEnv,
-              ...(explicitModels ? { models: explicitModels } : {}),
-            },
-          }
-        : {}),
-    });
-    providersToRefresh.push("codex");
-    if (canRebindSameId) providersToRefresh.push(source.providerId);
+      retryOpts,
+    );
+    if (builtinEnabled) providersToRefresh.push("codex");
+    if (canRebindSameId && linkedEnabled) providersToRefresh.push(source.providerId);
   } else {
     const id = canRebindSameId ? source.providerId : suffixedId;
     const previous = rawProviders[id];
+    const enabled = input.enabled ?? previous?.enabled ?? true;
     if (!canRebindSameId && previous) {
       const existing = readCodexSourceBinding(asStringRecord(previous.env));
       if (existing?.serverId !== source.serverId || existing.providerId !== source.providerId) {
@@ -2131,29 +2287,33 @@ export async function saveCodexSourceViaPaseoClient(
     if (canRebindSameId && suffixedId !== id && suffixedMatchesSameSource) {
       idsToRemove.push(suffixedId);
     }
-    await replaceProviders(client, config, idsToRemove, {
-      [id]: {
-        extends: "codex",
-        label: savedLabel,
-        description: `Model source ${source.hostLabel} · ${source.providerId}`,
-        enabled: input.enabled ?? previous?.enabled ?? true,
-        command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
-        env: derivedCodexSourceEnv,
-        ...(explicitModels ? { models: explicitModels } : {}),
+    await replaceProvidersForHost(
+      serverId,
+      config,
+      idsToRemove,
+      {
+        [id]: {
+          extends: "codex",
+          label: savedLabel,
+          description: `Model source ${source.hostLabel} · ${source.providerId}`,
+          enabled,
+          command: [nodeBin, "--input-type=module", "-e", LOAD_CODEX_SOURCE, "--"],
+          env: derivedCodexSourceEnv,
+          ...(explicitModels ? { models: explicitModels } : {}),
+        },
       },
-    });
-    providersToRefresh.push(id);
+      retryOpts,
+    );
+    if (enabled) providersToRefresh.push(id);
   }
 
   if (!options.skipRefresh && providersToRefresh.length > 0) {
-    await client.providers.refresh({ providers: providersToRefresh });
-    const result = await client.providers.snapshot();
-    const failed = result.entries.find(
-      (entry) =>
-        providersToRefresh.includes(entry.provider) &&
-        (entry.status === "error" || entry.status === "unavailable"),
+    const check = await withFreshPaseoClient(
+      serverId,
+      (client) => refreshCodexSources(client, providersToRefresh),
+      retryOpts,
     );
-    if (failed) return { id: savedId, label: savedLabel, warning: failed.error || failed.status };
+    if (check.status !== "ready") return { id: savedId, label: savedLabel, warning: check.warning };
   }
 
   return { id: savedId, label: savedLabel };
@@ -2166,64 +2326,70 @@ export async function syncCodexSourceDependentsViaPaseoClient(
   options: {
     meta?: SyncedAccountMetadata | null;
   } = {},
-): Promise<{ refreshedHosts: string[]; failedHosts: string[] }> {
+): Promise<{ refreshedHosts: string[]; failedHosts: string[]; pendingHosts?: string[] }> {
   const uniqueTargets = [...new Set(targetServerIds)].filter((id) => id && id !== originServerId);
   const refreshedHosts: string[] = [];
   const failedHosts: string[] = [];
+  const pendingHosts: string[] = [];
 
   await Promise.all(
     uniqueTargets.map(async (targetServerId) => {
       try {
-        const client = getPaseoClient(targetServerId);
-        const { config } = await client.config.get();
-        const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
-        const matchedIds: string[] = [];
-        const metadataPatches: Record<string, RawProviderConfig> = {};
+        await withFreshPaseoClient(targetServerId, async (client) => {
+          const { config } = await client.config.get();
+          const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+          const matchedIds: string[] = [];
+          const metadataPatches: Record<string, RawProviderConfig> = {};
 
-        for (const [providerId, rawCfg] of Object.entries(rawProviders)) {
-          if (!rawCfg || typeof rawCfg !== "object") continue;
-          const env = asStringRecord(rawCfg.env);
-          const binding = readCodexSourceBinding(env);
-          if (!binding) continue;
-          if (binding.serverId !== originServerId || binding.providerId !== originProviderId) continue;
+          for (const [providerId, rawCfg] of Object.entries(rawProviders)) {
+            if (!rawCfg || typeof rawCfg !== "object") continue;
+            const env = asStringRecord(rawCfg.env);
+            const binding = readCodexSourceBinding(env);
+            if (!binding) continue;
+            if (binding.serverId !== originServerId || binding.providerId !== originProviderId)
+              continue;
 
-          matchedIds.push(providerId);
-          if (
-            options.meta &&
-            (options.meta.email || options.meta.planType || options.meta.planExpiresAt !== undefined)
-          ) {
-            const nextEnv = { ...env };
-            const prevEmail = nextEnv[ACCOUNT_EMAIL_ENV];
-            const prevPlan = nextEnv[ACCOUNT_PLAN_ENV];
-            const prevExpiresAt = nextEnv[ACCOUNT_PLAN_EXPIRES_AT_ENV];
-            applySyncedAccountMetaEnv(nextEnv, options.meta);
+            if (rawCfg.enabled !== false) matchedIds.push(providerId);
             if (
-              nextEnv[ACCOUNT_EMAIL_ENV] !== prevEmail ||
-              nextEnv[ACCOUNT_PLAN_ENV] !== prevPlan ||
-              nextEnv[ACCOUNT_PLAN_EXPIRES_AT_ENV] !== prevExpiresAt
+              options.meta &&
+              (options.meta.email ||
+                options.meta.planType ||
+                options.meta.planExpiresAt !== undefined)
             ) {
-              metadataPatches[providerId] = {
-                ...rawCfg,
-                env: nextEnv,
-              };
+              const nextEnv = { ...env };
+              const prevEmail = nextEnv[ACCOUNT_EMAIL_ENV];
+              const prevPlan = nextEnv[ACCOUNT_PLAN_ENV];
+              const prevExpiresAt = nextEnv[ACCOUNT_PLAN_EXPIRES_AT_ENV];
+              applySyncedAccountMetaEnv(nextEnv, options.meta);
+              if (
+                nextEnv[ACCOUNT_EMAIL_ENV] !== prevEmail ||
+                nextEnv[ACCOUNT_PLAN_ENV] !== prevPlan ||
+                nextEnv[ACCOUNT_PLAN_EXPIRES_AT_ENV] !== prevExpiresAt
+              ) {
+                metadataPatches[providerId] = {
+                  ...rawCfg,
+                  env: nextEnv,
+                };
+              }
             }
           }
-        }
 
-        if (matchedIds.length === 0) return;
-
-        if (Object.keys(metadataPatches).length > 0) {
-          await client.config.patch({ providers: metadataPatches });
-        }
-        await client.providers.refresh({ providers: matchedIds });
-        refreshedHosts.push(targetServerId);
+          if (Object.keys(metadataPatches).length > 0) {
+            await client.config.patch({ providers: metadataPatches });
+          }
+          if (matchedIds.length === 0) return;
+          const check = await refreshCodexSources(client, matchedIds);
+          if (check.status === "ready") refreshedHosts.push(targetServerId);
+          else if (check.status === "pending") pendingHosts.push(targetServerId);
+          else failedHosts.push(targetServerId);
+        });
       } catch {
         failedHosts.push(targetServerId);
       }
     }),
   );
 
-  return { refreshedHosts, failedHosts };
+  return { refreshedHosts, failedHosts, ...(pendingHosts.length ? { pendingHosts } : {}) };
 }
 
 const ANTIGRAVITY_REPAIR_SCRIPT = `
@@ -2658,10 +2824,19 @@ export async function saveProxySourceViaPaseoClient(
     antigravityAuthWarning?: string;
     syncedAccountMeta?: SyncedAccountMetadata;
     crossHostDeploy?: boolean;
+    retryDelaysMs?: readonly number[];
   } = {},
 ): Promise<{ id: string; label: string; warning?: string }> {
-  const client = getPaseoClient(serverId);
-  const { config } = await client.config.get();
+  const retryOpts = options.retryDelaysMs ? { delaysMs: options.retryDelaysMs } : undefined;
+  const { config, isWindowsTarget } = await withFreshPaseoClient(
+    serverId,
+    async (client) => {
+      const { config: currentConfig } = await client.config.get();
+      const isWin = await detectRemoteIsWindows(client, currentConfig);
+      return { config: currentConfig, isWindowsTarget: isWin };
+    },
+    retryOpts,
+  );
   await options.ensureRuntime?.();
   const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
   const previous = rawProviders[agentId] ?? {};
@@ -2674,7 +2849,6 @@ export async function saveProxySourceViaPaseoClient(
       ? undefined
       : restoredOriginalCmd;
 
-  const isWindowsTarget = await detectRemoteIsWindows(client, config);
   const nodeBin = isWindowsTarget ? "node.exe" : "node";
 
   const warnings: string[] = [];
@@ -2687,8 +2861,12 @@ export async function saveProxySourceViaPaseoClient(
     try {
       routeResult = options.ensureRoute
         ? await options.ensureRoute()
-        : await ensureRemoteSshRouteViaPaseoClient(serverId, source.serverId, { agentId });
-    } catch {
+        : await ensureRemoteSshRouteViaPaseoClient(serverId, source.serverId, {
+            agentId,
+            retryDelaysMs: options.retryDelaysMs,
+          });
+    } catch (err) {
+      if (isTransientHostError(err)) throw err;
       routeResult = { status: "missing" };
     }
   }
@@ -2698,24 +2876,44 @@ export async function saveProxySourceViaPaseoClient(
     if (options.hydrateAntigravityAuth) {
       await options.hydrateAntigravityAuth();
     } else {
-      await hydrateRemoteAntigravityAuth(client, {
-        isWindowsTarget,
-        tokenJson: options.antigravityAuth.tokenJson,
-        providerId: agentId,
-      });
+      await withFreshPaseoClient(
+        serverId,
+        (client) =>
+          hydrateRemoteAntigravityAuth(client, {
+            isWindowsTarget,
+            tokenJson: options.antigravityAuth!.tokenJson,
+            providerId: agentId,
+          }),
+        retryOpts,
+      );
     }
     hydratedAntigravityAuth = true;
   }
   if (agentId === "antigravity" && options.apiKey?.trim()) {
     if (previousEnv[ANTIGRAVITY_PROVIDER_ID_ENV]) {
-      await runRemoteAuthWrite(client, "agy-auth-detach", ANTIGRAVITY_AUTH_HYDRATE_SCRIPT,
-        { providerId: agentId, clear: true }, isWindowsTarget);
+      await withFreshPaseoClient(
+        serverId,
+        (client) =>
+          runRemoteAuthWrite(
+            client,
+            "agy-auth-detach",
+            ANTIGRAVITY_AUTH_HYDRATE_SCRIPT,
+            { providerId: agentId, clear: true },
+            isWindowsTarget,
+          ),
+        retryOpts,
+      );
       for (const key of antigravitySourceEnvKeys) delete previousEnv[key];
     }
-    await hydrateRemoteAntigravityApiKeySettings(client, {
-      isWindowsTarget,
-      relGeminiDir: ".gemini",
-    });
+    await withFreshPaseoClient(
+      serverId,
+      (client) =>
+        hydrateRemoteAntigravityApiKeySettings(client, {
+          isWindowsTarget,
+          relGeminiDir: ".gemini",
+        }),
+      retryOpts,
+    );
   }
 
   const nextEnv: Record<string, string> = { ...previousEnv };
@@ -2772,7 +2970,12 @@ export async function saveProxySourceViaPaseoClient(
       delete nextEnv.CLAUDE_CODE_OAUTH_TOKEN;
       nextEnv.ANTHROPIC_API_KEY = options.apiKey.trim();
     }
-    await applyRemoteClaudeAuth(client, nextEnv, options, nextEnv.CLAUDE_CONFIG_DIR, isWindowsTarget);
+    await withFreshPaseoClient(
+      serverId,
+      (client) =>
+        applyRemoteClaudeAuth(client, nextEnv, options, nextEnv.CLAUDE_CONFIG_DIR, isWindowsTarget),
+      retryOpts,
+    );
     if (options.syncedAccountMeta) {
       applySyncedAccountMetaEnv(nextEnv, options.syncedAccountMeta);
     }
@@ -2805,19 +3008,35 @@ export async function saveProxySourceViaPaseoClient(
       directCmd = [nodeBin, "--input-type=module", "-e", LOAD_SSH_PROXY_LAUNCHER, "--",
         "--paseo-agent=antigravity", "acp", "--disable-telemetry"];
     }
-    await replaceProviders(client, config, replaced, {
-      [agentId]: {
-        ...(directCmd ? { command: directCmd } : {}),
-        enabled: options.enabled ?? previous.enabled ?? true,
-        env: nextEnv,
-        ...(agentId === "antigravity"
-          ? { additionalModels: buildAntigravityBuiltinAdditionalModels(previous.additionalModels) }
-          : {}),
+    await replaceProvidersForHost(
+      serverId,
+      config,
+      replaced,
+      {
+        [agentId]: {
+          ...(directCmd ? { command: directCmd } : {}),
+          enabled: options.enabled ?? previous.enabled ?? true,
+          env: nextEnv,
+          ...(agentId === "antigravity"
+            ? {
+                additionalModels: buildAntigravityBuiltinAdditionalModels(
+                  previous.additionalModels,
+                ),
+              }
+            : {}),
+        },
       },
-    });
-    await client.providers.refresh({ providers: [agentId] });
-    const snap = await client.providers.snapshot().catch(() => null);
-    const liveEntry = snap?.entries.find((e) => e.provider === agentId);
+      retryOpts,
+    );
+    const liveEntry = await withFreshPaseoClient(
+      serverId,
+      async (client) => {
+        await client.providers.refresh({ providers: [agentId] });
+        const snap = await client.providers.snapshot().catch(() => null);
+        return extractProviderSnapshotEntries(snap).find((e) => e.provider === agentId);
+      },
+      retryOpts,
+    );
     if (liveEntry && (liveEntry.status === "error" || liveEntry.status === "unavailable")) {
       warnings.push(
         liveEntry.error ||
@@ -2843,28 +3062,39 @@ export async function saveProxySourceViaPaseoClient(
     nextEnv.PASEO_PROXY_SOURCE_TARGET_CMD = JSON.stringify(originalCmd);
   }
 
-  await replaceProviders(client, config, replaced, {
-    [agentId]: {
-      enabled: options.enabled ?? previous.enabled ?? true,
-      command: [
-        nodeBin,
-        "--input-type=module",
-        "-e",
-        LOAD_SSH_PROXY_LAUNCHER,
-        "--",
-        `--paseo-agent=${agentId}`,
-        ...(agentId === "antigravity" ? ["acp", "--disable-telemetry"] : []),
-      ],
-      env: nextEnv,
-      ...(agentId === "antigravity"
-        ? { additionalModels: buildAntigravityBuiltinAdditionalModels(previous.additionalModels) }
-        : {}),
+  await replaceProvidersForHost(
+    serverId,
+    config,
+    replaced,
+    {
+      [agentId]: {
+        enabled: options.enabled ?? previous.enabled ?? true,
+        command: [
+          nodeBin,
+          "--input-type=module",
+          "-e",
+          LOAD_SSH_PROXY_LAUNCHER,
+          "--",
+          `--paseo-agent=${agentId}`,
+          ...(agentId === "antigravity" ? ["acp", "--disable-telemetry"] : []),
+        ],
+        env: nextEnv,
+        ...(agentId === "antigravity"
+          ? { additionalModels: buildAntigravityBuiltinAdditionalModels(previous.additionalModels) }
+          : {}),
+      },
     },
-  });
-  await client.providers.refresh({ providers: [agentId] });
-
-  const snap = await client.providers.snapshot().catch(() => null);
-  const liveEntry = snap?.entries.find((e) => e.provider === agentId);
+    retryOpts,
+  );
+  const liveEntry = await withFreshPaseoClient(
+    serverId,
+    async (client) => {
+      await client.providers.refresh({ providers: [agentId] });
+      const snap = await client.providers.snapshot().catch(() => null);
+      return extractProviderSnapshotEntries(snap).find((e) => e.provider === agentId);
+    },
+    retryOpts,
+  );
   if (!source.fixedProxyUrl?.trim() && routeResult?.status === "missing") {
     warnings.push(
       `Target host has no SSH route configured for ${source.hostLabel} (${source.serverId}). Open SSH Routes on the target host to configure it.`,
@@ -2907,10 +3137,18 @@ export async function saveAccountViaPaseoClient(
     syncedAccountMeta?: SyncedAccountMetadata;
     ensureRuntime?: () => Promise<void>;
     ensureRoute?: () => Promise<EnsureRemoteSshRouteResult>;
+    retryDelaysMs?: readonly number[];
   } = {},
 ): Promise<{ id: string; label: string; warning?: string }> {
-  const client: HostPaseoClient = getPaseoClient(serverId);
-  const { config } = await client.config.get();
+  const retryOpts = options.retryDelaysMs ? { delaysMs: options.retryDelaysMs } : undefined;
+  const { client, config } = await withFreshPaseoClient(
+    serverId,
+    async (freshClient) => {
+      const { config: currentConfig } = await freshClient.config.get();
+      return { client: freshClient, config: currentConfig };
+    },
+    retryOpts,
+  );
   const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
   const existingIds = new Set(Object.keys(rawProviders));
 
@@ -2934,7 +3172,7 @@ export async function saveAccountViaPaseoClient(
       inferredHome = localFiltered;
       return localFiltered;
     }
-    const hintPaths = await collectRemoteHintPaths(client);
+    const hintPaths = await collectRemoteHintPaths(getPaseoClient(serverId));
     const hinted = inferRemoteHome(rawProviders, [...pluginHintPaths, ...hintPaths], {
       isWindows: isWindowsTarget,
     });
@@ -2959,7 +3197,7 @@ export async function saveAccountViaPaseoClient(
       options.crossHostDeploy &&
       pluginHintPaths.length === 0);
   if (shouldCollectHints) {
-    const hintPaths = await collectRemoteHintPaths(client);
+    const hintPaths = await collectRemoteHintPaths(getPaseoClient(serverId));
     inferredHome = inferRemoteHome(rawProviders, [...pluginHintPaths, ...hintPaths]);
   }
 
@@ -3264,7 +3502,13 @@ export async function saveAccountViaPaseoClient(
           nextEnv.PASEO_PROXY_SOURCE_TARGET_CMD = JSON.stringify(directCmd);
         }
         directCmd = [
-          (await detectRemoteIsWindows(client, config)) ? "node.exe" : "node",
+          (await withFreshPaseoClient(
+            serverId,
+            (freshClient) => detectRemoteIsWindows(freshClient, config),
+            retryOpts,
+          ))
+            ? "node.exe"
+            : "node",
           "--input-type=module", "-e", LOAD_SSH_PROXY_LAUNCHER, "--",
           "--paseo-agent=antigravity", "acp", "--disable-telemetry",
         ];
@@ -3280,7 +3524,11 @@ export async function saveAccountViaPaseoClient(
       };
     } else if (effectiveAntigravityMode === "google-oauth") {
       await options.ensureRuntime?.().catch(() => undefined);
-      const isWindowsTarget = await detectRemoteIsWindows(client, config);
+      const isWindowsTarget = await withFreshPaseoClient(
+        serverId,
+        (freshClient) => detectRemoteIsWindows(freshClient, config),
+        retryOpts,
+      );
       const targetHome = await resolveCompatibleInferredHome(isWindowsTarget);
       const rawInputDir = input.isolatedDir?.trim();
       const validInputDir =
@@ -3305,12 +3553,17 @@ export async function saveAccountViaPaseoClient(
         if (options.hydrateAntigravityAuth) {
           await options.hydrateAntigravityAuth(isolatedDir);
         } else {
-          await hydrateRemoteAntigravityAuth(client, {
-            isWindowsTarget,
-            tokenJson: options.antigravityAuth.tokenJson,
-              providerId: id,
-            isolatedHome: isolatedDir,
-          });
+          await withFreshPaseoClient(
+            serverId,
+            (freshClient) =>
+              hydrateRemoteAntigravityAuth(freshClient, {
+                isWindowsTarget,
+                tokenJson: options.antigravityAuth!.tokenJson,
+                providerId: id,
+                isolatedHome: isolatedDir,
+              }),
+            retryOpts,
+          );
         }
       }
 
@@ -3351,8 +3604,10 @@ export async function saveAccountViaPaseoClient(
               ? await options.ensureRoute()
               : await ensureRemoteSshRouteViaPaseoClient(serverId, proxySourceServerId, {
                   agentId: "antigravity",
+                  retryDelaysMs: options.retryDelaysMs,
                 });
-          } catch {
+          } catch (err) {
+            if (isTransientHostError(err)) throw err;
             routeResult = { status: "missing" };
           }
         }
@@ -3837,13 +4092,18 @@ export async function saveAccountViaPaseoClient(
     if (options.hydrateQoderAuth) {
       await options.hydrateQoderAuth(qoderSyncTargetDir || undefined);
     } else {
-      await hydrateRemoteQoderBrowserAuth(client, {
-        preset: options.qoderBrowserAuth.preset,
-        configDir: qoderSyncTargetDir || undefined,
-        isWindowsTarget: qoderSyncIsWindowsTarget,
-        user: options.qoderBrowserAuth.user,
-        machineId: options.qoderBrowserAuth.machineId,
-      });
+      await withFreshPaseoClient(
+        serverId,
+        (freshClient) =>
+          hydrateRemoteQoderBrowserAuth(freshClient, {
+            preset: options.qoderBrowserAuth!.preset,
+            configDir: qoderSyncTargetDir || undefined,
+            isWindowsTarget: qoderSyncIsWindowsTarget,
+            user: options.qoderBrowserAuth!.user,
+            machineId: options.qoderBrowserAuth!.machineId,
+          }),
+        retryOpts,
+      );
     }
   }
 
@@ -3855,11 +4115,16 @@ export async function saveAccountViaPaseoClient(
     if (options.hydrateWorkBuddyAuth) {
       await options.hydrateWorkBuddyAuth(workbuddySyncTargetDir || undefined);
     } else {
-      await hydrateRemoteWorkBuddyAuth(client, {
-        configDir: workbuddySyncTargetDir || undefined,
-        isWindowsTarget: workbuddySyncIsWindowsTarget,
-        auth: options.workbuddyAuth,
-      });
+      await withFreshPaseoClient(
+        serverId,
+        (freshClient) =>
+          hydrateRemoteWorkBuddyAuth(freshClient, {
+            configDir: workbuddySyncTargetDir || undefined,
+            isWindowsTarget: workbuddySyncIsWindowsTarget,
+            auth: options.workbuddyAuth!,
+          }),
+        retryOpts,
+      );
     }
   }
 
@@ -3871,11 +4136,16 @@ export async function saveAccountViaPaseoClient(
     if (options.hydrateMiniMaxAuth) {
       await options.hydrateMiniMaxAuth(minimaxSyncTargetDir || undefined);
     } else {
-      await hydrateRemoteMiniMaxAuth(client, {
-        configDir: minimaxSyncTargetDir || undefined,
-        isWindowsTarget: minimaxSyncIsWindowsTarget,
-        auth: options.minimaxAuth,
-      });
+      await withFreshPaseoClient(
+        serverId,
+        (freshClient) =>
+          hydrateRemoteMiniMaxAuth(freshClient, {
+            configDir: minimaxSyncTargetDir || undefined,
+            isWindowsTarget: minimaxSyncIsWindowsTarget,
+            auth: options.minimaxAuth!,
+          }),
+        retryOpts,
+      );
     }
   }
 
@@ -3905,7 +4175,13 @@ export async function saveAccountViaPaseoClient(
       (Array.isArray(previous.models) && !nextEntry.models) ||
       (Array.isArray(previous.command) && !nextEntry.command));
 
-  await replaceProviders(client, config, needsCleanReplace ? [id] : [], { [id]: nextEntry });
+  await replaceProvidersForHost(
+    serverId,
+    config,
+    needsCleanReplace ? [id] : [],
+    { [id]: nextEntry },
+    retryOpts,
+  );
   if (options.deployModelKey) {
     await options.deployModelKey(id);
     hasDeployedAcpKey = true;
@@ -3918,9 +4194,15 @@ export async function saveAccountViaPaseoClient(
     deployWarnings.push(isolatedAntigravityRouteWarning);
   }
   if (options.crossHostDeploy && input.kind === "domestic-acp" && enabled) {
-    await client.providers.refresh({ providers: [id] });
-    const snapshot = await client.providers.snapshot();
-    const entry = snapshot.entries.find((candidate) => candidate.provider === id);
+    const entry = await withFreshPaseoClient(
+      serverId,
+      async (freshClient) => {
+        await freshClient.providers.refresh({ providers: [id] });
+        const entries = extractProviderSnapshotEntries(await freshClient.providers.snapshot());
+        return entries.find((candidate) => candidate.provider === id);
+      },
+      retryOpts,
+    );
     const isAuthPending =
       entry?.status === "error" &&
       /authentication required|not logged in|not authenticated|unauthenticated|sign in|login required/i.test(
@@ -3960,7 +4242,11 @@ export async function saveAccountViaPaseoClient(
       }
     }
   } else {
-    await client.providers.refresh({ providers: [id] }).catch((error) => {
+    await withFreshPaseoClient(
+      serverId,
+      (freshClient) => freshClient.providers.refresh({ providers: [id] }),
+      retryOpts,
+    ).catch((error) => {
       if (options.crossHostDeploy) throw error;
     });
     if (
@@ -3968,8 +4254,16 @@ export async function saveAccountViaPaseoClient(
       enabled &&
       !isolatedAntigravityRouteWarning
     ) {
-      const snap = await client.providers.snapshot().catch(() => null);
-      const liveEntry = snap?.entries.find((candidate) => candidate.provider === id);
+      const liveEntry = await withFreshPaseoClient(
+        serverId,
+        async (freshClient) => {
+          const snap = await freshClient.providers.snapshot().catch(() => null);
+          return extractProviderSnapshotEntries(snap).find(
+            (candidate) => candidate.provider === id,
+          );
+        },
+        retryOpts,
+      ).catch(() => undefined);
       if (liveEntry && (liveEntry.status === "error" || liveEntry.status === "unavailable")) {
         deployWarnings.push(
           liveEntry.error ||
@@ -3988,9 +4282,10 @@ export async function toggleAccountViaPaseoClient(
   enabled: boolean,
 ): Promise<void
 > {
-  const client = getPaseoClient(serverId);
-  await client.config.patch({ providers: { [id]: { enabled } } });
-  await client.providers.refresh({ providers: [id] }).catch(() => undefined);
+  await withFreshPaseoClient(serverId, async (client) => {
+    await client.config.patch({ providers: { [id]: { enabled } } });
+    await client.providers.refresh({ providers: [id] }).catch(() => undefined);
+  });
 }
 
 export async function deleteAccountViaPaseoClient(serverId: string, id: string): Promise<void
@@ -3998,8 +4293,7 @@ export async function deleteAccountViaPaseoClient(serverId: string, id: string):
   if (RESERVED_BUILTIN_IDS.has(id)) {
     throw new Error(`Built-in provider "${id}" cannot be deleted.`);
   }
-  const client = getPaseoClient(serverId);
-  await client.config.patch({ removeProviders: [id] });
+  await withFreshPaseoClient(serverId, (client) => client.config.patch({ removeProviders: [id] }));
 }
 
 export interface ApplyLanProxyOptions {
@@ -4020,14 +4314,18 @@ export async function applyLanProxyToHost(
   serverId: string,
   options: ApplyLanProxyOptions,
 ): Promise<ApplyHostProxyResult> {
-  const client = getPaseoClient(serverId);
-  const [{ config }, snapshot] = await Promise.all([
-    client.config.get(),
-    client.providers.snapshot().catch(() => ({ entries: [] })),
-  ]);
+  const { config, snapshot } = await withFreshPaseoClient(serverId, async (client) => {
+    const [cfgRes, snap] = await Promise.all([
+      client.config.get(),
+      client.providers.snapshot().catch(() => ({ entries: [] })),
+    ]);
+    return { config: cfgRes.config, snapshot: snap };
+  });
 
   const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
-  const snapshotIds = new Set((snapshot.entries ?? []).map((entry) => entry.provider));
+  const snapshotIds = new Set(
+    extractProviderSnapshotEntries(snapshot).map((entry) => entry.provider),
+  );
   const normalizedProxy = normalizeProxyAddress(options.proxyUrl ?? undefined);
   const effectiveNoProxy = options.noProxy.trim() || DEFAULT_LAN_NO_PROXY;
 
@@ -4107,17 +4405,23 @@ export async function applyLanProxyToHost(
 
     const droppedEnvKey = Object.keys(asStringRecord(previous.env)).some((key) => !(key in (nextEntry.env ?? {})));
     if (id in rawProviders && droppedEnvKey) {
-      await client.config.patch({ removeProviders: [id] });
+      await withFreshPaseoClient(serverId, (client) =>
+        client.config.patch({ removeProviders: [id] }),
+      );
     }
 
     if (Object.keys(nextEntry).length > 0) {
-      await client.config.patch({ providers: { [id]: nextEntry } });
+      await withFreshPaseoClient(serverId, (client) =>
+        client.config.patch({ providers: { [id]: nextEntry } }),
+      );
     }
     updatedProviders.push(id);
   }
 
   if (updatedProviders.length > 0) {
-    await client.providers.refresh({ providers: updatedProviders }).catch(() => undefined);
+    await withFreshPaseoClient(serverId, (client) =>
+      client.providers.refresh({ providers: updatedProviders }),
+    ).catch(() => undefined);
   }
 
   return {

@@ -10,7 +10,7 @@ import {
   type ModelEntry,
 } from "../shared/contracts";
 import { asModels, matchModelEndpoint, modelEndpoint, modelUrls } from "../shared/model-catalog";
-import { runRemoteNodeJson } from "./remote-exec";
+import { extractProviderSnapshotEntries, runRemoteNodeJson } from "./remote-exec";
 
 const envSchema = z.record(z.string(), z.string());
 
@@ -192,7 +192,7 @@ async function refreshRuntimeModels(
   configured: unknown,
 ) {
   await client.providers.refresh({ providers: [id] });
-  const { entries } = await client.providers.snapshot();
+  const entries = extractProviderSnapshotEntries(await client.providers.snapshot());
   const entry = entries.find((item) => item.provider === id);
   if (entry?.error && entry.status !== "ready") throw new Error(entry.error);
   const models = asModels(entry?.models);

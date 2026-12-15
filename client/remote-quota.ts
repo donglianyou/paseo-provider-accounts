@@ -257,24 +257,28 @@ export async function readRemoteAccountQuotaViaPaseoClient(opts: {
     if (ensureRuntime) {
       await ensureRuntime();
     }
-    const workspaceId = await pickRemoteWorkspaceId(client);
+    const probeClient = getPaseoClient(serverId);
+    const workspaceId = await pickRemoteWorkspaceId(probeClient);
     let rawResult: unknown;
-    if (workspaceId && typeof client.terminals?.create === "function") {
-      rawResult = await runRemoteNodeJson<AccountQuotaResult>(client, {
+    if (workspaceId && typeof probeClient.terminals?.create === "function") {
+      rawResult = await runRemoteNodeJson<AccountQuotaResult>(probeClient, {
         name: "provider-accounts-quota",
         script: REMOTE_QUOTA_TERMINAL_SCRIPT,
         payload: probePayload,
         timeoutMs: 32_000,
       });
-    } else if (typeof client.config?.patch === "function" && typeof client.providers?.refresh === "function") {
+    } else if (
+      typeof probeClient.config?.patch === "function" &&
+      typeof probeClient.providers?.refresh === "function"
+    ) {
       const nonce = randomNonce();
       const beginMarker = `PASEO_QP_B_${nonce}:`;
       const endMarker = `:PASEO_QP_E_${nonce}`;
       const isWindows = await detectRemoteIsWindows(
-        client,
+        probeClient,
         config as Parameters<typeof detectRemoteIsWindows>[1],
       );
-      rawResult = await runRemoteOneShotProviderJson<AccountQuotaResult>(client, {
+      rawResult = await runRemoteOneShotProviderJson<AccountQuotaResult>(probeClient, {
         idPrefix: "paseo-quota-probe",
         script: REMOTE_QUOTA_ONESHOT_SCRIPT,
         env: {

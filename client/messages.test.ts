@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
 import manifest from "../paseo-plugin.json";
-import { translateDiagnostic } from "./diagnostics";
+import { codexSyncFeedback, translateDiagnostic } from "./diagnostics";
 import { messages, type Translate } from "./messages";
 
 const locales = ["en", "zh-CN", "ja", "ko", "es", "fr", "pt-BR", "ru", "ar"];
@@ -54,6 +54,68 @@ describe("plugin translations", () => {
     }
     expect(manifest.requirements.paseo).toBe(">=0.15.0");
     expect(manifest).not.toHaveProperty("media", []);
+  });
+
+  test("distinguishes failed, pending, ready and unrelated hosts after a Codex login", () => {
+    const t = vi.fn<Translate>().mockReturnValue("localized");
+    const hosts = [
+      { serverId: "a", label: "Office" },
+      { serverId: "b", label: "Home" },
+    ];
+    const empty = { refreshedHosts: [], failedHosts: [] };
+    expect(codexSyncFeedback(t, hosts, empty)).toBeNull();
+    expect(t).not.toHaveBeenCalled();
+    expect(
+      codexSyncFeedback(t, hosts, {
+        refreshedHosts: ["a"],
+        pendingHosts: ["b"],
+        failedHosts: ["unknown"],
+      }),
+    ).toEqual({ variant: "error", message: "localized\nlocalized\nlocalized" });
+    expect(t).toHaveBeenCalledWith("manager.codexSyncFailed", { hosts: "unknown" });
+    expect(t).toHaveBeenCalledWith("manager.codexSyncPending", { hosts: "Home" });
+    expect(t).toHaveBeenCalledWith("manager.codexSyncReady", { hosts: "Office" });
+    expect(codexSyncFeedback(t, hosts, { ...empty, pendingHosts: ["b"] })?.variant).toBe("warning");
+    expect(codexSyncFeedback(t, hosts, { ...empty, refreshedHosts: ["a"] })?.variant).toBe(
+      "success",
+    );
+  });
+
+  test.each([
+    [
+      "Saved settings for codex-work, but readiness is not verified.",
+      "diagnostics.codexReadinessUnverified",
+    ],
+    [
+      "Saved settings for codex-work, but readiness is not verified (loading).",
+      "diagnostics.codexReadinessLoading",
+    ],
+  ])("localizes the Codex readiness warning %s", (warning, key) => {
+    const t = vi.fn<Translate>().mockReturnValue("localized");
+    expect(translateDiagnostic(t, warning)).toBe("localized");
+    expect(t).toHaveBeenCalledWith(key, { provider: "codex-work" });
+  });
+
+  test.each([
+    [
+      "Aliyun has no SSH alias for IDC. Configure SSH access for the Paseo user on Aliyun, then retry.",
+      "codexSourceNoAlias",
+    ],
+    [
+      "Aliyun could not connect to IDC over SSH. Check the SSH alias, trusted host key and login permissions on Aliyun.",
+      "codexSourceSshFailed",
+    ],
+    [
+      "SSH from Aliyun did not identify IDC (srv_example). Verify the source host and Docker access.",
+      "codexSourceMismatch",
+    ],
+  ])("localizes host-specific SSH diagnostics for %s", (error, key) => {
+    const t = vi.fn<Translate>().mockReturnValue("translated");
+    expect(translateDiagnostic(t, error)).toBe("translated");
+    expect(t).toHaveBeenCalledWith(
+      `diagnostics.${key}`,
+      expect.objectContaining({ target: "Aliyun", label: "IDC" }),
+    );
   });
 
   test("translates recognized RPC diagnostics and preserves external errors", () => {

@@ -2,6 +2,7 @@ import { getPaseoClient } from "@getpaseo/plugin/client";
 import type { RuntimeBundleOutput } from "../shared/contracts";
 import { base64ToUtf8 } from "../shared/encoding";
 import {
+  delay,
   randomNonce,
   chunkBase64Lines,
   listRemoteWorkspaces,
@@ -19,6 +20,170 @@ export {
 } from "../shared/remote-node";
 
 export type HostPaseoClient = ReturnType<typeof getPaseoClient>;
+
+export const DEFAULT_HOST_RETRY_DELAYS_MS = [1_000, 1_500, 2_500, 3_500, 4_000] as const;
+
+export type ProviderSnapshotEntryLike = {
+  provider: string;
+  status?: string;
+  enabled?: boolean;
+  label?: string;
+  error?: string;
+  fetchedAt?: string;
+  models?: unknown[];
+  [key: string]: unknown;
+};
+
+interface CompactThinkingSetLike {
+  options?: unknown[];
+  defaultOptionId?: string;
+}
+
+interface CompactModelLike {
+  thinkingSet?: number;
+  [key: string]: unknown;
+}
+
+interface CompactEntryLike {
+  provider: string;
+  models?: CompactModelLike[];
+  fetchedAt?: string;
+  [key: string]: unknown;
+}
+
+interface WireProviderSnapshotLike {
+  entries?: unknown[];
+  fetchedAt?: Record<string, string>;
+  compactSnapshot?: {
+    entries?: CompactEntryLike[];
+    thinkingSets?: CompactThinkingSetLike[];
+  };
+}
+
+type SnapshotEntryOf<S> =
+  NonNullable<S> extends { entries?: ReadonlyArray<infer E> } ? E : ProviderSnapshotEntryLike;
+
+/**
+ * Extracts provider snapshot entries from both expanded SDK payloads (`entries`)
+ * and Paseo App wire payloads (`entries: []` + `compactSnapshot` + `fetchedAt`).
+ */
+export function extractProviderSnapshotEntries<S>(snapshot: S): Array<SnapshotEntryOf<S>> {
+  if (!snapshot || typeof snapshot !== "object") return [];
+  const raw = snapshot as WireProviderSnapshotLike;
+  if (Array.isArray(raw.entries) && raw.entries.length > 0) {
+    return raw.entries as Array<SnapshotEntryOf<S>>;
+  }
+  const compact = raw.compactSnapshot;
+  if (!compact || !Array.isArray(compact.entries) || compact.entries.length === 0) {
+    return [];
+  }
+  const thinkingSets = Array.isArray(compact.thinkingSets) ? compact.thinkingSets : [];
+  const freshness =
+    raw.fetchedAt && typeof raw.fetchedAt === "object" && !Array.isArray(raw.fetchedAt)
+      ? raw.fetchedAt
+      : null;
+
+  return compact.entries.map((entry) => {
+    const { models, ...entryFields } = entry;
+    const expandedModels = Array.isArray(models)
+      ? models.map((model) => {
+          const { thinkingSet, ...modelFields } = model;
+          const set =
+            typeof thinkingSet === "number" && thinkingSet >= 0
+              ? thinkingSets[thinkingSet]
+              : undefined;
+          return {
+            provider: entryFields.provider,
+            ...modelFields,
+            ...(set
+              ? {
+                  thinkingOptions: set.options,
+                  ...(set.defaultOptionId !== undefined
+                    ? { defaultThinkingOptionId: set.defaultOptionId }
+                    : {}),
+                }
+              : {}),
+          };
+        })
+      : undefined;
+    const fetchedAt =
+      typeof entryFields.fetchedAt === "string"
+        ? entryFields.fetchedAt
+        : freshness && typeof freshness[entryFields.provider] === "string"
+          ? freshness[entryFields.provider]
+          : undefined;
+    return {
+      ...entryFields,
+      ...(expandedModels !== undefined ? { models: expandedModels } : {}),
+      ...(fetchedAt !== undefined ? { fetchedAt } : {}),
+    };
+  }) as Array<SnapshotEntryOf<S>>;
+}
+
+function errorTextWithCause(err: unknown): string {
+  const parts: string[] = [];
+  let cur: unknown = err;
+  for (let depth = 0; depth < 3 && cur !== undefined && cur !== null; depth += 1) {
+    parts.push(cur instanceof Error ? cur.message : String(cur));
+    cur = typeof cur === "object" && "cause" in cur ? (cur as { cause?: unknown }).cause : null;
+  }
+  return parts.join(" | ");
+}
+
+export function isTransientHostError(err: unknown): boolean {
+  const msg = errorTextWithCause(err);
+  return /paseo host is disconnected|paseo connection changed|paseo client is released|paseo api is disposed|transport (?:closed|not connected)|code 1006|socket hang up|econnreset|connection closed|broken pipe|\bepipe\b/i.test(
+    msg,
+  );
+}
+
+export function isDisconnectedHostError(err: unknown): boolean {
+  const msg = errorTextWithCause(err);
+  return /host is disconnected|connection changed|client is released/i.test(msg);
+}
+
+export async function withTransientHostRetry<T>(
+  fn: () => Promise<T>,
+  options?: { delaysMs?: readonly number[] },
+): Promise<T> {
+  const delays = options?.delaysMs ?? DEFAULT_HOST_RETRY_DELAYS_MS;
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      if (attempt >= delays.length || !isTransientHostError(err)) {
+        throw err;
+      }
+      const waitMs = delays[attempt] ?? 0;
+      if (waitMs > 0) await delay(waitMs);
+    }
+  }
+  throw lastError;
+}
+
+export async function withFreshPaseoClient<T>(
+  serverId: string,
+  fn: (client: HostPaseoClient) => Promise<T>,
+  options?: { delaysMs?: readonly number[] },
+): Promise<T> {
+  return withTransientHostRetry(() => fn(getPaseoClient(serverId)), options);
+}
+
+async function flushPendingTempProviders(
+  client: HostPaseoClient,
+  cleanupIds: Set<string>,
+): Promise<void> {
+  if (cleanupIds.size === 0) return;
+  const ids = [...cleanupIds];
+  try {
+    await client.config.patch({ removeProviders: ids });
+    for (const id of ids) cleanupIds.delete(id);
+  } catch {
+    // Best-effort cleanup of stale temporary providers after a reconnect.
+  }
+}
 
 interface RemoteConfigLike {
   pluginsEnabled?: boolean;
@@ -117,10 +282,15 @@ export async function runRemoteOneShotProvider(
     okMarker: string;
     doneMarkers?: readonly string[];
     isWindows: boolean;
+    cleanupIds?: Set<string>;
+    getClient?: () => HostPaseoClient;
   },
 ): Promise<void> {
   const tempId = `${opts.idPrefix}-${randomNonce()}`;
   const nodeBin = opts.isWindows ? "node.exe" : "node";
+  if (opts.cleanupIds && opts.cleanupIds.size > 0) {
+    await flushPendingTempProviders(client, opts.cleanupIds);
+  }
   await client.config.patch({
     providers: {
       [tempId]: {
@@ -132,24 +302,46 @@ export async function runRemoteOneShotProvider(
       },
     },
   });
+  opts.cleanupIds?.add(tempId);
   try {
     const readErr = async () => {
-      const snap = await client.providers.snapshot().catch(() => null);
-      const entry = snap?.entries.find((e) => e.provider === tempId);
-      return typeof entry?.error === "string" ? entry.error : "";
+      try {
+        const snap = await client.providers.snapshot();
+        const entry = extractProviderSnapshotEntries(snap).find((e) => e.provider === tempId);
+        return typeof entry?.error === "string" ? entry.error : "";
+      } catch (err) {
+        if (isTransientHostError(err)) throw err;
+        return "";
+      }
     };
     const isSettled = (text: string) =>
       text.includes(opts.okMarker) || Boolean(opts.doneMarkers?.some((m) => text.includes(m)));
     let errText = await readErr();
     if (!isSettled(errText)) {
-      await client.providers.refresh({ providers: [tempId] }).catch(() => undefined);
+      try {
+        await client.providers.refresh({ providers: [tempId] });
+      } catch (err) {
+        if (isTransientHostError(err)) throw err;
+      }
       errText = await readErr();
     }
     if (!errText.includes(opts.okMarker)) {
       throw new Error(errText || "Remote one-shot provider sync did not confirm completion.");
     }
   } finally {
-    await client.config.patch({ removeProviders: [tempId] }).catch(() => undefined);
+    const cleanupClient = () => {
+      try {
+        return opts.getClient ? opts.getClient() : client;
+      } catch {
+        return client;
+      }
+    };
+    try {
+      await cleanupClient().config.patch({ removeProviders: [tempId] });
+      opts.cleanupIds?.delete(tempId);
+    } catch {
+      // Best-effort cleanup; if disconnected, cleanupIds retries on reconnect.
+    }
   }
 }
 
@@ -162,10 +354,15 @@ export async function runRemoteOneShotProviderJson<T>(
     beginMarker: string;
     endMarker: string;
     isWindows: boolean;
+    cleanupIds?: Set<string>;
+    getClient?: () => HostPaseoClient;
   },
 ): Promise<T> {
   const tempId = `${opts.idPrefix}-${randomNonce()}`;
   const nodeBin = opts.isWindows ? "node.exe" : "node";
+  if (opts.cleanupIds && opts.cleanupIds.size > 0) {
+    await flushPendingTempProviders(client, opts.cleanupIds);
+  }
   await client.config.patch({
     providers: {
       [tempId]: {
@@ -177,11 +374,17 @@ export async function runRemoteOneShotProviderJson<T>(
       },
     },
   });
+  opts.cleanupIds?.add(tempId);
   try {
     const readErr = async () => {
-      const snap = await client.providers.snapshot().catch(() => null);
-      const entry = snap?.entries.find((e) => e.provider === tempId);
-      return typeof entry?.error === "string" ? entry.error : "";
+      try {
+        const snap = await client.providers.snapshot();
+        const entry = extractProviderSnapshotEntries(snap).find((e) => e.provider === tempId);
+        return typeof entry?.error === "string" ? entry.error : "";
+      } catch (err) {
+        if (isTransientHostError(err)) throw err;
+        return "";
+      }
     };
     const extract = (text: string) => {
       const startIdx = text.indexOf(opts.beginMarker);
@@ -195,7 +398,11 @@ export async function runRemoteOneShotProviderJson<T>(
     let errText = await readErr();
     let b64 = extract(errText);
     if (b64 === null) {
-      await client.providers.refresh({ providers: [tempId] }).catch(() => undefined);
+      try {
+        await client.providers.refresh({ providers: [tempId] });
+      } catch (err) {
+        if (isTransientHostError(err)) throw err;
+      }
       errText = await readErr();
       b64 = extract(errText);
     }
@@ -204,7 +411,19 @@ export async function runRemoteOneShotProviderJson<T>(
     }
     return JSON.parse(base64ToUtf8(b64)) as T;
   } finally {
-    await client.config.patch({ removeProviders: [tempId] }).catch(() => undefined);
+    const cleanupClient = () => {
+      try {
+        return opts.getClient ? opts.getClient() : client;
+      } catch {
+        return client;
+      }
+    };
+    try {
+      await cleanupClient().config.patch({ removeProviders: [tempId] });
+      opts.cleanupIds?.delete(tempId);
+    } catch {
+      // Best-effort cleanup; if disconnected, cleanupIds retries on reconnect.
+    }
   }
 }
 
@@ -218,8 +437,19 @@ const home = (process.env.PASEO_HOME || '').trim() || path.join(os.homedir(), '.
 const dir = path.join(home, 'plugin-data', 'provider-accounts', 'runtime');
 const verFile = path.join(dir, '.version');
 const expected = ['codex-source.mjs', 'codex-source-input.mjs', 'codex-source-bridge.cjs', 'antigravity-storage.mjs', 'ssh-proxy-launcher.mjs', 'domestic-launcher.mjs', 'remote-quota-probe.mjs', 'remote-checkin.mjs', 'reset-cards.mjs'];
+const pruneStaleParts = () => {
+  try {
+    const now = Date.now();
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith('.stage-') || !name.endsWith('.part')) continue;
+      const p = path.join(dir, name);
+      try { if (now - fs.statSync(p).mtimeMs > 300000) fs.rmSync(p, { force: true }); } catch {}
+    }
+  } catch {}
+};
 try {
   if (fs.readFileSync(verFile, 'utf8').trim() === payload.version && expected.every((f) => fs.existsSync(path.join(dir, f)))) {
+    pruneStaleParts();
     return { staged: false, version: payload.version };
   }
 } catch {}
@@ -243,6 +473,7 @@ try {
 } finally {
   fs.rmSync(verTmp, { force: true });
 }
+pruneStaleParts();
 return { staged: true, version: String(decoded.version || payload.version) };
 `;
 
@@ -253,77 +484,121 @@ const STAGE_RUNTIME_CHECK_ONESHOT_SCRIPT =
   "import { existsSync, readFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { join } from 'node:path'; const home = (process.env.PASEO_HOME || '').trim() || join(homedir(), '.paseo'); const dir = join(home, 'plugin-data', 'provider-accounts', 'runtime'); const verFile = join(dir, '.version'); const ver = (process.env.PASEO_RT_VER || '').trim(); const expected = ['codex-source.mjs', 'codex-source-input.mjs', 'codex-source-bridge.cjs', 'antigravity-storage.mjs', 'ssh-proxy-launcher.mjs', 'domestic-launcher.mjs', 'remote-quota-probe.mjs', 'remote-checkin.mjs', 'reset-cards.mjs']; const nonce = process.env.PASEO_RT_NONCE || ''; let ok = false; try { ok = readFileSync(verFile, 'utf8').trim() === ver && expected.every((f) => existsSync(join(dir, f))); } catch {} console.error((ok ? 'PASEO_RT_OK:' : 'PASEO_RT_MISS:') + nonce); process.exit(1);";
 
 const STAGE_RUNTIME_CHUNK_ONESHOT_SCRIPT =
-  "import { randomBytes } from 'node:crypto'; import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { join } from 'node:path'; import { gunzipSync } from 'node:zlib'; const home = (process.env.PASEO_HOME || '').trim() || join(homedir(), '.paseo'); const dir = join(home, 'plugin-data', 'provider-accounts', 'runtime'); const verFile = join(dir, '.version'); const ver = (process.env.PASEO_RT_VER || '').trim(); const nonce = process.env.PASEO_RT_NONCE || ''; const idx = Number(process.env.PASEO_RT_IDX || '0'); const total = Number(process.env.PASEO_RT_TOTAL || '1'); const isFinal = process.env.PASEO_RT_FINAL === '1'; const part = process.env.PASEO_RT_DATA || ''; const expected = ['codex-source.mjs', 'codex-source-input.mjs', 'codex-source-bridge.cjs', 'antigravity-storage.mjs', 'ssh-proxy-launcher.mjs', 'domestic-launcher.mjs', 'remote-quota-probe.mjs', 'remote-checkin.mjs', 'reset-cards.mjs']; mkdirSync(dir, { recursive: true, mode: 0o700 }); const partPath = (i) => join(dir, '.stage-' + nonce + '-' + i + '.part'); writeFileSync(partPath(idx), part, { encoding: 'utf8', mode: 0o600 }); if (isFinal) { try { let b64 = ''; for (let i = 0; i < total; i++) b64 += readFileSync(partPath(i), 'utf8'); const decoded = JSON.parse(gunzipSync(Buffer.from(b64, 'base64')).toString('utf8')); for (const [name, content] of Object.entries(decoded.files || {})) { if (!expected.includes(name) || typeof content !== 'string') continue; const dst = join(dir, name); const tmp = dst + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(tmp, dst); } finally { rmSync(tmp, { force: true }); } } const vt = verFile + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(vt, ver + '\\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(vt, verFile); } finally { rmSync(vt, { force: true }); } } finally { for (let i = 0; i < total; i++) rmSync(partPath(i), { force: true }); } console.error('PASEO_RT_OK:' + nonce); } else { console.error('PASEO_RT_PART_OK:' + nonce + ':' + idx); } process.exit(1);";
+  "import { randomBytes } from 'node:crypto'; import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { join } from 'node:path'; import { gunzipSync } from 'node:zlib'; const home = (process.env.PASEO_HOME || '').trim() || join(homedir(), '.paseo'); const dir = join(home, 'plugin-data', 'provider-accounts', 'runtime'); const verFile = join(dir, '.version'); const ver = (process.env.PASEO_RT_VER || '').trim(); const nonce = process.env.PASEO_RT_NONCE || ''; const idx = Number(process.env.PASEO_RT_IDX || '0'); const total = Number(process.env.PASEO_RT_TOTAL || '1'); const isFinal = process.env.PASEO_RT_FINAL === '1'; const part = process.env.PASEO_RT_DATA || ''; const expected = ['codex-source.mjs', 'codex-source-input.mjs', 'codex-source-bridge.cjs', 'antigravity-storage.mjs', 'ssh-proxy-launcher.mjs', 'domestic-launcher.mjs', 'remote-quota-probe.mjs', 'remote-checkin.mjs', 'reset-cards.mjs']; mkdirSync(dir, { recursive: true, mode: 0o700 }); const partPath = (i) => join(dir, '.stage-' + nonce + '-' + i + '.part'); writeFileSync(partPath(idx), part, { encoding: 'utf8', mode: 0o600 }); if (isFinal) { try { let b64 = ''; for (let i = 0; i < total; i++) b64 += readFileSync(partPath(i), 'utf8'); const decoded = JSON.parse(gunzipSync(Buffer.from(b64, 'base64')).toString('utf8')); for (const [name, content] of Object.entries(decoded.files || {})) { if (!expected.includes(name) || typeof content !== 'string') continue; const dst = join(dir, name); const tmp = dst + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(tmp, dst); } finally { rmSync(tmp, { force: true }); } } const vt = verFile + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(vt, ver + '\\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(vt, verFile); } finally { rmSync(vt, { force: true }); } } finally { for (let i = 0; i < total; i++) rmSync(partPath(i), { force: true }); try { const now = Date.now(); for (const f of readdirSync(dir)) { if (f.startsWith('.stage-') && f.endsWith('.part') && !f.startsWith('.stage-' + nonce + '-')) { try { if (now - statSync(join(dir, f)).mtimeMs > 300000) rmSync(join(dir, f), { force: true }); } catch {} } } } catch {} } console.error('PASEO_RT_OK:' + nonce); } else { console.error('PASEO_RT_PART_OK:' + nonce + ':' + idx); } process.exit(1);";
 
 export async function stageRuntimeBundleViaPaseoClient(
   serverId: string,
   bundle: RuntimeBundleOutput,
-  options?: { forceWhenPluginEnabled?: boolean },
+  options?: { forceWhenPluginEnabled?: boolean; retryDelaysMs?: readonly number[] },
 ): Promise<void> {
   const forceWhenPluginEnabled = Boolean(options?.forceWhenPluginEnabled);
   const cacheKey = `${serverId}:${bundle.version}:${forceWhenPluginEnabled ? "force" : "auto"}`;
   if (stagedRuntimeCache.has(cacheKey)) return;
 
-  const client = getPaseoClient(serverId);
-  const { config } = await client.config.get();
-  if (!forceWhenPluginEnabled && hasEnabledLocalPlugin(config as RemoteConfigLike)) {
+  const retryOpts = options?.retryDelaysMs ? { delaysMs: options.retryDelaysMs } : undefined;
+  const cleanupIds = new Set<string>();
+  const getFresh = () => getPaseoClient(serverId);
+
+  const initial = await withFreshPaseoClient(
+    serverId,
+    async (client) => {
+      const { config } = await client.config.get();
+      if (!forceWhenPluginEnabled && hasEnabledLocalPlugin(config as RemoteConfigLike)) {
+        return { skip: true as const, isWindows: false };
+      }
+      const isWindows = await detectRemoteIsWindows(client, config as RemoteConfigLike);
+      return { skip: false as const, isWindows };
+    },
+    retryOpts,
+  );
+  if (initial.skip) {
     stagedRuntimeCache.add(cacheKey);
     return;
   }
 
-  const isWindows = await detectRemoteIsWindows(client, config as RemoteConfigLike);
+  const isWindows = initial.isWindows;
   const nonce = randomNonce();
+
+  const stageViaTerminalFallback = async (fallbackCause: unknown) => {
+    await withFreshPaseoClient(
+      serverId,
+      async (client) => {
+        const workspaceId = await pickRemoteWorkspaceId(client);
+        if (!workspaceId || typeof client.terminals?.create !== "function") {
+          throw fallbackCause;
+        }
+        await runRemoteNodeJson(client, {
+          name: "provider-accounts-stage-runtime",
+          script: STAGE_RUNTIME_TERMINAL_SCRIPT,
+          payload: { version: bundle.version, gzipBase64: bundle.gzipBase64 },
+          timeoutMs: 60_000,
+        });
+      },
+      retryOpts,
+    );
+  };
 
   // For bundles > 20 KB, check .version with a tiny 0.5 KB probe first, then stage via
   // idempotent <=14 KB chunks on ALL OSes. This avoids both Windows' 32 KB CreateProcess
   // env limit and Relay/WebSocket max-payload disconnects (code 1006) on macOS/Linux.
   if (bundle.gzipBase64.length > 20_000) {
     try {
-      await runRemoteOneShotProvider(client, {
-        idPrefix: "paseo-rt-check",
-        script: STAGE_RUNTIME_CHECK_ONESHOT_SCRIPT,
-        env: { PASEO_RT_VER: bundle.version, PASEO_RT_NONCE: nonce },
-        okMarker: `PASEO_RT_OK:${nonce}`,
-        doneMarkers: [`PASEO_RT_MISS:${nonce}`],
-        isWindows,
-      });
+      await withFreshPaseoClient(
+        serverId,
+        (client) =>
+          runRemoteOneShotProvider(client, {
+            idPrefix: "paseo-rt-check",
+            script: STAGE_RUNTIME_CHECK_ONESHOT_SCRIPT,
+            env: { PASEO_RT_VER: bundle.version, PASEO_RT_NONCE: nonce },
+            okMarker: `PASEO_RT_OK:${nonce}`,
+            doneMarkers: [`PASEO_RT_MISS:${nonce}`],
+            isWindows,
+            cleanupIds,
+            getClient: getFresh,
+          }),
+        retryOpts,
+      );
       stagedRuntimeCache.add(cacheKey);
       return;
-    } catch {
+    } catch (checkErr) {
+      if (isTransientHostError(checkErr)) {
+        throw checkErr;
+      }
       // Not staged yet (PASEO_RT_MISS) -> continue to chunked staging.
     }
     try {
       const parts = chunkBase64Lines(bundle.gzipBase64, 14_000);
       for (let i = 0; i < parts.length; i += 1) {
         const isFinal = i === parts.length - 1;
-        await runRemoteOneShotProvider(client, {
-          idPrefix: "paseo-rt-stage",
-          script: STAGE_RUNTIME_CHUNK_ONESHOT_SCRIPT,
-          env: {
-            PASEO_RT_VER: bundle.version,
-            PASEO_RT_NONCE: nonce,
-            PASEO_RT_IDX: String(i),
-            PASEO_RT_TOTAL: String(parts.length),
-            PASEO_RT_FINAL: isFinal ? "1" : "0",
-            PASEO_RT_DATA: parts[i]!,
-          },
-          okMarker: isFinal ? `PASEO_RT_OK:${nonce}` : `PASEO_RT_PART_OK:${nonce}:${i}`,
-          isWindows,
-        });
+        await withFreshPaseoClient(
+          serverId,
+          (client) =>
+            runRemoteOneShotProvider(client, {
+              idPrefix: "paseo-rt-stage",
+              script: STAGE_RUNTIME_CHUNK_ONESHOT_SCRIPT,
+              env: {
+                PASEO_RT_VER: bundle.version,
+                PASEO_RT_NONCE: nonce,
+                PASEO_RT_IDX: String(i),
+                PASEO_RT_TOTAL: String(parts.length),
+                PASEO_RT_FINAL: isFinal ? "1" : "0",
+                PASEO_RT_DATA: parts[i]!,
+              },
+              okMarker: isFinal ? `PASEO_RT_OK:${nonce}` : `PASEO_RT_PART_OK:${nonce}:${i}`,
+              isWindows,
+              cleanupIds,
+              getClient: getFresh,
+            }),
+          retryOpts,
+        );
       }
       stagedRuntimeCache.add(cacheKey);
       return;
     } catch (chunkErr) {
-      const workspaceId = await pickRemoteWorkspaceId(client);
-      if (!workspaceId || typeof client.terminals?.create !== "function") {
+      if (isTransientHostError(chunkErr)) {
         throw chunkErr;
       }
-      await runRemoteNodeJson(client, {
-        name: "provider-accounts-stage-runtime",
-        script: STAGE_RUNTIME_TERMINAL_SCRIPT,
-        payload: { version: bundle.version, gzipBase64: bundle.gzipBase64 },
-        timeoutMs: 60_000,
-      });
+      await stageViaTerminalFallback(chunkErr);
       stagedRuntimeCache.add(cacheKey);
       return;
     }
@@ -340,26 +615,27 @@ export async function stageRuntimeBundleViaPaseoClient(
   });
 
   try {
-    await runRemoteOneShotProvider(client, {
-      idPrefix: "paseo-rt-stage",
-      script: STAGE_RUNTIME_ONESHOT_SCRIPT,
-      env,
-      okMarker: `PASEO_RT_OK:${nonce}`,
-      isWindows,
-    });
+    await withFreshPaseoClient(
+      serverId,
+      (client) =>
+        runRemoteOneShotProvider(client, {
+          idPrefix: "paseo-rt-stage",
+          script: STAGE_RUNTIME_ONESHOT_SCRIPT,
+          env,
+          okMarker: `PASEO_RT_OK:${nonce}`,
+          isWindows,
+          cleanupIds,
+          getClient: getFresh,
+        }),
+      retryOpts,
+    );
     stagedRuntimeCache.add(cacheKey);
     return;
   } catch (oneShotErr) {
-    const workspaceId = await pickRemoteWorkspaceId(client);
-    if (!workspaceId || typeof client.terminals?.create !== "function") {
+    if (isTransientHostError(oneShotErr)) {
       throw oneShotErr;
     }
-    await runRemoteNodeJson(client, {
-      name: "provider-accounts-stage-runtime",
-      script: STAGE_RUNTIME_TERMINAL_SCRIPT,
-      payload: { version: bundle.version, gzipBase64: bundle.gzipBase64 },
-      timeoutMs: 60_000,
-    });
+    await stageViaTerminalFallback(oneShotErr);
     stagedRuntimeCache.add(cacheKey);
   }
 }

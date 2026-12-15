@@ -380,6 +380,10 @@
     "sourceCredentialRequired": "来源账号缺少可下发的凭据。请在来源主机配置该账号的 API 密钥或可同步的登录方式，然后重新下发。",
     "signInToTheCodexAccountWith": "请先在右上角的「{{sourceLabel}}」完成对应 Codex 账号的 ChatGPT 官方登录，再下发到目标主机。",
     "isOfflineWaitForItToReconnect": "主机「{{label}}」当前离线，请等待上线后再管理。",
+    "codexSyncFailed": "{{hosts}} 上的 Codex 刷新失败。",
+    "codexSyncPending": "{{hosts}} 上的 Codex 状态待验证。",
+    "codexSyncReady": "{{hosts}} 上的 Codex 已就绪。",
+    "codexSyncCheckFailed": "无法检查关联主机上的 Codex 状态。",
     "accountSignedIn": "账号登录成功",
     "isOffline": "主机「{{label}}」当前离线。",
     "signInCurrentlyTargetsSelectInThe": "登录主机是右上角的「{{label}}」。要在「{{label2}}」登录，请先在右上角选择它。",
@@ -452,6 +456,11 @@
     "hostsUpdatedWithWarnings": "已下发到 {{succeeded}} 台主机，但有以下告警：{{value}}"
   },
   "diagnostics": {
+    "codexReadinessUnverified": "已保存 {{provider}} 的设置，尚未确认是否就绪。",
+    "codexReadinessLoading": "已保存 {{provider}} 的设置，正在加载，尚未确认是否就绪。",
+    "codexSourceNoAlias": "{{target}} 上没有可用的 SSH 别名。请在 {{target}} 的 Paseo 运行账号下配置到 {{label}} 的 SSH 免密访问和主机信任后重试。",
+    "codexSourceSshFailed": "{{target}} 无法通过 SSH 连接到 {{label}}。请检查 {{target}} 上的 SSH 别名、受信任的主机密钥和登录权限。",
+    "codexSourceMismatch": "从 {{target}} 通过 SSH 连接后，未能确认源主机是 {{label}}（{{serverId}}）。请核对源主机和 Docker 访问权限。",
     "codexSourceRouteRequired": "目标主机缺少到 {{label}}（{{serverId}}）的完整 Codex SSH 路由。请切换到目标主机，在「SSH 路由」中检查 SSH 别名、容器及卷路径。",
     "builtInCodex": "Codex (内置)",
     "builtInClaude": "Claude (内置)",

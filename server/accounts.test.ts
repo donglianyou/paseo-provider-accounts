@@ -81,6 +81,46 @@ import { CodexModelMonitor } from "./codex-model-monitor";
 const execFileAsync = promisify(execFile);
 
 describe("account model catalogs", () => {
+  test("a Codex source binding only confirms sign-in when the provider is ready", async () => {
+    const linked = {
+      extends: "codex",
+      env: {
+        PASEO_CODEX_SOURCE_SERVER: "source",
+        PASEO_CODEX_SOURCE_PROVIDER: "codex",
+        PASEO_CODEX_SOURCE_LABEL: "Source",
+      },
+    };
+    const providers = {
+      linked,
+      failed: linked,
+      pending: linked,
+      absent: linked,
+      off: { ...linked, enabled: false },
+    };
+    const paseo = {
+      config: { get: async () => ({ config: { providers } }) },
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "linked", status: "ready" },
+            { provider: "failed", status: "error", error: "Missing SSH route" },
+            { provider: "pending", status: "loading" },
+            { provider: "off", status: "ready" },
+          ],
+        }),
+      },
+    } as unknown as PluginHandlerContext["paseo"];
+    const { accounts } = await listAccounts(paseo);
+    expect(Object.fromEntries(accounts.map((a) => [a.id, a.authState]))).toEqual({
+      linked: "logged_in",
+      failed: "unknown",
+      pending: "unknown",
+      absent: "unknown",
+      off: "unknown",
+    });
+    expect(accounts.find((a) => a.id === "failed")?.providerError).toBe("Missing SSH route");
+  });
+
   test("uses the matching local API credential and never forwards it to a new endpoint", async () => {
     const env = { OPENAI_BASE_URL: "https://relay.example/v1", OPENAI_API_KEY: "saved-key" };
     const config = { providers: { custom: { env } } };
@@ -929,6 +969,25 @@ describe("HTTP & SOCKS5 proxy helpers and connectivity test", () => {
 });
 
 describe("SSH routes persistence and SSH proxy launcher", () => {
+  test.each(["[]", "null", "42", "false", '"text"', '{"old":'])(
+    "preserves invalid SSH route data when saving over %j",
+    async (raw) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "paseo-invalid-routes-"));
+      vi.stubEnv("PASEO_HOME", root);
+      try {
+        const { filePath } = await listSshRoutes();
+        await mkdir(path.dirname(filePath), { recursive: true });
+        await writeFile(filePath, raw);
+        await expect(saveSshRoute({ serverId: "srv_new", sshHost: "new-host" })).rejects.toThrow();
+        await expect(listSshRoutes()).rejects.toThrow();
+        expect(await readFile(filePath, "utf8")).toBe(raw);
+      } finally {
+        vi.unstubAllEnvs();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   test("saves, lists, and deletes SSH source routes cleanly", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paseo-routes-test-"));
     const prevHome = process.env.PASEO_HOME;
@@ -1244,7 +1303,7 @@ process.exit(0);
               delete providers[id];
             }
             for (const [id, cfg] of Object.entries(patch.providers ?? {})) {
-              providers[id] = { ...(providers[id] ?? {}), ...cfg };
+              providers[id] = { ...providers[id], ...cfg };
             }
           },
         },
@@ -1587,7 +1646,7 @@ process.exit(0);
         get: async () => ({ config: { providers: structuredClone(providers) } }),
         patch: async (patch: { providers?: Record<string, RawProviderConfig> }) => {
           for (const [id, cfg] of Object.entries(patch.providers ?? {})) {
-            providers[id] = { ...(providers[id] ?? {}), ...cfg };
+            providers[id] = { ...providers[id], ...cfg };
           }
         },
       },
@@ -1686,7 +1745,7 @@ process.exit(0);
         get: async () => ({ config: { providers: structuredClone(providers) } }),
         patch: async (patch: { providers?: Record<string, RawProviderConfig> }) => {
           for (const [id, cfg] of Object.entries(patch.providers ?? {})) {
-            providers[id] = { ...(providers[id] ?? {}), ...cfg };
+            providers[id] = { ...providers[id], ...cfg };
           }
         },
       },
@@ -1716,6 +1775,12 @@ process.exit(0);
     expect(ok).toBe(true);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.args.slice(0, 3)).toEqual(["usage", "--refresh", "--json"]);
+  });
+
+  test("reads the signed-out Qoder status when the CLI decorates the label", () => {
+    expect(
+      parseQoderStatusOutput("\x1b[1mAccount:\x1b[0m Not logged in\nUsername: stale").loggedIn,
+    ).toBe(false);
   });
 
   test("handles Qoder portable launchers, status parsing, 0-model detection, PAT deploy, and logout", async () => {
@@ -1820,7 +1885,7 @@ process.exit(0);
           patch: async (patch: { providers?: Record<string, RawProviderConfig>; removeProviders?: string[] }) => {
             for (const removed of patch.removeProviders ?? []) delete providers[removed];
             for (const [id, cfg] of Object.entries(patch.providers ?? {})) {
-              providers[id] = { ...(providers[id] ?? {}), ...cfg };
+              providers[id] = { ...providers[id], ...cfg };
             }
           },
         },
@@ -1939,7 +2004,7 @@ process.exit(0);
           patch: async (patch: { providers?: Record<string, RawProviderConfig>; removeProviders?: string[] }) => {
             for (const removed of patch.removeProviders ?? []) delete providers[removed];
             for (const [id, cfg] of Object.entries(patch.providers ?? {})) {
-              providers[id] = { ...(providers[id] ?? {}), ...cfg };
+              providers[id] = { ...providers[id], ...cfg };
             }
           },
         },
@@ -1977,7 +2042,7 @@ process.exit(0);
         patch: async (patch: { providers?: Record<string, RawProviderConfig>; removeProviders?: string[] }) => {
           for (const removed of patch.removeProviders ?? []) delete providers[removed];
           for (const [id, cfg] of Object.entries(patch.providers ?? {})) {
-            providers[id] = { ...(providers[id] ?? {}), ...cfg };
+            providers[id] = { ...providers[id], ...cfg };
           }
         },
       },

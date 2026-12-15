@@ -674,6 +674,25 @@ export const ProviderHealthSchema = z.enum([
 ]);
 export type ProviderHealth = z.infer<typeof ProviderHealthSchema>;
 
+export function codexSourceAuth(
+  source: CodexSourceBinding,
+  status: ProviderHealth,
+  email?: string | null,
+): { authState: AuthState; authSummary: string } {
+  // A saved source survives an expired login or a broken SSH route.
+  if (status !== "ready") {
+    return {
+      authState: "unknown",
+      authSummary:
+        status === "disabled"
+          ? "Disabled"
+          : "Select this host to view sign-in status and account email.",
+    };
+  }
+  const summary = `Model requests use ${source.hostLabel} (${source.providerId}). Files and commands run on this host.`;
+  return { authState: "logged_in", authSummary: email ? `${email} · ${summary}` : summary };
+}
+
 export const ModelThinkingOptionSchema = z.object({
   id: z.string().min(1),
   label: z.string().min(1),

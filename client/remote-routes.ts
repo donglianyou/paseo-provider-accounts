@@ -8,11 +8,13 @@ import {
 import { utf8ToBase64 } from "../shared/encoding";
 import {
   detectRemoteIsWindows,
+  isTransientHostError,
   pickRemoteWorkspaceId,
   randomNonce,
   runRemoteNodeJson,
   runRemoteOneShotProvider,
   runRemoteOneShotProviderJson,
+  withFreshPaseoClient,
 } from "./remote-exec";
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
@@ -68,19 +70,31 @@ export function validateRemoteSshRoute(input: SshSourceRoute): SshSourceRoute {
   };
 }
 
-const LIST_ROUTES_SCRIPT = `
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
+// Terminal and temporary-provider operations use the same reader. Never turn a
+// damaged or unreadable route file into an empty map and overwrite other hosts.
+const READ_ROUTE_MAP = `
 const home = (process.env.PASEO_HOME || '').trim() || path.join(os.homedir(), '.paseo');
 const filePath = path.join(home, 'plugin-data', 'provider-accounts', 'codex-source-routes.json');
 let map = {};
 try {
   const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid codex-source-routes.json: expected an object.');
+  map = parsed;
 } catch (err) {
   if (!err || err.code !== 'ENOENT') throw err;
 }
+`;
+
+// Node's -e module mode has no global require. Reuse the terminal body for
+// headless hosts so both transports enforce the same route checks.
+const ROUTE_REQUIRE =
+  "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);";
+
+const LIST_ROUTES_SCRIPT = `
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+${READ_ROUTE_MAP}
 const routes = [];
 for (const [serverId, raw] of Object.entries(map)) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
@@ -100,15 +114,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const home = (process.env.PASEO_HOME || '').trim() || path.join(os.homedir(), '.paseo');
-const filePath = path.join(home, 'plugin-data', 'provider-accounts', 'codex-source-routes.json');
-let map = {};
-try {
-  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed;
-} catch (err) {
-  if (!err || err.code !== 'ENOENT') throw err;
-}
+${READ_ROUTE_MAP}
 if (payload.op === 'save') {
   const r = payload.route;
   const rec = { sshHost: r.sshHost };
@@ -130,8 +136,13 @@ try {
 return { ok: true };
 `;
 
-const MUTATE_ROUTE_ONESHOT_SCRIPT =
-  "import { randomBytes } from 'node:crypto'; import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { dirname, join } from 'node:path'; const home = (process.env.PASEO_HOME || '').trim() || join(homedir(), '.paseo'); const filePath = join(home, 'plugin-data', 'provider-accounts', 'codex-source-routes.json'); const payload = JSON.parse(Buffer.from(process.env.PASEO_ROUTE_PAYLOAD_B64 || '', 'base64').toString('utf8')); let map = {}; try { const parsed = JSON.parse(readFileSync(filePath, 'utf8')); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed; } catch {} if (payload.op === 'save') { const r = payload.route; const rec = { sshHost: r.sshHost }; for (const k of ['container', 'containerUser', 'containerHome', 'volumeHome', 'owner', 'executor', 'socksProxy']) { if (r[k]) rec[k] = r[k]; } map[r.serverId] = rec; } else if (payload.op === 'delete') { delete map[payload.serverId]; } mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 }); const tmp = filePath + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(tmp, JSON.stringify(map, null, 2) + '\\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(tmp, filePath); } finally { rmSync(tmp, { force: true }); } console.error('PASEO_ROUTE_OK:' + (process.env.PASEO_ROUTE_NONCE || '')); process.exit(1);";
+const MUTATE_ROUTE_ONESHOT_SCRIPT = `
+${ROUTE_REQUIRE}
+const payload = JSON.parse(Buffer.from(process.env.PASEO_ROUTE_PAYLOAD_B64 || '', 'base64').toString('utf8'));
+await (async () => { ${MUTATE_ROUTE_SCRIPT} })();
+console.error('PASEO_ROUTE_OK:' + (process.env.PASEO_ROUTE_NONCE || ''));
+process.exit(1);
+`;
 
 const TEST_ROUTE_SCRIPT = `
 const fs = require('fs');
@@ -273,15 +284,42 @@ return await new Promise((resolve) => {
 });
 `;
 
+const LIST_ROUTES_ONESHOT_SCRIPT = `
+${ROUTE_REQUIRE}
+const nonce = process.env.PASEO_LR_NONCE || '';
+const result = await (async () => { ${LIST_ROUTES_SCRIPT} })();
+const b64 = Buffer.from(JSON.stringify(result), 'utf8').toString('base64');
+console.error('PASEO_LR_B:' + nonce + ':' + b64 + ':PASEO_LR_E:' + nonce);
+process.exit(1);
+`;
+
 export async function listSshRoutesViaPaseoClient(
   serverId: string,
 ): Promise<{ filePath: string; routes: SshSourceRoute[] }> {
-  const client = getPaseoClient(serverId);
-  return runRemoteNodeJson<{ filePath: string; routes: SshSourceRoute[] }>(client, {
-    name: "provider-accounts-list-routes",
-    script: LIST_ROUTES_SCRIPT,
-    payload: {},
-    timeoutMs: 15_000,
+  const cleanupIds = new Set<string>();
+  return withFreshPaseoClient(serverId, async (client) => {
+    const workspaceId = await pickRemoteWorkspaceId(client);
+    if (workspaceId && typeof client.terminals?.create === "function") {
+      return runRemoteNodeJson<{ filePath: string; routes: SshSourceRoute[] }>(client, {
+        name: "provider-accounts-list-routes",
+        script: LIST_ROUTES_SCRIPT,
+        payload: {},
+        timeoutMs: 15_000,
+      });
+    }
+    const { config } = await client.config.get();
+    const isWindows = await detectRemoteIsWindows(client, config);
+    const nonce = randomNonce();
+    return runRemoteOneShotProviderJson<{ filePath: string; routes: SshSourceRoute[] }>(client, {
+      idPrefix: "paseo-route-list",
+      script: LIST_ROUTES_ONESHOT_SCRIPT,
+      env: { PASEO_LR_NONCE: nonce },
+      beginMarker: `PASEO_LR_B:${nonce}:`,
+      endMarker: `:PASEO_LR_E:${nonce}`,
+      isWindows,
+      cleanupIds,
+      getClient: () => getPaseoClient(serverId),
+    });
   });
 }
 
@@ -290,29 +328,33 @@ export async function saveSshRouteViaPaseoClient(
   input: SshSourceRoute,
 ): Promise<{ ok: true; route: SshSourceRoute }> {
   const route = validateRemoteSshRoute(input);
-  const client = getPaseoClient(serverId);
-  const workspaceId = await pickRemoteWorkspaceId(client);
-  if (workspaceId && typeof client.terminals?.create === "function") {
-    await runRemoteNodeJson(client, {
-      name: "provider-accounts-save-route",
-      script: MUTATE_ROUTE_SCRIPT,
-      payload: { op: "save", route },
-      timeoutMs: 15_000,
+  const cleanupIds = new Set<string>();
+  await withFreshPaseoClient(serverId, async (client) => {
+    const workspaceId = await pickRemoteWorkspaceId(client);
+    if (workspaceId && typeof client.terminals?.create === "function") {
+      await runRemoteNodeJson(client, {
+        name: "provider-accounts-save-route",
+        script: MUTATE_ROUTE_SCRIPT,
+        payload: { op: "save", route },
+        timeoutMs: 15_000,
+      });
+      return;
+    }
+    const { config } = await client.config.get();
+    const isWindows = await detectRemoteIsWindows(client, config);
+    const nonce = randomNonce();
+    await runRemoteOneShotProvider(client, {
+      idPrefix: "paseo-route-save",
+      script: MUTATE_ROUTE_ONESHOT_SCRIPT,
+      env: {
+        PASEO_ROUTE_PAYLOAD_B64: utf8ToBase64(JSON.stringify({ op: "save", route })),
+        PASEO_ROUTE_NONCE: nonce,
+      },
+      okMarker: `PASEO_ROUTE_OK:${nonce}`,
+      isWindows,
+      cleanupIds,
+      getClient: () => getPaseoClient(serverId),
     });
-    return { ok: true, route };
-  }
-  const { config } = await client.config.get();
-  const isWindows = await detectRemoteIsWindows(client, config);
-  const nonce = randomNonce();
-  await runRemoteOneShotProvider(client, {
-    idPrefix: "paseo-route-save",
-    script: MUTATE_ROUTE_ONESHOT_SCRIPT,
-    env: {
-      PASEO_ROUTE_PAYLOAD_B64: utf8ToBase64(JSON.stringify({ op: "save", route })),
-      PASEO_ROUTE_NONCE: nonce,
-    },
-    okMarker: `PASEO_ROUTE_OK:${nonce}`,
-    isWindows,
   });
   return { ok: true, route };
 }
@@ -321,29 +363,35 @@ export async function deleteSshRouteViaPaseoClient(
   serverId: string,
   routeServerId: string,
 ): Promise<{ ok: true }> {
-  const client = getPaseoClient(serverId);
-  const workspaceId = await pickRemoteWorkspaceId(client);
-  if (workspaceId && typeof client.terminals?.create === "function") {
-    await runRemoteNodeJson(client, {
-      name: "provider-accounts-delete-route",
-      script: MUTATE_ROUTE_SCRIPT,
-      payload: { op: "delete", serverId: routeServerId },
-      timeoutMs: 15_000,
+  const cleanupIds = new Set<string>();
+  await withFreshPaseoClient(serverId, async (client) => {
+    const workspaceId = await pickRemoteWorkspaceId(client);
+    if (workspaceId && typeof client.terminals?.create === "function") {
+      await runRemoteNodeJson(client, {
+        name: "provider-accounts-delete-route",
+        script: MUTATE_ROUTE_SCRIPT,
+        payload: { op: "delete", serverId: routeServerId },
+        timeoutMs: 15_000,
+      });
+      return;
+    }
+    const { config } = await client.config.get();
+    const isWindows = await detectRemoteIsWindows(client, config);
+    const nonce = randomNonce();
+    await runRemoteOneShotProvider(client, {
+      idPrefix: "paseo-route-del",
+      script: MUTATE_ROUTE_ONESHOT_SCRIPT,
+      env: {
+        PASEO_ROUTE_PAYLOAD_B64: utf8ToBase64(
+          JSON.stringify({ op: "delete", serverId: routeServerId }),
+        ),
+        PASEO_ROUTE_NONCE: nonce,
+      },
+      okMarker: `PASEO_ROUTE_OK:${nonce}`,
+      isWindows,
+      cleanupIds,
+      getClient: () => getPaseoClient(serverId),
     });
-    return { ok: true };
-  }
-  const { config } = await client.config.get();
-  const isWindows = await detectRemoteIsWindows(client, config);
-  const nonce = randomNonce();
-  await runRemoteOneShotProvider(client, {
-    idPrefix: "paseo-route-del",
-    script: MUTATE_ROUTE_ONESHOT_SCRIPT,
-    env: {
-      PASEO_ROUTE_PAYLOAD_B64: utf8ToBase64(JSON.stringify({ op: "delete", serverId: routeServerId })),
-      PASEO_ROUTE_NONCE: nonce,
-    },
-    okMarker: `PASEO_ROUTE_OK:${nonce}`,
-    isWindows,
   });
   return { ok: true };
 }
@@ -353,13 +401,14 @@ export async function testSshRouteViaPaseoClient(
   input: SshSourceRoute,
 ): Promise<SshRouteTestResult> {
   const route = validateRemoteSshRoute(input);
-  const client = getPaseoClient(serverId);
-  return runRemoteNodeJson<SshRouteTestResult>(client, {
-    name: "provider-accounts-test-route",
-    script: TEST_ROUTE_SCRIPT,
-    payload: { route },
-    timeoutMs: 25_000,
-  });
+  return withFreshPaseoClient(serverId, (client) =>
+    runRemoteNodeJson<SshRouteTestResult>(client, {
+      name: "provider-accounts-test-route",
+      script: TEST_ROUTE_SCRIPT,
+      payload: { route },
+      timeoutMs: 25_000,
+    }),
+  );
 }
 
 export async function testProxyViaPaseoClient(
@@ -376,23 +425,26 @@ export async function testProxyViaPaseoClient(
       message: "Invalid proxy URL format.",
     };
   }
-  const client = getPaseoClient(serverId);
-  return runRemoteNodeJson<ProxyTestResult>(client, {
-    name: "provider-accounts-test-proxy",
-    script: TEST_PROXY_SCRIPT,
-    payload: { proxyUrl: normalized },
-    timeoutMs: 12_000,
-  });
+  return withFreshPaseoClient(serverId, (client) =>
+    runRemoteNodeJson<ProxyTestResult>(client, {
+      name: "provider-accounts-test-proxy",
+      script: TEST_PROXY_SCRIPT,
+      payload: { proxyUrl: normalized },
+      timeoutMs: 12_000,
+    }),
+  );
 }
 
 export interface EnsureRemoteSshRouteResult {
   status: "existing" | "discovered" | "direct" | "missing";
   route?: SshSourceRoute;
+  reason?: "no-alias" | "ssh-failed" | "source-mismatch" | "incomplete";
 }
 
 export interface EnsureRemoteSshRouteOptions {
   agentId?: "antigravity" | "claude" | "codex";
   requireCodexContainer?: boolean;
+  retryDelaysMs?: readonly number[];
 }
 
 export const ENSURE_ROUTE_TERMINAL_SCRIPT = `
@@ -409,13 +461,7 @@ const execFileAsync = promisify(execFile);
 const sourceServerId = String(payload.sourceServerId || '').trim();
 const agentId = String(payload.agentId || '').trim();
 const requireCodexContainer = Boolean(payload.requireCodexContainer);
-const home = (process.env.PASEO_HOME || '').trim() || path.join(os.homedir(), '.paseo');
-const filePath = path.join(home, 'plugin-data', 'provider-accounts', 'codex-source-routes.json');
-let map = {};
-try {
-  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed;
-} catch {}
+${READ_ROUTE_MAP}
 const existing = map[sourceServerId];
 const hasCodexMeta = (r) => Boolean(r && r.container && r.containerUser && r.containerHome && r.volumeHome && r.owner && !(r.containerUser === 'root' && r.containerHome !== '/root'));
 const toRouteObj = (raw) => {
@@ -456,7 +502,7 @@ const probeDirect = (kind) => new Promise((resolve) => {
 
 const ignored = new Set(['github.com', 'gitlab.com', 'gitee.com', 'bitbucket.org', 'ssh.github.com', 'localhost', '127.0.0.1']);
 const aliases = [];
-if (existing && typeof existing.sshHost === 'string' && existing.sshHost.trim()) {
+if (existing && typeof existing.sshHost === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._@:-]*$/.test(existing.sshHost.trim())) {
   aliases.push(existing.sshHost.trim());
 }
 const sshDir = path.join(os.homedir(), '.ssh');
@@ -504,6 +550,9 @@ const walkCfg = (file, depth) => {
   }
 };
 walkCfg(path.join(sshDir, 'config'), 0);
+if (requireCodexContainer && aliases.length === 0) {
+  return { status: 'missing', reason: 'no-alias' };
+}
 
 const sshBin = process.platform === 'win32'
   ? [path.join(process.env.SystemRoot || 'C:\\\\Windows', 'System32', 'OpenSSH', 'ssh.exe'), 'C:\\\\Program Files\\\\Git\\\\usr\\\\bin\\\\ssh.exe', 'C:\\\\Program Files (x86)\\\\Git\\\\usr\\\\bin\\\\ssh.exe'].find((c) => fs.existsSync(c)) || 'ssh'
@@ -549,26 +598,33 @@ const [socks17891Ok, probeResults] = await Promise.all([
   })),
 ]);
 
-let exact = null;
-const working = [];
-for (const item of probeResults) {
-  const out = item.out;
-  if (out.includes('PASEO_SSH_OK')) {
-    working.push(item);
-    if (sourceServerId && out.includes(sourceServerId)) {
-      exact = item;
-      break;
-    }
+let chosen;
+let reason = 'ssh-failed';
+for (const { alias, out } of probeResults) {
+  const lines = out.split(/\\r?\\n/).map(line => line.trim());
+  const marker = lines.indexOf('PASEO_SSH_OK');
+  if (marker < 0) continue;
+  // A login banner or the only reachable alias cannot identify a source.
+  const response = lines.slice(marker + 1);
+  const meta = parseCont(response.join('\\n'));
+  if (!response.includes(sourceServerId) && !meta.container) {
+    if (reason !== 'incomplete') reason = 'source-mismatch';
+    continue;
   }
+  if (requireCodexContainer && !hasCodexMeta(meta)) {
+    reason = 'incomplete';
+    continue;
+  }
+  chosen = { alias, meta };
+  break;
 }
-const chosen = exact || (working.length === 1 ? working[0] : null);
 if (!chosen) {
   if (!requireCodexContainer && agentId && await probeDirect(agentId)) {
     return { status: 'direct' };
   }
-  return { status: 'missing' };
+  return { status: 'missing', ...(requireCodexContainer ? { reason } : {}) };
 }
-const cont = parseCont(chosen.out);
+const cont = chosen.meta;
 const rec = {
   ...(existing && typeof existing === 'object' ? existing : {}),
   sshHost: chosen.alias,
@@ -587,8 +643,19 @@ try {
 return { status: 'discovered', route: toRouteObj(rec) };
 `;
 
-export const ENSURE_ROUTE_ONESHOT_SCRIPT =
-  "import { execFile } from 'node:child_process'; import { randomBytes } from 'node:crypto'; import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'; import https from 'node:https'; import net from 'node:net'; import { homedir } from 'node:os'; import { basename, dirname, isAbsolute, join, resolve } from 'node:path'; import { promisify } from 'node:util'; const execFileAsync = promisify(execFile); const sourceServerId = (process.env.PASEO_ROUTE_SRC || '').trim(); const agentId = (process.env.PASEO_ROUTE_AGENT || '').trim(); const requireCodexContainer = process.env.PASEO_ROUTE_CODEX === '1'; const nonce = process.env.PASEO_ROUTE_NONCE || ''; const emit = (obj) => { const b64 = Buffer.from(JSON.stringify(obj), 'utf8').toString('base64'); console.error('PASEO_ER_B:' + nonce + ':' + b64 + ':PASEO_ER_E:' + nonce); process.exit(1); }; const home = (process.env.PASEO_HOME || '').trim() || join(homedir(), '.paseo'); const filePath = join(home, 'plugin-data', 'provider-accounts', 'codex-source-routes.json'); let map = {}; try { const parsed = JSON.parse(readFileSync(filePath, 'utf8')); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed; } catch {} const existing = map[sourceServerId]; const hasCodexMeta = (r) => Boolean(r && r.container && r.containerUser && r.containerHome && r.volumeHome && r.owner && !(r.containerUser === 'root' && r.containerHome !== '/root')); const toRouteObj = (raw) => { const route = { serverId: sourceServerId, sshHost: raw.sshHost.trim() }; for (const k of ['container', 'containerUser', 'containerHome', 'volumeHome', 'owner', 'executor', 'socksProxy']) { if (typeof raw[k] === 'string' && raw[k].trim()) route[k] = raw[k].trim(); } return route; }; if (existing && typeof existing === 'object' && typeof existing.sshHost === 'string' && existing.sshHost.trim()) { if (!requireCodexContainer || hasCodexMeta(existing)) emit({ status: 'existing', route: toRouteObj(existing) }); } const probeSocks = (host, port) => new Promise((res) => { let doneFlag = false; let buf = Buffer.alloc(0); const sock = net.createConnection({ host, port }); const done = (ok) => { if (doneFlag) return; doneFlag = true; sock.removeAllListeners(); sock.destroy(); res(ok); }; sock.setTimeout(350); sock.once('connect', () => sock.write(Buffer.from([0x05, 0x01, 0x00]))); sock.on('data', (chunk) => { buf = Buffer.concat([buf, chunk]); if (buf.length >= 2) done(buf[0] === 0x05 && buf[1] === 0x00); }); sock.once('timeout', () => done(false)); sock.once('error', () => done(false)); sock.once('close', () => done(false)); }); const probeDirect = (kind) => new Promise((res) => { const url = kind === 'claude' ? 'https://api.anthropic.com/' : kind === 'codex' ? 'https://api.openai.com/' : 'https://accounts.google.com/generate_204'; let doneFlag = false; const done = (ok) => { if (doneFlag) return; doneFlag = true; res(ok); }; const req = https.request(url, { method: 'HEAD', timeout: 3500, agent: false }, (r) => { r.resume(); done(typeof r.statusCode === 'number' && r.statusCode > 0); }); req.once('timeout', () => { req.destroy(); done(false); }); req.once('error', () => done(false)); req.end(); }); const ignored = new Set(['github.com', 'gitlab.com', 'gitee.com', 'bitbucket.org', 'ssh.github.com', 'localhost', '127.0.0.1']); const aliases = []; if (existing && typeof existing.sshHost === 'string' && existing.sshHost.trim()) aliases.push(existing.sshHost.trim()); const sshDir = join(homedir(), '.ssh'); const visited = new Set(); const stripQuotes = (s) => { let v = s.trim(); const dq = String.fromCharCode(34); if ((v.startsWith(String.fromCharCode(39)) && v.endsWith(String.fromCharCode(39))) || (v.startsWith(dq) && v.endsWith(dq))) v = v.slice(1, -1); return v.trim(); }; const expandInc = (raw) => { let p = stripQuotes(raw); if (!p) return []; if (p.startsWith('~/') || p.startsWith('~\\\\')) p = join(homedir(), p.slice(2)); else if (!isAbsolute(p)) p = join(sshDir, p); if (!/[*?]/.test(p)) return existsSync(p) ? [p] : []; const d = dirname(p); const re = new RegExp('^' + basename(p).replace(/[.+^${}()|[\\]\\\\]/g, '\\\\$&').replace(/\\*/g, '.*').replace(/\\?/g, '.') + '$'); try { return readdirSync(d).filter((f) => re.test(f)).map((f) => join(d, f)); } catch { return []; } }; const walkCfg = (file, depth) => { if (depth > 3 || aliases.length >= 12) return; const rp = resolve(file); if (visited.has(rp)) return; visited.add(rp); let text = ''; try { text = readFileSync(rp, 'utf8'); } catch { return; } for (const line of text.split(/\\r?\\n/)) { const inc = line.match(/^\\s*Include\\s+(.+)$/i); if (inc) { for (const tok of inc[1].trim().split(/\\s+/)) { for (const t of expandInc(tok)) { walkCfg(t, depth + 1); if (aliases.length >= 12) return; } } continue; } const m = line.match(/^\\s*Host\\s+(.+)$/i); if (!m) continue; for (const token of m[1].trim().split(/\\s+/)) { const clean = token.trim(); if (!clean || /[*?!]/.test(clean) || ignored.has(clean.toLowerCase())) continue; if (!/^[a-zA-Z0-9][a-zA-Z0-9._@:-]*$/.test(clean)) continue; if (!aliases.includes(clean)) aliases.push(clean); if (aliases.length >= 12) return; } } }; walkCfg(join(sshDir, 'config'), 0); const sshBin = process.platform === 'win32' ? [join(process.env.SystemRoot || 'C:\\\\Windows', 'System32', 'OpenSSH', 'ssh.exe'), 'C:\\\\Program Files\\\\Git\\\\usr\\\\bin\\\\ssh.exe', 'C:\\\\Program Files (x86)\\\\Git\\\\usr\\\\bin\\\\ssh.exe'].find((c) => existsSync(c)) || 'ssh' : (existsSync('/usr/bin/ssh') ? '/usr/bin/ssh' : 'ssh'); const baseArgs = ['-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTimeout=8', '-oControlMaster=no', '-oControlPath=none']; const sq = String.fromCharCode(39); const probeCmd = 'echo PASEO_SSH_OK; cat ~/.paseo/server-id 2>/dev/null || true; for c in $(docker ps --format {{.Names}} 2>/dev/null | grep -i paseo | head -n 12); do sf=; if docker exec $c test -f /home/paseo/.paseo/server-id 2>/dev/null; then sf=/home/paseo/.paseo/server-id; elif docker exec $c test -f /root/.paseo/server-id 2>/dev/null; then sf=/root/.paseo/server-id; fi; sid=; if [ x$sf != x ]; then sid=$(docker exec $c cat $sf 2>/dev/null | head -n 1 || true); fi; case $sid in ?*) echo $sid; st=$(docker exec $c stat -c %U:%u:%g $sf 2>/dev/null || true); cu=$(echo $st | cut -d: -f1); uid=$(echo $st | cut -d: -f2); gid=$(echo $st | cut -d: -f3); if [ x$cu = x ] || [ x$cu = xUNKNOWN ]; then cu=$(docker exec $c id -un 2>/dev/null || true); fi; if [ x$uid = x ]; then uid=$(docker exec $c id -u 2>/dev/null || true); fi; if [ x$gid = x ]; then gid=$(docker exec $c id -g 2>/dev/null || true); fi; ch=${sf%/.paseo/server-id}; if [ x$ch = x ]; then ch=$(docker exec $c printenv HOME 2>/dev/null || true); fi; vh=$(docker inspect --format ' + sq + '{{range .Mounts}}{{.Destination}}={{.Source}},{{end}}' + sq + ' $c 2>/dev/null || true); echo PASEO_CONT:$c:$sid:$cu:$ch:$uid:$gid:$vh;; esac; done; true'; const parseCont = (stdout) => { const safeId = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/; for (const line of stdout.split(/\\r?\\n/)) { if (!line.startsWith('PASEO_CONT:')) continue; const parts = line.slice('PASEO_CONT:'.length).split(':'); const [c, sid, cu, ch, uid, gid, ...rest] = parts; if (sourceServerId && sid !== sourceServerId) continue; const mountsRaw = rest.join(':'); let vh = ''; for (const pair of mountsRaw.split(',')) { const eq = pair.indexOf('='); if (eq > 0 && pair.slice(0, eq) === ch) { vh = pair.slice(eq + 1); break; } } const meta = {}; if (c && safeId.test(c)) meta.container = c; if (cu && safeId.test(cu)) meta.containerUser = cu; if (ch && /^\\/[a-zA-Z0-9_./-]+$/.test(ch)) meta.containerHome = ch; if (vh && /^\\/[a-zA-Z0-9_./-]+$/.test(vh)) meta.volumeHome = vh; if (uid && gid && /^\\d+$/.test(uid) && /^\\d+$/.test(gid)) meta.owner = uid + ':' + gid; return meta; } return {}; }; const sshEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(http_proxy|https_proxy|all_proxy)$/i.test(k))); const [socks17891Ok, probeResults] = await Promise.all([probeSocks('127.0.0.1', 17891), Promise.all(aliases.map(async (alias) => { try { const r = await execFileAsync(sshBin, [...baseArgs, alias, probeCmd], { encoding: 'utf8', timeout: 12000, windowsHide: true, env: sshEnv }); return { alias, out: r.stdout || '' }; } catch (err) { return { alias, out: err && typeof err.stdout === 'string' ? err.stdout : '' }; } }))]); let exact = null; const working = []; for (const item of probeResults) { const out = item.out; if (out.includes('PASEO_SSH_OK')) { working.push(item); if (sourceServerId && out.includes(sourceServerId)) { exact = item; break; } } } const chosen = exact || (working.length === 1 ? working[0] : null); if (!chosen) { if (!requireCodexContainer && agentId && (await probeDirect(agentId))) emit({ status: 'direct' }); emit({ status: 'missing' }); } const cont = parseCont(chosen.out); const rec = { ...(existing && typeof existing === 'object' ? existing : {}), sshHost: chosen.alias, ...cont, ...(socks17891Ok && !(existing && existing.socksProxy) ? { socksProxy: 'socks5://127.0.0.1:17891' } : {}) }; map[sourceServerId] = rec; mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 }); const tmp = filePath + '.' + randomBytes(6).toString('hex') + '.tmp'; try { writeFileSync(tmp, JSON.stringify(map, null, 2) + '\\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' }); renameSync(tmp, filePath); } finally { rmSync(tmp, { force: true }); } emit({ status: 'discovered', route: toRouteObj(rec) });";
+export const ENSURE_ROUTE_ONESHOT_SCRIPT = `
+${ROUTE_REQUIRE}
+const nonce = process.env.PASEO_ROUTE_NONCE || '';
+const payload = {
+  sourceServerId: process.env.PASEO_ROUTE_SRC,
+  agentId: process.env.PASEO_ROUTE_AGENT,
+  requireCodexContainer: process.env.PASEO_ROUTE_CODEX === '1',
+};
+const result = await (async () => { ${ENSURE_ROUTE_TERMINAL_SCRIPT} })();
+const b64 = Buffer.from(JSON.stringify(result), 'utf8').toString('base64');
+console.error('PASEO_ER_B:' + nonce + ':' + b64 + ':PASEO_ER_E:' + nonce);
+process.exit(1);
+`;
 
 export async function ensureRemoteSshRouteViaPaseoClient(
   serverId: string,
@@ -599,42 +666,73 @@ export async function ensureRemoteSshRouteViaPaseoClient(
   if (!SAFE_ID.test(cleanSourceId)) {
     return { status: "missing" };
   }
-  const client = getPaseoClient(serverId);
-  const { config } = await client.config.get();
-  const isWindows = await detectRemoteIsWindows(client, config);
+  const retryOpts = options.retryDelaysMs ? { delaysMs: options.retryDelaysMs } : undefined;
+  const cleanupIds = new Set<string>();
+  const isWindows = await withFreshPaseoClient(
+    serverId,
+    async (client) => {
+      const { config } = await client.config.get();
+      return detectRemoteIsWindows(client, config);
+    },
+    retryOpts,
+  );
   const nonce = randomNonce();
 
   try {
-    return await runRemoteOneShotProviderJson<EnsureRemoteSshRouteResult>(client, {
-      idPrefix: "paseo-route-ensure",
-      script: ENSURE_ROUTE_ONESHOT_SCRIPT,
-      env: {
-        PASEO_ROUTE_SRC: cleanSourceId,
-        ...(options.agentId ? { PASEO_ROUTE_AGENT: options.agentId } : {}),
-        ...(options.requireCodexContainer ? { PASEO_ROUTE_CODEX: "1" } : {}),
-        PASEO_ROUTE_NONCE: nonce,
-      },
-      beginMarker: `PASEO_ER_B:${nonce}:`,
-      endMarker: `:PASEO_ER_E:${nonce}`,
-      isWindows,
-    });
-  } catch {
-    const workspaceId = await pickRemoteWorkspaceId(client);
-    if (!workspaceId || typeof client.terminals?.create !== "function") {
-      return { status: "missing" };
+    return await withFreshPaseoClient(
+      serverId,
+      (client) =>
+        runRemoteOneShotProviderJson<EnsureRemoteSshRouteResult>(client, {
+          idPrefix: "paseo-route-ensure",
+          script: ENSURE_ROUTE_ONESHOT_SCRIPT,
+          env: {
+            PASEO_ROUTE_SRC: cleanSourceId,
+            ...(options.agentId ? { PASEO_ROUTE_AGENT: options.agentId } : {}),
+            ...(options.requireCodexContainer ? { PASEO_ROUTE_CODEX: "1" } : {}),
+            PASEO_ROUTE_NONCE: nonce,
+          },
+          beginMarker: `PASEO_ER_B:${nonce}:`,
+          endMarker: `:PASEO_ER_E:${nonce}`,
+          isWindows,
+          cleanupIds,
+          getClient: () => getPaseoClient(serverId),
+        }),
+      retryOpts,
+    );
+  } catch (oneShotErr) {
+    if (isTransientHostError(oneShotErr)) {
+      throw oneShotErr;
     }
     try {
-      return await runRemoteNodeJson<EnsureRemoteSshRouteResult>(client, {
-        name: "provider-accounts-ensure-route",
-        script: ENSURE_ROUTE_TERMINAL_SCRIPT,
-        payload: {
-          sourceServerId: cleanSourceId,
-          agentId: options.agentId ?? "",
-          requireCodexContainer: Boolean(options.requireCodexContainer),
+      const terminalResult = await withFreshPaseoClient(
+        serverId,
+        async (client) => {
+          const workspaceId = await pickRemoteWorkspaceId(client);
+          if (!workspaceId || typeof client.terminals?.create !== "function") {
+            return null;
+          }
+          return runRemoteNodeJson<EnsureRemoteSshRouteResult>(client, {
+            name: "provider-accounts-ensure-route",
+            script: ENSURE_ROUTE_TERMINAL_SCRIPT,
+            payload: {
+              sourceServerId: cleanSourceId,
+              agentId: options.agentId ?? "",
+              requireCodexContainer: Boolean(options.requireCodexContainer),
+            },
+            timeoutMs: 25_000,
+          });
         },
-        timeoutMs: 25_000,
-      });
-    } catch {
+        retryOpts,
+      );
+      if (terminalResult) return terminalResult;
+      if (options.requireCodexContainer) {
+        throw oneShotErr;
+      }
+      return { status: "missing" };
+    } catch (termErr) {
+      if (isTransientHostError(termErr) || options.requireCodexContainer) {
+        throw termErr;
+      }
       return { status: "missing" };
     }
   }

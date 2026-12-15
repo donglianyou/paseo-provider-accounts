@@ -1,8 +1,7 @@
 import { exportClaudeAuthRpc, importClaudeAuthRpc, type ClaudeSyncedAuth } from "../shared/contracts";
-import { getPaseoClient } from "@getpaseo/plugin/client";
 import { portableLoginEntry } from "../shared/portable-login.mjs";
 import { detectRemoteBrowserAccess } from "./web";
-import { translateDiagnostic } from "./diagnostics";
+import { codexSyncFeedback, translateDiagnostic } from "./diagnostics";
 import { messages, type Translate } from "./messages";
 import { useTranslation } from "@getpaseo/plugin/client";
 import type { PluginScreenProps, PluginSurfaceProps } from "@getpaseo/plugin/client";
@@ -96,7 +95,6 @@ import {
 import { LanProxyModal, type LanProxyApplyRequest } from "./lan-proxy-modal";
 import { LoginModal } from "./login-modal";
 import {
-  replaceProviders,
   applyLanProxyToHost,
   deleteAccountViaPaseoClient,
   exportAntigravityAuthViaPaseoClient,
@@ -107,6 +105,7 @@ import {
   listAccountsViaPaseoClient,
   readSourceAccountSecretsViaPaseoClient,
   refreshAccountModels,
+  replaceProvidersForHost,
   type SourceAccountSecrets,
   saveAccountViaPaseoClient,
   saveCodexSourceViaPaseoClient,
@@ -116,7 +115,12 @@ import {
   withNewRemoteModels,
   type SyncedAccountMetadata,
 } from "./remote-host-adapter";
-import { detectRemoteIsWindows, stageRuntimeBundleViaPaseoClient } from "./remote-exec";
+import {
+  detectRemoteIsWindows,
+  extractProviderSnapshotEntries,
+  stageRuntimeBundleViaPaseoClient,
+  withFreshPaseoClient,
+} from "./remote-exec";
 import {
   cancelRemoteLogin,
   isRemoteLoginJobId,
@@ -704,14 +708,21 @@ export function AccountsManagerView({
       }
       if (!isOfficialCodexOrigin) return;
 
-      await syncCodexSourceDependentsViaPaseoClient(
-        originServerId,
-        originProviderId,
-        otherOnlineIds,
-        { meta },
-      ).catch(() => undefined);
+      try {
+        const result = await syncCodexSourceDependentsViaPaseoClient(
+          originServerId,
+          originProviderId,
+          otherOnlineIds,
+          { meta },
+        );
+        const feedback = codexSyncFeedback(t, hostEntries, result);
+        if (feedback?.variant === "error") toast.error(feedback.message);
+        else if (feedback) toast.show(feedback.message, { variant: feedback.variant });
+      } catch {
+        toast.error(t("manager.codexSyncCheckFailed"));
+      }
     },
-    [hostEntries, host.id, listAccounts, ensureRemoteRuntime],
+    [hostEntries, host.id, listAccounts, ensureRemoteRuntime, toast, t],
   );
 
   const acceptLoginUpdate = useCallback(
@@ -1045,8 +1056,8 @@ export function AccountsManagerView({
         !input.apiKey?.trim()
       ) {
         const id = input.id;
-        const source = getPaseoClient(deployOriginId);
-        const saved = (await source.config.get()).config.providers?.[id];
+        const saved = (await withFreshPaseoClient(deployOriginId, (c) => c.config.get())).config
+          .providers?.[id];
         const login = (saved?.env as Record<string, unknown> | undefined)?.PASEO_ACCOUNT_LOGIN;
         if (typeof login !== "string" || !login) {
           throw new Error("The source sign-in has changed. Reopen the account and retry.");
@@ -1055,8 +1066,14 @@ export function AccountsManagerView({
           deployTargets.map(async (targetId) => {
             const targetLabel = hostEntries.find((h) => h.serverId === targetId)?.label ?? targetId;
             try {
-              const target = getPaseoClient(targetId);
-              const { config: targetConfig } = await target.config.get();
+              const { targetConfig, isWindowsTarget } = await withFreshPaseoClient(
+                targetId,
+                async (target) => {
+                  const { config } = await target.config.get();
+                  const isWin = await detectRemoteIsWindows(target, config);
+                  return { targetConfig: config, isWindowsTarget: isWin };
+                },
+              );
               const previous = targetConfig.providers?.[id];
               if (
                 previous &&
@@ -1064,7 +1081,6 @@ export function AccountsManagerView({
               ) {
                 throw new Error(`Provider ID ${id} is already in use on the target host.`);
               }
-              const isWindowsTarget = await detectRemoteIsWindows(target, targetConfig);
               const baseEntry = portableLoginEntry(id, input.label, login, {
                 isWindows: isWindowsTarget,
               });
@@ -1087,8 +1103,8 @@ export function AccountsManagerView({
                 env: nextEnv,
                 ...(input.models && input.models.length > 0 ? { models: input.models } : {}),
               };
-              await replaceProviders(
-                target,
+              await replaceProvidersForHost(
+                targetId,
                 targetConfig,
                 targetConfig.providers?.[id] ? [id] : [],
                 {
@@ -1096,8 +1112,11 @@ export function AccountsManagerView({
                 },
               );
               if (targetConfig.providers?.[id]?.enabled === false) return;
-              await target.providers.refresh({ providers: [id] });
-              const live = (await target.providers.snapshot()).entries.find((p) => p.provider === id);
+              const live = await withFreshPaseoClient(targetId, async (target) => {
+                await target.providers.refresh({ providers: [id] });
+                const entries = extractProviderSnapshotEntries(await target.providers.snapshot());
+                return entries.find((p) => p.provider === id);
+              });
               if (live?.status !== "ready" || !live.models?.length) {
                 throw new Error(live?.error || "No available models");
               }
@@ -1512,7 +1531,10 @@ export function AccountsManagerView({
             },
             sourceAccount,
             input,
-            { ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }) },
+            {
+              targetLabel: hostEntries.find((entry) => entry.serverId === target)?.label,
+              ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }),
+            },
           );
       } else if (
         input.kind === "codex-official" &&
@@ -1597,6 +1619,7 @@ export function AccountsManagerView({
             { ...input, id: createdSourceAccount.id },
             {
               ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }),
+              targetLabel: hostEntries.find((entry) => entry.serverId === target)?.label,
               skipRefresh: skipPreLoginRefresh,
             },
           );

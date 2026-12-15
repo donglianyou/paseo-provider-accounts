@@ -1047,6 +1047,21 @@ function parseContainerMeta(stdout) {
   return out;
 }
 
+async function readSshRoutesFile(routeFile) {
+  let raw;
+  try {
+    raw = await readFile(routeFile, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw err;
+  }
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid SSH routes file ${routeFile}. Expected a JSON object.`);
+  }
+  return parsed;
+}
+
 export async function discoverAndSaveSshRoute(sourceServerId, options = {}) {
   if (!sourceServerId || !SAFE_ID.test(sourceServerId)) return null;
   const userHome = options.home ?? homedir();
@@ -1102,17 +1117,11 @@ export async function discoverAndSaveSshRoute(sourceServerId, options = {}) {
     Promise.all(aliases.map(async (alias) => ({ alias, out: await probeAlias(alias) }))),
   ]);
 
-  let exact = null;
-  const working = [];
-  for (const item of probeResults) {
-    if (!item.out.includes("PASEO_SSH_OK")) continue;
-    working.push(item);
-    if (item.out.includes(sourceServerId)) {
-      exact = item;
-      break;
-    }
-  }
-  const chosen = exact ?? (working.length === 1 ? working[0] : null);
+  const chosen = probeResults.find(({ out }) => {
+    const lines = out.split(/\r?\n/).map((line) => line.trim());
+    const marker = lines.indexOf("PASEO_SSH_OK");
+    return marker >= 0 && lines.includes(sourceServerId, marker + 1);
+  });
   if (!chosen) return null;
 
   const containerMeta = parseContainerMeta(chosen.out);
@@ -1123,13 +1132,7 @@ export async function discoverAndSaveSshRoute(sourceServerId, options = {}) {
   };
 
   const routeFile = path.join(paseoHome, "plugin-data", "provider-accounts", "codex-source-routes.json");
-  let map = {};
-  try {
-    const parsed = JSON.parse(await readFile(routeFile, "utf8"));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) map = parsed;
-  } catch {
-    // Missing or unreadable routes file; start fresh.
-  }
+  const map = (await readSshRoutesFile(routeFile)) ?? {};
   map[sourceServerId] = rec;
   await mkdir(path.dirname(routeFile), { recursive: true, mode: 0o700 });
   const tmp = `${routeFile}.${randomBytes(6).toString("hex")}.tmp`;
@@ -1176,10 +1179,8 @@ export function canReachUpstreamDirectly(agentKind, timeoutMs = 3_000) {
 async function readSshRoute(sourceServerId) {
   const paseoHome = process.env.PASEO_HOME || path.join(homedir(), ".paseo");
   const routeFile = path.join(paseoHome, "plugin-data", "provider-accounts", "codex-source-routes.json");
-  let routes;
-  try {
-    routes = JSON.parse(await readFile(routeFile, "utf8"));
-  } catch {
+  const routes = await readSshRoutesFile(routeFile);
+  if (!routes) {
     const discovered = await discoverAndSaveSshRoute(sourceServerId);
     if (discovered) return discovered;
     throw new Error(

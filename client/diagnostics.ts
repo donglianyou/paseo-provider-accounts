@@ -1,4 +1,29 @@
 import { messages, type Translate } from "./messages";
+import type { syncCodexSourceDependentsViaPaseoClient } from "./remote-host-adapter";
+
+export function codexSyncFeedback(
+  t: Translate,
+  hosts: readonly { serverId: string; label: string }[],
+  {
+    refreshedHosts,
+    failedHosts,
+    pendingHosts = [],
+  }: Awaited<ReturnType<typeof syncCodexSourceDependentsViaPaseoClient>>,
+): { variant: "success" | "warning" | "error"; message: string } | null {
+  const labels = new Map(hosts.map((host) => [host.serverId, host.label]));
+  const names = (ids: string[]) => ids.map((id) => labels.get(id) || id).join(", ");
+  const lines: string[] = [];
+  if (failedHosts.length) lines.push(t("manager.codexSyncFailed", { hosts: names(failedHosts) }));
+  if (pendingHosts.length)
+    lines.push(t("manager.codexSyncPending", { hosts: names(pendingHosts) }));
+  if (refreshedHosts.length)
+    lines.push(t("manager.codexSyncReady", { hosts: names(refreshedHosts) }));
+  if (!lines.length) return null;
+  const message = lines.join("\n");
+  if (failedHosts.length) return { variant: "error", message };
+  if (pendingHosts.length) return { variant: "warning", message };
+  return { variant: "success", message };
+}
 
 const sharedKeys = [
   "account.disabled",

@@ -76,7 +76,7 @@ async function readRawRoutesMap(): Promise<Record<string, RawRouteRecord>> {
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as Record<string, RawRouteRecord>;
     }
-    return {};
+    throw new Error(`Invalid SSH routes file ${filePath}. Expected a JSON object.`);
   } catch (err) {
     if (err instanceof Error && "code" in err && err.code === "ENOENT") {
       return {};

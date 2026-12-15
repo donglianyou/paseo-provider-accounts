@@ -10,14 +10,14 @@ import {
   getCachedPlanExpiry,
   setCachedPlanExpiry,
 } from "./plan-expiry-cache";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { execCommand, spawnProcess, type PluginHandlerContext } from "@getpaseo/plugin/server";
+import { stripVTControlCharacters } from "node:util";
+import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 type PaseoApi = PluginHandlerContext["paseo"];
 import {
   ACCOUNT_EMAIL_ENV,
@@ -39,6 +39,7 @@ import {
   RELAY_CHECKIN_USER_ENV,
   classifyPlanExpiration,
   classifyProviderMeta,
+  codexSourceAuth,
   miniMaxLoginCommand,
   usesCopiedMiniMaxLogin,
   deriveCodeBuddyRegion,
@@ -72,8 +73,6 @@ import {
   tokenizeCommandString,
   upgradeStaleWrapperCommand,
   type AccountKind,
-  type AntigravityHostSyncResult,
-  type AntigravityLocalSyncStats,
   type AuthState,
   type CodeBuddyRegion,
   type DiscoverModelsInput,
@@ -745,7 +744,7 @@ export interface InspectedQoderAuth {
 }
 
 export function parseQoderStatusOutput(output: string): InspectedQoderAuth {
-  const clean = output.replace(/\u001B\[[0-?]*[ -/]*[@-~]/g, "");
+  const clean = stripVTControlCharacters(output);
   if (/^\s*Account:\s*Not logged in\b/im.test(clean)) {
     return { loggedIn: false, email: null, username: null, planType: null, authSource: null };
   }
@@ -2256,8 +2255,7 @@ async function buildManagedAccount(
 
   if (codexSource) {
     kind = "codex-official";
-    authState = "logged_in";
-    authSummary = `Model requests use ${codexSource.hostLabel} (${codexSource.providerId}). Files and commands run on this host.`;
+    ({ authState, authSummary } = codexSourceAuth(codexSource, providerStatus));
   } else if (kind === "codex-official") {
     const codexHome = env.CODEX_HOME || path.join(os.homedir(), ".codex");
     isolatedDir = expandUserPath(codexHome);
@@ -3592,7 +3590,7 @@ export async function saveAccount(
         : normalizePlanExpiresAt(input.planExpiresAt);
   if (resolvedPlanExpiresAt) {
     nextEntry.env = {
-      ...(nextEntry.env ?? {}),
+      ...nextEntry.env,
       [ACCOUNT_PLAN_EXPIRES_AT_ENV]: resolvedPlanExpiresAt,
     };
   } else if (nextEntry.env && ACCOUNT_PLAN_EXPIRES_AT_ENV in nextEntry.env) {
@@ -3971,7 +3969,7 @@ export async function sanitizeCodexCreateConfigForFlex<
   return {
     ...config,
     providerOptions: {
-      ...(config.providerOptions ?? {}),
+      ...config.providerOptions,
       service_tier: "default",
     },
     ...(config.featureValues

@@ -17,6 +17,8 @@ import {
   exportQoderAuthViaPaseoClient,
   listAccountsViaPaseoClient,
   saveAccountViaPaseoClient,
+  saveCodexSourceViaPaseoClient,
+  syncCodexSourceDependentsViaPaseoClient,
 } from "./remote-host-adapter";
 
 const host = vi.hoisted(() => ({
@@ -44,6 +46,111 @@ beforeEach(() => {
   host.config.get.mockResolvedValue({ config: { providers: {} } });
   host.providers.refresh.mockResolvedValue({ acknowledged: true });
   host.providers.snapshot.mockResolvedValue({ entries: [{ provider: id, status: "ready" }] });
+});
+
+const codexSource = { serverId: "source", providerId: "codex", hostLabel: "Source" };
+const linkedCodex = {
+  extends: "codex",
+  env: {
+    PASEO_CODEX_SOURCE_SERVER: codexSource.serverId,
+    PASEO_CODEX_SOURCE_PROVIDER: codexSource.providerId,
+    PASEO_CODEX_SOURCE_LABEL: codexSource.hostLabel,
+  },
+};
+
+test("a remote Codex source binding does not prove sign-in when its route fails", async () => {
+  host.config.get.mockResolvedValue({
+    config: { providers: { linked: linkedCodex, off: { ...linkedCodex, enabled: false } } },
+  });
+  host.providers.snapshot.mockResolvedValue({
+    entries: [
+      { provider: "linked", status: "error", error: "Missing SSH route" },
+      { provider: "off", status: "ready" },
+    ],
+  });
+  const { accounts } = await listAccountsViaPaseoClient("target");
+  expect(accounts.find((a) => a.id === "linked")).toMatchObject({
+    providerError: "Missing SSH route",
+    authState: "unknown",
+    codexSource,
+  });
+  expect(accounts.find((a) => a.id === "off")).toMatchObject({
+    providerStatus: "disabled",
+    authState: "unknown",
+  });
+});
+
+test("saving a Codex source distinguishes pending snapshots from successful and disabled saves", async () => {
+  host.config.get.mockResolvedValue({ config: { providers: { codex: { enabled: true } } } });
+  host.providers.snapshot.mockResolvedValue({ entries: [{ provider: "codex", status: "ready" }] });
+  const source = (await listAccountsViaPaseoClient("source")).accounts[0]!;
+  host.config.get.mockResolvedValue({ config: { providers: {} } });
+  const save = (enabled = true, skipRefresh = false) =>
+    saveCodexSourceViaPaseoClient(
+      "target",
+      codexSource,
+      source,
+      { mode: "create", kind: "codex-official", label: "Source", enabled },
+      {
+        skipRefresh,
+        ensureRoute: async () => ({
+          status: "existing",
+          route: {
+            serverId: "source",
+            sshHost: "source",
+            container: "paseo",
+            containerUser: "paseo",
+            containerHome: "/home/paseo",
+            volumeHome: "/vol/paseo",
+            owner: "1000:1000",
+          },
+        }),
+      },
+    );
+  await save(false);
+  await save(true, true);
+  expect(host.providers.refresh).not.toHaveBeenCalled();
+  const missing = await save();
+  expect(missing.warning).toMatch(/not verified/i);
+  host.providers.snapshot.mockResolvedValue({
+    entries: [{ provider: missing.id, status: "loading" }],
+  });
+  expect((await save()).warning).toMatch(/loading/i);
+  host.providers.snapshot.mockResolvedValue({
+    entries: [{ provider: missing.id, status: "ready" }],
+  });
+  expect((await save()).warning).toBeUndefined();
+});
+
+test("refreshing Codex dependents checks every enabled provider after acknowledgment", async () => {
+  host.config.get.mockResolvedValue({
+    config: {
+      providers: {
+        linked: linkedCodex,
+        second: linkedCodex,
+        off: { ...linkedCodex, enabled: false },
+      },
+    },
+  });
+  const refresh = () => syncCodexSourceDependentsViaPaseoClient("source", "codex", ["target"]);
+  const ready = { provider: "linked", status: "ready" };
+  host.providers.snapshot.mockResolvedValue({
+    entries: [ready, { provider: "second", status: "error" }],
+  });
+  expect(await refresh()).toMatchObject({ refreshedHosts: [], failedHosts: ["target"] });
+  expect(host.providers.refresh).toHaveBeenCalledWith({ providers: ["linked", "second"] });
+  host.providers.snapshot.mockResolvedValue({
+    entries: [ready, { provider: "second", status: "loading" }],
+  });
+  expect(await refresh()).toMatchObject({
+    refreshedHosts: [],
+    failedHosts: [],
+    pendingHosts: ["target"],
+  });
+  host.providers.snapshot.mockResolvedValue({
+    entries: [ready, { provider: "second", status: "ready" }],
+  });
+  expect(await refresh()).toMatchObject({ refreshedHosts: ["target"], failedHosts: [] });
 });
 
 test("saves a PATH command with intact arguments and checks the target provider", async () => {

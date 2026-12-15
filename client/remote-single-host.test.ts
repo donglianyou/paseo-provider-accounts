@@ -1,5 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverOnHost, fetchAccountModels, REMOTE_MODELS, saveAccountModels } from "./model-management";
@@ -42,6 +43,7 @@ import {
 } from "../shared/contracts";
 import {
   clearStagedRuntimeCache,
+  extractProviderSnapshotEntries,
   isWindowsRemoteConfig,
   listRemoteWorkspaces,
   stageRuntimeBundleViaPaseoClient,
@@ -62,6 +64,9 @@ import {
   ENSURE_ROUTE_ONESHOT_SCRIPT,
   ENSURE_ROUTE_TERMINAL_SCRIPT,
   ensureRemoteSshRouteViaPaseoClient,
+  listSshRoutesViaPaseoClient,
+  saveSshRouteViaPaseoClient,
+  deleteSshRouteViaPaseoClient,
   validateRemoteSshRoute,
 } from "./remote-routes";
 
@@ -238,6 +243,7 @@ describe("single-host remote pluginless operations", () => {
 
   test.each([
     { status: "missing" as const },
+    configuredCodexRoute("different-source"),
     { status: "discovered" as const, route: { serverId: "source", sshHost: "source" } },
   ])("keeps the target built-in when Codex route discovery returns $status without container metadata", async (result) => {
     mockClient.config.get.mockResolvedValue({ config: { providers: { codex: { enabled: true } } } });
@@ -601,7 +607,9 @@ describe("single-host remote pluginless operations", () => {
     expect(script).toContain("|| true");
     expect(script).toContain(";; esac; done; true");
     expect(script).toContain("PASEO_CONT:");
-    expect(script).toContain("if (out.includes('PASEO_SSH_OK'))");
+    expect(script).toContain("lines.indexOf('PASEO_SSH_OK')");
+    expect(script).toContain("response.includes(sourceServerId)");
+    expect(script).not.toContain("working.length === 1");
     expect(script).not.toContain("res.status === 0 && out.includes('PASEO_SSH_OK')");
   });
 
@@ -1220,6 +1228,9 @@ describe("single-host remote pluginless operations", () => {
         patch: vi.fn().mockResolvedValue({ config: {} }),
       },
       providers: {
+        snapshot: vi.fn().mockResolvedValue({
+          entries: [{ provider: "codex-official-2-from-srv-idc", status: "ready" }],
+        }),
         refresh: vi.fn().mockResolvedValue({}),
       },
     };
@@ -1277,6 +1288,200 @@ describe("single-host remote pluginless operations", () => {
     expect(winClient.providers.refresh).not.toHaveBeenCalled();
   });
 
+  test("saves, lists and removes only the requested SSH route using a headless provider", async () => {
+    const home = await mkdtemp(join(tmpdir(), "paseo-route-ops-"));
+    try {
+      let entry: { provider: string; status: string; error: string };
+      mockClient.config.patch.mockImplementation(
+        async (patch: {
+          providers?: Record<string, { command: string[]; env: Record<string, string> }>;
+        }) => {
+          if (patch.providers) {
+            const [provider, spec] = Object.entries(patch.providers)[0];
+            const script = spawnSync(process.execPath, spec.command.slice(1), {
+              cwd: home,
+              env: { ...spec.env, HOME: home, USERPROFILE: home, PASEO_HOME: home },
+              timeout: 3000,
+              encoding: "utf8",
+            });
+            entry = { provider, status: "error", error: script.stderr };
+          }
+          return { config: {} };
+        },
+      );
+      mockClient.providers.snapshot.mockImplementation(async () => ({ entries: [entry] }));
+      const retained = configuredCodexRoute("srv_retained").route;
+      await saveSshRouteViaPaseoClient("target", retained);
+      await saveSshRouteViaPaseoClient("target", configuredCodexRoute("srv_remove").route);
+      await deleteSshRouteViaPaseoClient("target", "srv_remove");
+      expect((await listSshRoutesViaPaseoClient("target")).routes).toEqual([retained]);
+      const file = join(home, "plugin-data", "provider-accounts", "codex-source-routes.json");
+      await writeFile(file, "[]");
+      await expect(saveSshRouteViaPaseoClient("target", retained)).rejects.toThrow(
+        "Invalid codex-source-routes.json",
+      );
+      expect(await readFile(file, "utf8")).toBe("[]");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("reports a missing SSH alias from a headless target without changing its Codex account", async () => {
+    const home = await mkdtemp(join(tmpdir(), "paseo-no-ssh-"));
+    try {
+      const script = spawnSync(
+        process.execPath,
+        ["--input-type=module", "-e", ENSURE_ROUTE_ONESHOT_SCRIPT],
+        {
+          cwd: home,
+          env: {
+            HOME: home,
+            USERPROFILE: home,
+            PASEO_HOME: home,
+            PASEO_ROUTE_SRC: "srv_source",
+            PASEO_ROUTE_NONCE: "test",
+            PASEO_ROUTE_CODEX: "1",
+          },
+          timeout: 3000,
+          encoding: "utf8",
+        },
+      );
+      const match = script.stderr.match(/PASEO_ER_B:test:([a-zA-Z0-9+/=]+):PASEO_ER_E:test/);
+      expect(match, script.stderr).toBeTruthy();
+      const result = JSON.parse(Buffer.from(match![1], "base64").toString("utf8"));
+      expect(result).toEqual({ status: "missing", reason: "no-alias" });
+      await expect(
+        saveCodexSourceViaPaseoClient(
+          "srv_target",
+          { serverId: "srv_source", hostLabel: "IDC", providerId: baseCodexAccount.id },
+          baseCodexAccount,
+          { mode: "edit", kind: "codex-official", label: "Codex", overwriteTargetBuiltin: true },
+          { targetLabel: "Aliyun", ensureRoute: async () => result },
+        ),
+      ).rejects.toThrow("Aliyun has no SSH alias for IDC");
+      expect(mockClient.config.patch).not.toHaveBeenCalled();
+      await expect(
+        readFile(join(home, "plugin-data", "provider-accounts", "codex-source-routes.json")),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test.each(["{", "[]", "null"])(
+    "keeps invalid SSH route data %s untouched during discovery",
+    async (raw) => {
+      const home = await mkdtemp(join(tmpdir(), "paseo-bad-routes-"));
+      try {
+        const dir = join(home, "plugin-data", "provider-accounts");
+        await mkdir(dir, { recursive: true });
+        const file = join(dir, "codex-source-routes.json");
+        await writeFile(file, raw);
+        const run = new Function(
+          "require",
+          "process",
+          "payload",
+          "return (async () => {" + ENSURE_ROUTE_TERMINAL_SCRIPT + "})()",
+        );
+        await expect(
+          run(
+            createRequire(import.meta.url),
+            { env: { PASEO_HOME: home } },
+            {
+              sourceServerId: "srv_source",
+              requireCodexContainer: true,
+            },
+          ),
+        ).rejects.toThrow();
+        expect(await readFile(file, "utf8")).toBe(raw);
+      } finally {
+        await rm(home, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.each([
+    ["srv_other", false, "missing"],
+    ["srv_source_extra", false, "missing"],
+    ["srv_source", true, "missing"],
+    ["srv_other", true, "missing"],
+    ["", true, "missing"],
+    ["srv_source", false, "discovered"],
+    [
+      "srv_source\r\nPASEO_CONT:app:srv_source:paseo:/home/paseo:1000:1000:/home/paseo=/data,",
+      true,
+      "discovered",
+    ],
+  ] as const)(
+    "validates the source identity and required metadata before saving %s (container %s)",
+    async (identity, requireCodexContainer, status) => {
+      const home = await mkdtemp(join(tmpdir(), "paseo-route-identity-"));
+      try {
+        await mkdir(join(home, ".ssh"));
+        await writeFile(join(home, ".ssh", "config"), "Host candidate\n");
+        const routeDir = join(home, "plugin-data", "provider-accounts");
+        await mkdir(routeDir, { recursive: true });
+        const file = join(routeDir, "codex-source-routes.json");
+        const original = { srv_saved: { sshHost: "saved" } };
+        await writeFile(file, JSON.stringify(original));
+        const load = createRequire(import.meta.url);
+        const fakeRequire = (id: string) => {
+          if (id === "os") return { homedir: () => home };
+          if (id === "child_process") return { execFile: vi.fn() };
+          if (id === "util")
+            return {
+              promisify: () => async () => ({
+                stdout: identity ? "PASEO_SSH_OK\r\n" + identity + "\r\n" : "",
+              }),
+            };
+          if (id === "net")
+            return {
+              createConnection: () => ({
+                setTimeout() {},
+                removeAllListeners() {},
+                destroy() {},
+                on() {},
+                once(event: string, cb: () => void) {
+                  if (event === "error") cb();
+                },
+              }),
+            };
+          if (id === "https") return {};
+          return load(id);
+        };
+        const run = new Function(
+          "require",
+          "process",
+          "payload",
+          "return (async () => {" + ENSURE_ROUTE_TERMINAL_SCRIPT + "})()",
+        );
+        const result = await run(
+          fakeRequire,
+          { env: { PASEO_HOME: home } },
+          {
+            sourceServerId: "srv_source",
+            requireCodexContainer,
+          },
+        );
+        expect(result.status).toBe(status);
+        if (status === "missing" && requireCodexContainer) {
+          const reason = {
+            srv_source: "incomplete",
+            srv_other: "source-mismatch",
+            "": "ssh-failed",
+          };
+          expect(result.reason).toBe(reason[identity as keyof typeof reason]);
+        }
+        const routes = JSON.parse(await readFile(file, "utf8"));
+        expect(routes.srv_saved).toEqual(original.srv_saved);
+        if (status === "missing") expect(routes).toEqual(original);
+        else expect(routes.srv_source.sshHost).toBe("candidate");
+      } finally {
+        await rm(home, { recursive: true, force: true });
+      }
+    },
+  );
+
   test("Docker route discovery scripts inspect server-id owner via stat and self-heal mismatched root containerUser", () => {
     for (const script of [ENSURE_ROUTE_TERMINAL_SCRIPT, ENSURE_ROUTE_ONESHOT_SCRIPT]) {
       expect(script).toContain("stat -c %U:%u:%g");
@@ -1301,11 +1506,11 @@ describe("single-host remote pluginless operations", () => {
           },
           "codex-official-2-from-srv-idc": {
             extends: "codex",
-            label: "Codex zhangjian · IDC美国服务器",
+            label: "Codex zhangjian · Source",
             env: {
               PASEO_CODEX_SOURCE_SERVER: "srv_idc",
               PASEO_CODEX_SOURCE_PROVIDER: "codex-official-2",
-              PASEO_CODEX_SOURCE_LABEL: "IDC美国服务器",
+              PASEO_CODEX_SOURCE_LABEL: "Source",
             },
             enabled: true,
           },
@@ -1316,7 +1521,7 @@ describe("single-host remote pluginless operations", () => {
 
     const saved = await saveCodexSourceViaPaseoClient(
       "srv_mac",
-      { serverId: "srv_idc", providerId: "codex-official-2", hostLabel: "IDC美国服务器" },
+      { serverId: "srv_idc", providerId: "codex-official-2", hostLabel: "Source" },
       {
         ...baseCodexAccount,
         id: "codex-official-2",
@@ -1345,7 +1550,7 @@ describe("single-host remote pluginless operations", () => {
 
     expect(inspectLocalCodexAuth).toHaveBeenCalledWith("/Users/dong/.codex-official-2");
     expect(saved.id).toBe("codex-official-2");
-    expect(saved.label).toBe("Codex zhangjian · IDC美国服务器");
+    expect(saved.label).toBe("Codex zhangjian · Source");
     expect(mockClient.config.patch).toHaveBeenNthCalledWith(1, {
       removeProviders: ["codex-official-2", "codex-official-2-from-srv-idc"],
     });
@@ -1356,7 +1561,7 @@ describe("single-host remote pluginless operations", () => {
     expect(providerPatch.providers["codex-official-2"]?.env).toEqual({
       PASEO_CODEX_SOURCE_SERVER: "srv_idc",
       PASEO_CODEX_SOURCE_PROVIDER: "codex-official-2",
-      PASEO_CODEX_SOURCE_LABEL: "IDC美国服务器",
+      PASEO_CODEX_SOURCE_LABEL: "Source",
       PASEO_CODEX_SOURCE_FOR_BUILTIN: "0",
       PASEO_ACCOUNT_EMAIL: "zhangjian@wisdomisp.com",
       PASEO_ACCOUNT_PLAN: "self_serve_business_prolite",
@@ -1389,7 +1594,7 @@ describe("single-host remote pluginless operations", () => {
 
     const saved = await saveCodexSourceViaPaseoClient(
       "srv_mac",
-      { serverId: "srv_idc", providerId: "codex-official-2", hostLabel: "IDC美国服务器" },
+      { serverId: "srv_idc", providerId: "codex-official-2", hostLabel: "Source" },
       {
         ...baseCodexAccount,
         id: "codex-official-2",
@@ -1430,11 +1635,11 @@ describe("single-host remote pluginless operations", () => {
           },
           "codex-official-2-from-srv-idc": {
             extends: "codex",
-            label: "Codex zhangjian · IDC美国服务器",
+            label: "Codex zhangjian · Source",
             env: {
               PASEO_CODEX_SOURCE_SERVER: "srv_idc",
               PASEO_CODEX_SOURCE_PROVIDER: "codex-official-2",
-              PASEO_CODEX_SOURCE_LABEL: "IDC美国服务器",
+              PASEO_CODEX_SOURCE_LABEL: "Source",
             },
             enabled: true,
           },
@@ -1445,7 +1650,7 @@ describe("single-host remote pluginless operations", () => {
 
     const saved = await saveCodexSourceViaPaseoClient(
       "srv_win",
-      { serverId: "srv_idc", providerId: "codex-official-2", hostLabel: "IDC美国服务器" },
+      { serverId: "srv_idc", providerId: "codex-official-2", hostLabel: "Source" },
       {
         ...baseCodexAccount,
         id: "codex-official-2",
@@ -1541,4 +1746,429 @@ test("ignores archived workspaces and stale source paths for deployment", async 
       providers: { old: { command: ["node.exe"] } },
     }),
   ).toBe(false);
+});
+
+describe("compact wire snapshots and transient host disconnects", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getPaseoClientMock.mockImplementation(() => mockClient);
+    mockClient.config.get.mockResolvedValue({ config: { providers: {} } });
+    mockClient.config.patch.mockResolvedValue({ config: { providers: {} } });
+    mockClient.providers.refresh.mockResolvedValue({});
+    mockClient.providers.snapshot.mockResolvedValue({ entries: [] });
+    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+  });
+
+  test("extractProviderSnapshotEntries expands Paseo App wire compactSnapshot payloads", () => {
+    const entries = extractProviderSnapshotEntries({
+      entries: [],
+      fetchedAt: { codex: "2026-12-15T01:59:40.000Z" },
+      compactSnapshot: {
+        entries: [
+          {
+            provider: "codex",
+            status: "ready",
+            enabled: true,
+            models: [{ id: "gpt-5.4", label: "GPT-5.4", thinkingSet: 0 }],
+          },
+          {
+            provider: "paseo-route-ensure-abc",
+            status: "error",
+            error: "PASEO_ER_B:nonce:eyJzdGF0dXMiOiJleGlzdGluZyJ9:PASEO_ER_E:nonce",
+          },
+        ],
+        thinkingSets: [
+          {
+            options: [{ id: "high", label: "High", isDefault: true }],
+            defaultOptionId: "high",
+          },
+        ],
+      },
+    });
+
+    expect(entries).toEqual([
+      {
+        provider: "codex",
+        status: "ready",
+        enabled: true,
+        fetchedAt: "2026-12-15T01:59:40.000Z",
+        models: [
+          {
+            provider: "codex",
+            id: "gpt-5.4",
+            label: "GPT-5.4",
+            thinkingOptions: [{ id: "high", label: "High", isDefault: true }],
+            defaultThinkingOptionId: "high",
+          },
+        ],
+      },
+      {
+        provider: "paseo-route-ensure-abc",
+        status: "error",
+        error: "PASEO_ER_B:nonce:eyJzdGF0dXMiOiJleGlzdGluZyJ9:PASEO_ER_E:nonce",
+      },
+    ]);
+  });
+
+  test("ensureRemoteSshRouteViaPaseoClient succeeds on a headless host with compactSnapshot wire payloads", async () => {
+    mockClient.config.get.mockResolvedValue({ config: { providers: {} } });
+    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+
+    let lastTempId = "";
+    let lastNonce = "";
+    mockClient.config.patch.mockImplementation(
+      async (patch: { providers?: Record<string, { env?: Record<string, string> }> }) => {
+        if (patch.providers) {
+          const [id, cfg] = Object.entries(patch.providers)[0] ?? [];
+          if (id) {
+            lastTempId = id;
+            lastNonce = cfg?.env?.PASEO_ROUTE_NONCE ?? "";
+          }
+        }
+        return { config: { providers: {} } };
+      },
+    );
+    mockClient.providers.refresh.mockResolvedValue({});
+    mockClient.providers.snapshot.mockImplementation(async () => {
+      const payloadB64 = Buffer.from(
+        JSON.stringify({
+          status: "existing",
+          route: {
+            serverId: "srv_source",
+            sshHost: "coolify-us",
+            container: "paseo-agents",
+            containerUser: "paseo",
+            containerHome: "/home/paseo",
+            volumeHome: "/var/lib/docker/volumes/paseo/_data",
+            owner: "1000:1000",
+          },
+        }),
+        "utf8",
+      ).toString("base64");
+      return {
+        entries: [],
+        compactSnapshot: {
+          entries: [
+            {
+              provider: lastTempId,
+              status: "error",
+              error: `PASEO_ER_B:${lastNonce}:${payloadB64}:PASEO_ER_E:${lastNonce}`,
+            },
+          ],
+          thinkingSets: [],
+        },
+      };
+    });
+
+    const res = await ensureRemoteSshRouteViaPaseoClient("srv_headless", "srv_source", {
+      requireCodexContainer: true,
+      retryDelaysMs: [0],
+    });
+
+    expect(res.status).toBe("existing");
+    expect(res.route?.sshHost).toBe("coolify-us");
+    expect(res.route?.container).toBe("paseo-agents");
+    expect(mockClient.terminals.create).not.toHaveBeenCalled();
+  });
+
+  test("ensureRemoteSshRouteViaPaseoClient retries transient disconnects and does not mask persistent disconnect as missing", async () => {
+    mockClient.config.get.mockResolvedValue({ config: { providers: {} } });
+    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+
+    let attempts = 0;
+    getPaseoClientMock.mockImplementation(() => {
+      attempts += 1;
+      if (attempts <= 2) {
+        throw new Error("Paseo host is disconnected: srv_desktop");
+      }
+      return mockClient;
+    });
+
+    let lastTempId = "";
+    let lastNonce = "";
+    mockClient.config.patch.mockImplementation(
+      async (patch: { providers?: Record<string, { env?: Record<string, string> }> }) => {
+        if (patch.providers) {
+          const [id, cfg] = Object.entries(patch.providers)[0] ?? [];
+          if (id) {
+            lastTempId = id;
+            lastNonce = cfg?.env?.PASEO_ROUTE_NONCE ?? "";
+          }
+        }
+        return { config: { providers: {} } };
+      },
+    );
+    mockClient.providers.snapshot.mockImplementation(async () => {
+      const payloadB64 = Buffer.from(
+        JSON.stringify(configuredCodexRoute("srv_source")),
+        "utf8",
+      ).toString("base64");
+      return {
+        entries: [],
+        compactSnapshot: {
+          entries: [
+            {
+              provider: lastTempId,
+              status: "error",
+              error: `PASEO_ER_B:${lastNonce}:${payloadB64}:PASEO_ER_E:${lastNonce}`,
+            },
+          ],
+          thinkingSets: [],
+        },
+      };
+    });
+
+    const recovered = await ensureRemoteSshRouteViaPaseoClient("srv_desktop", "srv_source", {
+      requireCodexContainer: true,
+      retryDelaysMs: [0, 0, 0],
+    });
+    expect(recovered.status).toBe("existing");
+    expect(attempts).toBeGreaterThanOrEqual(3);
+
+    getPaseoClientMock.mockImplementation(() => {
+      throw new Error("Paseo host is disconnected: srv_desktop");
+    });
+    await expect(
+      ensureRemoteSshRouteViaPaseoClient("srv_desktop", "srv_source", {
+        requireCodexContainer: true,
+        retryDelaysMs: [0],
+      }),
+    ).rejects.toThrow("Paseo host is disconnected: srv_desktop");
+  });
+
+  test("listSshRoutesViaPaseoClient falls back to one-shot provider on headless hosts with compactSnapshot", async () => {
+    mockClient.config.get.mockResolvedValue({ config: { providers: {} } });
+    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+
+    let lastTempId = "";
+    let lastNonce = "";
+    mockClient.config.patch.mockImplementation(
+      async (patch: { providers?: Record<string, { env?: Record<string, string> }> }) => {
+        if (patch.providers) {
+          const [id, cfg] = Object.entries(patch.providers)[0] ?? [];
+          if (id) {
+            lastTempId = id;
+            lastNonce = cfg?.env?.PASEO_LR_NONCE ?? "";
+          }
+        }
+        return { config: { providers: {} } };
+      },
+    );
+    mockClient.providers.snapshot.mockImplementation(async () => {
+      const payloadB64 = Buffer.from(
+        JSON.stringify({
+          filePath: "/home/paseo/.paseo/plugin-data/provider-accounts/codex-source-routes.json",
+          routes: [configuredCodexRoute("srv_source").route],
+        }),
+        "utf8",
+      ).toString("base64");
+      return {
+        entries: [],
+        compactSnapshot: {
+          entries: [
+            {
+              provider: lastTempId,
+              status: "error",
+              error: `PASEO_LR_B:${lastNonce}:${payloadB64}:PASEO_LR_E:${lastNonce}`,
+            },
+          ],
+          thinkingSets: [],
+        },
+      };
+    });
+
+    const listed = await listSshRoutesViaPaseoClient("srv_headless");
+    expect(listed.routes).toHaveLength(1);
+    expect(listed.routes[0]?.serverId).toBe("srv_source");
+    expect(mockClient.terminals.create).not.toHaveBeenCalled();
+  });
+
+  test("stageRuntimeBundleViaPaseoClient reads compactSnapshot and recovers from mid-chunk transient disconnect", async () => {
+    clearStagedRuntimeCache();
+    mockClient.config.get.mockResolvedValue({ config: { providers: {} } });
+    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+
+    const removedBatches: string[][] = [];
+    let currentTempId = "";
+    let currentEnv: Record<string, string> = {};
+    let failChunkOnce = true;
+
+    mockClient.config.patch.mockImplementation(
+      async (patch: {
+        providers?: Record<string, { env?: Record<string, string> }>;
+        removeProviders?: string[];
+      }) => {
+        if (patch.removeProviders) {
+          removedBatches.push(patch.removeProviders);
+        }
+        if (patch.providers) {
+          const [id, cfg] = Object.entries(patch.providers)[0] ?? [];
+          if (id) {
+            currentTempId = id;
+            currentEnv = cfg?.env ?? {};
+          }
+        }
+        return { config: { providers: {} } };
+      },
+    );
+
+    mockClient.providers.snapshot.mockImplementation(async () => {
+      if (currentTempId.startsWith("paseo-rt-check-")) {
+        return {
+          entries: [],
+          compactSnapshot: {
+            entries: [
+              {
+                provider: currentTempId,
+                status: "error",
+                error: `PASEO_RT_NEED:${currentEnv.PASEO_RT_NONCE}`,
+              },
+            ],
+            thinkingSets: [],
+          },
+        };
+      }
+      if (currentEnv.PASEO_RT_IDX === "0" && failChunkOnce) {
+        failChunkOnce = false;
+        throw new Error("Paseo connection changed; call getPaseoClient again");
+      }
+      const isFinal = currentEnv.PASEO_RT_FINAL === "1";
+      const marker = isFinal
+        ? `PASEO_RT_OK:${currentEnv.PASEO_RT_NONCE}`
+        : `PASEO_RT_PART_OK:${currentEnv.PASEO_RT_NONCE}:${currentEnv.PASEO_RT_IDX}`;
+      return {
+        entries: [],
+        compactSnapshot: {
+          entries: [{ provider: currentTempId, status: "error", error: marker }],
+          thinkingSets: [],
+        },
+      };
+    });
+
+    await stageRuntimeBundleViaPaseoClient(
+      "srv_desktop",
+      { version: "1.3.6-test", gzipBase64: "A".repeat(45_000) },
+      { forceWhenPluginEnabled: true, retryDelaysMs: [0, 0] },
+    );
+
+    expect(failChunkOnce).toBe(false);
+    expect(mockClient.terminals.create).not.toHaveBeenCalled();
+    expect(removedBatches.length).toBeGreaterThanOrEqual(2);
+  });
+
+  test("saveCodexSourceViaPaseoClient recovers from initial and mid-flight disconnects while preserving PASEO_ORIGINAL_COMMAND", async () => {
+    const initialConfig = {
+      providers: {
+        codex: {
+          enabled: true,
+          command: ["/usr/local/bin/codex", "app-server"],
+          env: { NO_PROXY: "localhost" },
+        },
+      },
+    };
+    mockClient.config.get.mockResolvedValue({ config: initialConfig });
+    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+
+    let getClientCalls = 0;
+    let failOnPatch = true;
+    getPaseoClientMock.mockImplementation(() => {
+      getClientCalls += 1;
+      if (getClientCalls === 1) {
+        throw new Error("Paseo host is disconnected: srv_desktop");
+      }
+      return mockClient;
+    });
+
+    mockClient.config.patch.mockImplementation(
+      async (patch: { providers?: Record<string, unknown> }) => {
+        if (patch.providers && failOnPatch) {
+          failOnPatch = false;
+          throw new Error("Paseo client is released");
+        }
+        return { config: initialConfig };
+      },
+    );
+    mockClient.providers.refresh.mockResolvedValue({});
+    mockClient.providers.snapshot.mockResolvedValue({
+      entries: [],
+      compactSnapshot: {
+        entries: [
+          { provider: "codex", status: "ready", models: [{ id: "gpt-5.4", label: "GPT-5.4" }] },
+        ],
+        thinkingSets: [],
+      },
+    });
+
+    const saved = await saveCodexSourceViaPaseoClient(
+      "srv_desktop",
+      { serverId: "srv_source", providerId: "codex-official-1", hostLabel: "Source" },
+      baseCodexAccount,
+      {
+        mode: "edit",
+        id: "codex-official-1",
+        kind: "codex-official",
+        label: "Codex Official 1",
+        overwriteTargetBuiltin: true,
+      },
+      {
+        ensureRuntime: vi.fn().mockResolvedValue(undefined),
+        ensureRoute: async () => configuredCodexRoute("srv_source"),
+        retryDelaysMs: [0, 0, 0],
+      },
+    );
+
+    expect(saved.id).toBe("codex");
+    expect(saved.warning).toBeUndefined();
+    expect(failOnPatch).toBe(false);
+    const providerWriteCall = mockClient.config.patch.mock.calls.find((call) =>
+      Boolean((call[0] as { providers?: unknown })?.providers),
+    );
+    const codexPatch = (
+      providerWriteCall?.[0] as { providers?: { codex?: { env?: Record<string, string> } } }
+    )?.providers?.codex;
+    expect(codexPatch?.env?.PASEO_ORIGINAL_COMMAND).toBe(
+      JSON.stringify(["/usr/local/bin/codex", "app-server"]),
+    );
+  });
+
+  test("listAccountsViaPaseoClient parses models and status from compactSnapshot wire payloads", async () => {
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        providers: {
+          codex: { enabled: true },
+        },
+      },
+    });
+    mockClient.providers.snapshot.mockResolvedValue({
+      entries: [],
+      fetchedAt: { codex: "2026-12-15T02:00:00.000Z" },
+      compactSnapshot: {
+        entries: [
+          {
+            provider: "codex",
+            status: "ready",
+            enabled: true,
+            models: [{ id: "gpt-5.4", label: "GPT-5.4", thinkingSet: 0 }],
+          },
+        ],
+        thinkingSets: [
+          {
+            options: [{ id: "medium", label: "Medium", isDefault: true }],
+            defaultOptionId: "medium",
+          },
+        ],
+      },
+    });
+
+    const listed = await listAccountsViaPaseoClient("srv_remote");
+    const codex = listed.accounts.find((a) => a.id === "codex");
+    expect(codex?.providerStatus).toBe("ready");
+    expect(codex?.models).toEqual([
+      expect.objectContaining({
+        id: "gpt-5.4",
+        label: "GPT-5.4",
+        thinkingOptions: [{ id: "medium", label: "Medium", isDefault: true }],
+      }),
+    ]);
+  });
 });

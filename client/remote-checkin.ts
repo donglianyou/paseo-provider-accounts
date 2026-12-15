@@ -25,6 +25,9 @@ import { utf8ToBase64 } from "../shared/encoding";
 import {
   delay,
   detectRemoteIsWindows,
+  extractProviderSnapshotEntries,
+  isDisconnectedHostError,
+  isTransientHostError,
   pickRemoteWorkspaceId,
   randomNonce,
   runRemoteNodeJson,
@@ -186,9 +189,11 @@ export async function discoverFleetCheckinCatalog(opts: {
         ]);
         const rawProviders = ((config as { providers?: Record<string, Record<string, unknown>> })
           ?.providers ?? {}) as Record<string, Record<string, unknown>>;
-        const snapEntries = (
-          snapshot as { entries?: Array<{ provider?: string; label?: string; enabled?: boolean }> }
-        )?.entries ?? [];
+        const snapEntries = extractProviderSnapshotEntries(snapshot) as Array<{
+          provider?: string;
+          label?: string;
+          enabled?: boolean;
+        }>;
         const snapById = new Map<string, { label?: string; enabled?: boolean }>();
         for (const entry of snapEntries) {
           if (typeof entry?.provider === "string" && entry.provider.trim()) {
@@ -341,9 +346,11 @@ async function readRemoteCheckinAccounts(serverId: string): Promise<MinimalCheck
   ]);
   const rawProviders = ((config as { providers?: Record<string, Record<string, unknown>> })
     ?.providers ?? {}) as Record<string, Record<string, unknown>>;
-  const snapEntries = (
-    snapshot as { entries?: Array<{ provider?: string; label?: string; enabled?: boolean }> }
-  )?.entries ?? [];
+  const snapEntries = extractProviderSnapshotEntries(snapshot) as Array<{
+    provider?: string;
+    label?: string;
+    enabled?: boolean;
+  }>;
   const snapById = new Map<string, { label?: string; enabled?: boolean }>();
   for (const entry of snapEntries) {
     if (typeof entry?.provider === "string" && entry.provider.trim()) {
@@ -660,18 +667,6 @@ export async function runRemoteHostCheckinViaPaseoClient(opts: {
   return RemoteCheckinResultArraySchema.parse(rawResult);
 }
 
-function isTransientTransportError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /transport closed|code 1006|host is disconnected|socket hang up|econnreset|connection closed/i.test(
-    msg,
-  );
-}
-
-function isDisconnectedHostError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /host is disconnected/i.test(msg);
-}
-
 export async function runFleetCheckin(opts: {
   hosts: readonly FleetHostEntryLike[];
   pluginHostId: string;
@@ -827,7 +822,7 @@ export async function runFleetCheckin(opts: {
       try {
         runResults = await runOneRemoteHost();
       } catch (firstErr) {
-        if (!isTransientTransportError(firstErr)) throw firstErr;
+        if (!isTransientHostError(firstErr)) throw firstErr;
         const backoff = opts.retryDelayMs ?? 1_500;
         if (backoff > 0) await delay(backoff);
         runResults = await runOneRemoteHost();

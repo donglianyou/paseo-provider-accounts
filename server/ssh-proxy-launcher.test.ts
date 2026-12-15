@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
 import https from "node:https";
 import { promisify } from "node:util";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -684,6 +684,71 @@ describe("resolveTargetCommand and readSharedTunnelProxy", () => {
 
     expect(resolveSshExecutable()).toBe(openSshExe);
   });
+
+  it.each(["srv_other", "srv_source_extra", "banner srv_source", ""])(
+    "does not save an unverified SSH route for %j",
+    async (identity) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "paseo-route-mismatch-"));
+      cleanups.push(() => rm(root, { recursive: true, force: true }));
+      const rec = await discoverAndSaveSshRoute("srv_source", {
+        paseoHome: root,
+        aliases: ["only-host"],
+        probeSocks: async () => false,
+        probeAlias: async () => ["PASEO_SSH_OK", identity].join("\r\n"),
+      });
+      expect(rec).toBeNull();
+      await expect(
+        readFile(path.join(root, "plugin-data", "provider-accounts", "codex-source-routes.json")),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+    },
+  );
+
+  function discoverTestRoute(paseoHome: string, id = "srv_new") {
+    return discoverAndSaveSshRoute(id, {
+      paseoHome,
+      aliases: ["new-host"],
+      probeSocks: async () => false,
+      probeAlias: async () => `PASEO_SSH_OK\n${id}\n`,
+    });
+  }
+
+  it("creates missing SSH route data and merges later discoveries", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paseo-discovery-merge-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const file = path.join(root, "plugin-data", "provider-accounts", "codex-source-routes.json");
+    await discoverTestRoute(root, "srv_old");
+    await discoverTestRoute(root);
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({
+      srv_old: { sshHost: "new-host" },
+      srv_new: { sshHost: "new-host" },
+    });
+  });
+
+  it.each(["[]", "null", "42", "false", '"text"', '{"old":'])(
+    "preserves invalid SSH route data during discovery over %j",
+    async (raw) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "paseo-discovery-invalid-"));
+      cleanups.push(() => rm(root, { recursive: true, force: true }));
+      const file = path.join(root, "plugin-data", "provider-accounts", "codex-source-routes.json");
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, raw);
+      await expect(discoverTestRoute(root)).rejects.toThrow();
+      expect(await readFile(file, "utf8")).toBe(raw);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "preserves unreadable SSH route data during discovery",
+    async () => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "paseo-discovery-unreadable-"));
+      cleanups.push(() => rm(root, { recursive: true, force: true }));
+      const file = path.join(root, "plugin-data", "provider-accounts", "codex-source-routes.json");
+      await mkdir(path.dirname(file), { recursive: true });
+      await symlink(file, file);
+      await expect(discoverTestRoute(root)).rejects.toMatchObject({ code: "ELOOP" });
+      expect(await readlink(file)).toBe(file);
+    },
+  );
 
   it("discovers and persists Docker container owner and home from server-id metadata", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paseo-discover-route-"));
