@@ -202,6 +202,100 @@ describe("CheckinManager", () => {
     await mgr.dispose();
   });
 
+  test("retries temporary failures after cooldown without retrying risk blocks or successes", async () => {
+    const home = await makeTempHome();
+    let now = new Date("2026-12-06T03:00:00Z");
+    const statuses = [
+      "blocked",
+      "blocked",
+      "auth_expired",
+      "unsupported",
+      "no_campaign",
+      "claimed",
+    ] as const;
+    const accounts = statuses.map((_, i) => makeAccount("trae-" + i, { domesticPreset: "trae" }));
+    const mgr = new CheckinManager({
+      paseoHome: () => home,
+      now: () => now,
+      staggerMaxMs: 0,
+      listAccounts: async () => makeListed(accounts),
+      executeCheckin: async ({ account, dayKey }) => ({
+        providerId: account.id,
+        providerKind: "trae-cn",
+        dayKey,
+        checkedAt: now.toISOString(),
+        status: statuses[accounts.indexOf(account)]!,
+        message: account === accounts[0] ? "当前参与用户太多，请稍后再试" : "device limit reached",
+      }),
+    });
+    expect(await mgr.runScheduledTick()).toHaveLength(6);
+    expect(await mgr.runScheduledTick()).toEqual([]);
+    now = new Date("2026-12-06T04:00:00Z");
+    expect((await mgr.runScheduledTick()).map((r) => r.providerId)).toEqual([
+      "trae-0",
+      "trae-2",
+      "trae-3",
+      "trae-4",
+    ]);
+    await mgr.dispose();
+  });
+
+  test("reserves each online host once per interval after the configured local time", async () => {
+    const home = await makeTempHome();
+    let now = new Date("2026-12-06T02:04:00Z");
+    const mgr = new CheckinManager({ paseoHome: () => home, now: () => now });
+    expect(await mgr.reserveRemoteCheckin("mac")).toBeNull();
+    now = new Date("2026-12-06T02:05:00Z");
+    const attempts = await Promise.all(
+      ["mac", "mac", "win"].map((id) => mgr.reserveRemoteCheckin(id)),
+    );
+    expect(attempts.map(Boolean)).toEqual([true, false, true]);
+    now = new Date("2026-12-06T02:10:00Z");
+    expect(await mgr.reserveRemoteCheckin("mac")).toBeTruthy();
+    await mgr.updateSettings({ enabled: false });
+    expect(await mgr.reserveRemoteCheckin("linux")).toBeNull();
+    await mgr.dispose();
+  });
+
+  test("sweeps saved hosts without a client, isolates failures and releases remote clients", async () => {
+    const home = await makeTempHome();
+    const get = vi.fn(async () => ({ config: { providers: {} } }));
+    const dispose = vi.fn(async () => undefined);
+    const client = vi.fn(async (id: string) => {
+      if (id === "bad") throw new Error("connection lost");
+      return { config: { get }, dispose };
+    });
+    const paseo = {
+      ...makeFakePaseo(),
+      hosts: {
+        client,
+        list: async () => ({
+          self: { serverId: "self", label: "Local" },
+          hosts: ["self", "bad", "mac", "paused", "offline"].map((serverId) => ({
+            serverId,
+            enabled: serverId !== "paused",
+            status: serverId === "offline" ? "offline" : "online",
+          })),
+        }),
+      },
+    } as unknown as PaseoApi;
+    const mgr = new CheckinManager({
+      paseoHome: () => home,
+      now: () => new Date("2026-12-06T03:00:00Z"),
+      listAccounts: async () => {
+        throw new Error("local provider list unavailable");
+      },
+    });
+    mgr.attachPaseo(paseo);
+    await expect(mgr.runScheduledTick()).rejects.toThrow("local provider list unavailable");
+    expect(client.mock.calls.flat()).toEqual(["bad", "mac"]);
+    expect(get).toHaveBeenCalledOnce();
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(await mgr.reserveRemoteCheckin("mac")).toBeNull();
+    expect(await mgr.reserveRemoteCheckin("bad")).toBeTruthy();
+    await mgr.dispose();
+  });
+
   test("coalesces concurrent batch sweeps with single-flight protection", async () => {
     const home = await makeTempHome();
     let release!: () => void;
@@ -241,23 +335,20 @@ describe("CheckinManager", () => {
     await mgr.dispose();
   });
 
-  test("runs unattended scheduled ticks from disk config.json before any Paseo RPC attaches", async () => {
+  test.each(["nested", "flat"])("runs unattended scheduled ticks from %s disk config before any RPC attaches", async (layout) => {
     const home = await makeTempHome();
     const { writeFile } = await import("node:fs/promises");
+    const providers = {
+      "minimax-code": {
+        extends: "acp",
+        label: "MiniMax Code",
+        command: ["mcode", "acp"],
+        env: { PASEO_ACP_PRESET: "minimax-code" },
+      },
+    };
     await writeFile(
       path.join(home, "config.json"),
-      JSON.stringify({
-        agents: {
-          providers: {
-            "minimax-code": {
-              extends: "acp",
-              label: "MiniMax Code",
-              command: ["mcode", "acp"],
-              env: { PASEO_ACP_PRESET: "minimax-code" },
-            },
-          },
-        },
-      }),
+      JSON.stringify(layout === "nested" ? { agents: { providers } } : { providers }),
     );
 
     const executeCheckin = vi.fn(async (ctx: CheckinExecutionContext): Promise<AccountCheckinRecord> => ({

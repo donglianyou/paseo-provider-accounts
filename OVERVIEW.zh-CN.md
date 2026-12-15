@@ -18,6 +18,8 @@
 
 守护进程支持为兼容账号执行每日自动签到，覆盖 WorkBuddy 与 CodeBuddy 国内版个人 OAuth 账号、MiniMax Code OAuth 账号、Qoder 与 Qoder CN、TRAE CN 桌面端登录态，以及配置了签到令牌或会话 Cookie 的 New API / One API 类中转站。可在账号管理页面设置每日签到时间、按全局或单账号开关自动签到，或手动立即签到。签到记录保存在 `$PASEO_HOME/plugin-data/provider-accounts/checkin-state.json`，同日自动按账号身份去重并在休眠唤醒后补签，遇到人机验证或风控拦截时停止并报告状态。
 
+每台安装了插件的主机按自己的设置执行。未安装插件的主机需要保持在线并可运行 Node.js。守护进程重启后打开一次账号管理，即可恢复已保存的远程连接，之后可以关闭客户端。仅在 App 中配对的主机需要客户端保持在线并加载账号管理侧栏入口。TRAE CN 需要在目标主机登录桌面端，只有 CLI 登录或 PAT 无法签到。多个 CLI 共用同一桌面账号时只领取一次。可在桌面端点击头像，选择「签到」核对当天积分。
+
 ## 使用条件
 
 - 使用 Paseo 0.15.0 或更高版本，并在运行助手的主机上安装相应 CLI。支持 Codex、Claude Code、Antigravity、TRAE、Qoder 国际版、Qoder 国内版、WorkBuddy、CodeBuddy、ZCode、Kimi Code、Qwen Code 和自定义 ACP 助手。各 CLI 支持的操作系统和登录方式有所不同。

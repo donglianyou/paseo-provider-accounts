@@ -857,7 +857,7 @@
     "toastAccountError": "{{label}}: falha no check-in. {{detail}}",
     "remoteReady": "Pronto remotamente",
     "hostOffline": "Host offline",
-    "remoteHint": "O check-in em um clique e o resgate de pontos rodam diretamente em {{host}}. O agendamento diário automático roda em {{pluginHost}}.",
+    "remoteHint": "Com o plugin, {{host}} segue a própria programação. Caso contrário, {{pluginHost}} agenda o check-in. Conexões exclusivas do app exigem um cliente online.",
     "inspectAll": "Consultar pontos",
     "runFleetAll": "Check-in em todos os hosts",
     "claimPointsNow": "Resgatar pontos",

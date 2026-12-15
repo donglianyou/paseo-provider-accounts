@@ -51,6 +51,7 @@ import {
   discoverFleetCheckinCatalog,
   mergeHostCheckinRecords,
   runFleetCheckin,
+  runScheduledRemoteCheckin,
   runRemoteHostCheckinViaPaseoClient,
 } from "./remote-checkin";
 
@@ -449,6 +450,34 @@ describe("remote check-in client & standalone runner", () => {
     expect(seededDedup["codebuddy:uid-shared"]?.hostLabel).toBe("IDC美国服务器");
     expect(fleet.hosts[1]?.records[0]?.sharedWithHostLabel).toBe("IDC美国服务器");
     expect(fleet.hosts[3]?.error).toContain("SSH connection reset");
+    const remote = { serverId: "srv_mac", label: "Mac", status: "online" };
+    const origin = { id: "srv_idc", label: "IDC美国服务器" };
+    const stage = vi.fn(async () => undefined);
+    const scheduled = await runScheduledRemoteCheckin(remote, origin, localState, stage);
+    expect(scheduled?.records[0]?.status).toBe("already_checked_in");
+    expect(stage).toHaveBeenCalledOnce();
+    expect(
+      await runScheduledRemoteCheckin(
+        remote,
+        origin,
+        {
+          ...localState,
+          fleetHosts: { srv_mac: scheduled! },
+        },
+        stage,
+      ),
+    ).toBeNull();
+    mockClient.config.get.mockResolvedValueOnce({
+      config: {
+        providers: { workbuddy: { enabled: true } },
+        plugins: { "provider-accounts": { enabled: false } },
+      },
+    });
+    expect(await runScheduledRemoteCheckin(remote, origin, localState, stage)).toBeNull();
+    expect(
+      await runScheduledRemoteCheckin(remote, origin, { ...localState, enabled: false }, stage),
+    ).toBeNull();
+    expect(stage).toHaveBeenCalledOnce();
     // Both already-claimed local account and deduped remote account show up in summary.
     expect(fleet.allResults.filter((r) => r.status === "already_checked_in")).toHaveLength(2);
   });
@@ -518,13 +547,13 @@ describe("remote check-in client & standalone runner", () => {
       relayClaimed: false,
     };
 
+    const ok = (body: unknown, status = 200) => ({
+      status,
+      body,
+      rawText: JSON.stringify(body),
+      isChallenge: false,
+    });
     const httpRequest = vi.fn(async (req: { url: string; method: string }) => {
-      const ok = (body: unknown, status = 200) => ({
-        status,
-        body,
-        rawText: JSON.stringify(body),
-        isChallenge: false,
-      });
       // CodeBuddy
       if (req.url.includes("get-user-resource-summary")) {
         return ok({ code: 0, data: { Packages: [{ CycleRemainCapacity: state.cbClaimed ? 600 : 500 }] } });
@@ -658,6 +687,23 @@ describe("remote check-in client & standalone runner", () => {
       rewardAmount: 1,
       rewardUnit: "USD",
     });
+
+    for (const claim of [{}, { code: 9074, message: "当前参与用户太多，请稍后再试" }]) {
+      let claims = 0;
+      const [unverified] = await mod.runRemoteCheckin(
+        { accounts, providers, providerId: "traecli", mode: "claim" },
+        {
+          ...deps,
+          httpRequest: async (req) => {
+            if (req.url.endsWith("/status")) return ok({ code: 0, checked_in: false });
+            if (req.url.endsWith("/claim")) claims++;
+            return ok(claim);
+          },
+        },
+      );
+      expect(claims).toBe(1);
+      expect(unverified?.status).toBe("error");
+    }
 
     // 3) Cross-host dedup skips HTTP and tags sharedWithHostLabel.
     const callsBeforeCrossDedup = httpRequest.mock.calls.length;

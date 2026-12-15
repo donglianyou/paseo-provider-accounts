@@ -1,19 +1,67 @@
 import {
   useHosts,
+  useRpc,
   useTranslation,
   type PluginClientContext,
   type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { useCallback, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { findBrowserHost, openBrowserHostAccounts } from "./client/web";
 import { messages } from "./client/messages";
 import { AccountsScreen, AccountsSettingsScreen } from "./client/manager-screen";
+
+import {
+  getRuntimeBundleRpc,
+  reserveRemoteCheckinRpc,
+  saveFleetCheckinRpc,
+} from "./shared/contracts";
+import { runScheduledRemoteCheckin } from "./client/remote-checkin";
+import { stageRuntimeBundleViaPaseoClient } from "./client/remote-exec";
 
 function AccountsSidebarItem({ currentScreen, host, layout, openScreen }: PluginSidebarItemProps) {
   const { t } = useTranslation(messages);
   const hosts = useHosts();
   const opening = useRef(false);
+  const reserve = useRpc(reserveRemoteCheckinRpc);
+  const save = useRpc(saveFleetCheckinRpc);
+  const getBundle = useRpc(getRuntimeBundleRpc);
+  const currentHosts = useRef(hosts);
+  currentHosts.current = hosts;
+
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      let bundle: Awaited<ReturnType<typeof getBundle>> | undefined;
+      for (const target of currentHosts.current) {
+        if (stopped) return;
+        if (target.serverId === host.id || target.status !== "online") continue;
+        try {
+          const state = await reserve({ serverId: target.serverId });
+          if (!state || stopped) continue;
+          const result = await runScheduledRemoteCheckin(
+            target,
+            { id: host.id, label: host.label },
+            state,
+            async () => {
+              bundle ??= await getBundle({});
+              await stageRuntimeBundleViaPaseoClient(target.serverId, bundle);
+            },
+          );
+          if (result) await save({ hosts: [result], checkedAt: result.checkedAt });
+        } catch {
+          // The scheduling host may have disconnected. Retry on the next tick.
+        }
+      }
+      if (!stopped) timer = setTimeout(tick, 5 * 60 * 1000);
+    };
+    timer = setTimeout(tick, 15_000);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [host.id, host.label, reserve, save, getBundle]);
 
   const openAccounts = useCallback(async () => {
     if (opening.current) return;

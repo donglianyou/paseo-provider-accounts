@@ -9,8 +9,9 @@ export async function readProvidersFromDisk(
   const raw = await readFile(path.join(paseoHome, "config.json"), "utf8");
   const parsed = JSON.parse(raw) as {
     agents?: { providers?: Record<string, RawProviderConfig> };
+    providers?: Record<string, RawProviderConfig>;
   };
-  return parsed?.agents?.providers ?? {};
+  return parsed?.agents?.providers ?? parsed?.providers ?? {};
 }
 
 export async function writeFileAtomic(filePath: string, content: string): Promise<void> {

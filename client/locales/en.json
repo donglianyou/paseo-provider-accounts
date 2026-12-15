@@ -857,7 +857,7 @@
     "toastAccountError": "{{label}}: check-in failed. {{detail}}",
     "remoteReady": "Remote ready",
     "hostOffline": "Host offline",
-    "remoteHint": "One-click check-in and points claiming run directly on {{host}}. Daily automatic scheduling runs on {{pluginHost}}.",
+    "remoteHint": "{{host}} follows its own schedule when the plugin is installed. Otherwise {{pluginHost}} schedules check-ins. App-only connections need an online client.",
     "inspectAll": "Check points",
     "runFleetAll": "Check in all hosts",
     "claimPointsNow": "Claim points",

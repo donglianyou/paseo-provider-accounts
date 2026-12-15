@@ -857,7 +857,7 @@
     "toastAccountError": "{{label}}：签到失败。{{detail}}",
     "remoteReady": "远程一键可用",
     "hostOffline": "主机离线",
-    "remoteHint": "当前在 {{host}} 上支持直接一键签到与领取积分；每日定时自动签到由 {{pluginHost}} 执行。",
+    "remoteHint": "{{host}} 已安装插件时按本机设置签到。未安装时由 {{pluginHost}} 调度。仅在 App 中配对的主机需保持客户端在线。",
     "inspectAll": "查询积分",
     "runFleetAll": "全主机一键签到",
     "claimPointsNow": "领取积分",

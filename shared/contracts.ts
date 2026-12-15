@@ -1640,6 +1640,7 @@ export function isTraeCheckinProviderId(id: string | undefined | null): boolean 
     normalized === "trae" ||
     normalized === "trae-cn" ||
     normalized === "traecli" ||
+    normalized.startsWith("traecli-") ||
     normalized.startsWith("trae-")
   );
 }
@@ -1710,6 +1711,12 @@ export const getCheckinStateRpc = defineRpc({
   name: "accounts.checkin.state",
   input: z.object({}),
   output: CheckinStateOutputSchema,
+});
+
+export const reserveRemoteCheckinRpc = defineRpc({
+  name: "accounts.checkin.remote.reserve",
+  input: z.object({ serverId: z.string().min(1) }),
+  output: CheckinStateOutputSchema.nullable(),
 });
 
 export const updateCheckinSettingsRpc = defineRpc({

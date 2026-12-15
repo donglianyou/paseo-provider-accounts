@@ -857,7 +857,7 @@
     "toastAccountError": "{{label}}: チェックインに失敗しました。{{detail}}",
     "remoteReady": "リモート実行可",
     "hostOffline": "ホストオフライン",
-    "remoteHint": "{{host}} 上でワンクリックのチェックインとポイント受取を直接実行できます。毎日の自動スケジュールは {{pluginHost}} で動作します。",
+    "remoteHint": "プラグインがある場合は {{host}} の設定で、ない場合は {{pluginHost}} の設定でチェックインします。アプリのみで接続した場合はクライアントをオンラインにしてください。",
     "inspectAll": "ポイント確認",
     "runFleetAll": "全ホスト一括チェックイン",
     "claimPointsNow": "ポイント受取",

@@ -17,6 +17,7 @@ import {
   exportQoderAuthRpc,
   exportWorkBuddyAuthRpc,
   getCheckinStateRpc,
+  reserveRemoteCheckinRpc,
   getRuntimeBundleRpc,
   importAntigravityAuthRpc,
   importMiniMaxAuthRpc,
@@ -266,6 +267,11 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getCheckinStateRpc, async (_input, { paseo }) => {
     checkinManager.attachPaseo(paseo);
     return checkinManager.getState();
+  });
+
+  server.handle(reserveRemoteCheckinRpc, ({ serverId }, { paseo }) => {
+    checkinManager.attachPaseo(paseo);
+    return checkinManager.reserveRemoteCheckin(serverId);
   });
 
   server.handle(updateCheckinSettingsRpc, async (input, { paseo }) => {

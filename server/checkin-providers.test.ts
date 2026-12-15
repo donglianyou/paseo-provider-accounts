@@ -77,7 +77,9 @@ function okJson(body: unknown, status = 200): CheckinHttpResponse {
 describe("getAccountCheckinCapability", () => {
   test("recognizes other-custom provider IDs matching supported domestic check-in providers", () => {
     expect(
-      getAccountCheckinCapability(makeAccount({ id: "traecli", kind: "other-custom", domesticPreset: null })),
+      getAccountCheckinCapability(
+        makeAccount({ id: "traecli-work", kind: "other-custom", domesticPreset: null }),
+      ),
     ).toEqual({ supported: true, kind: "trae-cn" });
     expect(
       getAccountCheckinCapability(makeAccount({ id: "workbuddy", kind: "other-custom", domesticPreset: null })),
@@ -681,6 +683,31 @@ describe("executeAccountCheckin", () => {
       deps: { httpRequest: blockedHttp, homedir: () => home },
     });
     expect(blocked.status).toBe("blocked");
+
+    for (const verified of [true, false]) {
+      let claims = 0;
+      const result = await executeAccountCheckin({
+        account: makeAccount({ id: "traecli", domesticPreset: "trae" }),
+        config: { env: { TRAE_CN_STORAGE_PATH: storagePath } },
+        dayKey: "2026-12-06",
+        timezone: "Asia/Shanghai",
+        deps: {
+          httpRequest: async (req) => {
+            if (req.url.endsWith("/status")) {
+              return okJson({ code: 0, data: { checked_in: verified && claims > 0, credits: 50 } });
+            }
+            if (req.url.endsWith("/claim")) {
+              claims++;
+              return okJson({ code: 9074, message: "当前参与用户太多，请稍后再试" });
+            }
+            return okJson({});
+          },
+        },
+      });
+      expect(claims).toBe(1);
+      expect(result.status).toBe(verified ? "already_checked_in" : "error");
+      expect(result.rewardAmount).toBe(verified ? 50 : undefined);
+    }
   });
 
   test("Relay supports inspect without POST, USD balance capture, cookie vs bearer, path fallback, and Cloudflare challenge blocking", async () => {

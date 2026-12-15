@@ -857,7 +857,7 @@
     "toastAccountError": "{{label}} : échec de l'enregistrement. {{detail}}",
     "remoteReady": "Prêt à distance",
     "hostOffline": "Hôte hors ligne",
-    "remoteHint": "L'enregistrement en un clic et la réclamation des points s'exécutent directement sur {{host}}. La planification quotidienne automatique tourne sur {{pluginHost}}.",
+    "remoteHint": "Avec le plugin, {{host}} suit son propre horaire. Sinon, {{pluginHost}} gère la planification. Les connexions propres à l’application nécessitent un client en ligne.",
     "inspectAll": "Vérifier les points",
     "runFleetAll": "Enregistrer tous les hôtes",
     "claimPointsNow": "Réclamer les points",

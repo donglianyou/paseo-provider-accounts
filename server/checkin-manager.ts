@@ -1,3 +1,7 @@
+import { runScheduledRemoteCheckin } from "../shared/remote-checkin";
+import { stageRuntimeBundle } from "../shared/remote-exec";
+import { buildRuntimeBundle } from "./runtime-bundle";
+import { isLegacyUnverifiedQoderAlready, shouldSkipCheckin } from "../shared/checkin-schedule";
 import { readFile } from "node:fs/promises";
 import { readProvidersFromDisk, writeFileAtomic } from "./account-storage";
 import os from "node:os";
@@ -29,7 +33,6 @@ type PaseoApi = PluginHandlerContext["paseo"];
 const DEFAULT_POLL_INTERVAL_MS = 5 * 60 * 1000;
 const DEFAULT_STARTUP_DELAY_MS = 15 * 1000;
 const DEFAULT_STAGGER_MAX_MS = 4 * 1000;
-const ERROR_RETRY_COOLDOWN_MS = 60 * 60 * 1000;
 
 const PersistedCheckinStateSchema = z.object({
   version: z.literal(1).default(1),
@@ -222,36 +225,6 @@ function defaultState(): PersistedCheckinState {
   };
 }
 
-function isLegacyUnverifiedQoderAlready(record: AccountCheckinRecord | undefined): boolean {
-  return Boolean(
-    record &&
-      record.status === "already_checked_in" &&
-      record.rewardAmount === undefined &&
-      (record.providerKind === "qoder" || record.providerKind === "qoder-cn"),
-  );
-}
-
-function isDoneForToday(
-  record: AccountCheckinRecord | undefined,
-  todayKey: string,
-  nowMs: number,
-  scheduled: boolean,
-): boolean {
-  if (!record || record.dayKey !== todayKey) return false;
-  if (record.status === "pending") return false;
-  if (isLegacyUnverifiedQoderAlready(record)) return false;
-  if (!scheduled && (record.status === "error" || record.status === "auth_expired")) {
-    return false;
-  }
-  if (record.status === "error" && scheduled) {
-    const checkedMs = Date.parse(record.checkedAt);
-    if (Number.isFinite(checkedMs) && nowMs - checkedMs >= ERROR_RETRY_COOLDOWN_MS) {
-      return false;
-    }
-  }
-  return true;
-}
-
 function mergeInspectedRecord(
   previous: AccountCheckinRecord | undefined,
   next: AccountCheckinRecord,
@@ -261,6 +234,7 @@ function mergeInspectedRecord(
     previous &&
     previous.dayKey === todayKey &&
     previous.status === "claimed" &&
+    previous.dedupKey === next.dedupKey &&
     next.status === "already_checked_in"
   ) {
     return {
@@ -325,6 +299,8 @@ export class CheckinManager {
   private saveChain: Promise<void> = Promise.resolve();
   private readonly activeSweeps = new Map<CheckinMode, Promise<AccountCheckinRecord[]>>();
   private readonly inflightProviders = new Map<string, Promise<AccountCheckinRecord>>();
+  private remoteSweep?: Promise<void>;
+  private readonly remoteReservations = new Map<string, number>();
   private started = false;
   private disposed = false;
   private startupTimer: ReturnType<typeof setTimeout> | null = null;
@@ -464,6 +440,19 @@ export class CheckinManager {
     return this.buildStateOutput();
   }
 
+  // Multiple app windows can see the same host. Expire reservations if a window disconnects.
+  async reserveRemoteCheckin(serverId: string): Promise<CheckinStateOutput | null> {
+    await this.ensureLoaded();
+    if (!this.state.enabled || this.disposed) return null;
+    const now = this.now();
+    const tz = safeTimeZone(this.state.timezone);
+    if (getMinutesInTimezone(now, tz) < parseScheduleMinutes(this.state.scheduleTime).total)
+      return null;
+    if ((this.remoteReservations.get(serverId) ?? 0) > now.getTime()) return null;
+    this.remoteReservations.set(serverId, now.getTime() + DEFAULT_POLL_INTERVAL_MS);
+    return this.buildStateOutput();
+  }
+
   async runScheduledTick(): Promise<AccountCheckinRecord[]> {
     if (this.disposed) return [];
     await this.ensureLoaded();
@@ -477,8 +466,48 @@ export class CheckinManager {
     }
 
     const paseo = this.paseo ?? createDiskFallbackPaseo(resolvePaseoHome(this.deps));
-    const res = await this.executeSweep(paseo, { force: false, scheduled: true, mode: "claim" });
-    return res;
+    // Prefer local results for deduplication, but a broken local provider list must not block other hosts.
+    try {
+      return await this.executeSweep(paseo, { force: false, scheduled: true, mode: "claim" });
+    } finally {
+      if (this.paseo?.hosts?.list && !this.disposed) {
+        this.remoteSweep ??= this.checkConnectedHosts(this.paseo).finally(() => {
+          this.remoteSweep = undefined;
+        });
+        await this.remoteSweep;
+      }
+    }
+  }
+
+  private async checkConnectedHosts(paseo: PaseoApi): Promise<void> {
+    const directory = await paseo.hosts.list().catch(() => null);
+    if (!directory) return;
+    for (const host of directory.hosts) {
+      const id = host.serverId;
+      if (!id || !host.enabled || host.status !== "online" || id === directory.self.serverId)
+        continue;
+      const state = await this.reserveRemoteCheckin(id);
+      if (!state) continue;
+      try {
+        const client = await paseo.hosts.client(id);
+        try {
+          const snapshot = await runScheduledRemoteCheckin(
+            () => client,
+            { serverId: id, label: host.label || id, status: host.status },
+            { id: directory.self.serverId, label: directory.self.label },
+            state,
+            async () => stageRuntimeBundle(() => client, id, await buildRuntimeBundle(paseo)),
+          );
+          if (snapshot)
+            await this.saveFleetSnapshot({ hosts: [snapshot], checkedAt: snapshot.checkedAt });
+        } finally {
+          await client.dispose();
+        }
+      } catch {
+        // Allow an app with a separate connection to pick up this host.
+        this.remoteReservations.delete(id);
+      }
+    }
   }
 
   async runCheckin(
@@ -552,7 +581,7 @@ export class CheckinManager {
         if (
           !inspectOnly &&
           !opts.force &&
-          isDoneForToday(this.state.records[acc.id], todayKey, nowMs, opts.scheduled)
+          shouldSkipCheckin(this.state.records[acc.id], todayKey, nowMs, opts.scheduled)
         ) {
           return false;
         }
@@ -664,6 +693,7 @@ export class CheckinManager {
       this.pollTimer = null;
     }
     await Promise.allSettled([
+      this.remoteSweep,
       ...this.activeSweeps.values(),
       ...this.inflightProviders.values(),
       this.saveChain,

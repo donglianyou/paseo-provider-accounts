@@ -857,7 +857,7 @@
     "toastAccountError": "{{label}}: error al registrar. {{detail}}",
     "remoteReady": "Listo en remoto",
     "hostOffline": "Host sin conexión",
-    "remoteHint": "El registro en un clic y el reclamo de puntos se ejecutan directamente en {{host}}. La programación diaria automática corre en {{pluginHost}}.",
+    "remoteHint": "Con el complemento, {{host}} usa su propio horario. Si no, lo programa {{pluginHost}}. Las conexiones exclusivas de la app requieren un cliente en línea.",
     "inspectAll": "Consultar puntos",
     "runFleetAll": "Registrar todos los hosts",
     "claimPointsNow": "Reclamar puntos",

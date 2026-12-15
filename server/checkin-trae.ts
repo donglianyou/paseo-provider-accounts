@@ -1,3 +1,4 @@
+import { isTraeBusy } from "../shared/checkin-schedule";
 import { createDecipheriv, createHash, timingSafeEqual } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
@@ -371,14 +372,16 @@ export async function executeTraeCheckin(
 
   try {
     // 1) Status check + pre-claim credits balance
-    const [statusRes, balanceBefore] = await Promise.all([
+    const readStatus = () =>
       httpRequest({
         url: `${TRAE_CN_API_ORIGIN}/trae/api/v2/ug/checkin_credits/status`,
         method: "POST",
         headers,
         body: { req_source: 1 },
         route,
-      }),
+      });
+    const [statusRes, balanceBefore] = await Promise.all([
+      readStatus(),
       fetchTraeCreditsBalance(ctx, headers),
     ]);
     const balanceSameFields =
@@ -418,7 +421,14 @@ export async function executeTraeCheckin(
         message: statusMsg ?? "TRAE CN session expired. Please sign in again.",
       });
     }
-    if (statusCode === 9090 || statusPayload.enable === false) {
+    if (isTraeBusy(statusMsg)) {
+      return makeRecord(ctx, "trae-cn", "error", {
+        dedupKey,
+        ...balanceSameFields,
+        message: statusMsg,
+      });
+    }
+    if (statusCode === 9090 || (statusPayload.enable === false && !statusCode)) {
       return makeRecord(ctx, "trae-cn", "no_campaign", {
         dedupKey,
         ...balanceSameFields,
@@ -457,6 +467,16 @@ export async function executeTraeCheckin(
       });
     }
 
+    if (
+      statusPayload.checked_in !== false &&
+      !(statusPayload.checked_in === undefined && statusPayload.enable === true)
+    ) {
+      return makeRecord(ctx, "trae-cn", "error", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "TRAE CN did not return a check-in status.",
+      });
+    }
     if (inspectOnly) {
       return makeRecord(ctx, "trae-cn", "pending", {
         dedupKey,
@@ -513,19 +533,54 @@ export async function executeTraeCheckin(
         message: claimMsg ?? "TRAE CN check-in campaign is not active.",
       });
     }
-    if (claimCode === 9095 || claimCode === 9074) {
+    const busy = isTraeBusy(claimMsg);
+    if (!busy && (claimCode === 9095 || claimCode === 9074)) {
       return makeRecord(ctx, "trae-cn", "blocked", {
         dedupKey,
         ...balanceSameFields,
         message: claimMsg ?? "Device daily check-in limit reached.",
       });
     }
-    if (
+    const confirmed =
       claimHasJson &&
       claimRes.status >= 200 &&
       claimRes.status < 300 &&
-      (claimCode === 0 || claimCode === undefined)
-    ) {
+      !busy &&
+      claimPayload.success !== false &&
+      claimBody.success !== false &&
+      claimPayload.checked_in !== false &&
+      (claimCode === 0 ||
+        (claimBody.code === undefined &&
+          claimPayload.code === undefined &&
+          (claimPayload.checked_in === true || claimPayload.success === true)));
+    if (!confirmed && (busy || claimCode === undefined || claimCode === 0)) {
+      // A concurrent desktop or host may have claimed it. Only query status here.
+      const check = await readStatus();
+      if (check.isChallenge) {
+        return makeRecord(ctx, "trae-cn", "blocked", {
+          dedupKey,
+          message: "TRAE CN check-in blocked by anti-bot challenge.",
+        });
+      }
+      const body = asRow(check.body);
+      const data = asRow(body.data);
+      const payload = Object.keys(data).length ? data : body;
+      const code = body.code ?? payload.code;
+      if (
+        check.status >= 200 &&
+        check.status < 300 &&
+        (code === undefined || asNumber(code) === 0) &&
+        payload.checked_in === true
+      ) {
+        const credits = asNumber(payload.credits ?? body.credits);
+        return makeRecord(ctx, "trae-cn", "already_checked_in", {
+          dedupKey,
+          ...(credits !== undefined ? { rewardAmount: credits, rewardUnit: "credits" } : {}),
+          message: "Already checked in today.",
+        });
+      }
+    }
+    if (confirmed) {
       const balanceAfter = await readBalanceAfterClaim(
         () => fetchTraeCreditsBalance(ctx, headers),
         balanceBefore,
