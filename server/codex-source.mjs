@@ -7,6 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   CREATE_SOURCE_DIRECTORY,
@@ -395,21 +396,38 @@ if (!usePaseo && shouldPassthroughToLocalCodex()) {
     executorHome = await creatingExecutorHome;
     if (stopping) return;
     const localExecutor = resolveLocalCodexBinary(settings?.executor);
-    executor = spawn(
-      localExecutor,
-      [
-        "exec-server",
-        "--listen",
-        "ws://127.0.0.1:0",
-        "--ws-auth",
-        "capability-token",
-        "--ws-token-sha256",
-        digest,
-      ],
-      { env: { ...isolatedEnv, CODEX_HOME: executorHome }, stdio: ["pipe", "pipe", "inherit"] },
-    );
-    const executorLines = createInterface({ input: executor.stdout });
-    const port = await waitForLine(executorLines, executor, "ws://127.0.0.1:");
+    function startExecutor(command, prefix = []) {
+      executor = spawn(
+        command,
+        [
+          ...prefix,
+          "exec-server",
+          "--listen",
+          "ws://127.0.0.1:0",
+          "--ws-auth",
+          "capability-token",
+          "--ws-token-sha256",
+          digest,
+        ],
+        { env: { ...isolatedEnv, CODEX_HOME: executorHome }, stdio: ["pipe", "pipe", "inherit"] },
+      );
+      const lines = createInterface({ input: executor.stdout });
+      return waitForLine(lines, executor, "ws://127.0.0.1:");
+    }
+    const port = await startExecutor(localExecutor).catch((error) => {
+      if (error.code !== "ENOENT" || localExecutor !== "codex") throw error;
+      // A staged launcher can run without the plugin or its npm dependencies.
+      const cli = fileURLToPath(
+        new URL("../node_modules/@openai/codex/bin/codex.js", import.meta.url),
+      );
+      if (!existsSync(cli)) {
+        throw new Error(
+          "Codex CLI is missing on the target host. Update Provider Accounts there or install Codex CLI.",
+          { cause: error },
+        );
+      }
+      return startExecutor(process.execPath, [cli]);
+    });
     if (!/^\d+$/.test(port)) throw new Error("Codex executor did not return a valid port.");
     async function startBridgeConnection(retry) {
       const suffix = `codex-link-${randomBytes(8).toString("hex")}`;

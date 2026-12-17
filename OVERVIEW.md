@@ -30,7 +30,7 @@ Each installed host follows its own schedule. Hosts without the plugin must be o
 
 ### Use Codex across hosts
 
-Install and enable Provider Accounts 1.4.0 or later on the source and target, and on the connecting host if you use one. Install compatible Codex CLIs on both endpoints. Sign in with ChatGPT on the source, choose **Send to other hosts** on that account, and select the target where your workspace lives.
+Install and enable Provider Accounts 1.4.0 or later on the source and target, and on the connecting host if you use one. Install a compatible Codex CLI on the source. On the target, Provider Accounts 1.4.2 and later can use its own Codex CLI for workspace execution if the default `codex` command is missing. If you configured a specific executable path, keep it available. Sign in with ChatGPT on the source, choose **Send to other hosts** on that account, and select the target where your workspace lives.
 
 New links prefer an existing Paseo connection. Either daemon can have the other registered, or a third daemon can have both registered. For example, a MacBook with connections to both servers can carry the session between them. Each connection needs `daemon.manage` permission. Saving both hosts in the app alone does not register them with a daemon.
 

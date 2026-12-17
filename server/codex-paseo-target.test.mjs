@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -66,10 +66,10 @@ async function fixture(serverId = ids.targetId) {
   return { home, server, accepted };
 }
 
-function run(home, mode, extra = {}) {
+function run(home, mode, extra = {}, launcher = runtime) {
   const child = spawn(
     process.execPath,
-    [runtime, mode === "version" ? "--version" : "app-server"],
+    [launcher, mode === "version" ? "--version" : "app-server"],
     {
       env: {
         HOME: home,
@@ -268,6 +268,56 @@ test("a stalled bridge handshake times out without replaying the request", async
   const closed = once(socket, "close");
   await expect(connected).rejects.toThrow(/timed out/i);
   await closed;
+});
+
+test("a target without codex on PATH starts the plugin executor before opening the source", async () => {
+  const { home, accepted } = await fixture();
+  const { result } = run(home, "app", {
+    PATH: home,
+    PASEO_ORIGINAL_COMMAND: JSON.stringify(["codex"]),
+  });
+  const { socket, hello } = await Promise.race([
+    accepted,
+    result.then(({ stderr }) => {
+      throw new Error(stderr);
+    }),
+  ]);
+  expect(hello).toEqual({ ...ids, token: "test-token", mode: "app" });
+  send(socket, { type: "close", error: "Source offline" });
+  expect(await result).toMatchObject({
+    code: 1,
+    stderr: expect.stringContaining("Source offline"),
+  });
+});
+
+test("missing custom executor paths fail without substituting the plugin CLI", async () => {
+  const { home } = await fixture();
+  const custom = path.join(home, "missing", "codex");
+  expect(
+    await run(home, "app", { PASEO_ORIGINAL_COMMAND: JSON.stringify([custom]) }).result,
+  ).toMatchObject({ code: 1, stderr: expect.stringContaining(custom) });
+});
+
+test("standalone targets without either CLI explain where to install Codex", async () => {
+  const { home } = await fixture();
+  const dir = path.join(home, "runtime");
+  await mkdir(dir);
+  for (const file of ["codex-source.mjs", "codex-source-input.mjs"]) {
+    await copyFile(path.join(path.dirname(runtime), file), path.join(dir, file));
+  }
+  const { result } = run(
+    home,
+    "app",
+    {
+      PATH: home,
+      PASEO_ORIGINAL_COMMAND: JSON.stringify(["codex"]),
+    },
+    path.join(dir, "codex-source.mjs"),
+  );
+  expect(await result).toMatchObject({
+    code: 1,
+    stderr: expect.stringContaining("Codex CLI is missing on the target host"),
+  });
 });
 
 test.skipIf(process.platform === "win32")(

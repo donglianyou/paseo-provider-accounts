@@ -1,6 +1,6 @@
 {
   "name": "paseo-provider-accounts",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "Manage agent accounts, switch between official and relay endpoints, and use a signed-in Codex account across Paseo hosts.",
   "license": "MIT",
   "type": "module",
@@ -37,6 +37,7 @@
     "url": "git+https://github.com/donglianyou/paseo-provider-accounts.git"
   },
   "dependencies": {
-    "@getpaseo/client": "0.21.4"
+    "@getpaseo/client": "0.21.4",
+    "@openai/codex": "0.177.4"
   }
 }
