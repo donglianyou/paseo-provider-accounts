@@ -232,7 +232,7 @@ async function resolveMiniMaxCredentials(
   }
 
   const apiKey = asString(env.MINIMAX_API_KEY) || yamlApiKey;
-  return { creds: null, hasApiKeyOnly: Boolean(apiKey && apiKey.startsWith("sk-cp-")) };
+  return { creds: null, hasApiKeyOnly: Boolean(apiKey) };
 }
 
 function md5Hex(value: string): string {
@@ -295,6 +295,7 @@ async function fetchMiniMaxAccountInfo(
   const route = accountHttpRoute(ctx.account);
   const platform = resolvePlatform(ctx.deps);
   const nowMs = resolveNow(ctx.deps).getTime();
+  let realUserId: string | undefined;
   try {
     const infoUrl = buildMiniMaxAgentUrl(creds.region, "/v1/api/user/info", nowMs, platform);
     const infoRes = await httpRequest({
@@ -313,8 +314,11 @@ async function fetchMiniMaxAccountInfo(
     const userInfo = asRow(
       infoData.userInfo ?? infoData.user_info ?? infoBody.userInfo ?? infoBody.user_info,
     );
-    const realUserId = asString(userInfo.realUserID) || asString(userInfo.real_user_id);
+    realUserId = asString(userInfo.realUserID) || asString(userInfo.real_user_id);
     if (!realUserId) return {};
+    if (reuseDedupRecord(ctx, "minimax", `minimax:${creds.region}:${realUserId}`)) {
+      return { userId: realUserId };
+    }
 
     const extraNow = resolveNow(ctx.deps).getTime();
     const extraUrl = buildMiniMaxAgentUrl(
@@ -354,7 +358,7 @@ async function fetchMiniMaxAccountInfo(
       ...(creditNum !== undefined && creditNum >= 0 ? { balance: roundBalance(creditNum, 2) } : {}),
     };
   } catch {
-    return {};
+    return { userId: realUserId };
   }
 }
 
@@ -365,7 +369,7 @@ export async function executeMiniMaxCheckin(
   const { creds, hasApiKeyOnly } = await resolveMiniMaxCredentials(ctx, env);
 
   if (!creds) {
-    return makeRecord(ctx, "minimax", "unsupported", {
+    return makeRecord(ctx, "minimax", hasApiKeyOnly ? "unsupported" : "auth_expired", {
       message: hasApiKeyOnly
         ? "MiniMax daily check-in requires an OAuth login (API key accounts are unsupported)."
         : "No MiniMax OAuth credentials found.",
@@ -385,8 +389,6 @@ export async function executeMiniMaxCheckin(
   const reused = reuseDedupRecord(ctx, "minimax", dedupKey);
   if (reused) return reused;
 
-  const origin = creds.region === "global" ? "https://agent.minimax.io" : "https://agent.minimax.cn";
-  const tz = encodeURIComponent(ctx.timezone || "Asia/Shanghai");
   const httpRequest = resolveHttpRequest(ctx.deps);
   const route = accountHttpRoute(ctx.account);
   const headers = { Authorization: `Bearer ${creds.accessToken}` };
@@ -394,18 +396,39 @@ export async function executeMiniMaxCheckin(
 
   try {
     // 1) Check status and capture pre-claim credits balance + stable realUserId
-    const [statusRes, accountInfo] = await Promise.all([
-      httpRequest({
-        url: `${origin}/minimax-cloud/api/v1/signin/status?timezone_id=${tz}`,
-        method: "GET",
-        headers,
-        route,
-      }),
-      fetchMiniMaxAccountInfo(ctx, creds),
-    ]);
+    const accountInfo = await fetchMiniMaxAccountInfo(ctx, creds);
     if (accountInfo.userId) {
       dedupKey = `minimax:${creds.region}:${accountInfo.userId}`;
+      const shared = reuseDedupRecord(ctx, "minimax", dedupKey);
+      if (shared) return shared;
     }
+    const signIn = (action: "claim" | "status") => {
+      const requestTime = resolveNow(ctx.deps).getTime();
+      const url = buildMiniMaxAgentUrl(
+        creds.region,
+        `/minimax-cloud/api/v1/signin/${action}`,
+        requestTime,
+        resolvePlatform(ctx.deps),
+        accountInfo.userId,
+      );
+      url.searchParams.set("device_platform", "web");
+      url.searchParams.set("is_desktop", "1");
+      url.searchParams.set("desktop_version", "0.8.4");
+      const claim = action === "claim";
+      return httpRequest({
+        url: url.href,
+        method: claim ? "POST" : "GET",
+        headers: {
+          ...headers,
+          Accept: "application/json",
+          ...miniMaxSignedHeaders(url, requestTime, "{}", claim),
+        },
+        ...(claim ? { body: {} } : {}),
+        route,
+      });
+    };
+    const readStatus = () => signIn("status");
+    const statusRes = await readStatus();
     const balanceBefore = accountInfo.balance;
     const balanceSameFields =
       balanceBefore !== undefined
@@ -454,9 +477,7 @@ export async function executeMiniMaxCheckin(
     const statusData = asRow(statusBody.data);
     const days = Array.isArray(statusData.days) ? statusData.days.map(asRow) : [];
 
-    const claimableDay =
-      days.find((d) => d.is_today === true && asNumber(d.status) === 2) ??
-      days.find((d) => asNumber(d.status) === 2);
+    const claimableDay = days.find((d) => d.is_today === true && asNumber(d.status) === 2);
 
     if (!claimableDay) {
       const alreadyDay = days.find((d) => d.is_today === true && asNumber(d.status) === 3);
@@ -481,6 +502,18 @@ export async function executeMiniMaxCheckin(
       });
     }
 
+    // A positive claim response followed by a stale panel must never cause
+    // another submission. Keep querying until the provider confirms the day.
+    const awaiting = () => ({
+      ...makeRecord(ctx, "minimax", "error", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "MiniMax has not confirmed today's reward. Check the status again later.",
+      }),
+      awaitingConfirmation: true,
+    });
+    if (ctx.completedByDedupKey?.get(dedupKey)?.awaitingConfirmation) return awaiting();
+
     if (inspectOnly) {
       const points = asNumber(claimableDay.points);
       const bonus = asNumber(claimableDay.bonus_points);
@@ -496,19 +529,15 @@ export async function executeMiniMaxCheckin(
       });
     }
 
-    if (dedupKey !== initialDedupKey) {
-      const reusedCanonical = reuseDedupRecord(ctx, "minimax", dedupKey);
-      if (reusedCanonical) return reusedCanonical;
-    }
-
     // 2) Claim today's check-in
-    const claimRes = await httpRequest({
-      url: `${origin}/minimax-cloud/api/v1/signin/claim?timezone_id=${tz}`,
-      method: "POST",
-      headers,
-      body: {},
-      route,
-    });
+    if (!accountInfo.userId) {
+      return makeRecord(ctx, "minimax", "error", {
+        dedupKey,
+        message: "Could not verify the MiniMax account. Please sign in again.",
+      });
+    }
+    const claimRes = await signIn("claim").catch(() => null);
+    if (!claimRes) return awaiting();
     if (claimRes.isChallenge) {
       return makeRecord(ctx, "minimax", "blocked", {
         dedupKey,
@@ -581,6 +610,27 @@ export async function executeMiniMaxCheckin(
       balanceBefore,
       ctx.deps,
     );
+    // A successful HTTP response can still leave today's reward unclaimed.
+    if (
+      claimResult !== 1 ||
+      balanceBefore === undefined ||
+      balanceAfter === undefined ||
+      balanceAfter <= balanceBefore
+    ) {
+      const check = await readStatus().catch(() => null);
+      if (!check) return awaiting();
+      const body = asRow(check.body);
+      const code = asRow(body.base_resp).status_code;
+      const updated = asRow(body.data).days;
+      const confirmed =
+        !check.isChallenge &&
+        check.status >= 200 &&
+        check.status < 300 &&
+        (code === undefined || asNumber(code) === 0) &&
+        Array.isArray(updated) &&
+        updated.map(asRow).some((day) => day.is_today === true && asNumber(day.status) === 3);
+      if (!confirmed) return awaiting();
+    }
     const derivedReward =
       rewardAmount ??
       (balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore
@@ -588,6 +638,7 @@ export async function executeMiniMaxCheckin(
         : undefined);
 
     return makeRecord(ctx, "minimax", "claimed", {
+      verified: true,
       dedupKey,
       ...(balanceBefore !== undefined ? { balanceBefore } : {}),
       ...(balanceAfter !== undefined ? { balanceAfter } : {}),

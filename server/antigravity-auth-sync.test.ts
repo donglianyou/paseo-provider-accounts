@@ -115,6 +115,25 @@ describe("antigravity-auth-sync", () => {
     await writeFile(tokenPath, token(owner.toUpperCase(), 2030));
     await ensureSyncedAntigravityAuth(env, opts);
     expect(JSON.parse(await readFile(snapshotPath, "utf8")).token.expiry).toContain("2030");
+
+    // A same-email file can be stale after a refresh on another host.
+    await writeFile(tokenPath, token(owner, 2001));
+    await ensureSyncedAntigravityAuth(env, { ...opts, execSsh: async () => token(owner, 2031) });
+    expect(JSON.parse(await readFile(tokenPath, "utf8")).token.expiry).toContain("2031");
+
+    await writeFile(tokenPath, token(owner, 2001));
+    await ensureSyncedAntigravityAuth(env, { ...opts, execSsh: async () => token("other@example.com", 2032) });
+    expect(JSON.parse(await readFile(tokenPath, "utf8")).token.expiry).toContain("2031");
+
+    await writeFile(tokenPath, token(owner, 2001));
+    await ensureSyncedAntigravityAuth(env, {
+      ...opts,
+      execSsh: async () => {
+        await writeFile(tokenPath, token(owner, 2034));
+        return token(owner, 2033);
+      },
+    });
+    expect(JSON.parse(await readFile(snapshotPath, "utf8")).token.expiry).toContain("2034");
   });
 
   test("exportAntigravityAuth and importAntigravityAuth work locally via deps", async () => {

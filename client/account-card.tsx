@@ -1,11 +1,12 @@
+import { checkinNotice } from "./checkin-summary";
+import { needsConfirmation } from "../shared/checkin-schedule";
 import { ResetControls } from "./reset-controls";
-import zhCN from "./locales/zh-CN.json";
 import { translateDiagnostic } from "./diagnostics";
 import { messages, type Translate } from "./messages";
 import { openExternalUrl, useTranslation } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useContext, useCallback, useEffect, useRef, useState } from "react";
+import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import {
   DOMESTIC_ACP_PRESETS,
@@ -21,7 +22,7 @@ import {
   type LoginMethod,
   type ManagedAccount,
 } from "../shared/contracts";
-import { quotaLines, safeUsageUrl } from "./quota-display";
+import { isEmptyQoderCatalog, quotaRows, safeUsageUrl } from "./quota-display";
 import {
   ActionButton,
   CompactLayout,
@@ -88,6 +89,33 @@ const cardStyles = StyleSheet.create({
   errorText: {
     fontSize: 12,
     lineHeight: 16,
+  },
+  quotaPanel: {
+    padding: 12,
+    gap: 10,
+    borderWidth: 1,
+    borderRadius: 10,
+  },
+  quotaList: { gap: 12 },
+  quotaItem: { gap: 6 },
+  quotaLine: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    columnGap: 12,
+    rowGap: 3,
+  },
+  quotaValue: {
+    maxWidth: "100%",
+    fontWeight: "600",
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  quotaTrack: {
+    height: 5,
+    borderRadius: 3,
+    overflow: "hidden",
   },
   metaRow: {
     flexDirection: "row",
@@ -207,6 +235,8 @@ function resolveCheckinVisual(
       ? { label: t("checkin.statusAutoPaused"), tone: "muted", detail: null }
       : { label: t("checkin.statusNotCheckedToday"), tone: "muted", detail: null };
   }
+  const notice = checkinNotice(record, t);
+  if (notice) return notice;
   const reward = formatCheckinRewardAmount(record, locale);
   const balance = formatCheckinBalance(record, locale, t);
   const streak =
@@ -310,15 +340,10 @@ function resolveStatusPill(account: ManagedAccount, t: Translate): { label: stri
   if (!account.enabled) {
     return { label: t("account.disabled"), tone: "muted" };
   }
-  if (
-    account.kind === "domestic-acp" &&
-    (account.domesticPreset === "qoder" || account.domesticPreset === "qoder-cn") &&
-    account.models.length === 0 &&
-    !account.hasConfiguredModels &&
-    account.providerError && [messages.resources.en, zhCN].some(
-      (resource) => account.providerError?.includes(resource.account.zeroModelsDiagnostic),
-    )
-  ) {
+  if (account.authState === "logged_out" && account.providerStatus === "error") {
+    return { label: t("account.signedOut"), tone: "warning" };
+  }
+  if (isEmptyQoderCatalog(account)) {
     return { label: t("account.noModelsAvailable"), tone: "danger" };
   }
   if (account.providerStatus === "error") {
@@ -467,7 +492,12 @@ export function AccountCard({
   const [quotaRevision, setQuotaRevision] = useState(0);
   const [checkingQuota, setCheckingQuota] = useState(false);
   const requestPending = useRef(false);
-  const eligible = isAccountQuotaEligible(account);
+  const initialRequested = useRef(false);
+  const emptyCatalog = isEmptyQoderCatalog(account);
+  // Some ACP versions reject session/new on an empty catalog. The SDK quota query still works.
+  const eligible =
+    isAccountQuotaEligible(account) ||
+    (emptyCatalog && account.enabled && account.authState === "unknown");
   const checkQuota = useCallback(async () => {
     if (!eligible || requestPending.current) return;
     requestPending.current = true;
@@ -489,7 +519,9 @@ export function AccountCard({
   }, [eligible, openQuotaOnHost, account.id, readQuota, toast, t, targetHostLabel]);
 
   useEffect(() => {
-    if (initialQuota && eligible && !openQuotaOnHost) {
+    if (!initialQuota) initialRequested.current = false;
+    if (initialQuota && eligible && !openQuotaOnHost && !initialRequested.current) {
+      initialRequested.current = true;
       onInitialQuotaStarted?.();
       void checkQuota();
     }
@@ -505,7 +537,45 @@ export function AccountCard({
     }
   }, [usageUrl, toast, t]);
   const visual = kindVisual(account, t);
-  const pill = resolveStatusPill(account, t);
+  const exhausted =
+    account.enabled && account.kind === "domestic-acp" && quota?.status === "exhausted";
+  const pill = exhausted
+    ? { label: t("account.quotaExhausted"), tone: "danger" as const }
+    : resolveStatusPill(account, t);
+  const quotaDetails = quota && eligible ? quotaRows(quota, locale, t, exhausted) : [];
+  const quotaStyles = useMemo(
+    () =>
+      StyleSheet.create({
+        panel: {
+          ...cardStyles.quotaPanel,
+          backgroundColor: theme.colors.surface0,
+          borderColor: theme.colors.border,
+        },
+        text: { ...cardStyles.quotaValue, color: theme.colors.foreground },
+        warning: { ...cardStyles.quotaValue, color: theme.colors.statusDanger },
+        time: { ...cardStyles.modelList, color: theme.colors.foregroundMuted },
+        track: { ...cardStyles.quotaTrack, backgroundColor: theme.colors.border },
+      }),
+    [theme.colors],
+  );
+  const summary = emptyCatalog
+    ? [account.accountEmail, account.planType].filter(Boolean).join(" · ")
+    : translateDiagnostic(t, account.authSummary);
+  let diagnostic = account.providerError ? translateDiagnostic(t, account.providerError) : null;
+  if (emptyCatalog && eligible) {
+    diagnostic = null;
+    if (!quota || quota.status === "unknown") diagnostic = t("account.checkModelQuota");
+    if (quota?.status === "available") diagnostic = t("account.refreshModelCatalog");
+    if (exhausted) diagnostic = t("account.waitForQuota");
+  }
+  const diagnosticStyle = [
+    cardStyles.errorText,
+    { color: emptyCatalog ? theme.colors.foregroundMuted : theme.colors.statusDanger },
+  ];
+  const trackColor = useMemo(
+    () => ({ false: theme.colors.border, true: theme.colors.accent }),
+    [theme.colors.border, theme.colors.accent],
+  );
   const checkinCapability = getAccountCheckinCapability(account);
   const autoCheckinEnabled = checkinState
     ? !checkinState.disabledAccountIds.includes(account.id)
@@ -600,36 +670,41 @@ export function AccountCard({
                 </Text>
                 <StatusPill label={pill.label} tone={pill.tone} theme={theme} />
               </View>
-              <Text
-                numberOfLines={2}
-                style={[cardStyles.subtitle, { color: theme.colors.foregroundMuted }]}
-              >
-                {translateDiagnostic(t, account.authSummary)}
-              </Text>
-              {account.providerError && account.enabled ? (
+              {summary && summary !== pill.label && summary !== diagnostic ? (
                 <Text
                   numberOfLines={2}
-                  style={[cardStyles.errorText, { color: theme.colors.statusDanger }]}
+                  style={[cardStyles.subtitle, { color: theme.colors.foregroundMuted }]}
                 >
-                  {translateDiagnostic(t, account.providerError)}
+                  {summary}
+                </Text>
+              ) : null}
+              {diagnostic && account.enabled ? (
+                <Text numberOfLines={emptyCatalog ? undefined : 3} style={diagnosticStyle}>
+                  {diagnostic}
                 </Text>
               ) : null}
             </View>
           </View>
-          {account.kind !== "other-custom" || account.extendsProvider ? <Switch
-            value={account.enabled}
-            disabled={busy}
-            trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-            thumbColor="#ffffff"
-            onValueChange={(next) => onToggle(account, next)}
-          /> : null}
+          {account.kind !== "other-custom" || account.extendsProvider ? (
+            <Switch
+              value={account.enabled}
+              disabled={busy}
+              trackColor={trackColor}
+              thumbColor="#ffffff"
+              onValueChange={(next) => onToggle(account, next)}
+            />
+          ) : null}
         </View>
 
         <View style={cardStyles.metaRow}>
           <MetaChip icon="Tag" text={`${visual.badge} · ${account.id}`} theme={theme} />
           {account.planType &&
           (isAntigravity || Boolean(account.codexSource) || Boolean(account.proxySource)) ? (
-            <MetaChip icon="Sparkles" text={translateDiagnostic(t, account.planType)} theme={theme} />
+            <MetaChip
+              icon="Sparkles"
+              text={translateDiagnostic(t, account.planType)}
+              theme={theme}
+            />
           ) : null}
           {(() => {
             const resolvedExpiry = resolveDisplayPlanExpiration(account, quota?.planExpiresAt);
@@ -743,29 +818,50 @@ export function AccountCard({
             ) : null}
           </View>
         ) : null}
-        {eligible && quota ? (
-          <Text accessibilityLiveRegion="polite" style={[cardStyles.subtitle, { color: theme.colors.foreground }]}>
-            {quotaLines(quota, locale, t).join("\n")}
-          </Text>
-        ) : null}
-        {quotaRevision > 0 &&
-        (isOfficialCodex || isOfficialClaude) &&
-        account.authState !== "api_key" ? (
-          <ResetControls
-            key={quotaRevision}
-            theme={theme}
-            target={{
-              provider: account.codexSource?.providerId ?? account.id,
-              serverId:
-                (account.codexSource?.serverId ?? activeHostId) === pluginHostId
-                  ? null
-                  : (account.codexSource?.serverId ?? activeHostId),
-            }}
-            label={account.label + " · " + (account.codexSource?.hostLabel ?? targetHostLabel)}
-            ensureRuntime={ensureRuntime}
-            refresh={checkQuota}
-            disabled={checkingQuota || busy}
-          />
+        {quotaDetails.length > 0 ? (
+          <View style={quotaStyles.panel}>
+            <View accessibilityLiveRegion="polite" style={cardStyles.quotaList}>
+              {quotaDetails.map(({ text, percent, reset, danger }) => {
+                const fill = {
+                  width: `${percent ?? 0}%` as const,
+                  height: "100%" as const,
+                  backgroundColor: theme.colors.accent,
+                };
+                return (
+                  <View key={JSON.stringify([text, reset])} style={cardStyles.quotaItem}>
+                    <View style={cardStyles.quotaLine}>
+                      <Text style={danger ? quotaStyles.warning : quotaStyles.text}>{text}</Text>
+                      {reset ? <Text style={quotaStyles.time}>{reset}</Text> : null}
+                    </View>
+                    {percent !== undefined ? (
+                      <View style={quotaStyles.track}>
+                        <View style={fill} />
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+            {quotaRevision > 0 &&
+            (isOfficialCodex || isOfficialClaude) &&
+            account.authState !== "api_key" ? (
+              <ResetControls
+                key={quotaRevision}
+                theme={theme}
+                target={{
+                  provider: account.codexSource?.providerId ?? account.id,
+                  serverId:
+                    (account.codexSource?.serverId ?? activeHostId) === pluginHostId
+                      ? null
+                      : (account.codexSource?.serverId ?? activeHostId),
+                }}
+                label={account.label + " · " + (account.codexSource?.hostLabel ?? targetHostLabel)}
+                ensureRuntime={ensureRuntime}
+                refresh={checkQuota}
+                disabled={checkingQuota || busy}
+              />
+            ) : null}
+          </View>
         ) : null}
       </View>
 
@@ -812,7 +908,11 @@ export function AccountCard({
                   icon="CalendarCheck"
                   variant={todayCheckinRecord?.status === "pending" ? "secondary" : "outline"}
                   loading={checkinBusy}
-                  disabled={busy}
+                  disabled={
+                    busy ||
+                    checkinBusy ||
+                    Boolean(todayCheckinRecord && needsConfirmation(todayCheckinRecord))
+                  }
                   theme={theme}
                   onPress={() => onRunCheckin(account)}
                 />
@@ -840,7 +940,7 @@ export function AccountCard({
                   <Switch
                     value={autoCheckinEnabled}
                     disabled={busy || checkinBusy}
-                    trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
+                    trackColor={trackColor}
                     thumbColor="#ffffff"
                     onValueChange={(next) => onToggleCheckin(account, next)}
                   />

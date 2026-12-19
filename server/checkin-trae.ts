@@ -260,13 +260,20 @@ async function resolveTraeDesktopSession(
   if (!token) return null;
 
   const account = asRow(authObj.account);
-  const userId =
-    asString(authObj.userId) ||
-    asString(authObj.user_id) ||
-    asString(authObj.uid) ||
-    asString(account.userId) ||
-    asString(storage.userId);
-
+  const userId = [
+    authObj.userId,
+    authObj.user_id,
+    authObj.uid,
+    account.userId,
+    account.user_id,
+    storage.userId,
+  ]
+    .map((value) =>
+      typeof value === "number" && Number.isSafeInteger(value) && value > 0
+        ? String(value)
+        : asString(value),
+    )
+    .find((value) => value && value !== "0");
   const expiredAtMs = parseTimestampMs(
     authObj.expiredAt ?? authObj.expiresAt ?? authObj.expired_at ?? authObj.expires_at,
   );
@@ -342,7 +349,7 @@ export async function executeTraeCheckin(
 
   const session = await resolveTraeDesktopSession(storagePath);
   if (!session) {
-    return makeRecord(ctx, "trae-cn", "unsupported", {
+    return makeRecord(ctx, "trae-cn", "auth_expired", {
       message: "TRAE CN desktop sign-in is required for daily check-in.",
     });
   }
@@ -413,6 +420,7 @@ export async function executeTraeCheckin(
       asString(statusBody.message) ||
       asString(statusBody.msg) ||
       asString(statusPayload.message) ||
+      asString(statusPayload.msg) ||
       asString(statusRes.rawText);
 
     if (statusCode === 1001 || statusCode === 1002) {
@@ -428,7 +436,10 @@ export async function executeTraeCheckin(
         message: statusMsg,
       });
     }
-    if (statusCode === 9090 || (statusPayload.enable === false && !statusCode)) {
+    if (
+      statusCode === 9090 ||
+      (statusPayload.enable === false && !statusCode && statusPayload.checked_in !== true)
+    ) {
       return makeRecord(ctx, "trae-cn", "no_campaign", {
         dedupKey,
         ...balanceSameFields,
@@ -444,6 +455,8 @@ export async function executeTraeCheckin(
     }
     if (
       !statusHasJson ||
+      statusBody.success === false ||
+      statusPayload.success === false ||
       statusRes.status < 200 ||
       statusRes.status >= 300 ||
       (statusCode !== undefined && statusCode !== 0)
@@ -467,21 +480,33 @@ export async function executeTraeCheckin(
       });
     }
 
-    if (
-      statusPayload.checked_in !== false &&
-      !(statusPayload.checked_in === undefined && statusPayload.enable === true)
-    ) {
+    if (statusPayload.checked_in !== false) {
       return makeRecord(ctx, "trae-cn", "error", {
         dedupKey,
         ...balanceSameFields,
         message: "TRAE CN did not return a check-in status.",
       });
     }
+    if (ctx.completedByDedupKey?.get(dedupKey)?.awaitingConfirmation) {
+      return {
+        ...makeRecord(ctx, "trae-cn", "error", { dedupKey, ...balanceSameFields }),
+        awaitingConfirmation: true,
+      };
+    }
+    if (statusPayload.did_checked_in === true) {
+      return makeRecord(ctx, "trae-cn", "blocked", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "Device daily check-in limit reached.",
+      });
+    }
     if (inspectOnly) {
       return makeRecord(ctx, "trae-cn", "pending", {
         dedupKey,
         ...balanceSameFields,
-        ...(statusCredits !== undefined ? { rewardAmount: statusCredits, rewardUnit: "credits" } : {}),
+        ...(statusCredits !== undefined
+          ? { rewardAmount: statusCredits, rewardUnit: "credits" }
+          : {}),
         message: "Ready to claim today's check-in.",
       });
     }
@@ -493,7 +518,12 @@ export async function executeTraeCheckin(
       headers,
       body: { req_source: 1 },
       route,
-    });
+    }).catch(() => ({
+      status: 0,
+      isChallenge: false,
+      rawText: "TRAE CN claim response was lost.",
+      body: null,
+    }));
     if (claimRes.isChallenge) {
       return makeRecord(ctx, "trae-cn", "blocked", {
         dedupKey,
@@ -518,6 +548,7 @@ export async function executeTraeCheckin(
       asString(claimBody.message) ||
       asString(claimBody.msg) ||
       asString(claimPayload.message) ||
+      asString(claimPayload.msg) ||
       asString(claimRes.rawText);
 
     if (claimCode === 1001 || claimCode === 1002) {
@@ -541,7 +572,7 @@ export async function executeTraeCheckin(
         message: claimMsg ?? "Device daily check-in limit reached.",
       });
     }
-    const confirmed =
+    const accepted =
       claimHasJson &&
       claimRes.status >= 200 &&
       claimRes.status < 300 &&
@@ -553,9 +584,31 @@ export async function executeTraeCheckin(
         (claimBody.code === undefined &&
           claimPayload.code === undefined &&
           (claimPayload.checked_in === true || claimPayload.success === true)));
-    if (!confirmed && (busy || claimCode === undefined || claimCode === 0)) {
+    const balanceAfter = accepted
+      ? await readBalanceAfterClaim(
+          () => fetchTraeCreditsBalance(ctx, headers),
+          balanceBefore,
+          ctx.deps,
+        )
+      : undefined;
+    const balanceIncreased =
+      balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore;
+    const needsStatus = accepted
+      ? claimPayload.checked_in !== true && !balanceIncreased
+      : busy || claimCode === undefined || claimCode === 0;
+    if (needsStatus) {
       // A concurrent desktop or host may have claimed it. Only query status here.
-      const check = await readStatus();
+      const check = await readStatus().catch(() => null);
+      if (!check) {
+        return {
+          ...makeRecord(ctx, "trae-cn", "error", {
+            dedupKey,
+            ...balanceSameFields,
+            message: claimMsg,
+          }),
+          awaitingConfirmation: !busy,
+        };
+      }
       if (check.isChallenge) {
         return makeRecord(ctx, "trae-cn", "blocked", {
           dedupKey,
@@ -570,22 +623,28 @@ export async function executeTraeCheckin(
         check.status >= 200 &&
         check.status < 300 &&
         (code === undefined || asNumber(code) === 0) &&
+        body.success !== false &&
+        payload.success !== false &&
         payload.checked_in === true
       ) {
-        const credits = asNumber(payload.credits ?? body.credits);
-        return makeRecord(ctx, "trae-cn", "already_checked_in", {
+        const credits = asNumber(
+          payload.credits ?? body.credits ?? claimPayload.credits ?? statusCredits,
+        );
+        return makeRecord(ctx, "trae-cn", accepted ? "claimed" : "already_checked_in", {
           dedupKey,
           ...(credits !== undefined ? { rewardAmount: credits, rewardUnit: "credits" } : {}),
-          message: "Already checked in today.",
+          ...balanceSameFields,
+          message: accepted ? "Daily check-in claimed." : "Already checked in today.",
         });
       }
     }
-    if (confirmed) {
-      const balanceAfter = await readBalanceAfterClaim(
-        () => fetchTraeCreditsBalance(ctx, headers),
-        balanceBefore,
-        ctx.deps,
-      );
+    if (needsStatus && !busy && (accepted || claimCode === undefined || claimRes.status >= 500)) {
+      return {
+        ...makeRecord(ctx, "trae-cn", "error", { dedupKey, ...balanceSameFields }),
+        awaitingConfirmation: true,
+      };
+    }
+    if (accepted) {
       const rawReward = asNumber(claimPayload.credits ?? claimBody.credits ?? statusCredits);
       const rewardAmount =
         rawReward ??

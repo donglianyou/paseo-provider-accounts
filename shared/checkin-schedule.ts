@@ -1,8 +1,16 @@
-import type { AccountCheckinRecord } from "./contracts";
+import type { AccountCheckinRecord, FleetAccountCheckinEntry } from "./contracts";
 
 const RETRY_COOLDOWN_MS = 60 * 60 * 1000;
 
-export function isLegacyUnverifiedQoderAlready(record: AccountCheckinRecord): boolean {
+export function isUnverifiedCheckin(record: AccountCheckinRecord): boolean {
+  // Earlier MiniMax builds treated an empty success envelope as points received.
+  if (record.providerKind === "minimax" && record.status === "claimed") {
+    return (
+      !record.verified &&
+      record.balanceBefore !== undefined &&
+      record.balanceBefore === record.balanceAfter
+    );
+  }
   return (
     record.status === "already_checked_in" &&
     record.rewardAmount === undefined &&
@@ -10,8 +18,15 @@ export function isLegacyUnverifiedQoderAlready(record: AccountCheckinRecord): bo
   );
 }
 
+export function needsConfirmation(record: AccountCheckinRecord): boolean {
+  return (
+    record.awaitingConfirmation === true ||
+    (record.providerKind === "minimax" && isUnverifiedCheckin(record))
+  );
+}
+
 export function isTraeBusy(message: string | undefined): boolean {
-  return /^(?:当前)?参与用户太多[，, ]*请稍后再试[。！!]?$/u.test(message?.trim() ?? "");
+  return /^(?:当前)?参与用户(?:太多|过多)[，,\s]*请稍后再试[。！!]?$/u.test(message?.trim() ?? "");
 }
 
 export function shouldSkipCheckin(
@@ -21,7 +36,7 @@ export function shouldSkipCheckin(
   scheduled: boolean,
 ): boolean {
   if (!record || record.dayKey !== todayKey || record.status === "pending") return false;
-  if (isLegacyUnverifiedQoderAlready(record)) return false;
+  if (isUnverifiedCheckin(record)) return false;
   if (record.status === "claimed" || record.status === "already_checked_in") return true;
   // Older versions saved transient TRAE congestion as a device restriction.
   if (
@@ -30,9 +45,37 @@ export function shouldSkipCheckin(
   )
     return true;
   const age = nowMs - Date.parse(record.checkedAt);
+  if (record.providerKind === "trae-cn" && isTraeBusy(record.message)) {
+    return scheduled && age >= 0 && age < 15 * 60_000;
+  }
   return (
     (scheduled || record.status === "no_campaign" || record.status === "unsupported") &&
     age >= 0 &&
     age < RETRY_COOLDOWN_MS
   );
+}
+
+export function mergeCheckinRecord(
+  previous: FleetAccountCheckinEntry | undefined,
+  next: FleetAccountCheckinEntry,
+  todayKey: string,
+): FleetAccountCheckinEntry {
+  if (!previous || previous.dayKey !== todayKey || previous.dedupKey !== next.dedupKey) return next;
+  // A failed refresh cannot prove that an earlier submission was rejected.
+  if (needsConfirmation(previous) && next.status === "error") {
+    return { ...next, awaitingConfirmation: true };
+  }
+  if (previous.status !== "claimed" || isUnverifiedCheckin(previous)) return next;
+  if (next.status === "error" || next.status === "pending") return previous;
+  if (next.status !== "already_checked_in") return next;
+  return {
+    ...previous,
+    ...next,
+    status: "claimed",
+    verified: true,
+    balanceBefore: previous.balanceBefore ?? next.balanceBefore,
+    balanceAfter: next.balanceAfter ?? previous.balanceAfter,
+    rewardAmount: previous.rewardAmount ?? next.rewardAmount,
+    rewardUnit: previous.rewardUnit ?? next.rewardUnit,
+  };
 }

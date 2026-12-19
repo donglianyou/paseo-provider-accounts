@@ -345,3 +345,84 @@ export async function runSourceSshCommand({ home, sshHost, versionKey }, run) {
     });
   }
 }
+
+// Each app-server has its own process. Persist only a timestamp per account/model,
+// so a new workspace can avoid a busy model without storing prompts or credentials.
+export function createSourceCapacity({ home, sourceServer, provider, email, now = Date.now }) {
+  const directory = path.join(home, "plugin-data", "provider-accounts", "codex-capacity");
+  const cooldown = 10 * 60_000;
+  const identity = email?.trim().toLowerCase() || "";
+  function marker(model) {
+    const key = JSON.stringify([sourceServer, provider, identity, model]);
+    return path.join(directory, createHash("sha256").update(key).digest("hex"));
+  }
+
+  async function record(model, error) {
+    if (!model || !error) return false;
+    const info = error.codexErrorInfo ?? error.code;
+    const code = typeof info === "object" && info ? Object.keys(info)[0] : info;
+    if (/usage|quota|auth|rate.?limit|billing/i.test(String(code))) return false;
+    if (
+      !/^(server_?overloaded|model_?at_?capacity)$/i.test(String(code)) &&
+      ![error.message, error.additionalDetails].some(
+        (text) => typeof text === "string" && /^selected model is at capacity\b/i.test(text.trim()),
+      )
+    ) return false;
+    try {
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      await writeFile(marker(model), String(now()), { mode: 0o600 });
+    } catch {
+      // Failure to save a cooldown must never suppress the original error.
+    }
+    return true;
+  }
+
+  async function recovered(model) {
+    if (model) await rm(marker(model), { force: true }).catch(() => {});
+  }
+
+  async function busy(model) {
+    try {
+      const age = now() - Number(await readFile(marker(model), "utf8"));
+      return age >= 0 && age < cooldown;
+    } catch {
+      return false;
+    }
+  }
+
+  function supportsRequest(entry, params) {
+    const effort = params.effort ?? params.collaborationMode?.settings?.reasoning_effort;
+    if (effort && entry.supportedReasoningEfforts?.length &&
+        !entry.supportedReasoningEfforts.some((option) => option.reasoningEffort === effort)) return false;
+    const tier = params.serviceTier ?? params.config?.service_tier;
+    if (tier && tier !== "default" && !entry.serviceTiers?.some((option) => option.id === tier)) return false;
+    return !params.input?.some((item) => ["image", "localImage"].includes(item.type)) ||
+      !entry.inputModalities || entry.inputModalities.includes("image");
+  }
+
+  const family = /^gpt-(\d+)(?:\.(\d+))?(-[a-z0-9-]+)?$/;
+
+  async function select(params, model, list) {
+    const match = family.exec(model);
+    if (!match || !(await busy(model))) return model;
+    try {
+      const entries = await list();
+      for (const entry of entries) {
+        const candidate = entry?.model || entry?.id;
+        const other = family.exec(candidate);
+        if (
+          !other || other[1] !== match[1] || other[3] !== match[3] ||
+          candidate === model ||
+          entry.hidden || entry.isSelectable === false ||
+          !supportsRequest(entry, params) || await busy(candidate)
+        ) continue;
+        return candidate;
+      }
+    } catch {
+      // Model discovery is optional. Send the user's original request unchanged.
+    }
+    return model;
+  }
+
+  return { record, select, recovered };
+}

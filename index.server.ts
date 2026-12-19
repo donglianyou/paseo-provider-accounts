@@ -18,6 +18,8 @@ import {
   exportWorkBuddyAuthRpc,
   getCheckinStateRpc,
   reserveRemoteCheckinRpc,
+  beginFleetRunRpc,
+  endFleetRunRpc,
   getRuntimeBundleRpc,
   importAntigravityAuthRpc,
   importMiniMaxAuthRpc,
@@ -269,6 +271,12 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getCheckinStateRpc, async (_input, { paseo }) => {
     checkinManager.attachPaseo(paseo);
     return checkinManager.getState();
+  });
+
+  server.handle(beginFleetRunRpc, () => checkinManager.beginFleetRun());
+  server.handle(endFleetRunRpc, ({ runId }) => {
+    checkinManager.endFleetRun(runId);
+    return {};
   });
 
   server.handle(reserveRemoteCheckinRpc, ({ serverId }, { paseo }) => {

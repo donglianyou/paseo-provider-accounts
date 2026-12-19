@@ -20,7 +20,9 @@ Codex accounts linked to another host reset on the source. Remote automatic rese
 
 Daily auto check-in runs on the daemon for supported accounts, including WorkBuddy and CodeBuddy China personal OAuth accounts, MiniMax Code OAuth accounts, Qoder and Qoder CN, TRAE CN desktop sessions, and compatible New API or One API relays with a configured check-in token or session cookie. You can set the daily check-in time, pause auto check-in globally or per account, and trigger an immediate check-in from the Accounts screen. The daemon stores check-in state under `$PASEO_HOME/plugin-data/provider-accounts/checkin-state.json`, deduplicates shared accounts within the same day, catches up after sleep or wake, and stops without bypassing CAPTCHA or risk challenges.
 
-Each installed host follows its own schedule. Hosts without the plugin must be online and able to run Node.js. Open Accounts once after a daemon restart to restore saved host connections. You can then close the client. App-only connections require an online client with the Accounts sidebar item loaded. Sign in to the TRAE CN desktop app on the target host. CLI login or a PAT alone cannot claim credits. CLI profiles sharing a desktop account receive one reward. To verify it, open the avatar menu and select Check-in.
+For shared installations, the source coordinates online replicas and respects their local schedules and pauses. Replicas read each other’s saved daily results. Each waits up to ten minutes for the source before catching up locally. Independent installations follow their own schedules. App-only connections need an online client with the Accounts sidebar item loaded. Hosts without the plugin need Node.js.
+
+Choose **Claim points** or **Retry** on the fleet row to use an online host with the matching login. TRAE CN requires a desktop login. A CLI login or PAT alone cannot claim credits. After TRAE reports congestion, automatic retries wait at least 15 minutes. **Submitted, awaiting confirmation** means further checks that day only query the result. Disconnected hosts cannot share results in real time. Daily records are grouped by account when hosts reconnect.
 
 ## Setup
 
@@ -31,6 +33,8 @@ Each installed host follows its own schedule. Hosts without the plugin must be o
 ### Use Codex across hosts
 
 Install and enable Provider Accounts 1.4.0 or later on the source and target, and on the connecting host if you use one. Install a compatible Codex CLI on the source. On the target, Provider Accounts 1.4.2 and later can use its own Codex CLI for workspace execution if the default `codex` command is missing. If you configured a specific executable path, keep it available. Sign in with ChatGPT on the source, choose **Send to other hosts** on that account, and select the target where your workspace lives.
+
+Keep the source signed in. The target checks the source login before each new turn. If the account changes, verify it and send the account again. When a model is at capacity, new turns on that target can use another compatible model in the same family on the same account for 10 minutes. The active turn is never replayed. You can disable temporary switching when sending the account. This does not reset quota or change accounts.
 
 New links prefer an existing Paseo connection. Either daemon can have the other registered, or a third daemon can have both registered. For example, a MacBook with connections to both servers can carry the session between them. Each connection needs `daemon.manage` permission. Saving both hosts in the app alone does not register them with a daemon.
 

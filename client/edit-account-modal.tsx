@@ -525,6 +525,7 @@ export function EditAccountModal({
   const [deployViaSourceSshProxy, setDeployViaSourceSshProxy] = useState(true);
   const [deployFixedTunnelUrl, setDeployFixedTunnelUrl] = useState("");
   const [syncAntigravityAuth, setSyncAntigravityAuth] = useState(true);
+  const [codexCapacityFallback, setCodexCapacityFallback] = useState(true);
   const [overwriteTargetBuiltin, setOverwriteTargetBuiltin] = useState(false);
 
   const onlineHosts = useMemo(() => hosts.filter((h) => h.status === "online"), [hosts]);
@@ -620,6 +621,7 @@ export function EditAccountModal({
             editing.providerStatus === "ready"),
       ),
     );
+    setCodexCapacityFallback(true);
     setOverwriteTargetBuiltin(deployMode && editing?.id === "codex");
     const sourceCommand = tokenizeCommandString(editing?.commandPreview ?? "");
     const sourceUsesDsh = editing?.domesticPreset === "custom-acp" &&
@@ -1092,11 +1094,12 @@ export function EditAccountModal({
   const sourceCanShareModelKey = useMemo(() => {
     if (!editing || editing.kind !== "domestic-acp") return false;
     if (editing.hasApiKey || editing.hasPortableLogin) return true;
+    // A failed model probe says nothing about whether the source can export a login.
     if (
       (isQoderPreset(editing.domesticPreset) ||
         isWorkBuddyPreset(editing.domesticPreset) ||
         isMiniMaxPreset(editing.domesticPreset)) &&
-      (editing.authState === "logged_in" || editing.providerStatus === "ready")
+      (deployMode || editing.authState === "logged_in" || editing.providerStatus === "ready")
     ) {
       return true;
     }
@@ -1105,7 +1108,7 @@ export function EditAccountModal({
       editing.domesticPreset === "custom-acp" &&
       resolveAcpEnvironment("custom-acp", sourceCommand, {}).tokenEnv === "DEEPSEEK_API_KEY"
     );
-  }, [editing]);
+  }, [deployMode, editing]);
   const isQoderForm = isDomestic && isQoderPreset(domesticPreset);
   const isWorkBuddyForm = isDomestic && isWorkBuddyPreset(domesticPreset);
   const isMiniMaxForm = isDomestic && isMiniMaxPreset(domesticPreset);
@@ -1310,6 +1313,7 @@ export function EditAccountModal({
         !deployMode && (isEditingBuiltin || isAntigravityOAuth) && !useLocalProxySource
           ? true
           : undefined,
+      codexCapacityFallback: supportsCrossHostCodexSourceDeploy ? codexCapacityFallback : undefined,
       overwriteTargetBuiltin: overwriteTargetBuiltin || undefined,
       disableWebSearch:
         kind === "claude-relay" || isAntigravityRelay ? disableWebSearch : undefined,
@@ -1411,6 +1415,37 @@ export function EditAccountModal({
       : kind === "claude-relay"
         ? "claude-relay"
         : "codex-relay";
+
+  const switchStyles = useMemo(() => ({
+    copy: { flex: 1, gap: 2 },
+    title: { color: theme.colors.foreground, fontSize: 12, fontWeight: "500" as const },
+    hint: [modalStyles.fieldHint, { color: theme.colors.foregroundMuted }],
+    track: { false: theme.colors.border, true: theme.colors.accent },
+  }), [theme.colors]);
+
+  function renderCodexSwitch(
+    caption: string,
+    hint: string,
+    value: boolean,
+    onChange: (value: boolean) => void,
+  ) {
+    return (
+      <View style={modalStyles.switchRow}>
+        <View style={switchStyles.copy}>
+          <Text style={switchStyles.title}>{caption}</Text>
+          <Text style={switchStyles.hint}>{hint}</Text>
+        </View>
+        <Switch
+          accessibilityLabel={caption}
+          value={value}
+          trackColor={switchStyles.track}
+          thumbColor="#ffffff"
+          onValueChange={onChange}
+          disabled={isSaving}
+        />
+      </View>
+    );
+  }
 
   return (
     <Modal
@@ -3097,23 +3132,18 @@ export function EditAccountModal({
                   <Text style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}>
                     {t("editor.handlesModelRequestsAndSessionRenewalFiles", { targetHostLabel })}
                   </Text>
-                  <View style={modalStyles.switchRow}>
-                    <View style={{ flex: 1, gap: 2 }}>
-                      <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>
-                        {t("editor.replaceBuiltInCodexOnTheTarget")}
-                      </Text>
-                      <Text style={[modalStyles.fieldHint, { color: theme.colors.foregroundMuted }]}>
-                        {t("editor.offCreatesAsASeparateProviderOn", { value: label || "Codex", targetHostLabel })}
-                      </Text>
-                    </View>
-                    <Switch
-                      value={overwriteTargetBuiltin}
-                      trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
-                      thumbColor="#ffffff"
-                      onValueChange={setOverwriteTargetBuiltin}
-                      disabled={isSaving}
-                    />
-                  </View>
+                  {renderCodexSwitch(
+                    t("editor.capacityFallback"),
+                    t("editor.capacityFallbackHint"),
+                    codexCapacityFallback,
+                    setCodexCapacityFallback,
+                  )}
+                  {renderCodexSwitch(
+                    t("editor.replaceBuiltInCodexOnTheTarget"),
+                    t("editor.offCreatesAsASeparateProviderOn", { value: label || "Codex", targetHostLabel }),
+                    overwriteTargetBuiltin,
+                    setOverwriteTargetBuiltin,
+                  )}
                 </View>
               ) : null}
 

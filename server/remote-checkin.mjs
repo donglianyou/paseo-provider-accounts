@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createDecipheriv, createHash, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -350,8 +350,8 @@ async function readBalanceAfterClaim(reader, balanceBefore, deps) {
     deps?.sleep ??
     ((ms) =>
       new Promise((resolve) => {
-        const timer = setTimeout(resolve, ms);
-        timer.unref?.();
+        // A one-shot Node process exits with code 13 if this awaited timer is unreferenced.
+        setTimeout(resolve, ms);
       }));
   await wait(350);
   const second = await reader().catch(() => undefined);
@@ -452,6 +452,7 @@ function makeRecord(ctx, providerKind, status, fields) {
   if (fields?.streakDays !== undefined && Number.isInteger(fields.streakDays) && fields.streakDays >= 0) {
     record.streakDays = fields.streakDays;
   }
+  if (fields?.verified) record.verified = true;
   const msg = sanitizeMessage(fields?.message);
   if (msg) record.message = msg;
   if (fields?.dedupKey) record.dedupKey = fields.dedupKey;
@@ -460,14 +461,21 @@ function makeRecord(ctx, providerKind, status, fields) {
 }
 
 function reuseDedupRecord(ctx, providerKind, dedupKey) {
-  if (ctx.mode === "inspect") return null;
   const existing = ctx.completedByDedupKey?.get(dedupKey);
   if (!existing) return null;
   if (existing.dayKey !== ctx.dayKey) return null;
-  if (existing.status !== "claimed" && existing.status !== "already_checked_in") return null;
+  const done = existing.status === "claimed" || existing.status === "already_checked_in";
+  const busy = providerKind === "trae-cn" && isTraeBusy(existing.message);
+  if (
+    !done &&
+    !busy &&
+    existing.status !== "no_campaign" &&
+    !(existing.status === "pending" && ctx.mode === "inspect")
+  )
+    return null;
   const sharedWithHostLabel =
     existing.hostLabel && existing.hostLabel !== ctx.hostLabel ? existing.hostLabel : undefined;
-  return makeRecord(ctx, providerKind, "already_checked_in", {
+  const shared = makeRecord(ctx, providerKind, done ? "already_checked_in" : existing.status, {
     rewardAmount: existing.rewardAmount,
     rewardUnit: existing.rewardUnit,
     balanceBefore: existing.balanceBefore,
@@ -476,10 +484,14 @@ function reuseDedupRecord(ctx, providerKind, dedupKey) {
     streakDays: existing.streakDays,
     dedupKey,
     ...(sharedWithHostLabel ? { sharedWithHostLabel } : {}),
-    message: sharedWithHostLabel
-      ? `Already checked in today via ${sharedWithHostLabel}.`
-      : existing.message ?? "Already checked in today via shared account.",
+    message:
+      done && sharedWithHostLabel
+        ? `Already checked in today via ${sharedWithHostLabel}.`
+        : (existing.message ?? "Already checked in today via shared account."),
   });
+  // Copying a busy response must not extend the retry window.
+  if (busy && existing.checkedAt) shared.checkedAt = existing.checkedAt;
+  return shared;
 }
 
 function resolveRoute(account, env) {
@@ -1025,7 +1037,7 @@ async function resolveMiniMaxCredentials(ctx, env) {
   }
 
   const apiKey = asString(env.MINIMAX_API_KEY) || yamlApiKey;
-  return { creds: null, hasApiKeyOnly: Boolean(apiKey && apiKey.startsWith("sk-cp-")) };
+  return { creds: null, hasApiKeyOnly: Boolean(apiKey) };
 }
 
 function buildMiniMaxAgentUrl(region, pathname, nowMs, platform, userId = "0") {
@@ -1069,6 +1081,7 @@ async function fetchMiniMaxAccountInfo(ctx, creds, route) {
   const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
   const platform = ctx.deps?.platform ?? process.platform;
   const nowFn = () => (ctx.deps?.now ? ctx.deps.now().getTime() : Date.now());
+  let realUserId;
   try {
     const nowMs = nowFn();
     const infoUrl = buildMiniMaxAgentUrl(creds.region, "/v1/api/user/info", nowMs, platform);
@@ -1088,8 +1101,11 @@ async function fetchMiniMaxAccountInfo(ctx, creds, route) {
     const userInfo = asRow(
       infoData.userInfo ?? infoData.user_info ?? infoBody.userInfo ?? infoBody.user_info,
     );
-    const realUserId = asString(userInfo.realUserID) || asString(userInfo.real_user_id);
+    realUserId = asString(userInfo.realUserID) || asString(userInfo.real_user_id);
     if (!realUserId) return {};
+    if (reuseDedupRecord(ctx, "minimax", `minimax:${creds.region}:${realUserId}`)) {
+      return { userId: realUserId };
+    }
 
     const extraNow = nowFn();
     const extraUrl = buildMiniMaxAgentUrl(
@@ -1129,14 +1145,14 @@ async function fetchMiniMaxAccountInfo(ctx, creds, route) {
       ...(creditNum !== undefined && creditNum >= 0 ? { balance: roundBalance(creditNum, 2) } : {}),
     };
   } catch {
-    return {};
+    return { userId: realUserId };
   }
 }
 
 async function executeMiniMax(ctx, env) {
   const { creds, hasApiKeyOnly } = await resolveMiniMaxCredentials(ctx, env);
   if (!creds) {
-    return makeRecord(ctx, "minimax", "unsupported", {
+    return makeRecord(ctx, "minimax", hasApiKeyOnly ? "unsupported" : "auth_expired", {
       message: hasApiKeyOnly
         ? "MiniMax daily check-in requires an OAuth login (API key accounts are unsupported)."
         : "No MiniMax OAuth credentials found.",
@@ -1156,26 +1172,45 @@ async function executeMiniMax(ctx, env) {
   const reused = reuseDedupRecord(ctx, "minimax", dedupKey);
   if (reused) return reused;
 
-  const origin = creds.region === "global" ? "https://agent.minimax.io" : "https://agent.minimax.cn";
-  const tz = encodeURIComponent(ctx.timezone || "Asia/Shanghai");
   const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
   const route = resolveRoute(ctx.account, env);
   const headers = { Authorization: `Bearer ${creds.accessToken}` };
   const inspectOnly = ctx.mode === "inspect";
 
   try {
-    const [statusRes, accountInfo] = await Promise.all([
-      httpRequest({
-        url: `${origin}/minimax-cloud/api/v1/signin/status?timezone_id=${tz}`,
-        method: "GET",
-        headers,
-        route,
-      }),
-      fetchMiniMaxAccountInfo(ctx, creds, route),
-    ]);
+    const accountInfo = await fetchMiniMaxAccountInfo(ctx, creds, route);
     if (accountInfo.userId) {
       dedupKey = `minimax:${creds.region}:${accountInfo.userId}`;
+      const shared = reuseDedupRecord(ctx, "minimax", dedupKey);
+      if (shared) return shared;
     }
+    const signIn = (action) => {
+      const requestTime = ctx.deps?.now?.().getTime() ?? Date.now();
+      const url = buildMiniMaxAgentUrl(
+        creds.region,
+        `/minimax-cloud/api/v1/signin/${action}`,
+        requestTime,
+        ctx.deps?.platform ?? process.platform,
+        accountInfo.userId,
+      );
+      url.searchParams.set("device_platform", "web");
+      url.searchParams.set("is_desktop", "1");
+      url.searchParams.set("desktop_version", "0.8.4");
+      const claim = action === "claim";
+      return httpRequest({
+        url: url.href,
+        method: claim ? "POST" : "GET",
+        headers: {
+          ...headers,
+          Accept: "application/json",
+          ...miniMaxSignedHeaders(url, requestTime, "{}", claim),
+        },
+        ...(claim ? { body: {} } : {}),
+        route,
+      });
+    };
+    const readStatus = () => signIn("status");
+    const statusRes = await readStatus();
     const balanceBefore = accountInfo.balance;
     const balanceSameFields =
       balanceBefore !== undefined ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" } : {};
@@ -1219,9 +1254,7 @@ async function executeMiniMax(ctx, env) {
 
     const statusData = asRow(statusBody.data);
     const days = Array.isArray(statusData.days) ? statusData.days.map(asRow) : [];
-    const claimableDay =
-      days.find((d) => d.is_today === true && asNumber(d.status) === 2) ??
-      days.find((d) => asNumber(d.status) === 2);
+    const claimableDay = days.find((d) => d.is_today === true && asNumber(d.status) === 2);
 
     if (!claimableDay) {
       const alreadyDay = days.find((d) => d.is_today === true && asNumber(d.status) === 3);
@@ -1245,6 +1278,18 @@ async function executeMiniMax(ctx, env) {
       });
     }
 
+    // A positive claim response followed by a stale panel must never cause
+    // another submission. Keep querying until the provider confirms the day.
+    const awaiting = () => ({
+      ...makeRecord(ctx, "minimax", "error", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "MiniMax has not confirmed today's reward. Check the status again later.",
+      }),
+      awaitingConfirmation: true,
+    });
+    if (ctx.completedByDedupKey?.get(dedupKey)?.awaitingConfirmation) return awaiting();
+
     if (inspectOnly) {
       const points = asNumber(claimableDay.points);
       const bonus = asNumber(claimableDay.bonus_points);
@@ -1259,18 +1304,14 @@ async function executeMiniMax(ctx, env) {
       });
     }
 
-    if (dedupKey !== initialDedupKey) {
-      const reusedCanonical = reuseDedupRecord(ctx, "minimax", dedupKey);
-      if (reusedCanonical) return reusedCanonical;
+    if (!accountInfo.userId) {
+      return makeRecord(ctx, "minimax", "error", {
+        dedupKey,
+        message: "Could not verify the MiniMax account. Please sign in again.",
+      });
     }
-
-    const claimRes = await httpRequest({
-      url: `${origin}/minimax-cloud/api/v1/signin/claim?timezone_id=${tz}`,
-      method: "POST",
-      headers,
-      body: {},
-      route,
-    });
+    const claimRes = await signIn("claim").catch(() => null);
+    if (!claimRes) return awaiting();
     if (claimRes.isChallenge) {
       return makeRecord(ctx, "minimax", "blocked", {
         dedupKey,
@@ -1339,6 +1380,27 @@ async function executeMiniMax(ctx, env) {
       balanceBefore,
       ctx.deps,
     );
+    // A successful HTTP response can still leave today's reward unclaimed.
+    if (
+      claimResult !== 1 ||
+      balanceBefore === undefined ||
+      balanceAfter === undefined ||
+      balanceAfter <= balanceBefore
+    ) {
+      const check = await readStatus().catch(() => null);
+      if (!check) return awaiting();
+      const body = asRow(check.body);
+      const code = asRow(body.base_resp).status_code;
+      const updated = asRow(body.data).days;
+      const confirmed =
+        !check.isChallenge &&
+        check.status >= 200 &&
+        check.status < 300 &&
+        (code === undefined || asNumber(code) === 0) &&
+        Array.isArray(updated) &&
+        updated.map(asRow).some((day) => day.is_today === true && asNumber(day.status) === 3);
+      if (!confirmed) return awaiting();
+    }
     const derivedReward =
       rewardAmount ??
       (balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore
@@ -1346,6 +1408,7 @@ async function executeMiniMax(ctx, env) {
         : undefined);
 
     return makeRecord(ctx, "minimax", "claimed", {
+      verified: true,
       dedupKey,
       ...(balanceBefore !== undefined ? { balanceBefore } : {}),
       ...(balanceAfter !== undefined ? { balanceAfter } : {}),
@@ -1644,10 +1707,17 @@ async function executeQoder(ctx, env) {
   const inspectOnly = ctx.mode === "inspect";
 
   try {
-    const [listRes, usageInfo] = await Promise.all([
-      httpRequest({ url: `${origin}/sash/api/v1/me/campaigns`, method: "GET", headers, route }),
-      fetchQoderUsageInfo(ctx, origin, headers, route),
-    ]);
+    const usageInfo = await fetchQoderUsageInfo(ctx, origin, headers, route);
+    if (!creds.uid && usageInfo.userId) {
+      const shared = reuseDedupRecord(ctx, kind, `${kind}:${usageInfo.userId}`);
+      if (shared) return shared;
+    }
+    const listRes = await httpRequest({
+      url: `${origin}/sash/api/v1/me/campaigns`,
+      method: "GET",
+      headers,
+      route,
+    });
     const listRoot = asRow(listRes.body);
     const resolvedUid =
       creds.uid || asString(listRoot.uid) || asString(asRow(listRoot.data).uid) || usageInfo.userId;
@@ -2024,12 +2094,20 @@ async function resolveTraeDesktopSession(storagePath) {
   if (!token) return null;
 
   const account = asRow(authObj.account);
-  const userId =
-    asString(authObj.userId) ||
-    asString(authObj.user_id) ||
-    asString(authObj.uid) ||
-    asString(account.userId) ||
-    asString(storage.userId);
+  const userId = [
+    authObj.userId,
+    authObj.user_id,
+    authObj.uid,
+    account.userId,
+    account.user_id,
+    storage.userId,
+  ]
+    .map((value) =>
+      typeof value === "number" && Number.isSafeInteger(value) && value > 0
+        ? String(value)
+        : asString(value),
+    )
+    .find((value) => value && value !== "0");
   const expiredAtMs = parseTimestampMs(
     authObj.expiredAt ?? authObj.expiresAt ?? authObj.expired_at ?? authObj.expires_at,
   );
@@ -2080,7 +2158,7 @@ async function fetchTraeCreditsBalance(ctx, headers, route) {
 
 // Standalone equivalent of shared/checkin-schedule.ts.
 function isTraeBusy(message) {
-  return /^(?:当前)?参与用户太多[，, ]*请稍后再试[。！!]?$/u.test(message?.trim() ?? "");
+  return /^(?:当前)?参与用户(?:太多|过多)[，,\s]*请稍后再试[。！!]?$/u.test(message?.trim() ?? "");
 }
 
 async function executeTrae(ctx, env) {
@@ -2095,7 +2173,7 @@ async function executeTrae(ctx, env) {
   const storagePath = resolveTraeStoragePath(env, homeDir, platform, procEnv);
   const session = await resolveTraeDesktopSession(storagePath);
   if (!session) {
-    return makeRecord(ctx, "trae-cn", "unsupported", {
+    return makeRecord(ctx, "trae-cn", "auth_expired", {
       message: "TRAE CN desktop sign-in is required for daily check-in.",
     });
   }
@@ -2158,6 +2236,7 @@ async function executeTrae(ctx, env) {
       asString(statusBody.message) ||
       asString(statusBody.msg) ||
       asString(statusPayload.message) ||
+      asString(statusPayload.msg) ||
       asString(statusRes.rawText);
 
     if (statusCode === 1001 || statusCode === 1002) {
@@ -2173,7 +2252,10 @@ async function executeTrae(ctx, env) {
         message: statusMsg,
       });
     }
-    if (statusCode === 9090 || (statusPayload.enable === false && !statusCode)) {
+    if (
+      statusCode === 9090 ||
+      (statusPayload.enable === false && !statusCode && statusPayload.checked_in !== true)
+    ) {
       return makeRecord(ctx, "trae-cn", "no_campaign", {
         dedupKey,
         ...balanceSameFields,
@@ -2189,6 +2271,8 @@ async function executeTrae(ctx, env) {
     }
     if (
       !statusHasJson ||
+      statusBody.success === false ||
+      statusPayload.success === false ||
       statusRes.status < 200 ||
       statusRes.status >= 300 ||
       (statusCode !== undefined && statusCode !== 0)
@@ -2211,21 +2295,33 @@ async function executeTrae(ctx, env) {
         message: "Already checked in today.",
       });
     }
-    if (
-      statusPayload.checked_in !== false &&
-      !(statusPayload.checked_in === undefined && statusPayload.enable === true)
-    ) {
+    if (statusPayload.checked_in !== false) {
       return makeRecord(ctx, "trae-cn", "error", {
         dedupKey,
         ...balanceSameFields,
         message: "TRAE CN did not return a check-in status.",
       });
     }
+    if (ctx.completedByDedupKey?.get(dedupKey)?.awaitingConfirmation) {
+      return {
+        ...makeRecord(ctx, "trae-cn", "error", { dedupKey, ...balanceSameFields }),
+        awaitingConfirmation: true,
+      };
+    }
+    if (statusPayload.did_checked_in === true) {
+      return makeRecord(ctx, "trae-cn", "blocked", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "Device daily check-in limit reached.",
+      });
+    }
     if (inspectOnly) {
       return makeRecord(ctx, "trae-cn", "pending", {
         dedupKey,
         ...balanceSameFields,
-        ...(statusCredits !== undefined ? { rewardAmount: statusCredits, rewardUnit: "credits" } : {}),
+        ...(statusCredits !== undefined
+          ? { rewardAmount: statusCredits, rewardUnit: "credits" }
+          : {}),
         message: "Ready to claim today's check-in.",
       });
     }
@@ -2236,7 +2332,12 @@ async function executeTrae(ctx, env) {
       headers,
       body: { req_source: 1 },
       route,
-    });
+    }).catch(() => ({
+      status: 0,
+      isChallenge: false,
+      rawText: "TRAE CN claim response was lost.",
+      body: null,
+    }));
     if (claimRes.isChallenge) {
       return makeRecord(ctx, "trae-cn", "blocked", {
         dedupKey,
@@ -2261,6 +2362,7 @@ async function executeTrae(ctx, env) {
       asString(claimBody.message) ||
       asString(claimBody.msg) ||
       asString(claimPayload.message) ||
+      asString(claimPayload.msg) ||
       asString(claimRes.rawText);
 
     if (claimCode === 1001 || claimCode === 1002) {
@@ -2284,7 +2386,7 @@ async function executeTrae(ctx, env) {
         message: claimMsg ?? "Device daily check-in limit reached.",
       });
     }
-    const confirmed =
+    const accepted =
       claimHasJson &&
       claimRes.status >= 200 &&
       claimRes.status < 300 &&
@@ -2296,9 +2398,31 @@ async function executeTrae(ctx, env) {
         (claimBody.code === undefined &&
           claimPayload.code === undefined &&
           (claimPayload.checked_in === true || claimPayload.success === true)));
-    if (!confirmed && (busy || claimCode === undefined || claimCode === 0)) {
+    const balanceAfter = accepted
+      ? await readBalanceAfterClaim(
+          () => fetchTraeCreditsBalance(ctx, headers, route),
+          balanceBefore,
+          ctx.deps,
+        )
+      : undefined;
+    const balanceIncreased =
+      balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore;
+    const needsStatus = accepted
+      ? claimPayload.checked_in !== true && !balanceIncreased
+      : busy || claimCode === undefined || claimCode === 0;
+    if (needsStatus) {
       // A concurrent desktop or host may have claimed it. Only query status here.
-      const check = await readStatus();
+      const check = await readStatus().catch(() => null);
+      if (!check) {
+        return {
+          ...makeRecord(ctx, "trae-cn", "error", {
+            dedupKey,
+            ...balanceSameFields,
+            message: claimMsg,
+          }),
+          awaitingConfirmation: !busy,
+        };
+      }
       if (check.isChallenge) {
         return makeRecord(ctx, "trae-cn", "blocked", {
           dedupKey,
@@ -2313,22 +2437,28 @@ async function executeTrae(ctx, env) {
         check.status >= 200 &&
         check.status < 300 &&
         (code === undefined || asNumber(code) === 0) &&
+        body.success !== false &&
+        payload.success !== false &&
         payload.checked_in === true
       ) {
-        const credits = asNumber(payload.credits ?? body.credits);
-        return makeRecord(ctx, "trae-cn", "already_checked_in", {
+        const credits = asNumber(
+          payload.credits ?? body.credits ?? claimPayload.credits ?? statusCredits,
+        );
+        return makeRecord(ctx, "trae-cn", accepted ? "claimed" : "already_checked_in", {
           dedupKey,
           ...(credits !== undefined ? { rewardAmount: credits, rewardUnit: "credits" } : {}),
-          message: "Already checked in today.",
+          ...balanceSameFields,
+          message: accepted ? "Daily check-in claimed." : "Already checked in today.",
         });
       }
     }
-    if (confirmed) {
-      const balanceAfter = await readBalanceAfterClaim(
-        () => fetchTraeCreditsBalance(ctx, headers, route),
-        balanceBefore,
-        ctx.deps,
-      );
+    if (needsStatus && !busy && (accepted || claimCode === undefined || claimRes.status >= 500)) {
+      return {
+        ...makeRecord(ctx, "trae-cn", "error", { dedupKey, ...balanceSameFields }),
+        awaitingConfirmation: true,
+      };
+    }
+    if (accepted) {
       const rawReward = asNumber(claimPayload.credits ?? claimBody.credits ?? statusCredits);
       const rewardAmount =
         rawReward ??
@@ -2518,36 +2648,36 @@ async function executeRelay(ctx, env) {
     const balanceSameFields =
       balanceBefore !== undefined ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "USD" } : {};
 
+    if (dedupKey !== initialDedupKey) {
+      const reusedCanonical = reuseDedupRecord(ctx, "relay", dedupKey);
+      if (reusedCanonical) return reusedCanonical;
+    }
+
+    if (selfBefore?.isChallenge) {
+      return makeRecord(ctx, "relay", "blocked", {
+        dedupKey,
+        message: "Relay check-in blocked by Cloudflare/CAPTCHA challenge.",
+      });
+    }
+    if (selfBefore && (selfBefore.status === 401 || selfBefore.status === 403)) {
+      return makeRecord(ctx, "relay", "auth_expired", {
+        dedupKey,
+        message: "Relay check-in credentials expired or unauthorized.",
+      });
+    }
+    if (selfBefore?.alreadyCheckedIn) {
+      return makeRecord(ctx, "relay", "already_checked_in", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "Already checked in today.",
+      });
+    }
     if (inspectOnly) {
-      if (selfBefore?.isChallenge) {
-        return makeRecord(ctx, "relay", "blocked", {
-          dedupKey,
-          message: "Relay check-in blocked by Cloudflare/CAPTCHA challenge.",
-        });
-      }
-      if (selfBefore && (selfBefore.status === 401 || selfBefore.status === 403)) {
-        return makeRecord(ctx, "relay", "auth_expired", {
-          dedupKey,
-          message: "Relay check-in credentials expired or unauthorized.",
-        });
-      }
-      if (selfBefore?.alreadyCheckedIn) {
-        return makeRecord(ctx, "relay", "already_checked_in", {
-          dedupKey,
-          ...balanceSameFields,
-          message: "Already checked in today.",
-        });
-      }
       return makeRecord(ctx, "relay", "pending", {
         dedupKey,
         ...balanceSameFields,
         message: "Ready to claim today's check-in.",
       });
-    }
-
-    if (dedupKey !== initialDedupKey) {
-      const reusedCanonical = reuseDedupRecord(ctx, "relay", dedupKey);
-      if (reusedCanonical) return reusedCanonical;
     }
 
     let sawNotFound = false;
@@ -2746,14 +2876,177 @@ export async function runRemoteCheckin(payload, deps) {
       });
     }
     if (
-      mode !== "inspect" &&
       record.dedupKey &&
-      (record.status === "claimed" || record.status === "already_checked_in") &&
-      !completedByDedupKey.has(record.dedupKey)
+      (["pending", "claimed", "already_checked_in", "no_campaign"].includes(record.status) ||
+        record.awaitingConfirmation ||
+        (record.providerKind === "trae-cn" && isTraeBusy(record.message))) &&
+      completedByDedupKey.get(record.dedupKey)?.status !== "claimed"
     ) {
       completedByDedupKey.set(record.dedupKey, { ...record, ...(hostLabel ? { hostLabel } : {}) });
     }
+    if (mode === "claim") await deps?.onRecord?.(record);
     results.push(record);
   }
   return results;
+}
+
+// A terminal job, an ACP one-shot retry and the local scheduler are separate
+// processes. Serialize them on the target, including reads of prior receipts.
+async function lockOwnerGone(lock) {
+  const pid = Number(await readFile(lock, "utf8").catch(() => ""));
+  if (!Number.isSafeInteger(pid) || pid < 1) {
+    const info = await stat(lock).catch(() => null);
+    return info && Date.now() - info.mtimeMs > 60000;
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error.code === "ESRCH";
+  }
+}
+
+export async function withCheckinLock(home, run) {
+  const dir = path.join(home, "plugin-data", "provider-accounts");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const lock = path.join(dir, "checkin.lock");
+  const deadline = Date.now() + 15000;
+  for (;;) {
+    try {
+      await writeFile(lock, String(process.pid), { flag: "wx", mode: 0o600 });
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      if (await lockOwnerGone(lock)) {
+        await rm(lock, { force: true });
+        continue;
+      }
+      if (Date.now() > deadline)
+        throw new Error("Another check-in is still running.", { cause: error });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  try {
+    return await run();
+  } finally {
+    await rm(lock, { force: true });
+  }
+}
+
+function scheduledTargets(config, state, payload, now) {
+  const inst = config.plugins?.["provider-accounts"];
+  if (config.pluginsEnabled === false || inst?.enabled === false) return [];
+  if (!inst) return payload.accounts;
+  const owner = inst.distribution;
+  if (owner?.kind !== "replica" || owner.sourceServerId !== payload.scheduledBy) return [];
+  if (state.enabled === false) return [];
+  const timezone = state.timezone || "Asia/Shanghai";
+  const time = new Intl.DateTimeFormat("en-GB", {
+    timeZone: timezone,
+    hourCycle: "h23",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(now);
+  if (time < (state.scheduleTime || "10:05") || formatDayKey(now, timezone) !== payload.dayKey)
+    return [];
+  return payload.accounts.filter((account) => !state.disabledAccountIds?.includes(account.id));
+}
+
+function isLegacyMiniMaxReceipt(record) {
+  return (
+    record.providerKind === "minimax" &&
+    record.status === "claimed" &&
+    record.balanceBefore !== undefined &&
+    record.balanceBefore === record.balanceAfter &&
+    !record.verified
+  );
+}
+
+function addReceipt(seed, record, mode, scheduledAt) {
+  if (!record.dedupKey) return;
+  if (isLegacyMiniMaxReceipt(record) || record.awaitingConfirmation) {
+    seed[record.dedupKey] ??= {
+      status: "error",
+      awaitingConfirmation: true,
+      dayKey: record.dayKey,
+    };
+    return;
+  }
+  if (mode === "inspect") return;
+  if (
+    scheduledAt !== undefined &&
+    record.providerKind === "trae-cn" &&
+    isTraeBusy(record.message)
+  ) {
+    const age = scheduledAt - Date.parse(record.checkedAt);
+    if (age >= 0 && age < 15 * 60_000) seed[record.dedupKey] ??= record;
+    return;
+  }
+  if (
+    record.status === "already_checked_in" &&
+    record.providerKind?.startsWith("qoder") &&
+    record.rewardAmount === undefined
+  )
+    return;
+  if (record.status === "claimed" || record.status === "already_checked_in")
+    seed[record.dedupKey] = record;
+}
+
+async function writeReceipt(file, records, result) {
+  const prior = records[result.providerId];
+  if (
+    prior?.status === "claimed" &&
+    !isLegacyMiniMaxReceipt(prior) &&
+    result.status === "already_checked_in" &&
+    prior.dedupKey === result.dedupKey
+  )
+    return;
+  records[result.providerId] = result;
+  const tmp = file + "." + process.pid + ".tmp";
+  try {
+    await writeFile(tmp, JSON.stringify(records), { mode: 0o600 });
+    await rename(tmp, file);
+  } finally {
+    await rm(tmp, { force: true });
+  }
+}
+
+export async function runRemoteCheckinOnHost(home, payload, deps) {
+  return withCheckinLock(home, async () => {
+    const dir = path.join(home, "plugin-data", "provider-accounts");
+    const file = path.join(dir, "checkin-remote.json");
+    const config = JSON.parse(await readFile(path.join(home, "config.json"), "utf8"));
+    const stateFile = path.join(dir, "checkin-state.json");
+    const state = existsSync(stateFile) ? JSON.parse(await readFile(stateFile, "utf8")) : {};
+    const now = deps?.now?.() ?? new Date();
+    const accounts = payload.scheduledBy
+      ? scheduledTargets(config, state, payload, now)
+      : payload.accounts;
+    if (!accounts.length) return [];
+    const providers = config.agents?.providers ?? config.providers ?? {};
+    const records = Object.create(null);
+    const completedByDedupKey = { ...payload.completedByDedupKey };
+    for (const record of [
+      ...Object.values(asRow(state.records)),
+      ...Object.values(asRow(await readJsonFile(file))),
+    ]) {
+      if (record?.dayKey !== payload.dayKey) continue;
+      addReceipt(
+        completedByDedupKey,
+        record,
+        payload.mode,
+        payload.scheduledBy ? now.getTime() : undefined,
+      );
+      if (!records[record.providerId] || record.checkedAt > records[record.providerId].checkedAt) {
+        records[record.providerId] = record;
+      }
+    }
+    return runRemoteCheckin(
+      { ...payload, accounts, providers, completedByDedupKey },
+      {
+        ...deps,
+        onRecord: (result) => writeReceipt(file, records, result),
+      },
+    );
+  });
 }

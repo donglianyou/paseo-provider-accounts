@@ -2243,6 +2243,7 @@ async function probeQoder(account, config, route, usageUrl) {
             }
           }
           const usedPct = asPct(usage.totalUsagePercentage);
+          const remainingPct = usedPct === undefined ? null : 100 - usedPct;
           const available =
             usage.isQuotaExceeded === false ||
             (usedPct !== undefined && usedPct < 100) ||
@@ -2252,7 +2253,7 @@ async function probeQoder(account, config, route, usageUrl) {
           if (!available && !exhausted) return empty("unknown", usageUrl);
           return {
             status: exhausted ? "exhausted" : "available",
-            remainingPct: usedPct === undefined ? null : 100 - usedPct,
+            remainingPct: exhausted ? 0 : remainingPct,
             resetsAt: null,
             usageUrl,
             windows,

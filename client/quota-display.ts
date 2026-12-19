@@ -1,49 +1,122 @@
-import { formatPlanExpiresAt, type AccountQuotaResult } from "../shared/contracts";
+import {
+  formatPlanExpiresAt,
+  isQoderPreset,
+  type AccountQuotaResult,
+  type ManagedAccount,
+} from "../shared/contracts";
 import type { Translate } from "./messages";
+import en from "./locales/en.json";
+import zhCN from "./locales/zh-CN.json";
 
-export function quotaLines(quota: AccountQuotaResult, locale: string, t: Translate): string[] {
+export function isEmptyQoderCatalog(
+  account: Pick<
+    ManagedAccount,
+    "kind" | "domesticPreset" | "models" | "hasConfiguredModels" | "providerError"
+  >,
+): boolean {
+  if (
+    account.kind !== "domestic-acp" ||
+    !isQoderPreset(account.domesticPreset) ||
+    account.models.length ||
+    account.hasConfiguredModels
+  )
+    return false;
+  const error = account.providerError ?? "";
+  return (
+    /model_catalog_unavailable|no models available for this ACP session/i.test(error) ||
+    [en, zhCN].some((resource) => error.includes(resource.account.zeroModelsDiagnostic))
+  );
+}
+
+interface QuotaRow {
+  text: string;
+  percent?: number;
+  reset?: string;
+  danger?: boolean;
+}
+
+export function quotaRows(
+  quota: AccountQuotaResult,
+  locale: string,
+  t: Translate,
+  exhaustedInHeader = false,
+): QuotaRow[] {
   const number = new Intl.NumberFormat(locale, { maximumSignificantDigits: 21 });
   const percent = new Intl.NumberFormat(locale, { maximumSignificantDigits: 4 });
-  const formatReset = (date: string) =>
-    t("account.quotaResets", { time: new Date(date).toLocaleString(locale) });
-  const lines = (quota.balances ?? []).map(({ currency, amount }) =>
-    t("account.quotaBalance", { amount: number.format(amount), currency }),
+  const remaining = (value: number) =>
+    t("account.quotaRemaining", { percent: percent.format(value) });
+  const expiry = formatPlanExpiresAt(quota.planExpiresAt);
+  const formatReset = (date?: string | null) => {
+    const time = formatPlanExpiresAt(date);
+    return time && time !== expiry ? t("account.quotaResets", { time }) : undefined;
+  };
+  const rows: QuotaRow[] = (quota.balances ?? []).map(({ currency, amount }) => ({
+    text: t("account.quotaBalance", { amount: number.format(amount), currency }),
+  }));
+  const windows = quota.windows ?? [];
+  const summary = quota.remainingPct;
+  const reset = formatReset(quota.resetsAt);
+  // Providers can round the period value but compute the summary as 100 - used.
+  const matching = windows.some(
+    (w) =>
+      w.remainingPct !== undefined &&
+      summary !== null &&
+      percent.format(w.remainingPct) === percent.format(summary),
   );
-  if (quota.status === "available" && quota.remainingPct !== null) {
-    lines.push(t("account.quotaRemaining", { percent: percent.format(quota.remainingPct) }));
-  } else if (quota.status === "exhausted") {
-    lines.push(t("account.quotaExhausted"));
-  } else if (quota.status === "unsupported") {
-    lines.push(t("account.quotaUnsupported"));
-  } else if (quota.status === "unknown") {
-    lines.push(t("account.quotaUnknown"));
-  } else if (quota.status === "unavailable") {
-    lines.push(t("account.quotaUnavailable"));
-  } else if (!lines.length && !quota.windows?.length) {
-    lines.push(t("account.quotaAvailable"));
+  const summaryReset = windows.some((w) => formatReset(w.resetsAt) === reset) ? undefined : reset;
+  if (quota.status === "available") {
+    if (summary !== null && !matching)
+      rows.push({ text: remaining(summary), percent: summary, reset: summaryReset });
+  } else if (!exhaustedInHeader || quota.status !== "exhausted") {
+    const keys = {
+      exhausted: "account.quotaExhausted",
+      unsupported: "account.quotaUnsupported",
+      unknown: "account.quotaUnknown",
+      unavailable: "account.quotaUnavailable",
+    } as const;
+    rows.push({ text: t(keys[quota.status]), danger: quota.status === "exhausted" });
   }
-  const formattedPlanExpiry = formatPlanExpiresAt(quota.planExpiresAt);
-  if (formattedPlanExpiry) {
-    lines.push(t("account.quotaPlanExpires", { time: formattedPlanExpiry }));
-  }
-  if (quota.resetsAt && quota.resetsAt !== quota.planExpiresAt) {
-    lines.push(formatReset(quota.resetsAt));
-  }
-  for (const window of quota.windows ?? []) {
+  for (const window of windows) {
     const values: string[] = [];
     if (window.remaining !== undefined) {
-      const count = window.limit === undefined
-        ? number.format(window.remaining)
-        : `${number.format(window.remaining)} / ${number.format(window.limit)}`;
-      values.push(t("account.quotaWindowRemaining", { value: [count, window.unit].filter(Boolean).join(" ") }));
+      const count =
+        window.limit === undefined
+          ? number.format(window.remaining)
+          : `${number.format(window.remaining)} / ${number.format(window.limit)}`;
+      values.push(
+        t("account.quotaWindowRemaining", {
+          value: [count, window.unit].filter(Boolean).join(" "),
+        }),
+      );
     }
-    if (window.remainingPct !== undefined) {
-      values.push(t("account.quotaRemaining", { percent: percent.format(window.remainingPct) }));
+    if (window.remainingPct !== undefined) values.push(remaining(window.remainingPct));
+    const windowReset = formatReset(window.resetsAt);
+    if (values.length || windowReset) {
+      rows.push({
+        text: [window.label, ...values].filter(Boolean).join(" · "),
+        percent: window.remainingPct,
+        reset: windowReset,
+      });
     }
-    if (window.resetsAt) values.push(formatReset(window.resetsAt));
-    if (values.length) lines.push([window.label, ...values].join(" · "));
   }
-  return lines;
+  if (!rows.length && quota.status === "available")
+    rows.push({ text: t("account.quotaAvailable") });
+  return uniqueRows(rows, summaryReset);
+}
+
+function uniqueRows(rows: QuotaRow[], reset?: string): QuotaRow[] {
+  const seen = new Set<string>();
+  const unique = rows.filter((row) => {
+    const key = JSON.stringify([row.text, row.reset]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  if (reset && !unique.some((row) => row.reset === reset)) {
+    if (unique.length === 1 && !unique[0].reset) unique[0].reset = reset;
+    else unique.push({ text: reset });
+  }
+  return unique;
 }
 
 export function safeUsageUrl(raw: string | undefined): string | null {

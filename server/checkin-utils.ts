@@ -1,3 +1,4 @@
+import { isTraeBusy } from "../shared/checkin-schedule";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
@@ -60,8 +61,8 @@ export async function readBalanceAfterClaim(
     deps?.sleep ??
     ((ms: number) =>
       new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, ms);
-        timer.unref?.();
+        // A one-shot Node process exits with code 13 if this awaited timer is unreferenced.
+        setTimeout(resolve, ms);
       }));
   await wait(350);
   const second = await reader().catch(() => undefined);
@@ -234,6 +235,7 @@ export function makeRecord(
   if (fields?.streakDays !== undefined && Number.isInteger(fields.streakDays) && fields.streakDays >= 0) {
     record.streakDays = fields.streakDays;
   }
+  if (fields?.verified) record.verified = true;
   const msg = sanitizeMessage(fields?.message);
   if (msg) {
     record.message = msg;
@@ -252,10 +254,16 @@ export function reuseDedupRecord(
   const existing = ctx.completedByDedupKey?.get(dedupKey);
   if (!existing) return null;
   if (existing.dayKey !== ctx.dayKey) return null;
-  if (existing.status !== "claimed" && existing.status !== "already_checked_in") {
+  const done = existing.status === "claimed" || existing.status === "already_checked_in";
+  const busy = providerKind === "trae-cn" && isTraeBusy(existing.message);
+  if (
+    !done &&
+    !busy &&
+    existing.status !== "no_campaign" &&
+    !(existing.status === "pending" && ctx.mode === "inspect")
+  )
     return null;
-  }
-  return makeRecord(ctx, providerKind, "already_checked_in", {
+  const shared = makeRecord(ctx, providerKind, done ? "already_checked_in" : existing.status, {
     rewardAmount: existing.rewardAmount,
     rewardUnit: existing.rewardUnit,
     balanceBefore: existing.balanceBefore,
@@ -265,4 +273,7 @@ export function reuseDedupRecord(
     dedupKey,
     message: existing.message ?? "Already checked in today via shared account.",
   });
+  // Copying a busy response must not extend the retry window.
+  if (busy && existing.checkedAt) shared.checkedAt = existing.checkedAt;
+  return shared;
 }

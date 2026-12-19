@@ -1,3 +1,5 @@
+import type { Translate } from "./messages";
+import { isTraeBusy, needsConfirmation } from "../shared/checkin-schedule";
 import type {
   CheckinProviderKind,
   CheckinStateOutput,
@@ -22,6 +24,7 @@ export interface UnifiedCheckinAccountRow {
   providerKind: CheckinProviderKind | null;
   accountHint?: string;
   record: FleetAccountCheckinEntry | null;
+  claimTarget?: { serverId: string; providerId: string };
   primaryHostServerId: string;
   primaryHostLabel: string;
   hostLabels: string[];
@@ -42,14 +45,39 @@ export interface FleetCheckinOverview {
   totalUnconfiguredRelays: number;
 }
 
+export function checkinNotice(
+  record: FleetAccountCheckinEntry,
+  t: Translate,
+): { label: string; detail: string | null; tone: "warning" } | null {
+  if (needsConfirmation(record)) {
+    return { label: t("checkin.awaitingConfirmation"), tone: "warning", detail: null };
+  }
+  if (record.providerKind === "trae-cn" && isTraeBusy(record.message)) {
+    return { label: t("checkin.busy"), tone: "warning", detail: record.message ?? null };
+  }
+  if (record.status === "auth_expired" || record.status === "unsupported") {
+    if (
+      record.providerKind === "minimax" &&
+      (record.message === "No MiniMax OAuth credentials found." ||
+        record.message?.startsWith("MiniMax daily check-in requires an OAuth login"))
+    ) {
+      return { label: t("account.signedOut"), tone: "warning", detail: t("checkin.loginMiniMax") };
+    }
+    if (record.message === "TRAE CN desktop sign-in is required for daily check-in.") {
+      return { label: t("account.signedOut"), tone: "warning", detail: t("checkin.loginTrae") };
+    }
+  }
+  return null;
+}
+
 const STATUS_PRIORITY: Record<CheckinStatus, number> = {
   claimed: 8,
   already_checked_in: 7,
   pending: 6,
   no_campaign: 5,
   blocked: 4,
-  auth_expired: 3,
-  error: 2,
+  error: 3,
+  auth_expired: 2,
   unsupported: 1,
 };
 
@@ -79,6 +107,7 @@ function isLegacyUnverifiedQoderAlready(rec: FleetAccountCheckinEntry): boolean 
 }
 
 function effectiveStatusPriority(rec: FleetAccountCheckinEntry): number {
+  if (needsConfirmation(rec)) return 6.5;
   if (isLegacyUnverifiedQoderAlready(rec)) {
     // Allow a freshly verified `no_campaign` / `pending` / `claimed` record from
     // another host to supersede a stale v1.3.4 Qoder promo-banner false positive.
@@ -129,6 +158,27 @@ interface AccountGroup {
   historicalDedupKey?: string;
   hintKey?: string;
   items: RawHostAgentItem[];
+}
+
+function selectClaimTarget(
+  group: AccountGroup,
+  record: FleetAccountCheckinEntry | null,
+  onlineIds: ReadonlySet<string>,
+): RawHostAgentItem | undefined {
+  const online = group.items.filter((item) => onlineIds.has(item.serverId));
+  if (!record) return online.length === 1 ? online[0] : undefined;
+  const retryable = (entry: FleetAccountCheckinEntry) =>
+    !needsConfirmation(entry) &&
+    (entry.status === "pending" ||
+      entry.status === "error" ||
+      (entry.providerKind === "trae-cn" &&
+        entry.status === "blocked" &&
+        isTraeBusy(entry.message)));
+  if (!retryable(record)) return undefined;
+  const candidates = online.filter(
+    (item) => item.record && retryable(item.record) && item.record.dedupKey === record.dedupKey,
+  );
+  return candidates.find((item) => item.record?.status === record.status) ?? candidates[0];
 }
 
 function normalizeHintKey(
@@ -425,8 +475,12 @@ export function buildFleetCheckinOverview(opts: {
   let doneAgents = 0;
   let pendingAgents = 0;
 
+  const onlineIds = new Set(
+    opts.hosts.filter((host) => host.status === "online").map((host) => host.serverId),
+  );
   for (const group of groups) {
     const { record, winner } = mergeGroupRecords(group.items);
+    const target = selectClaimTarget(group, record, onlineIds);
 
     const primaryLabel = winner.label;
     const seenLabels = new Set<string>([primaryLabel.trim().toLowerCase()]);
@@ -464,6 +518,9 @@ export function buildFleetCheckinOverview(opts: {
       providerKind,
       ...(accountHint ? { accountHint } : {}),
       record,
+      ...(target
+        ? { claimTarget: { serverId: target.serverId, providerId: target.providerId } }
+        : {}),
       primaryHostServerId: winner.serverId,
       primaryHostLabel: winner.hostLabel,
       hostLabels,
@@ -471,7 +528,10 @@ export function buildFleetCheckinOverview(opts: {
     });
 
     if (!record) continue;
-    if (record.status === "claimed" || record.status === "already_checked_in") {
+    if (
+      !needsConfirmation(record) &&
+      (record.status === "claimed" || record.status === "already_checked_in")
+    ) {
       doneAgents += 1;
       if (record.rewardAmount !== undefined && record.rewardAmount > 0) {
         const unit = record.rewardUnit || "credits";

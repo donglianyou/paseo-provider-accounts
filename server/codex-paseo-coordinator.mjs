@@ -1,31 +1,13 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { localPaseoConnection } from "./local-paseo.mjs";
 import { createHostChannelTransport, createHostClient } from "@getpaseo/client/node";
 
 const plugin = "provider-accounts";
 const options = { reconnect: { enabled: false }, connectTimeoutMs: 5500 };
-function localAddress(home, coordinatorId) {
-  const record = JSON.parse(readFileSync(join(home, "paseo.pid"), "utf8"));
-  const match = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::\]|\[::1\]):([1-9]\d{0,4})$/.exec(
-    record.listen,
-  );
-  if (
-    record.serverId !== coordinatorId ||
-    !Number.isSafeInteger(record.pid) ||
-    record.pid <= 0 ||
-    !match ||
-    Number(match[2]) > 65535
-  )
-    throw new Error("Invalid local Paseo endpoint.");
-  const address = (match[1].startsWith("[") ? "[::1]:" : "127.0.0.1:") + match[2];
-  return { address, pid: record.pid, listen: record.listen };
-}
-
 // Each peer is one hop from the elected host. Only the local connection
 // receives a local credential. Routed connections use the saved host grants.
 export async function connectCodexLink({ home, link, signal, onLost, onRemoved, restoring }) {
-  const { address, pid, listen } = localAddress(home, link.coordinatorId);
+  const { address, localCredential } = localPaseoConnection(home, link.coordinatorId);
   const clients = new Set();
   const releases = [];
   const peers = {};
@@ -64,11 +46,7 @@ export async function connectCodexLink({ home, link, signal, onLost, onRemoved, 
   async function start() {
     const origin = await connect(link.coordinatorId, {
       clientId: randomUUID(),
-      localCredential: () => {
-        const current = localAddress(home, link.coordinatorId);
-        if (current.pid !== pid || current.listen !== listen) throw failure;
-        return readFileSync(join(home, "local-credential"), "utf8").trim();
-      },
+      localCredential,
     });
     const { hosts } = await origin.listHosts();
     async function peer(id) {

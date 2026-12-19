@@ -6,7 +6,7 @@ import {
   resolveAccountPlanExpiration,
   resolveDisplayPlanExpiration,
 } from "../shared/contracts";
-import { quotaLines, safeUsageUrl } from "./quota-display";
+import { isEmptyQoderCatalog, quotaRows, safeUsageUrl } from "./quota-display";
 import { openBrowserHostAccounts } from "./web";
 import en from "./locales/en.json";
 
@@ -24,20 +24,47 @@ afterEach(() => {
 });
 
 it("preserves currency, zero and fractions below a cent, and keeps credits distinct", () => {
-  expect(quotaLines({
-    status: "available", remainingPct: null, resetsAt: null,
-    balances: [{ currency: "CNY", amount: 0 }, { currency: "USD", amount: 0.000005 }],
-    windows: [{ label: "Monthly", remaining: 1, limit: 20, unit: "credits" }],
-  }, "en", t)).toEqual([
-    "Remaining balance: 0 CNY", "Remaining balance: 0.000005 USD", "Monthly · 1 / 20 credits remaining",
+  expect(
+    quotaRows(
+      {
+        status: "available",
+        remainingPct: null,
+        resetsAt: null,
+        balances: [
+          { currency: "CNY", amount: 0 },
+          { currency: "USD", amount: 0.000005 },
+        ],
+        windows: [{ label: "Monthly", remaining: 1, limit: 20, unit: "credits" }],
+      },
+      "en",
+      t,
+    ).map((row) => row.text),
+  ).toEqual([
+    "Remaining balance: 0 CNY",
+    "Remaining balance: 0.000005 USD",
+    "Monthly · 1 / 20 credits remaining",
   ]);
-  expect(quotaLines({ status: "available", remainingPct: 0, resetsAt: null }, "en", t)).toEqual(["0% quota remaining"]);
-  expect(quotaLines({ status: "available", remainingPct: 98.76543, resetsAt: null }, "en", t)).toEqual(["98.77% quota remaining"]);
+  expect(
+    quotaRows({ status: "available", remainingPct: 0, resetsAt: null }, "en", t).map(
+      (row) => row.text,
+    ),
+  ).toEqual(["0% quota remaining"]);
+  expect(
+    quotaRows({ status: "available", remainingPct: 98.76543, resetsAt: null }, "en", t).map(
+      (row) => row.text,
+    ),
+  ).toEqual(["98.77% quota remaining"]);
 });
 
 it("allows HTTPS usage pages without embedded login information", () => {
   expect(safeUsageUrl("https://claude.ai/settings/usage")).toBe("https://claude.ai/settings/usage");
-  for (const url of ["https://user:pass@site.example/", "javascript:alert(1)", "file:///tmp/account", "http://site.example/", undefined]) {
+  for (const url of [
+    "https://user:pass@site.example/",
+    "javascript:alert(1)",
+    "file:///tmp/account",
+    "http://site.example/",
+    undefined,
+  ]) {
     expect(safeUsageUrl(url)).toBeNull();
   }
 });
@@ -45,13 +72,19 @@ it("allows HTTPS usage pages without embedded login information", () => {
 it("routes the requested account to the selected installation and does not route to a missing installation", async () => {
   const assign = vi.fn();
   vi.stubGlobal("location", { assign });
-  config.mockResolvedValue({ config: { pluginsEnabled: true, plugins: { "provider-accounts": { enabled: true } } } });
+  config.mockResolvedValue({
+    config: { pluginsEnabled: true, plugins: { "provider-accounts": { enabled: true } } },
+  });
   expect(await openBrowserHostAccounts("host B", "relay/A")).toBe(true);
-  expect(assign).toHaveBeenCalledWith("/h/host%20B/plugin/provider-accounts/surface/accounts?param.quotaProvider=relay%2FA");
+  expect(assign).toHaveBeenCalledWith(
+    "/h/host%20B/plugin/provider-accounts/surface/accounts?param.quotaProvider=relay%2FA",
+  );
   expect(openURL).not.toHaveBeenCalled();
   vi.stubGlobal("location", undefined);
   expect(await openBrowserHostAccounts("target", "qoder")).toBe(true);
-  expect(openURL).toHaveBeenCalledWith("paseo:///h/target/plugin/provider-accounts/surface/accounts?param.quotaProvider=qoder");
+  expect(openURL).toHaveBeenCalledWith(
+    "paseo:///h/target/plugin/provider-accounts/surface/accounts?param.quotaProvider=qoder",
+  );
   config.mockResolvedValue({ config: { pluginsEnabled: true, plugins: {} } });
   expect(await openBrowserHostAccounts("target", "qoder")).toBe(false);
   expect(openURL).toHaveBeenCalledTimes(1);
@@ -61,7 +94,9 @@ it("parses, formats (with hours and minutes), classifies, and displays paid plan
   const iso = normalizePlanExpiresAt("2027-01-04 11:30");
   expect(iso).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00\.000Z$/);
   expect(formatPlanExpiresAt(iso)).toBe("2027-01-04 11:30");
-  expect(formatPlanExpiresAt("2027-01-04T03:30:42+00:00")).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  expect(formatPlanExpiresAt("2027-01-04T03:30:42+00:00")).toMatch(
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/,
+  );
   expect(() => normalizePlanExpiresAt("2027-01-04")).toThrow();
   expect(() => normalizePlanExpiresAt("2026-02-30 12:00")).toThrow();
 
@@ -71,7 +106,7 @@ it("parses, formats (with hours and minutes), classifies, and displays paid plan
   expect(classifyPlanExpiration("2027-02-01T12:00:00.000Z", baseNow)).toBe("active");
 
   expect(
-    quotaLines(
+    quotaRows(
       {
         status: "available",
         remainingPct: 80,
@@ -81,7 +116,7 @@ it("parses, formats (with hours and minutes), classifies, and displays paid plan
       "en",
       t,
     ),
-  ).toEqual(["80% quota remaining", "Plan expires 2027-01-04 11:30"]);
+  ).toEqual([{ text: "80% quota remaining", percent: 80 }]);
 });
 
 it("prefers live renewed expiration over stale auto or expired manual/synced expiration", () => {
@@ -125,13 +160,138 @@ it("prefers live renewed expiration over stale auto or expired manual/synced exp
 
   // Server-side merge also lets an active auto-detected expiry supersede an expired manual date.
   expect(
-    resolveAccountPlanExpiration(
-      "2026-12-10T07:00:25.000Z",
-      "2027-01-15T06:28:14.000Z",
-      now,
-    ),
+    resolveAccountPlanExpiration("2026-12-10T07:00:25.000Z", "2027-01-15T06:28:14.000Z", now),
   ).toEqual({
     planExpiresAt: "2027-01-15T06:28:14.000Z",
     planExpiresAtSource: "auto",
   });
+});
+
+it("shows the 7d quota and reset once even when the timestamp precision differs", () => {
+  const resetsAt = "2026-12-23T02:04:00Z";
+  const window = { label: "7d", remainingPct: 88, resetsAt: "2026-12-23T02:04:00.000Z" };
+  const rows = quotaRows(
+    {
+      status: "available",
+      remainingPct: 88,
+      resetsAt,
+      windows: [window, window],
+    },
+    "en",
+    t,
+  );
+  expect(rows).toEqual([
+    {
+      text: "7d · 88% quota remaining",
+      percent: 88,
+      reset: "Resets " + formatPlanExpiresAt(resetsAt),
+    },
+  ]);
+});
+
+it("keeps separate limits and distinct summary values, including zero", () => {
+  const rows = quotaRows(
+    {
+      status: "available",
+      remainingPct: 0,
+      resetsAt: "2026-12-25T02:04:00Z",
+      windows: ["5h", "7d"].map((label) => ({ label, remainingPct: 88 })),
+    },
+    "en",
+    t,
+  );
+  expect(rows.map((row) => row.text)).toEqual([
+    "0% quota remaining",
+    "5h · 88% quota remaining",
+    "7d · 88% quota remaining",
+  ]);
+  expect(rows[0].reset).toContain("Resets");
+});
+
+it("lets the card own the expiry and keeps an independent reset visible", () => {
+  const planExpiresAt = "2027-01-04T11:30:00Z";
+  expect(
+    quotaRows(
+      {
+        status: "available",
+        remainingPct: 88,
+        resetsAt: "2026-12-23T02:04:00Z",
+        planExpiresAt,
+        windows: [{ label: "7d", remainingPct: 88 }],
+      },
+      "en",
+      t,
+    ),
+  ).toEqual([
+    {
+      text: "7d · 88% quota remaining",
+      percent: 88,
+      reset: "Resets " + formatPlanExpiresAt("2026-12-23T02:04:00Z"),
+    },
+  ]);
+});
+
+it("recognizes Qoder catalog failures without classifying login or network errors as quota failures", () => {
+  const account = {
+    kind: "domestic-acp",
+    domesticPreset: "qoder-cn",
+    models: [],
+    hasConfiguredModels: false,
+  } as const;
+  for (const providerError of [
+    "model_catalog_unavailable: no models available for this ACP session",
+    "The Qoder account returned 0 available models.",
+    "当前账号返回 0 个可用模型",
+  ]) {
+    expect(isEmptyQoderCatalog({ ...account, models: [], providerError })).toBe(true);
+  }
+  for (const providerError of ["Authentication required", "timeout", null]) {
+    expect(isEmptyQoderCatalog({ ...account, models: [], providerError })).toBe(false);
+  }
+});
+
+it("shows exhaustion in one place and keeps reset information when the badge owns the status", () => {
+  const quota = { status: "exhausted", remainingPct: 0, resetsAt: null } as const;
+  expect(quotaRows(quota, "en", t, true)).toEqual([]);
+  expect(quotaRows(quota, "en", t)).toEqual([{ text: "Quota exhausted", danger: true }]);
+  const resetsAt = "2026-12-23T02:04:00Z";
+  expect(quotaRows({ ...quota, resetsAt }, "en", t, true)).toEqual([
+    { text: "Resets " + formatPlanExpiresAt(resetsAt) },
+  ]);
+});
+
+it("keeps an independent reset when plan and window expiration have equivalent offsets", () => {
+  const resetsAt = "2026-12-23T02:04:00Z";
+  const rows = quotaRows(
+    {
+      status: "available",
+      remainingPct: 88,
+      resetsAt,
+      planExpiresAt: "2027-01-04T11:30:00.000Z",
+      windows: [{ label: "7d", remainingPct: 88, resetsAt: "2027-01-04T11:30:00Z" }],
+    },
+    "en",
+    t,
+  );
+  expect(rows).toEqual([
+    {
+      text: "7d · 88% quota remaining",
+      percent: 88,
+      reset: "Resets " + formatPlanExpiresAt(resetsAt),
+    },
+  ]);
+});
+
+it("deduplicates a calculated summary at display precision", () => {
+  const rows = quotaRows(
+    {
+      status: "available",
+      remainingPct: 100 - 91.2,
+      resetsAt: null,
+      windows: [{ label: "7d", remainingPct: 8.8 }],
+    },
+    "en",
+    t,
+  );
+  expect(rows.map((row) => row.text)).toEqual(["7d · 8.8% quota remaining"]);
 });

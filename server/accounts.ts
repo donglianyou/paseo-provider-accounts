@@ -2555,8 +2555,11 @@ async function buildManagedAccount(
         authState = "logged_in";
         authSummary = `${presetMeta.title} · ACP connected and ready`;
       } else if (providerStatus === "error") {
-        authState = "logged_out";
-        authSummary = snapshotEntry?.error ?? `${presetMeta.title} is signed out or the CLI is missing`;
+        const authRequired = /authentication required|not logged in|unauthenticated|login required/i.test(
+          snapshotEntry?.error ?? "",
+        );
+        authState = qoderAuth?.loggedIn === false || authRequired ? "logged_out" : "unknown";
+        authSummary = snapshotEntry?.error ?? `${presetMeta.title} sign-in could not be verified`;
       } else {
         authState = qoderAuth && !qoderAuth.loggedIn ? "logged_out" : "unknown";
         authSummary =

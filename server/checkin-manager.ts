@@ -1,7 +1,16 @@
+import { randomUUID } from "node:crypto";
+import { pathToFileURL } from "node:url";
+import { withCheckinLock } from "./remote-checkin.mjs";
 import { runScheduledRemoteCheckin } from "../shared/remote-checkin";
 import { stageRuntimeBundle } from "../shared/remote-exec";
 import { buildRuntimeBundle } from "./runtime-bundle";
-import { isLegacyUnverifiedQoderAlready, shouldSkipCheckin } from "../shared/checkin-schedule";
+import {
+  isTraeBusy,
+  mergeCheckinRecord,
+  needsConfirmation,
+  isUnverifiedCheckin,
+  shouldSkipCheckin,
+} from "../shared/checkin-schedule";
 import { readFile } from "node:fs/promises";
 import { readProvidersFromDisk, writeFileAtomic } from "./account-storage";
 import os from "node:os";
@@ -52,6 +61,7 @@ export interface CheckinManagerDeps {
   now?: () => Date;
   random?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  requestContext?: (home: string) => Promise<void>;
   listAccounts?: (paseo: PaseoApi) => Promise<ListAccountsOutput>;
   executeCheckin?: (ctx: CheckinExecutionContext) => Promise<AccountCheckinRecord>;
   providerDeps?: CheckinProviderDeps;
@@ -225,52 +235,6 @@ function defaultState(): PersistedCheckinState {
   };
 }
 
-function mergeInspectedRecord(
-  previous: AccountCheckinRecord | undefined,
-  next: AccountCheckinRecord,
-  todayKey: string,
-): AccountCheckinRecord {
-  if (
-    previous &&
-    previous.dayKey === todayKey &&
-    previous.status === "claimed" &&
-    previous.dedupKey === next.dedupKey &&
-    next.status === "already_checked_in"
-  ) {
-    return {
-      ...next,
-      status: "claimed",
-      ...(previous.balanceBefore !== undefined
-        ? { balanceBefore: previous.balanceBefore }
-        : next.balanceBefore !== undefined
-          ? { balanceBefore: next.balanceBefore }
-          : {}),
-      ...(next.balanceAfter !== undefined
-        ? { balanceAfter: next.balanceAfter }
-        : previous.balanceAfter !== undefined
-          ? { balanceAfter: previous.balanceAfter }
-          : {}),
-      ...(next.balanceUnit || previous.balanceUnit
-        ? { balanceUnit: next.balanceUnit ?? previous.balanceUnit }
-        : {}),
-      ...(previous.rewardAmount !== undefined
-        ? { rewardAmount: previous.rewardAmount }
-        : next.rewardAmount !== undefined
-          ? { rewardAmount: next.rewardAmount }
-          : {}),
-      ...(previous.rewardUnit || next.rewardUnit
-        ? { rewardUnit: previous.rewardUnit ?? next.rewardUnit }
-        : {}),
-      ...(next.streakDays !== undefined
-        ? { streakDays: next.streakDays }
-        : previous.streakDays !== undefined
-          ? { streakDays: previous.streakDays }
-          : {}),
-    };
-  }
-  return next;
-}
-
 function createDiskFallbackPaseo(paseoHome: string): PaseoApi {
   return {
     config: {
@@ -290,6 +254,33 @@ function createDiskFallbackPaseo(paseoHome: string): PaseoApi {
   } as unknown as PaseoApi;
 }
 
+async function readInstallation(home: string) {
+  const raw = await readFile(path.join(home, "config.json"), "utf8").catch((err) => {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  });
+  const config = raw && JSON.parse(raw);
+  const installation = config?.plugins?.["provider-accounts"];
+  if (config?.pluginsEnabled === false || installation?.enabled === false) return;
+  return installation;
+}
+
+async function requestCheckinContext(home: string): Promise<void> {
+  const installation = await readInstallation(home);
+  if (!installation?.path) return;
+  // The daemon evaluates the plugin in memory. Resolve the Node SDK from
+  // the installed directory, as with the Codex connection coordinator.
+  const file = path.join(installation.path, "server", "local-paseo.mjs");
+  const runtime = await import(pathToFileURL(file).href);
+  await runtime.requestCheckinContext(home);
+}
+
+async function readReplicaSource(home: string): Promise<string | undefined> {
+  const owner = (await readInstallation(home))?.distribution;
+  if (owner?.kind !== "replica") return undefined;
+  return z.string().min(1).parse(owner.sourceServerId);
+}
+
 export class CheckinManager {
   private readonly deps: CheckinManagerDeps;
   private paseo: PaseoApi | null = null;
@@ -298,7 +289,9 @@ export class CheckinManager {
   private loadPromise: Promise<void> | null = null;
   private saveChain: Promise<void> = Promise.resolve();
   private readonly activeSweeps = new Map<CheckinMode, Promise<AccountCheckinRecord[]>>();
-  private readonly inflightProviders = new Map<string, Promise<AccountCheckinRecord>>();
+  private sweepQueue: Promise<void> = Promise.resolve();
+  private deferredTick = false;
+  private clientRun?: { id: string; expiresAt: number };
   private remoteSweep?: Promise<void>;
   private readonly remoteReservations = new Map<string, number>();
   private started = false;
@@ -404,8 +397,22 @@ export class CheckinManager {
     this.pollTimer?.unref?.();
   }
 
+  private async readRemoteReceipts(): Promise<void> {
+    const file = path.join(path.dirname(this.getStateFilePath()), "checkin-remote.json");
+    const raw = await readFile(file, "utf8").catch(() => null);
+    if (!raw) return;
+    const records = z.record(z.string(), AccountCheckinRecordSchema).parse(JSON.parse(raw));
+    for (const [id, record] of Object.entries(records)) {
+      const previous = this.state.records[id];
+      if (!previous || record.checkedAt > previous.checkedAt) {
+        this.state.records[id] = mergeCheckinRecord(previous, record, record.dayKey);
+      }
+    }
+  }
+
   async getState(): Promise<CheckinStateOutput> {
     await this.ensureLoaded();
+    await this.readRemoteReceipts();
     return this.buildStateOutput();
   }
 
@@ -441,6 +448,30 @@ export class CheckinManager {
   }
 
   // Multiple app windows can see the same host. Expire reservations if a window disconnects.
+  // The sidebar, a manual click and the daemon all publish to the same
+  // snapshot. A client that disappears must not reserve the fleet forever.
+  beginFleetRun(): string | null {
+    const now = this.now().getTime();
+    if (
+      this.disposed ||
+      this.remoteSweep ||
+      this.activeSweeps.size ||
+      (this.clientRun && this.clientRun.expiresAt > now)
+    )
+      return null;
+    this.clientRun = { id: randomUUID(), expiresAt: now + 10 * 60_000 };
+    return this.clientRun.id;
+  }
+
+  endFleetRun(id: string): void {
+    if (this.clientRun?.id !== id) return;
+    this.clientRun = undefined;
+    if (this.deferredTick && this.started) {
+      this.deferredTick = false;
+      void this.runScheduledTick().catch(() => undefined);
+    }
+  }
+
   async reserveRemoteCheckin(serverId: string): Promise<CheckinStateOutput | null> {
     await this.ensureLoaded();
     if (!this.state.enabled || this.disposed) return null;
@@ -450,7 +481,8 @@ export class CheckinManager {
       return null;
     if ((this.remoteReservations.get(serverId) ?? 0) > now.getTime()) return null;
     this.remoteReservations.set(serverId, now.getTime() + DEFAULT_POLL_INTERVAL_MS);
-    return this.buildStateOutput();
+    const replicaOf = await readReplicaSource(resolvePaseoHome(this.deps));
+    return { ...this.buildStateOutput(), replicaOf };
   }
 
   async runScheduledTick(): Promise<AccountCheckinRecord[]> {
@@ -465,7 +497,27 @@ export class CheckinManager {
       return [];
     }
 
-    const paseo = this.paseo ?? createDiskFallbackPaseo(resolvePaseoHome(this.deps));
+    const home = resolvePaseoHome(this.deps);
+    // Give the source two polling intervals to send the shared result. Offline
+    // replicas still catch up locally, including after waking late in the day.
+    const minutes = getMinutesInTimezone(now, tz);
+    if (minutes < Math.min(scheduleMinutes + 10, 1439)) {
+      if (await readReplicaSource(home)) {
+        await this.readRemoteReceipts();
+        return [];
+      }
+    }
+    if (this.clientRun && this.clientRun.expiresAt > this.now().getTime()) {
+      this.deferredTick = true;
+      return [];
+    }
+    this.deferredTick = false;
+    if (!this.paseo && this.started) {
+      // A missing local SDK connection must not block this host's own accounts.
+      await (this.deps.requestContext ?? requestCheckinContext)(home).catch(() => undefined);
+      if (this.disposed) return [];
+    }
+    const paseo = this.paseo ?? createDiskFallbackPaseo(home);
     // Prefer local results for deduplication, but a broken local provider list must not block other hosts.
     try {
       return await this.executeSweep(paseo, { force: false, scheduled: true, mode: "claim" });
@@ -531,7 +583,23 @@ export class CheckinManager {
   async saveFleetSnapshot(input: SaveFleetCheckinInput): Promise<CheckinStateOutput> {
     await this.ensureLoaded();
     for (const hostSnap of input.hosts) {
-      this.state.fleetHosts[hostSnap.serverId] = hostSnap;
+      const previous = this.state.fleetHosts[hostSnap.serverId];
+      if (previous && previous.dayKey > hostSnap.dayKey) continue;
+      if (previous?.dayKey !== hostSnap.dayKey) {
+        this.state.fleetHosts[hostSnap.serverId] = hostSnap;
+        continue;
+      }
+      const latest = new Map(previous.records.map((record) => [record.providerId, record]));
+      for (const record of hostSnap.records) {
+        const old = latest.get(record.providerId);
+        if (!old || old.checkedAt <= record.checkedAt) {
+          latest.set(record.providerId, mergeCheckinRecord(old, record, hostSnap.dayKey));
+        }
+      }
+      this.state.fleetHosts[hostSnap.serverId] = {
+        ...(previous.checkedAt > hostSnap.checkedAt ? previous : hostSnap),
+        records: [...latest.values()],
+      };
     }
     this.state.fleetLastRunAt = input.checkedAt ?? this.now().toISOString();
     await this.persist();
@@ -549,9 +617,14 @@ export class CheckinManager {
     }
 
     const runner = async (): Promise<AccountCheckinRecord[]> => {
-      const listFn = this.deps.listAccounts ?? listAccounts;
+      await this.readRemoteReceipts();
+      // Provider status and credentials are checked below. Avoid unrelated quota
+      // requests and config repairs while other processes wait on the lock.
       const execFn = this.deps.executeCheckin ?? executeAccountCheckin;
-      const [listed, cfgResp] = await Promise.all([listFn(paseo), paseo.config.get()]);
+      const [listed, cfgResp] = await Promise.all([
+        this.deps.listAccounts?.(paseo) ?? listAccounts(paseo, { quick: true }),
+        paseo.config.get(),
+      ]);
       const rawProviders = (cfgResp.config.providers ?? {}) as Record<string, RawProviderConfig>;
 
       const tz = safeTimeZone(this.state.timezone);
@@ -561,19 +634,42 @@ export class CheckinManager {
       const disabledSet = new Set(this.state.disabledAccountIds);
 
       const completedByDedupKey = new Map<string, AccountCheckinRecord>();
-      for (const rec of Object.values(this.state.records)) {
-        if (
-          rec.dayKey === todayKey &&
-          rec.dedupKey &&
-          !isLegacyUnverifiedQoderAlready(rec) &&
-          (rec.status === "claimed" || rec.status === "already_checked_in")
-        ) {
-          completedByDedupKey.set(rec.dedupKey, rec);
+      {
+        const records = [
+          ...Object.values(this.state.records),
+          ...Object.values(this.state.fleetHosts).flatMap((host) => host.records),
+        ];
+        for (const rec of records) {
+          if (rec.dayKey !== todayKey || !rec.dedupKey) continue;
+          if (needsConfirmation(rec)) {
+            if (!completedByDedupKey.has(rec.dedupKey)) {
+              completedByDedupKey.set(rec.dedupKey, {
+                ...rec,
+                status: "error",
+                awaitingConfirmation: true,
+              });
+            }
+            continue;
+          }
+          if (inspectOnly || isUnverifiedCheckin(rec)) continue;
+          if (
+            opts.scheduled &&
+            rec.providerKind === "trae-cn" &&
+            isTraeBusy(rec.message) &&
+            shouldSkipCheckin(rec, todayKey, nowMs, true) &&
+            !completedByDedupKey.has(rec.dedupKey)
+          ) {
+            completedByDedupKey.set(rec.dedupKey, rec);
+          }
+          if (rec.status !== "claimed" && rec.status !== "already_checked_in") continue;
+          if (completedByDedupKey.get(rec.dedupKey)?.status !== "claimed") {
+            completedByDedupKey.set(rec.dedupKey, rec);
+          }
         }
       }
 
       const targets = listed.accounts.filter((acc) => {
-        if (opts.provider) return acc.id === opts.provider;
+        if (opts.provider) return acc.id === opts.provider && acc.enabled;
         if (!acc.enabled) return false;
         if (!inspectOnly && disabledSet.has(acc.id)) return false;
         const cap = getAccountCheckinCapability(acc);
@@ -581,6 +677,9 @@ export class CheckinManager {
         if (
           !inspectOnly &&
           !opts.force &&
+          (opts.scheduled ||
+            !this.state.records[acc.id]?.dedupKey ||
+            this.state.records[acc.id]?.status === "no_campaign") &&
           shouldSkipCheckin(this.state.records[acc.id], todayKey, nowMs, opts.scheduled)
         ) {
           return false;
@@ -602,8 +701,7 @@ export class CheckinManager {
         this.deps.sleep ??
         ((ms: number) =>
           new Promise<void>((resolve) => {
-            const t = (this.deps.setTimeoutFn ?? setTimeout)(resolve, ms);
-            t?.unref?.();
+            (this.deps.setTimeoutFn ?? setTimeout)(resolve, ms);
           }));
 
       const results: AccountCheckinRecord[] = [];
@@ -615,52 +713,47 @@ export class CheckinManager {
           if (delayMs > 0) await sleepFn(delayMs);
         }
 
-        const inflightKey = `${opts.mode}:${account.id}`;
-        const existingInflight = this.inflightProviders.get(inflightKey);
         let record: AccountCheckinRecord;
-        if (existingInflight) {
-          record = await existingInflight;
-        } else {
-          const p = (async (): Promise<AccountCheckinRecord> => {
-            try {
-              const cfg = rawProviders[account.id] ?? {};
-              return await execFn({
-                account,
-                config: cfg,
-                dayKey: todayKey,
-                timezone: tz,
-                mode: opts.mode,
-                completedByDedupKey: opts.force || inspectOnly ? undefined : completedByDedupKey,
-                deps: this.deps.providerDeps ?? (this.deps.now ? { now: this.deps.now } : undefined),
-              });
-            } catch (err) {
-              const cap = getAccountCheckinCapability(account);
-              return {
-                providerId: account.id,
-                providerKind: cap.kind,
-                status: "error",
-                checkedAt: this.now().toISOString(),
-                dayKey: todayKey,
-                message: err instanceof Error ? err.message.slice(0, 200) : "Check-in failed",
-              };
-            }
-          })().finally(() => {
-            this.inflightProviders.delete(inflightKey);
+        try {
+          const cfg = rawProviders[account.id] ?? {};
+          record = await execFn({
+            account,
+            config: cfg,
+            dayKey: todayKey,
+            timezone: tz,
+            mode: opts.mode,
+            completedByDedupKey,
+            deps: this.deps.providerDeps ?? (this.deps.now ? { now: this.deps.now } : undefined),
           });
-          this.inflightProviders.set(inflightKey, p);
-          record = await p;
+        } catch (err) {
+          const cap = getAccountCheckinCapability(account);
+          record = {
+            providerId: account.id,
+            providerKind: cap.kind,
+            status: "error",
+            checkedAt: this.now().toISOString(),
+            dayKey: todayKey,
+            message: err instanceof Error ? err.message.slice(0, 200) : "Check-in failed",
+          };
         }
 
-        const merged = mergeInspectedRecord(this.state.records[account.id], record, todayKey);
+        const merged = mergeCheckinRecord(this.state.records[account.id], record, todayKey);
         this.state.records[account.id] = merged;
         if (
-          !inspectOnly &&
           merged.dedupKey &&
-          (merged.status === "claimed" || merged.status === "already_checked_in")
+          (merged.status === "claimed" ||
+            merged.status === "already_checked_in" ||
+            merged.status === "no_campaign" ||
+            merged.status === "pending" ||
+            merged.awaitingConfirmation ||
+            (merged.providerKind === "trae-cn" && isTraeBusy(merged.message)))
         ) {
           completedByDedupKey.set(merged.dedupKey, merged);
         }
-        results.push(merged);
+        // A later provider may take longer than the RPC timeout. Save submissions
+        // before advancing so a restart cannot discard their receipts.
+        if (merged.status === "claimed" || merged.awaitingConfirmation) await this.persist();
+        results.push(record);
       }
 
       if (!opts.provider && !inspectOnly) {
@@ -670,8 +763,15 @@ export class CheckinManager {
       return results;
     };
 
+    // Different provider IDs may resolve to the same login. Build the seed only
+    // after the previous sweep has recorded its result, including manual runs.
+    const queued = this.sweepQueue.then(() => withCheckinLock(resolvePaseoHome(this.deps), runner));
+    this.sweepQueue = queued.then(
+      () => undefined,
+      () => undefined,
+    );
     if (!opts.provider) {
-      const p = runner().finally(() => {
+      const p = queued.finally(() => {
         if (this.activeSweeps.get(opts.mode) === p) {
           this.activeSweeps.delete(opts.mode);
         }
@@ -679,7 +779,7 @@ export class CheckinManager {
       this.activeSweeps.set(opts.mode, p);
       return p;
     }
-    return runner();
+    return queued;
   }
 
   async dispose(): Promise<void> {
@@ -695,7 +795,7 @@ export class CheckinManager {
     await Promise.allSettled([
       this.remoteSweep,
       ...this.activeSweeps.values(),
-      ...this.inflightProviders.values(),
+      this.sweepQueue,
       this.saveChain,
     ]);
   }

@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import {
   CREATE_SOURCE_DIRECTORY,
   createCodexSourceIdleTracker,
+  createSourceCapacity,
   isTransientSshDisconnect,
   prepareCodexSourceRequest,
   removeSourceDirectory,
@@ -518,6 +519,84 @@ if (!usePaseo && shouldPassthroughToLocalCodex()) {
     const creatingThreads = new Map();
     const threads = new Map();
 
+    const pendingTurns = new Map();
+    const activeModels = new Map();
+    const allowFallback = process.env.PASEO_CODEX_CAPACITY_FALLBACK !== "0";
+    let expectedEmail = process.env.PASEO_ACCOUNT_EMAIL?.trim().toLowerCase();
+    let capacity;
+
+    async function verifySourceAccount() {
+      const { account } = await rpc("account/read", { refreshToken: false });
+      if (account?.type !== "chatgpt") {
+        throw new Error("Sign in to ChatGPT for this Codex account on the source host.");
+      }
+      const email = account.email?.trim().toLowerCase();
+      if (expectedEmail && expectedEmail !== email) {
+        throw new Error("Source Codex account changed. Verify the login and send the account again.");
+      }
+      expectedEmail ||= email;
+      capacity ??= createSourceCapacity({ home, sourceServer, provider, email });
+    }
+
+    function warn(threadId, message) {
+      return write(process.stdout, JSON.stringify({ method: "warning", params: { threadId, message } }));
+    }
+
+    async function observeTurnReply(message) {
+      const pending = pendingTurns.get(message.id);
+      if (!pending) return;
+      pendingTurns.delete(message.id);
+      if (!message.error) {
+        pending.turnId = message.result?.turn?.id;
+        return;
+      }
+      if (activeModels.get(pending.threadId) === pending) activeModels.delete(pending.threadId);
+      if (await capacity.record(pending.model, message.error)) {
+        await warn(pending.threadId, pending.model + " is at capacity on the source host.");
+      }
+    }
+
+    async function observeTurn(message) {
+      if (!message.method) return observeTurnReply(message);
+      if (message.method !== "error" && message.method !== "turn/completed") return;
+      const { threadId, turnId, turn, error } = message.params ?? {};
+      const active = activeModels.get(threadId);
+      const id = turnId ?? turn?.id;
+      if (!active || (active.turnId && id && active.turnId !== id)) return;
+      if (message.method === "turn/completed") {
+        activeModels.delete(threadId);
+        if (turn?.status === "completed" && active.warned) await capacity.recovered(active.model);
+      }
+      if (await capacity.record(active.model, error ?? turn?.error)) {
+        if (!active.warned) {
+          active.warned = true;
+          await warn(threadId, active.model + " is at capacity on the source host. " +
+            (allowFallback ? "The next turn will look for a compatible model on the same account."
+              : "Choose another available model on this account or try again later."));
+        }
+      }
+    }
+
+    async function prepareTurn(message, requested) {
+      await verifySourceAccount();
+      const params = message.params;
+      const model = allowFallback && requested
+        ? await capacity.select(params, requested, async () =>
+            (await rpc("model/list", { includeHidden: false })).data)
+        : requested;
+      if (model !== requested) {
+        await warn(params.threadId, requested + " is at capacity. Using " + model +
+          " for this turn on the same source account.");
+      }
+      if (allowFallback && model) {
+        params.model = model;
+        if (params.collaborationMode?.settings) params.collaborationMode.settings.model = model;
+      }
+      const active = { threadId: params.threadId, model };
+      activeModels.set(params.threadId, active);
+      pendingTurns.set(message.id, active);
+    }
+
     function modelSupportsServiceTier(modelId, tierId) {
       const tiers =
         (modelId ? modelServiceTiers.get(modelId) : null) ??
@@ -680,6 +759,9 @@ if (!usePaseo && shouldPassthroughToLocalCodex()) {
           continue;
         }
         idleTracker.onServerMessage(parsed);
+        if (!parsed.method || parsed.method === "error" || parsed.method === "turn/completed") {
+          await observeTurn(parsed);
+        }
         if (modelListRequests.delete(parsed.id) && Array.isArray(parsed.result?.data)) {
           for (const entry of parsed.result.data) {
             if (!entry || typeof entry !== "object") continue;
@@ -783,6 +865,11 @@ if (!usePaseo && shouldPassthroughToLocalCodex()) {
         // The source app-server serializes images on the source host, outside the
         // filesystem of this executor. Send bytes while the local file is available.
         request = await prepareCodexSourceRequest(message);
+        if (request.method === "turn/start") {
+          const params = request.params;
+          await prepareTurn(request, params.model || params.collaborationMode?.settings?.model ||
+            threadModels.get(params.threadId) || defaultModelId);
+        }
       } catch (error) {
         await replyWithRequestError(message.id, error);
         return;
@@ -809,9 +896,7 @@ if (!usePaseo && shouldPassthroughToLocalCodex()) {
         }
         if (message.method === "initialized") {
           await write(app.stdin, line);
-          const { account } = await rpc("account/read", { refreshToken: false });
-          if (account?.type !== "chatgpt")
-            throw new Error("Select the source host in the top-right switcher and complete ChatGPT sign-in for this Codex account.");
+          await verifySourceAccount();
           await rpc("environment/add", {
             environmentId,
             execServerUrl: `ws://127.0.0.1:${bridgePort}`,

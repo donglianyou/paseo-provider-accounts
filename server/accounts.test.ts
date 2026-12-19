@@ -2065,6 +2065,21 @@ process.exit(0);
       expect(qoderAccount?.hasConfiguredModels).toBe(false);
       expect(qoderAccount?.canLogout).toBe(true);
 
+      const failedDiscovery = {
+        ...fakePaseo,
+        providers: {
+          ...fakePaseo.providers,
+          snapshot: async () => ({
+            entries: [{ provider: "qoder", status: "error", enabled: true, error: "No models available for this ACP session" }],
+          }),
+        },
+      } as unknown as PluginHandlerContext["paseo"];
+      const unavailable = await listAccounts(failedDiscovery, { quick: true });
+      expect(unavailable.accounts.find((a) => a.id === "qoder")).toMatchObject({
+        providerStatus: "error",
+        authState: "unknown",
+      });
+
       const logoutRes = await logoutAccount(fakePaseo, "qoder");
       expect(logoutRes.ok).toBe(true);
       expect(existsSync(path.join(qoderDir, ".auth", "user"))).toBe(false);

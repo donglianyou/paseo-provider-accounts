@@ -109,12 +109,17 @@ export function ResetControls({ target, label, theme, ensureRuntime, refresh, di
   }
 
   if (!loading && !view && !auto && !error) return null;
-  const muted = { color: theme.colors.foregroundMuted, fontSize: 12 };
+  const muted = { color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18, maxWidth: "100%" as const };
+  const confirmation = { ...muted, width: "100%" as const };
+  const failure = { width: "100%" as const, color: theme.colors.statusDanger };
   return (
-    <View style={{ gap: 6 }}>
+    <View style={{
+      flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between",
+      gap: 8, paddingTop: 10, borderTopWidth: 1, borderTopColor: theme.colors.border,
+    }}>
       {loading ? <Text style={muted}>{t("account.checking")}</Text> : null}
       {view ? (
-        <Text style={{ color: theme.colors.foreground }}>
+        <Text style={muted}>
           {t("account.resetCards", { count: view.count })}
           {view.expiresAt
             ? " · " +
@@ -123,16 +128,16 @@ export function ResetControls({ target, label, theme, ensureRuntime, refresh, di
         </Text>
       ) : null}
       {error ? (
-        <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.statusDanger }}>
+        <Text accessibilityLiveRegion="polite" style={failure}>
           {error}
         </Text>
       ) : null}
       {confirm ? (
-        <Text style={muted}>
+        <Text style={confirmation}>
           {t(confirm === "use" ? "account.resetConfirm" : "account.resetAutoConfirm", { label })}
         </Text>
       ) : null}
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+      <View style={{ maxWidth: "100%", flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
         {confirm ? (
           <>
             <ActionButton

@@ -1188,6 +1188,7 @@ export const SaveAccountInputSchema = z.object({
   claudeOauthToken: z.string().trim().optional(),
   proxySource: ProxySourceBindingSchema.nullable().optional(),
   clearSourceBinding: z.boolean().optional(),
+  codexCapacityFallback: z.boolean().optional(),
   overwriteTargetBuiltin: z.boolean().optional(),
   disableWebSearch: z.boolean().optional(),
   models: z.array(ModelEntrySchema).optional(),
@@ -1585,6 +1586,8 @@ export const AccountCheckinRecordSchema = z.object({
   streakDays: z.number().int().min(0).optional(),
   message: z.string().optional(),
   dedupKey: z.string().optional(),
+  verified: z.boolean().optional(),
+  awaitingConfirmation: z.boolean().optional(),
 });
 export type AccountCheckinRecord = z.infer<typeof AccountCheckinRecordSchema>;
 
@@ -1606,6 +1609,7 @@ export const FleetHostCheckinSnapshotSchema = z.object({
 export type FleetHostCheckinSnapshot = z.infer<typeof FleetHostCheckinSnapshotSchema>;
 
 export const CheckinStateOutputSchema = z.object({
+  replicaOf: z.string().min(1).optional(),
   enabled: z.boolean(),
   scheduleTime: z.string().regex(CHECKIN_TIME_REGEX),
   timezone: z.string().min(1),
@@ -1711,6 +1715,18 @@ export const getCheckinStateRpc = defineRpc({
   name: "accounts.checkin.state",
   input: z.object({}),
   output: CheckinStateOutputSchema,
+});
+
+export const beginFleetRunRpc = defineRpc({
+  name: "accounts.checkin.fleet.begin",
+  input: z.object({}),
+  output: z.string().nullable(),
+});
+
+export const endFleetRunRpc = defineRpc({
+  name: "accounts.checkin.fleet.end",
+  input: z.object({ runId: z.string().min(1) }),
+  output: z.object({}),
 });
 
 export const reserveRemoteCheckinRpc = defineRpc({

@@ -350,6 +350,19 @@ export function syncMiniMaxAuthFromSource({
     return { updated: false, reason: "invalid-record" };
   }
 
+  if (record.expiresAtMs <= now) return { updated: false, reason: "source-expired" };
+  // Generation is monotonic only within one login. A cached credential can
+  // outlive a rotated refresh token even if its access token expires later.
+  if (
+    local?.authenticated &&
+    region === local.region &&
+    record.loginEpoch &&
+    record.loginEpoch === local.record.loginEpoch &&
+    record.generation < local.record.generation
+  ) {
+    return { updated: false, reason: "local-newer" };
+  }
+
   const shouldOverwrite =
     !local ||
     !local.authenticated ||

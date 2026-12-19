@@ -405,21 +405,20 @@ export async function executeQoderCheckin(
   const inspectOnly = ctx.mode === "inspect";
 
   try {
-    const [listRes, usageInfo] = await Promise.all([
-      httpRequest({
-        url: `${origin}/sash/api/v1/me/campaigns`,
-        method: "GET",
-        headers,
-        route,
-      }),
-      fetchQoderUsageInfo(ctx, origin, headers),
-    ]);
+    const usageInfo = await fetchQoderUsageInfo(ctx, origin, headers);
+    if (!creds.uid && usageInfo.userId) {
+      const shared = reuseDedupRecord(ctx, kind, `${kind}:${usageInfo.userId}`);
+      if (shared) return shared;
+    }
+    const listRes = await httpRequest({
+      url: `${origin}/sash/api/v1/me/campaigns`,
+      method: "GET",
+      headers,
+      route,
+    });
     const listRoot = asRow(listRes.body);
     const resolvedUid =
-      creds.uid ||
-      asString(listRoot.uid) ||
-      asString(asRow(listRoot.data).uid) ||
-      usageInfo.userId;
+      creds.uid || asString(listRoot.uid) || asString(asRow(listRoot.data).uid) || usageInfo.userId;
     if (resolvedUid) {
       dedupKey = `${kind}:${resolvedUid}`;
     }

@@ -636,3 +636,102 @@ describe("buildFleetCheckinOverview", () => {
     expect(overview.doneAgents).toBe(1);
   });
 });
+
+test("a shared row offers one retry on the online host that actually has the login", () => {
+  const record = {
+    providerKind: "trae-cn" as const,
+    status: "error" as const,
+    providerId: "trae-cn",
+    dayKey: "2026-12-14",
+    dedupKey: "trae-cn:42",
+    checkedAt: "2026-12-14T02:05:00Z",
+    message: "当前参与用户太多，请稍后再试",
+  };
+  const overview = buildFleetCheckinOverview({
+    pluginHostId: "local",
+    todayKey: record.dayKey,
+    fleetCatalog: [],
+    hosts: [
+      { serverId: "local", label: "Local", status: "online" },
+      { serverId: "win", label: "Windows", status: "online" },
+    ],
+    state: makeState({
+      records: { "trae-cn": { ...record, status: "auth_expired" } },
+      fleetHosts: {
+        win: {
+          serverId: "win",
+          hostLabel: "Windows",
+          checkedAt: record.checkedAt,
+          status: "ok",
+          dayKey: record.dayKey,
+          records: [{ ...record, providerId: "traecli" }],
+        },
+      },
+    }),
+  });
+  expect(overview.accounts).toHaveLength(1);
+  expect(overview.accounts[0]?.claimTarget).toEqual({ serverId: "win", providerId: "traecli" });
+  expect(overview.accounts[0]?.record?.status).toBe("error");
+});
+
+test("an offline pending copy does not hide the online TRAE retry or select an expired login", () => {
+  const record = {
+    providerKind: "trae-cn" as const,
+    status: "pending" as const,
+    providerId: "trae-cn",
+    dayKey: "2026-12-14",
+    dedupKey: "trae-cn:42",
+    checkedAt: "2026-12-14T02:05:00Z",
+  };
+  const snapshot = { checkedAt: record.checkedAt, dayKey: record.dayKey, status: "ok" as const };
+  const view = buildFleetCheckinOverview({
+    pluginHostId: "mac",
+    todayKey: record.dayKey,
+    fleetCatalog: [],
+    hosts: [
+      { serverId: "mac", label: "Mac", status: "online" },
+      { serverId: "old", label: "Old", status: "offline" },
+      { serverId: "win", label: "Windows", status: "online" },
+    ],
+    state: makeState({
+      records: { "trae-cn": { ...record, status: "auth_expired" } },
+      fleetHosts: {
+        old: { ...snapshot, serverId: "old", hostLabel: "Old", records: [record] },
+        win: {
+          ...snapshot,
+          serverId: "win",
+          hostLabel: "Windows",
+          records: [
+            {
+              ...record,
+              status: "error",
+              message: "当前参与用户太多，请稍后再试",
+              providerId: "traecli",
+            },
+          ],
+        },
+      },
+    }),
+  });
+  expect(view.accounts).toHaveLength(1);
+  expect(view.accounts[0]?.claimTarget).toEqual({ serverId: "win", providerId: "traecli" });
+});
+
+test("an account with a single online target can be claimed before the first scheduled check", () => {
+  const overview = buildFleetCheckinOverview({
+    pluginHostId: "mac",
+    todayKey: "2026-12-14",
+    state: makeState(),
+    hosts: [{ serverId: "mac", label: "Mac", status: "online" }],
+    fleetCatalog: [
+      {
+        serverId: "mac",
+        hostLabel: "Mac",
+        hostStatus: "online",
+        relayUnconfiguredCount: 0,
+        agents: [{ providerId: "trae-cn", label: "TRAE", providerKind: "trae-cn" }],
+      },
+    ],
+  });
+  expect(overview.accounts[0]?.claimTarget).toEqual({ serverId: "mac", providerId: "trae-cn" });
+});

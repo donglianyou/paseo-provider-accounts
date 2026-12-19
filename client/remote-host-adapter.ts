@@ -2120,6 +2120,11 @@ export async function replaceProvidersForHost(
   }
 }
 
+function pendingProviderWarning(id: string, entry?: { status?: string; enabled?: boolean }) {
+  if (entry?.status === "ready" && entry.enabled !== false) return;
+  return `Saved settings for ${id}, but readiness is not verified (${entry?.status ?? "missing"}).`;
+}
+
 async function refreshCodexSources(client: HostPaseoClient, providers: string[]) {
   await client.providers.refresh({ providers });
   const entries = extractProviderSnapshotEntries(await client.providers.snapshot());
@@ -2129,9 +2134,7 @@ async function refreshCodexSources(client: HostPaseoClient, providers: string[])
     if (entry?.status === "error" || entry?.status === "unavailable") {
       return { status: "failed" as const, warning: entry.error || entry.status };
     }
-    if (entry?.status !== "ready" || entry.enabled === false) {
-      pending ??= `Saved settings for ${provider}, but readiness is not verified${entry?.status === "loading" ? " (loading)" : ""}.`;
-    }
+    pending ??= pendingProviderWarning(provider, entry);
   }
   return pending ? { status: "pending" as const, warning: pending } : { status: "ready" as const };
 }
@@ -2329,6 +2332,7 @@ export async function saveCodexSourceViaPaseoClient(
     PASEO_CODEX_SOURCE_PROVIDER: source.providerId,
     PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
     PASEO_CODEX_SOURCE_FOR_BUILTIN: "0",
+    PASEO_CODEX_CAPACITY_FALLBACK: input.codexCapacityFallback === false ? "0" : "1",
     ...(paseoVia
       ? {
           PASEO_CODEX_SOURCE_TRANSPORT: "paseo",
@@ -3182,6 +3186,9 @@ export async function saveProxySourceViaPaseoClient(
         liveEntry.error ||
           `${agentId} is ${liveEntry.status} on the target host. Check that the CLI is installed and sign-in is ready.`,
       );
+    } else if (options.crossHostDeploy && (options.enabled ?? previous.enabled ?? true)) {
+      const pending = pendingProviderWarning(agentId, liveEntry);
+      if (pending) warnings.push(pending);
     }
     return {
       id: agentId,
@@ -3244,6 +3251,9 @@ export async function saveProxySourceViaPaseoClient(
       liveEntry.error ||
         `${agentId} is ${liveEntry.status} on the target host. Check that the CLI is installed and the SSH route / sign-in is ready.`,
     );
+  } else if (options.crossHostDeploy && (options.enabled ?? previous.enabled ?? true)) {
+    const pending = pendingProviderWarning(agentId, liveEntry);
+    if (pending) warnings.push(pending);
   }
 
   return {
@@ -4409,6 +4419,9 @@ export async function saveAccountViaPaseoClient(
           liveEntry.error ||
             `${id} is ${liveEntry.status} on the target host. Check that the CLI is installed and the SSH route / sign-in is ready.`,
         );
+      } else if (options.crossHostDeploy) {
+        const pending = pendingProviderWarning(id, liveEntry);
+        if (pending) deployWarnings.push(pending);
       }
     }
   }

@@ -1,14 +1,18 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import {
   CHECKIN_TIME_REGEX,
   type CheckinStateOutput,
   type FleetAccountCheckinEntry,
 } from "../shared/contracts";
-import { buildFleetCheckinOverview } from "./checkin-summary";
+import {
+  buildFleetCheckinOverview,
+  checkinNotice,
+  type UnifiedCheckinAccountRow,
+} from "./checkin-summary";
 import { messages, type Translate } from "./messages";
 import type { FleetCheckinHostCatalog, FleetHostEntryLike } from "./remote-checkin";
 import { ActionButton, MetaChip, StatusPill, type PillTone } from "./ui-kit";
@@ -248,6 +252,8 @@ function resolveAgentVisual(
   if (!record) {
     return { label: t("checkin.statusNotCheckedToday"), tone: "muted", detail: null };
   }
+  const notice = checkinNotice(record, t);
+  if (notice) return notice;
   const reward =
     record.rewardAmount !== undefined
       ? formatAmount(record.rewardAmount, record.rewardUnit, locale)
@@ -343,7 +349,105 @@ export interface CheckinPanelProps {
   onSaveScheduleTime: (scheduleTime: string) => void;
   onInspectFleet: () => void;
   onRunFleetAll: () => void;
+  runningAccount: boolean;
+  onClaim: (serverId: string, providerId: string, label: string) => void;
   onSelectHost?: (serverId: string) => void;
+}
+
+function AgentCheckinRow({
+  accountRow,
+  first,
+  multipleOfKind,
+  showHosts,
+  anyBusy,
+  onClaim,
+  theme,
+}: Pick<CheckinPanelProps, "onClaim" | "theme"> & {
+  accountRow: UnifiedCheckinAccountRow;
+  first: boolean;
+  multipleOfKind: boolean;
+  showHosts: boolean;
+  anyBusy: boolean;
+}) {
+  const { t, locale } = useTranslation(messages);
+  const target = accountRow.claimTarget;
+  const visual = resolveAgentVisual(accountRow.record, locale, t);
+  const displayLabel =
+    accountRow.aliasLabels.length > 0
+      ? `${accountRow.label} / ${accountRow.aliasLabels.join(" / ")}`
+      : accountRow.label;
+  const handleClaim = useCallback(() => {
+    if (target) onClaim(target.serverId, target.providerId, displayLabel);
+  }, [target, onClaim, displayLabel]);
+  const showHint =
+    multipleOfKind &&
+    Boolean(accountRow.accountHint) &&
+    !displayLabel.toLowerCase().includes(accountRow.accountHint!.toLowerCase());
+  const hostTag =
+    showHosts && accountRow.hostLabels.length > 0 ? accountRow.hostLabels.join(" / ") : null;
+  const detailText = [visual.detail, hostTag].filter(Boolean).join(" · ") || null;
+
+  return (
+    <View
+      style={[
+        panelStyles.agentRow,
+        first && panelStyles.agentRowFirst,
+        { borderTopColor: theme.colors.border },
+      ]}
+    >
+      <View style={panelStyles.agentLeft}>
+        <Text
+          accessibilityLanguage={locale}
+          style={[panelStyles.agentLabel, { color: theme.colors.foreground }]}
+        >
+          {displayLabel}
+        </Text>
+        {showHint ? (
+          <Text
+            accessibilityLanguage={locale}
+            style={[panelStyles.agentHint, { color: theme.colors.foregroundMuted }]}
+          >
+            {accountRow.accountHint}
+          </Text>
+        ) : null}
+        <StatusPill label={visual.label} tone={visual.tone} theme={theme} />
+      </View>
+      {detailText ? (
+        <Text
+          accessibilityLanguage={locale}
+          numberOfLines={2}
+          style={[
+            panelStyles.agentDetail,
+            {
+              color:
+                visual.tone === "danger"
+                  ? theme.colors.statusDanger
+                  : visual.tone === "warning"
+                    ? theme.colors.statusWarning
+                    : theme.colors.foregroundMuted,
+            },
+          ]}
+        >
+          {detailText}
+        </Text>
+      ) : null}
+      {target ? (
+        <ActionButton
+          label={
+            !accountRow.record || accountRow.record.status === "pending"
+              ? t("checkin.claimPointsNow")
+              : t("manager.retry")
+          }
+          icon="CalendarCheck"
+          variant="outline"
+          size="sm"
+          disabled={anyBusy}
+          theme={theme}
+          onPress={handleClaim}
+        />
+      ) : null}
+    </View>
+  );
 }
 
 export function CheckinPanel({
@@ -365,6 +469,8 @@ export function CheckinPanel({
   onSaveScheduleTime,
   onInspectFleet,
   onRunFleetAll,
+  runningAccount,
+  onClaim,
   onSelectHost,
 }: CheckinPanelProps) {
   const { t, locale } = useTranslation(messages);
@@ -452,7 +558,7 @@ export function CheckinPanel({
   const timeValid = CHECKIN_TIME_REGEX.test(trimmedTime);
   const timeModified = Boolean(state && trimmedTime !== state.scheduleTime);
   const showTimeError = timeDraft.length > 0 && !timeValid;
-  const anyBusy = savingSettings || inspectingFleet || runningFleet;
+  const anyBusy = savingSettings || inspectingFleet || runningFleet || runningAccount;
 
   let pillLabel = t("checkin.paused");
   let pillTone: PillTone = "muted";
@@ -813,86 +919,21 @@ export function CheckinPanel({
                       ]}
                     >
                       <View style={panelStyles.agentList}>
-                        {uniqueAccounts.map((accountRow, index) => {
-                          const visual = resolveAgentVisual(accountRow.record, locale, t);
-                          const displayLabel =
-                            accountRow.aliasLabels.length > 0
-                              ? `${accountRow.label} / ${accountRow.aliasLabels.join(" / ")}`
-                              : accountRow.label;
-                          const multipleOfKind =
-                            accountRow.providerKind !== null &&
-                            (kindCounts.get(accountRow.providerKind) ?? 0) > 1;
-                          const showHint =
-                            multipleOfKind &&
-                            Boolean(accountRow.accountHint) &&
-                            !displayLabel
-                              .toLowerCase()
-                              .includes(accountRow.accountHint!.toLowerCase());
-                          const hostTag =
-                            totalHostCount > 1 && accountRow.hostLabels.length > 0
-                              ? accountRow.hostLabels.join(" / ")
-                              : null;
-                          const detailText =
-                            [visual.detail, hostTag].filter(Boolean).join(" · ") || null;
-
-                          return (
-                            <View
-                              key={accountRow.key}
-                              style={[
-                                panelStyles.agentRow,
-                                index === 0 && panelStyles.agentRowFirst,
-                                { borderTopColor: theme.colors.border },
-                              ]}
-                            >
-                              <View style={panelStyles.agentLeft}>
-                                <Text
-                                  accessibilityLanguage={locale}
-                                  style={[
-                                    panelStyles.agentLabel,
-                                    { color: theme.colors.foreground },
-                                  ]}
-                                >
-                                  {displayLabel}
-                                </Text>
-                                {showHint ? (
-                                  <Text
-                                    accessibilityLanguage={locale}
-                                    style={[
-                                      panelStyles.agentHint,
-                                      { color: theme.colors.foregroundMuted },
-                                    ]}
-                                  >
-                                    {accountRow.accountHint}
-                                  </Text>
-                                ) : null}
-                                <StatusPill
-                                  label={visual.label}
-                                  tone={visual.tone}
-                                  theme={theme}
-                                />
-                              </View>
-                              {detailText ? (
-                                <Text
-                                  accessibilityLanguage={locale}
-                                  numberOfLines={2}
-                                  style={[
-                                    panelStyles.agentDetail,
-                                    {
-                                      color:
-                                        visual.tone === "danger"
-                                          ? theme.colors.statusDanger
-                                          : visual.tone === "warning"
-                                            ? theme.colors.statusWarning
-                                            : theme.colors.foregroundMuted,
-                                    },
-                                  ]}
-                                >
-                                  {detailText}
-                                </Text>
-                              ) : null}
-                            </View>
-                          );
-                        })}
+                        {uniqueAccounts.map((accountRow, index) => (
+                          <AgentCheckinRow
+                            key={accountRow.key}
+                            accountRow={accountRow}
+                            first={index === 0}
+                            multipleOfKind={Boolean(
+                              accountRow.providerKind &&
+                              (kindCounts.get(accountRow.providerKind) ?? 0) > 1,
+                            )}
+                            showHosts={totalHostCount > 1}
+                            anyBusy={anyBusy}
+                            onClaim={onClaim}
+                            theme={theme}
+                          />
+                        ))}
                       </View>
                     </View>
                   ) : (

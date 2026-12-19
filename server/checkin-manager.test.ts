@@ -629,3 +629,111 @@ describe("CheckinManager", () => {
     await mgr.dispose();
   });
 });
+
+test("manual and automatic runs reuse today's fleet result even after a restart", async () => {
+  const home = await makeTempHome();
+  const now = () => new Date("2026-12-06T04:00:00Z");
+  const key = "trae-cn:42";
+  const record: AccountCheckinRecord = {
+    providerId: "trae-cn",
+    providerKind: "trae-cn",
+    status: "claimed",
+    dedupKey: key,
+    dayKey: "2026-12-06",
+    checkedAt: now().toISOString(),
+    rewardAmount: 30,
+  };
+  const saved = new CheckinManager({ paseoHome: () => home, now });
+  await saved.saveFleetSnapshot({
+    hosts: [
+      {
+        serverId: "mac",
+        hostLabel: "Mac",
+        status: "ok",
+        records: [record],
+        checkedAt: record.checkedAt,
+        dayKey: record.dayKey,
+      },
+    ],
+  });
+  await saved.dispose();
+  const mgr = new CheckinManager({
+    paseoHome: () => home,
+    now,
+    listAccounts: async () => makeListed([makeAccount("trae", { domesticPreset: "trae" })]),
+    executeCheckin: async ({ completedByDedupKey }) => ({
+      ...record,
+      providerId: "trae",
+      status: completedByDedupKey?.has(key) ? "already_checked_in" : "error",
+    }),
+  });
+  expect((await mgr.runScheduledTick())[0]?.status).toBe("already_checked_in");
+  const manual = await mgr.runCheckin(makeFakePaseo(), { provider: "trae", force: true });
+  expect(manual.results[0]?.status).toBe("already_checked_in");
+  await mgr.dispose();
+});
+
+test("only one client sweeps the fleet, and a disconnected client cannot stall the next schedule", async () => {
+  const home = await makeTempHome();
+  let now = new Date("2026-12-06T03:00:00Z");
+  const listAccounts = vi.fn(async () => makeListed([]));
+  const manager = new CheckinManager({ paseoHome: () => home, now: () => now, listAccounts });
+  const first = manager.beginFleetRun();
+  expect(first).toBeTruthy();
+  expect(manager.beginFleetRun()).toBeNull();
+  await manager.runScheduledTick();
+  expect(listAccounts).not.toHaveBeenCalled();
+  now = new Date("2026-12-06T03:15:00Z");
+  const next = manager.beginFleetRun();
+  expect(next).toBeTruthy();
+  manager.endFleetRun(first!);
+  expect(manager.beginFleetRun()).toBeNull();
+  manager.endFleetRun(next!);
+  await manager.runScheduledTick();
+  expect(listAccounts).toHaveBeenCalledOnce();
+  await manager.dispose();
+});
+
+test("a shared replica identifies its source before scheduling another computer", async () => {
+  const home = await makeTempHome();
+  const { writeFile } = await import("node:fs/promises");
+  await writeFile(
+    path.join(home, "config.json"),
+    JSON.stringify({
+      plugins: {
+        "provider-accounts": { distribution: { kind: "replica", sourceServerId: "owner" } },
+      },
+    }),
+  );
+  const manager = new CheckinManager({
+    paseoHome: () => home,
+    now: () => new Date("2026-12-19T03:00:00Z"),
+  });
+  expect(await manager.reserveRemoteCheckin("win")).toMatchObject({ replicaOf: "owner" });
+  await manager.dispose();
+});
+
+test("a headless scheduler acquires its plugin session once before listing connected hosts", async () => {
+  const home = await makeTempHome();
+  const list = vi.fn(async () => ({ self: { serverId: "source" }, hosts: [] }));
+  const paseo = { ...makeFakePaseo(), hosts: { list } } as unknown as PaseoApi;
+  const requestContext = vi.fn(async () => {
+    manager.attachPaseo(paseo);
+  });
+  const manager = new CheckinManager({
+    paseoHome: () => home,
+    now: () => new Date("2026-12-19T03:00:00Z"),
+    listAccounts: async () => makeListed([]),
+    requestContext,
+    startupDelayMs: 999_999,
+  });
+  manager.start();
+  try {
+    await manager.runScheduledTick();
+    await manager.runScheduledTick();
+    expect(requestContext).toHaveBeenCalledOnce();
+    expect(list).toHaveBeenCalledTimes(2);
+  } finally {
+    await manager.dispose();
+  }
+});

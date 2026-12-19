@@ -1,4 +1,10 @@
-import { isLegacyUnverifiedQoderAlready, shouldSkipCheckin } from "./checkin-schedule";
+import {
+  isTraeBusy,
+  mergeCheckinRecord,
+  needsConfirmation,
+  isUnverifiedCheckin,
+  shouldSkipCheckin,
+} from "./checkin-schedule";
 import type { ResolveHost } from "./remote-exec";
 import { z } from "zod";
 import {
@@ -37,6 +43,8 @@ import {
 
 export interface CheckinDedupSeedEntry {
   status: AccountCheckinRecord["status"];
+  awaitingConfirmation?: boolean;
+  checkedAt?: string;
   dayKey: string;
   rewardAmount?: number;
   rewardUnit?: string;
@@ -273,34 +281,55 @@ export async function discoverFleetCheckinCatalog(getPaseoClient: ResolveHost, o
   );
 }
 
+// Both transports must select the same runner while an installation is being
+// updated. Only fall back before starting an operation, never after submitting.
 const REMOTE_CHECKIN_TERMINAL_SCRIPT = `
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const { pathToFileURL } = require('url');
-const home = (process.env.PASEO_HOME || '').trim() || path.join(os.homedir(), '.paseo');
-let cfg = {};
-try { cfg = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')); } catch {}
-const inst = cfg.plugins && cfg.plugins['provider-accounts'];
-const pluginFile = cfg.pluginsEnabled !== false && inst && inst.path && inst.enabled !== false
-  ? path.join(inst.path, 'server', 'remote-checkin.mjs')
-  : '';
-const runtimeFile = path.join(home, 'plugin-data', 'provider-accounts', 'runtime', 'remote-checkin.mjs');
-const targetFile = runtimeFile && fs.existsSync(runtimeFile)
-  ? runtimeFile
-  : pluginFile && fs.existsSync(pluginFile)
-    ? pluginFile
-    : '';
-if (!targetFile) {
-  throw new Error('Remote check-in runtime is missing on the target host.');
+const fs = require('node:fs');
+const { homedir } = require('node:os');
+const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
+const home = (process.env.PASEO_HOME || '').trim() || join(homedir(), '.paseo');
+const cfg = JSON.parse(fs.readFileSync(join(home, 'config.json'), 'utf8'));
+const inst = cfg.plugins?.['provider-accounts'];
+const enabled = cfg.pluginsEnabled !== false && inst?.enabled !== false;
+const dir = join(home, 'plugin-data', 'provider-accounts');
+if (payload.replicaOf) {
+  const owner = inst?.distribution;
+  const source = owner?.kind === 'source' ? payload.serverId :
+    owner?.kind === 'replica' ? owner.sourceServerId : null;
+  if (!enabled || source !== payload.replicaOf) return [];
+  const read = name => {
+    const file = join(dir, name);
+    return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+  };
+  const saved = read('checkin-state.json').records || {};
+  const receipts = read('checkin-remote.json');
+  return payload.accounts.flatMap(({ id }) => {
+    const today = [saved[id], receipts[id]].filter(r => r && r.dayKey === payload.dayKey && r.providerId === id);
+    return today.sort((a, b) => b.checkedAt.localeCompare(a.checkedAt)).slice(0, 1);
+  });
 }
-const mod = await import(pathToFileURL(targetFile).href);
-const providers = (cfg.agents && cfg.agents.providers) || cfg.providers || {};
-return await mod.runRemoteCheckin({ ...payload, providers });
+const files = [join(dir, 'runtime', 'remote-checkin.mjs')];
+if (enabled && inst?.path) files.push(join(inst.path, 'server', 'remote-checkin.mjs'));
+for (const file of files) {
+  if (!fs.existsSync(file)) continue;
+  const mod = await import(pathToFileURL(file).href);
+  if (typeof mod.runRemoteCheckinOnHost === 'function') return await mod.runRemoteCheckinOnHost(home, payload);
+}
+return { checkinError: 'Remote check-in runtime is missing or outdated. Update Provider Accounts and retry.' };
 `;
 
-const REMOTE_CHECKIN_ONESHOT_SCRIPT =
-  "import { existsSync, readFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { join } from 'node:path'; import { pathToFileURL } from 'node:url'; const home = (process.env.PASEO_HOME || '').trim() || join(homedir(), '.paseo'); const b = process.env.PASEO_CK_B || ''; const e = process.env.PASEO_CK_E || ''; const payload = JSON.parse(Buffer.from(process.env.PASEO_CK_DATA || '', 'base64').toString('utf8')); let cfg = {}; try { cfg = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8')); } catch {} const inst = cfg.plugins?.['provider-accounts']; const pluginFile = cfg.pluginsEnabled !== false && inst?.path && inst.enabled !== false ? join(inst.path, 'server', 'remote-checkin.mjs') : ''; const runtimeFile = join(home, 'plugin-data', 'provider-accounts', 'runtime', 'remote-checkin.mjs'); const targetFile = existsSync(runtimeFile) ? runtimeFile : existsSync(pluginFile) ? pluginFile : ''; if (!targetFile) { console.error('Missing remote-checkin.mjs'); process.exit(1); } const mod = await import(pathToFileURL(targetFile).href); const providers = cfg.agents?.providers || cfg.providers || {}; const res = await mod.runRemoteCheckin({ ...payload, providers }); console.error(b + Buffer.from(JSON.stringify(res), 'utf8').toString('base64') + e); process.exit(1);";
+const REMOTE_CHECKIN_ONESHOT_SCRIPT = `
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const payload = JSON.parse(Buffer.from(process.env.PASEO_CK_DATA, 'base64').toString('utf8'));
+const result = await (async () => {
+${REMOTE_CHECKIN_TERMINAL_SCRIPT}
+})().catch(() => ({ checkinError: 'Unable to read check-in state on the target host.' }));
+const encoded = Buffer.from(JSON.stringify(result), 'utf8').toString('base64');
+console.error(process.env.PASEO_CK_B + encoded + process.env.PASEO_CK_E);
+process.exitCode = 1;
+`;
 
 const RemoteCheckinResultArraySchema = z.array(FleetAccountCheckinEntrySchema);
 
@@ -329,10 +358,11 @@ function toMinimalAccountPayload(account: ManagedAccount) {
  * Pure read-only discovery of check-in account payloads for a remote host.
  * Avoids mutating remote configs or triggering unrelated Antigravity/ACP repairs.
  */
-async function readRemoteCheckinAccounts(
+export async function readRemoteCheckinAccounts(
   getPaseoClient: ResolveHost,
   serverId: string,
-  scheduled = false,
+  scheduledBy?: string,
+  replicaOf?: string,
 ): Promise<MinimalCheckinAccount[]> {
   const client = getPaseoClient(serverId);
   const [{ config }, snapshot] = await Promise.all([
@@ -341,9 +371,21 @@ async function readRemoteCheckinAccounts(
       ? client.providers.snapshot().catch(() => ({ entries: [] }))
       : Promise.resolve({ entries: [] }),
   ]);
-  // Installed hosts own their schedules, including an explicit pause or disabled installation.
-  if (scheduled && (config.pluginsEnabled === false || config.plugins?.["provider-accounts"]))
-    return [];
+  // Only the distribution source may schedule a shared replica. The target
+  // checks ownership again from disk, along with local time and pause settings.
+  if (scheduledBy) {
+    const inst = config.plugins?.["provider-accounts"];
+    if (config.pluginsEnabled === false || inst?.enabled === false) return [];
+    // Older SDKs only expose the directory path. The on-host runner checks
+    // the actual sourceServerId before touching any account.
+    if (replicaOf && !inst) return [];
+    if (
+      inst &&
+      serverId !== replicaOf &&
+      !/[\\/]plugin-distribution[\\/]replicas[\\/]provider-accounts[\\/]/.test(inst.path)
+    )
+      return [];
+  }
   const rawProviders = ((config as { providers?: Record<string, Record<string, unknown>> })
     ?.providers ?? {}) as Record<string, Record<string, unknown>>;
   const snapEntries = extractProviderSnapshotEntries(snapshot) as Array<{
@@ -478,52 +520,43 @@ export function mergeHostCheckinRecords(
     }
   }
   for (const next of incoming) {
-    const prev = byId.get(next.providerId);
-    if (
-      prev &&
-      prev.dayKey === dayKey &&
-      prev.status === "claimed" &&
-      prev.dedupKey === next.dedupKey &&
-      next.status === "already_checked_in"
-    ) {
-      byId.set(next.providerId, {
-        ...next,
-        status: "claimed",
-        ...(prev.balanceBefore !== undefined
-          ? { balanceBefore: prev.balanceBefore }
-          : next.balanceBefore !== undefined
-            ? { balanceBefore: next.balanceBefore }
-            : {}),
-        ...(next.balanceAfter !== undefined
-          ? { balanceAfter: next.balanceAfter }
-          : prev.balanceAfter !== undefined
-            ? { balanceAfter: prev.balanceAfter }
-            : {}),
-        ...(next.balanceUnit || prev.balanceUnit
-          ? { balanceUnit: next.balanceUnit ?? prev.balanceUnit }
-          : {}),
-        ...(prev.rewardAmount !== undefined
-          ? { rewardAmount: prev.rewardAmount }
-          : next.rewardAmount !== undefined
-            ? { rewardAmount: next.rewardAmount }
-            : {}),
-        ...(prev.rewardUnit || next.rewardUnit
-          ? { rewardUnit: prev.rewardUnit ?? next.rewardUnit }
-          : {}),
-        ...(next.streakDays !== undefined
-          ? { streakDays: next.streakDays }
-          : prev.streakDays !== undefined
-            ? { streakDays: prev.streakDays }
-            : {}),
-        ...(prev.sharedWithHostLabel && !next.sharedWithHostLabel
-          ? { sharedWithHostLabel: prev.sharedWithHostLabel }
-          : {}),
-      });
-    } else {
-      byId.set(next.providerId, next);
-    }
+    byId.set(next.providerId, mergeCheckinRecord(byId.get(next.providerId), next, dayKey));
   }
   return [...byId.values()];
+}
+
+function addSeed(
+  seed: Record<string, CheckinDedupSeedEntry>,
+  rec: AccountCheckinRecord,
+  hostLabel: string,
+  dayKey: string,
+  sameSweep: boolean,
+): void {
+  if (rec.dayKey !== dayKey || !rec.dedupKey) return;
+  const key = rec.dedupKey;
+  if (needsConfirmation(rec)) {
+    seed[key] ??= { status: "error", dayKey, awaitingConfirmation: true, hostLabel };
+    return;
+  }
+  if (isUnverifiedCheckin(rec)) return;
+  const done = rec.status === "claimed" || rec.status === "already_checked_in";
+  const busy = rec.providerKind === "trae-cn" && isTraeBusy(rec.message);
+  if (!done && !(sameSweep && (rec.status === "no_campaign" || rec.status === "pending" || busy)))
+    return;
+  if (seed[key]?.status === "claimed" || (seed[key] && !done)) return;
+  seed[key] = {
+    status: rec.status,
+    dayKey,
+    rewardAmount: rec.rewardAmount,
+    rewardUnit: rec.rewardUnit,
+    balanceBefore: rec.balanceBefore,
+    balanceAfter: rec.balanceAfter,
+    balanceUnit: rec.balanceUnit,
+    streakDays: rec.streakDays,
+    message: busy ? rec.message : undefined,
+    ...(busy ? { checkedAt: rec.checkedAt } : {}),
+    hostLabel,
+  };
 }
 
 export function buildDedupSeedFromState(
@@ -531,29 +564,20 @@ export function buildDedupSeedFromState(
   pluginHostId: string,
   pluginHostLabel: string,
   excludeServerId?: string,
+  scheduledAt?: number,
 ): Record<string, CheckinDedupSeedEntry> {
   if (!state) return {};
-  const seed: Record<string, CheckinDedupSeedEntry> = {};
+  const seed: Record<string, CheckinDedupSeedEntry> = Object.create(null);
   const dayKey = state.todayKey;
 
-  const ingest = (rec: AccountCheckinRecord, hostLabel: string) => {
-    if (rec.dayKey !== dayKey || !rec.dedupKey) return;
-    if (isLegacyUnverifiedQoderAlready(rec)) return;
-    if (rec.status !== "claimed" && rec.status !== "already_checked_in") return;
-    if (seed[rec.dedupKey]) return;
-    seed[rec.dedupKey] = {
-      status: rec.status,
-      dayKey: rec.dayKey,
-      ...(rec.rewardAmount !== undefined ? { rewardAmount: rec.rewardAmount } : {}),
-      ...(rec.rewardUnit ? { rewardUnit: rec.rewardUnit } : {}),
-      ...(rec.balanceBefore !== undefined ? { balanceBefore: rec.balanceBefore } : {}),
-      ...(rec.balanceAfter !== undefined ? { balanceAfter: rec.balanceAfter } : {}),
-      ...(rec.balanceUnit ? { balanceUnit: rec.balanceUnit } : {}),
-      ...(rec.streakDays !== undefined ? { streakDays: rec.streakDays } : {}),
-      ...(rec.message ? { message: rec.message } : {}),
+  const ingest = (rec: AccountCheckinRecord, hostLabel: string) =>
+    addSeed(
+      seed,
+      rec,
       hostLabel,
-    };
-  };
+      dayKey,
+      scheduledAt !== undefined && shouldSkipCheckin(rec, dayKey, scheduledAt, true),
+    );
 
   if (excludeServerId !== pluginHostId) {
     for (const rec of Object.values(state.records)) {
@@ -569,25 +593,30 @@ export function buildDedupSeedFromState(
   return seed;
 }
 
-export async function runRemoteHostCheckinViaPaseoClient(getPaseoClient: ResolveHost, opts: {
-  serverId: string;
-  hostLabel: string;
-  accounts: readonly (ManagedAccount | MinimalCheckinAccount)[];
-  providerId?: string;
-  mode?: CheckinMode;
-  dayKey: string;
-  timezone: string;
-  completedByDedupKey?: Record<string, CheckinDedupSeedEntry>;
-  ensureRuntime?: () => Promise<void>;
-}): Promise<FleetAccountCheckinEntry[]> {
-  const mode: CheckinMode = opts.mode ?? "claim";
+export async function runRemoteHostCheckinViaPaseoClient(
+  getPaseoClient: ResolveHost,
+  opts: {
+    serverId: string;
+    hostLabel: string;
+    accounts: readonly (ManagedAccount | MinimalCheckinAccount)[];
+    providerId?: string;
+    scheduledBy?: string;
+    replicaOf?: string;
+    mode?: CheckinMode;
+    dayKey: string;
+    timezone: string;
+    completedByDedupKey?: Record<string, CheckinDedupSeedEntry>;
+    ensureRuntime?: () => Promise<void>;
+  },
+): Promise<FleetAccountCheckinEntry[]> {
+  const mode: CheckinMode = opts.replicaOf ? "inspect" : (opts.mode ?? "claim");
   const targets = opts.providerId
-    ? opts.accounts.filter((a) => a.id === opts.providerId)
+    ? opts.accounts.filter((a) => a.id === opts.providerId && a.enabled)
     : opts.accounts.filter((a) => a.enabled && getAccountCheckinCapability(a).supported);
   if (targets.length === 0) return [];
 
   let stageError: unknown = null;
-  if (opts.ensureRuntime) {
+  if (opts.ensureRuntime && !opts.replicaOf) {
     try {
       await opts.ensureRuntime();
     } catch (err) {
@@ -602,11 +631,15 @@ export async function runRemoteHostCheckinViaPaseoClient(getPaseoClient: Resolve
     dayKey: opts.dayKey,
     timezone: opts.timezone,
     hostLabel: opts.hostLabel,
+    scheduledBy: opts.scheduledBy,
+    ...(opts.replicaOf ? { replicaOf: opts.replicaOf, serverId: opts.serverId } : {}),
     ...(opts.providerId ? { providerId: opts.providerId } : {}),
-    accounts: targets.map((a) =>
-      "authState" in a ? toMinimalAccountPayload(a) : a,
-    ),
-    ...(mode === "claim" && opts.completedByDedupKey && Object.keys(opts.completedByDedupKey).length > 0
+    accounts: opts.replicaOf
+      ? targets.map(({ id }) => ({ id }))
+      : targets.map((a) => ("authState" in a ? toMinimalAccountPayload(a) : a)),
+    ...(!opts.replicaOf &&
+    opts.completedByDedupKey &&
+    Object.keys(opts.completedByDedupKey).length > 0
       ? { completedByDedupKey: opts.completedByDedupKey }
       : {}),
   };
@@ -665,6 +698,11 @@ export async function runRemoteHostCheckinViaPaseoClient(getPaseoClient: Resolve
     throw execErr;
   }
 
+  const failure = z.object({ checkinError: z.string() }).safeParse(rawResult);
+  if (failure.success) {
+    if (stageError) throw stageError;
+    throw new Error(failure.data.checkinError);
+  }
   return RemoteCheckinResultArraySchema.parse(rawResult);
 }
 
@@ -688,19 +726,27 @@ export async function runScheduledRemoteCheckin(
   };
   try {
     const byId = new Map(records.map((record) => [record.providerId, record]));
-    const accounts = (await readRemoteCheckinAccounts(getPaseoClient, host.serverId, true)).filter(
-      (account) => !shouldSkipCheckin(byId.get(account.id), dayKey, now.getTime(), true),
-    );
+    const accounts = (
+      await readRemoteCheckinAccounts(getPaseoClient, host.serverId, pluginHost.id, state.replicaOf)
+    ).filter((account) => !shouldSkipCheckin(byId.get(account.id), dayKey, now.getTime(), true));
     if (!accounts.length) return null;
     const results = await runRemoteHostCheckinViaPaseoClient(getPaseoClient, {
       serverId: host.serverId,
       hostLabel: host.label,
+      scheduledBy: pluginHost.id,
+      replicaOf: state.replicaOf,
       accounts,
       mode: "claim",
       dayKey,
       timezone: state.timezone,
       ensureRuntime,
-      completedByDedupKey: buildDedupSeedFromState(state, pluginHost.id, pluginHost.label),
+      completedByDedupKey: buildDedupSeedFromState(
+        state,
+        pluginHost.id,
+        pluginHost.label,
+        undefined,
+        now.getTime(),
+      ),
     });
     return {
       ...snapshot,
@@ -742,29 +788,15 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
   const timezone = opts.currentState?.timezone || DEFAULT_CHECKIN_TIMEZONE;
   let dayKey = opts.currentState?.todayKey || formatLocalDayKey(new Date(checkedAt), timezone);
   let latestLocalState = opts.currentState;
-  const dedupSeed: Record<string, CheckinDedupSeedEntry> = {};
+  let dedupSeed =
+    opts.mode === "claim"
+      ? buildDedupSeedFromState(opts.currentState, opts.pluginHostId, opts.pluginHostLabel)
+      : {};
   const hostSnapshots: FleetHostCheckinSnapshot[] = [];
   const allResults: FleetAccountCheckinEntry[] = [];
 
-  const registerCompleted = (rec: AccountCheckinRecord, hostLabel: string) => {
-    if (opts.mode !== "claim") return;
-    if (rec.dayKey !== dayKey || !rec.dedupKey) return;
-    if (isLegacyUnverifiedQoderAlready(rec)) return;
-    if (rec.status !== "claimed" && rec.status !== "already_checked_in") return;
-    if (dedupSeed[rec.dedupKey]) return;
-    dedupSeed[rec.dedupKey] = {
-      status: rec.status,
-      dayKey: rec.dayKey,
-      ...(rec.rewardAmount !== undefined ? { rewardAmount: rec.rewardAmount } : {}),
-      ...(rec.rewardUnit ? { rewardUnit: rec.rewardUnit } : {}),
-      ...(rec.balanceBefore !== undefined ? { balanceBefore: rec.balanceBefore } : {}),
-      ...(rec.balanceAfter !== undefined ? { balanceAfter: rec.balanceAfter } : {}),
-      ...(rec.balanceUnit ? { balanceUnit: rec.balanceUnit } : {}),
-      ...(rec.streakDays !== undefined ? { streakDays: rec.streakDays } : {}),
-      ...(rec.message ? { message: rec.message } : {}),
-      hostLabel,
-    };
-  };
+  const registerCompleted = (rec: AccountCheckinRecord, hostLabel: string) =>
+    addSeed(dedupSeed, rec, hostLabel, dayKey, true);
 
   // Run plugin host first so local credentials seed cross-host dedup cleanly.
   const orderedHosts = [
@@ -772,7 +804,7 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
     ...opts.hosts.filter((h) => h.serverId !== opts.pluginHostId),
   ];
 
-  for (const hostItem of orderedHosts) {
+  for (const hostItem of new Map(orderedHosts.map((host) => [host.serverId, host])).values()) {
     const existingSnap = opts.currentState?.fleetHosts?.[hostItem.serverId];
     const existingRecords =
       existingSnap && existingSnap.dayKey === dayKey ? existingSnap.records : [];
@@ -799,6 +831,13 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
         ]);
         latestLocalState = localRes.state;
         dayKey = localRes.state.todayKey;
+        if (opts.mode === "claim") {
+          dedupSeed = buildDedupSeedFromState(
+            localRes.state,
+            opts.pluginHostId,
+            opts.pluginHostLabel,
+          );
+        }
 
         const labelById = new Map(localList.accounts.map((a) => [a.id, a.label]));
         const localEntries: FleetAccountCheckinEntry[] = [];
@@ -878,7 +917,7 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
         runResults = await runOneRemoteHost();
       }
       const merged = mergeHostCheckinRecords(existingRecords, runResults, dayKey, opts.mode);
-      for (const rec of merged) {
+      for (const rec of runResults) {
         registerCompleted(rec, hostItem.label);
       }
       allResults.push(...runResults);

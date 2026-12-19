@@ -152,7 +152,11 @@ export async function ensureSyncedAntigravityAuth(env, options = {}) {
     ".gemini", "antigravity-cli", "antigravity-oauth-token",
   );
   const current = parseToken(readText(tokenFile));
-  if (email(current) === email(snapshot)) {
+  const expires = expiry(current);
+  if (
+    email(current) === email(snapshot) &&
+    (!expires || (expires > Date.now() + 5 * 60_000 && expires >= expiry(snapshot)))
+  ) {
     if (expiry(current) > expiry(snapshot)) writeAntigravityJson(snapshotFile, current);
     return;
   }
@@ -178,14 +182,20 @@ export async function ensureSyncedAntigravityAuth(env, options = {}) {
   // Recheck after SSH so logout or a new deployment can supersede this repair.
   if (readText(snapshotFile) !== snapshotRaw) return ensureSyncedAntigravityAuth(env, options);
   const latest = parseToken(readText(tokenFile));
-  if (email(latest) === email(snapshot)) {
+  const sameAccount = email(latest) === email(snapshot);
+  const fresh = email(upstream) === email(snapshot) && expiry(upstream) >= expiry(snapshot)
+    ? upstream : snapshot;
+  if (sameAccount && (
+    !expiry(latest) ||
+    expiry(latest) >= expiry(fresh) ||
+    expiry(fresh) <= Date.now() ||
+    (latest.token.refresh_token && !fresh.token.refresh_token)
+  )) {
     if (expiry(latest) > expiry(snapshot)) writeAntigravityJson(snapshotFile, latest);
     return;
   }
-  const fresh = email(upstream) === email(snapshot) && expiry(upstream) >= expiry(snapshot)
-    ? upstream : snapshot;
   const restored = withAntigravityWriter(fresh);
-  if (id === "antigravity") clearAntigravityKeyring(options.platform);
+  if (!sameAccount && id === "antigravity") clearAntigravityKeyring(options.platform);
   if (readText(snapshotFile) !== snapshotRaw) return;
   writeAntigravityJson(tokenFile, restored);
   writeAntigravityJson(snapshotFile, restored);

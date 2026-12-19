@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { QueryClient } from "@tanstack/react-query";
 import { accountListOptions, accountLoadErrorKey } from "./account-loading";
 import { createCipheriv } from "node:crypto";
@@ -349,6 +350,71 @@ describe("remote check-in client & standalone runner", () => {
     );
     expect(term.kill).toHaveBeenCalledTimes(1);
     expect(results).toEqual(remoteOutput);
+  });
+
+  test("the one-shot runner uses the installed plugin during runtime updates and only reads peer receipts", async () => {
+    const home = await makeTempDir("checkin-staging-");
+    const dir = path.join(home, "plugin-data", "provider-accounts");
+    const runtime = path.join(dir, "runtime");
+    await mkdir(runtime, { recursive: true });
+    await writeFile(
+      path.join(runtime, "remote-checkin.mjs"),
+      "export function runRemoteCheckin() {}",
+    );
+    await writeFile(
+      path.join(home, "config.json"),
+      JSON.stringify({
+        plugins: {
+          "provider-accounts": {
+            path: process.cwd(),
+            enabled: true,
+            distribution: { kind: "replica", sourceServerId: "owner" },
+          },
+        },
+      }),
+    );
+    const rec = {
+      providerId: "trae-cn",
+      providerKind: "trae-cn",
+      status: "already_checked_in",
+      dayKey: "2026-12-19",
+      checkedAt: "2026-12-19T03:00:00.000Z",
+      rewardAmount: 50,
+    };
+    await writeFile(path.join(dir, "checkin-remote.json"), JSON.stringify({ "trae-cn": rec }));
+    let entry: { provider: string; error: string } | null = null;
+    mockClient.config.patch.mockImplementation(
+      async (patch: {
+        providers?: Record<string, { command: string[]; env: Record<string, string> }>;
+      }) => {
+        for (const [id, provider] of Object.entries(patch.providers ?? {})) {
+          const result = spawnSync(process.execPath, provider.command.slice(1), {
+            env: { ...provider.env, HOME: home, PASEO_HOME: home },
+            encoding: "utf8",
+            timeout: 5000,
+          });
+          entry = { provider: id, error: result.stderr };
+        }
+        return { config: {} };
+      },
+    );
+    mockClient.providers.snapshot.mockImplementation(async () => ({
+      entries: entry ? [entry] : [],
+    }));
+    const opts = {
+      serverId: "win",
+      hostLabel: "Windows",
+      dayKey: rec.dayKey,
+      timezone: "Asia/Shanghai",
+      accounts: [makeAccount({ id: "trae-cn", domesticPreset: "trae" })],
+      mode: "inspect" as const,
+    };
+    const fresh = await runRemoteHostCheckinViaPaseoClient(opts);
+    expect(fresh[0]?.status).toBe("auth_expired");
+    const peer = { ...opts, replicaOf: "owner", scheduledBy: "mac" };
+    expect(await runRemoteHostCheckinViaPaseoClient(peer)).toEqual([rec]);
+    const other = { ...peer, replicaOf: "unrelated" };
+    expect(await runRemoteHostCheckinViaPaseoClient(other)).toEqual([]);
   });
 
   test("runRemoteHostCheckinViaPaseoClient falls back to one-shot provider when target host has no workspace", async () => {
@@ -858,6 +924,14 @@ describe("remote check-in client & standalone runner", () => {
       rewardAmount: 1,
       rewardUnit: "USD",
     });
+
+    const previousCalls = httpRequest.mock.calls.length;
+    const [relay] = await mod.runRemoteCheckin(
+      { accounts, providers, providerId: "relay-1", mode: "claim" },
+      deps,
+    );
+    expect(relay).toMatchObject({ status: "already_checked_in", balanceAfter: 3 });
+    expect(httpRequest.mock.calls.slice(previousCalls).map(([req]) => req.method)).toEqual(["GET"]);
 
     for (const claim of [{}, { code: 9074, message: "当前参与用户太多，请稍后再试" }]) {
       let claims = 0;
@@ -1412,4 +1486,244 @@ describe("remote check-in client & standalone runner", () => {
     });
     expect(calls.some((c) => c.url.includes("/signin/claim"))).toBe(false);
   });
+});
+
+test("one-shot Node stays alive while the provider settles an unchanged balance", async () => {
+  const home = await makeTempDir("checkin-node-");
+  const file = path.join(home, "storage.json");
+  await writeFile(file, JSON.stringify({ token: "fixture", userId: "user" }));
+  const script = `
+    import { runRemoteCheckin } from "./server/remote-checkin.mjs";
+    let claimed = false;
+    globalThis.fetch = async url => {
+      if (url.endsWith("/claim")) {
+        claimed = true;
+        return Response.json({ code: 0, credits: 10 });
+      }
+      return Response.json(url.endsWith("/status") ? { code: 0, checked_in: claimed } : { total_balance: 20 });
+    };
+    const [record] = await runRemoteCheckin({
+      accounts: [{ id: "trae-cn", kind: "other-custom" }],
+      providers: { "trae-cn": { env: { TRAE_CN_STORAGE_PATH: ${JSON.stringify(file)} } } }
+    });
+    console.log(record.status);
+  `;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout.trim()).toBe("claimed");
+});
+
+test("a shared replica respects its schedule and records a claim once across concurrent Node jobs", async () => {
+  const { runRemoteCheckinOnHost } = await import("../server/remote-checkin.mjs");
+  const home = await makeTempDir("checkin-replica-");
+  const dir = path.join(home, "plugin-data", "provider-accounts");
+  await mkdir(dir, { recursive: true });
+  const storage = path.join(home, "storage.json");
+  await writeFile(storage, JSON.stringify({ token: "fixture", userId: "42" }));
+  const config = {
+    plugins: {
+      "provider-accounts": {
+        enabled: true,
+        distribution: { kind: "replica", sourceServerId: "owner" },
+      },
+    },
+    agents: { providers: { "trae-cn": { env: { TRAE_CN_STORAGE_PATH: storage } } } },
+  };
+  await writeFile(path.join(home, "config.json"), JSON.stringify(config));
+  const payload = {
+    accounts: [{ id: "trae-cn", kind: "other-custom" }],
+    dayKey: "2026-12-19",
+    scheduledBy: "owner",
+  };
+  let claims = 0;
+  let reads = 0;
+  const deps = {
+    now: () => new Date("2026-12-19T04:30:00Z"),
+    httpRequest: async ({ url }: { url: string }) => {
+      if (url.endsWith("/claim")) claims++;
+      if (url.endsWith("/status")) reads++;
+      const body = url.endsWith("/status")
+        ? { checked_in: false }
+        : { code: 0, checked_in: true, credits: 50 };
+      return { status: 200, rawText: "", body, isChallenge: false };
+    },
+  };
+  const settings = (patch: Record<string, unknown>) =>
+    writeFile(
+      path.join(dir, "checkin-state.json"),
+      JSON.stringify({ enabled: true, scheduleTime: "10:05", timezone: "Asia/Shanghai", ...patch }),
+    );
+  for (const patch of [
+    { enabled: false },
+    { disabledAccountIds: ["trae-cn"] },
+    { scheduleTime: "14:00" },
+  ]) {
+    await settings(patch);
+    expect(await runRemoteCheckinOnHost(home, payload, deps)).toEqual([]);
+  }
+  await settings({});
+  expect(await runRemoteCheckinOnHost(home, { ...payload, scheduledBy: "other" }, deps)).toEqual(
+    [],
+  );
+  const run = () => runRemoteCheckinOnHost(home, payload, deps);
+  const results = await Promise.all([run(), run()]);
+  expect(
+    results
+      .flat()
+      .map((r) => r.status)
+      .sort(),
+  ).toEqual(["already_checked_in", "claimed"]);
+  expect(reads).toBe(1);
+  expect(claims).toBe(1);
+});
+
+test("TRAE inspection reuses a single status for aliases, then claims once per user and day", async () => {
+  const { runRemoteCheckinOnHost } = await import("../server/remote-checkin.mjs");
+  const home = await makeTempDir("checkin-alias-");
+  const file = path.join(home, "trae.json");
+  const login = (userId: string) =>
+    writeFile(file, JSON.stringify({ token: "fixture-" + userId, userId }));
+  const accounts = ["trae-cn", "traecli"].map((id) => ({ id, kind: "other-custom" }));
+  const providers = Object.fromEntries(
+    accounts.map(({ id }) => [id, { env: { TRAE_CN_STORAGE_PATH: file } }]),
+  );
+  await writeFile(path.join(home, "config.json"), JSON.stringify({ providers }));
+  let reads = 0;
+  let claims = 0;
+  const run = (mode: "claim" | "inspect", dayKey = "2026-12-19") =>
+    runRemoteCheckinOnHost(
+      home,
+      { accounts, mode, dayKey },
+      {
+        httpRequest: async ({ url }) => {
+          if (url.endsWith("/status")) reads++;
+          if (url.endsWith("/claim")) claims++;
+          const body = url.endsWith("/status")
+            ? { checked_in: false }
+            : { code: 0, checked_in: true, credits: 50 };
+          return { status: 200, body, rawText: "", isChallenge: false };
+        },
+      },
+    );
+  await login("alice");
+  expect((await run("inspect")).map((r) => r.status)).toEqual(["pending", "pending"]);
+  expect([reads, claims]).toEqual([1, 0]);
+  await run("claim");
+  await run("claim");
+  expect([reads, claims]).toEqual([2, 1]);
+  await login("bob");
+  await run("claim");
+  expect([reads, claims]).toEqual([3, 2]);
+  await run("claim", "2026-12-20");
+  expect([reads, claims]).toEqual([4, 3]);
+});
+
+test("a stale MiniMax panel after submission is rechecked without another claim", async () => {
+  const { runRemoteCheckinOnHost } = await import("../server/remote-checkin.mjs");
+  const home = await makeTempDir("checkin-confirm-");
+  await writeFile(path.join(home, "config.json"), "{}");
+  await mkdir(path.join(home, ".minimax"));
+  await writeFile(
+    path.join(home, ".minimax", "auth.json"),
+    JSON.stringify({ accessToken: "fixture" }),
+  );
+  let claims = 0;
+  let updated = false;
+  const run = () =>
+    runRemoteCheckinOnHost(
+      home,
+      {
+        dayKey: "2026-12-19",
+        accounts: [{ id: "minimax-code", kind: "other-custom" }],
+      },
+      {
+        homedir: () => home,
+        platform: "linux",
+        httpRequest: async ({ url }) => {
+          let body: object = {};
+          if (url.includes("/user/info")) body = { data: { userInfo: { realUserID: "42" } } };
+          if (url.includes("/signin/status"))
+            body = { data: { days: [{ is_today: true, status: updated ? 3 : 2, points: 400 }] } };
+          if (url.includes("/signin/claim")) {
+            claims++;
+            body = { data: { points: 400, claim_result: 1 } };
+          }
+          return { status: 200, rawText: "", body, isChallenge: false };
+        },
+      },
+    );
+  expect((await run())[0]?.awaitingConfirmation).toBe(true);
+  expect((await run())[0]?.awaitingConfirmation).toBe(true);
+  updated = true;
+  expect((await run())[0]).toMatchObject({ status: "already_checked_in", rewardAmount: 400 });
+  expect(claims).toBe(1);
+});
+
+test("a delayed scheduler respects TRAE congestion observed by the local daemon", async () => {
+  const { runRemoteCheckinOnHost } = await import("../server/remote-checkin.mjs");
+  const home = await makeTempDir("checkin-trae-busy-");
+  const dir = path.join(home, "plugin-data", "provider-accounts");
+  await mkdir(dir, { recursive: true });
+  const storage = path.join(home, "storage.json");
+  await writeFile(storage, JSON.stringify({ token: "fixture", userId: "42" }));
+  await writeFile(
+    path.join(home, "config.json"),
+    JSON.stringify({
+      plugins: {
+        "provider-accounts": {
+          enabled: true,
+          distribution: { kind: "replica", sourceServerId: "owner" },
+        },
+      },
+      providers: { "trae-cn": { env: { TRAE_CN_STORAGE_PATH: storage } } },
+    }),
+  );
+  const dayKey = "2026-12-19";
+  await writeFile(
+    path.join(dir, "checkin-state.json"),
+    JSON.stringify({
+      records: {
+        "trae-cn": {
+          providerId: "trae-cn",
+          providerKind: "trae-cn",
+          dedupKey: "trae-cn:42",
+          dayKey,
+          status: "error",
+          message: "当前参与用户太多，请稍后再试",
+          checkedAt: "2026-12-19T03:00:00.000Z",
+        },
+      },
+    }),
+  );
+  let claims = 0;
+  const run = (minute: number) =>
+    runRemoteCheckinOnHost(
+      home,
+      {
+        dayKey,
+        scheduledBy: "owner",
+        mode: "claim",
+        accounts: [{ id: "trae-cn", kind: "other-custom" }],
+      },
+      {
+        now: () => new Date(Date.UTC(2026, 11, 19, 3, minute)),
+        httpRequest: async ({ url }) => {
+          if (url.endsWith("/claim")) claims++;
+          const body = url.endsWith("/status")
+            ? { checked_in: false }
+            : { code: 0, checked_in: true, credits: 50 };
+          return { status: 200, body, rawText: "", isChallenge: false };
+        },
+      },
+    );
+  expect((await run(10))[0]).toMatchObject({
+    status: "error",
+    checkedAt: "2026-12-19T03:00:00.000Z",
+  });
+  expect(claims).toBe(0);
+  expect((await run(16))[0]?.status).toBe("claimed");
+  expect(claims).toBe(1);
 });

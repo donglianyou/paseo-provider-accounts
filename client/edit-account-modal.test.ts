@@ -430,6 +430,13 @@ describe("EditAccountModal save state and selection stability", () => {
     // Modal should show cross-host Codex sharing banner for IDC美国服务器.
     expect(collectText(tree)).toContain("Codex 免 VPN 跨主机下发（模型来源：IDC美国服务器）");
 
+    const [fallback] = findAll(tree, (el) =>
+      el.type === Switch && el.props.accessibilityLabel === "模型繁忙时临时切换",
+    );
+    expect(fallback?.props.value).toBe(true);
+    (fallback!.props.onValueChange as (value: boolean) => void)(false);
+    tree = renderModal(multiHostProps);
+
     // Submit.
     const saveButton = findAll(
       tree,
@@ -442,6 +449,7 @@ describe("EditAccountModal save state and selection stability", () => {
     expect(onSubmit.mock.calls[0]?.[0]).toMatchObject({
       mode: "create",
       kind: "codex-official",
+      codexCapacityFallback: false,
       label: "Codex zhangjian",
     });
     expect(onSubmit.mock.calls[0]?.[1]).toMatchObject({
@@ -449,6 +457,55 @@ describe("EditAccountModal save state and selection stability", () => {
       postCreateLogin: "device",
     });
   });
+
+  it.each(["qoder", "qoder-cn", "workbuddy", "minimax-code"] as const)(
+    "requests source credentials for %s even if discovery returned no models",
+    async (preset) => {
+      const onSubmit = vi.fn(async () => {});
+      const tree = renderModal(makeProps({
+        deployMode: true,
+        onSubmit,
+        editing: {
+          id: preset,
+          label: preset,
+          kind: "domestic-acp",
+          domesticPreset: preset,
+          isBuiltin: false,
+          enabled: true,
+          authState: "unknown",
+          description: "",
+          extendsProvider: "acp",
+          canDelete: true,
+          canLogin: true,
+          canLogout: true,
+          supportsDeviceLogin: false,
+          authSummary: "",
+          accountEmail: null,
+          planType: null,
+          isolatedDir: null,
+          baseUrl: null,
+          hasApiKey: false,
+          maskedApiKey: null,
+          proxyUrl: null,
+          noProxy: null,
+          disableWebSearch: false,
+          models: [],
+          providerStatus: "error",
+          providerError: "No models available for this ACP session",
+        },
+        hosts: [
+          { serverId: "srv_idc", label: "IDC", status: "online" },
+          { serverId: "srv_mac", label: "Mac", status: "online" },
+        ] as EditAccountModalProps["hosts"],
+      }));
+      const [submit] = findAll(tree, (el) => el.type === ActionButton && el.props.variant === "primary");
+      await (submit!.props.onPress as () => Promise<void>)();
+      expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ id: preset }), expect.objectContaining({
+        targetServerIds: ["srv_mac"],
+        deployModelKey: true,
+      }));
+    },
+  );
 
   it("requests the selected Antigravity login even when the cached provider status is unknown", async () => {
     const onSubmit = vi.fn(async () => {});

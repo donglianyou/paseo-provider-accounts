@@ -335,7 +335,11 @@ test.skipIf(process.platform === "win32")(
       ].join("\n"),
       { mode: 0o700 },
     );
-    const { child, result } = run(home, "app", { PASEO_ORIGINAL_COMMAND: JSON.stringify([fake]) });
+    const { child, result } = run(home, "app", {
+      PASEO_ORIGINAL_COMMAND: JSON.stringify([fake]),
+      PASEO_ACCOUNT_EMAIL: "source@example.com",
+      PASEO_CODEX_CAPACITY_FALLBACK: "1",
+    });
     const { socket, next, hello } = await accepted;
     expect(hello.mode).toBe("app");
     send(socket, { type: "ready", port: 31091 });
@@ -351,7 +355,8 @@ test.skipIf(process.platform === "win32")(
     expect((await readMessage()).method).toBe("initialized");
     const account = await readMessage();
     expect(account.method).toBe("account/read");
-    reply({ id: account.id, result: { account: { type: "chatgpt" } } });
+    const signedIn = { account: { type: "chatgpt", email: "Source@example.com" } };
+    reply({ id: account.id, result: signedIn });
     const environment = await readMessage();
     expect(environment.method).toBe("environment/add");
     expect(environment.params).toMatchObject({
@@ -386,11 +391,51 @@ test.skipIf(process.platform === "win32")(
     request({
       id: 3,
       method: "turn/start",
-      params: { threadId: "th-1", input: [{ type: "localImage", path: image }] },
+      params: { threadId: "th-1", model: "gpt-6.3-astra", input: [{ type: "localImage", path: image }] },
     });
+    const verify = async (login = signedIn) => {
+      const check = await readMessage();
+      expect(check.method).toBe("account/read");
+      expect(check.params.refreshToken).toBe(false);
+      reply({ id: check.id, result: login });
+    };
+    await verify();
     const turn = await readMessage();
     expect(turn.params.input).toEqual([{ type: "image", url: "data:image/png;base64,AQID" }]);
     expect(turn.params.cwd).toBe(home);
+    reply({ id: 3, result: { turn: { id: "first" } } });
+    await lines.next();
+    const failed = { method: "turn/completed", params: { threadId: "th-1", turn: {
+      id: "first", status: "failed", error: { message: "Selected model is at capacity." },
+    } } };
+    reply(failed);
+    const line = async () => JSON.parse((await lines.next()).value);
+    expect((await line()).method).toBe("warning");
+    expect(await line()).toEqual(failed);
+
+    const nextParams = {
+      threadId: "th-1", model: "gpt-6.3-astra", input: [{ type: "text", text: "continue" }],
+      collaborationMode: { mode: "default", settings: { model: "gpt-6.3-astra" } },
+    };
+    request({ id: 4, method: "turn/start", params: nextParams });
+    await verify();
+    const models = await readMessage();
+    expect(models.method).toBe("model/list");
+    reply({ id: models.id, result: { data: [{ model: "gpt-6.2-astra" }] } });
+    expect(await readMessage()).toMatchObject({
+      id: 4, method: "turn/start", params: {
+        model: "gpt-6.2-astra", input: nextParams.input,
+        collaborationMode: { settings: { model: "gpt-6.2-astra" } },
+      },
+    });
+    expect((await line()).params.message).toContain("gpt-6.2-astra");
+    reply({ id: 4, result: { turn: { id: "second" } } });
+    await line();
+    request({ id: 5, method: "turn/start", params: nextParams });
+    await verify({ account: { type: "chatgpt", email: "wrong@example.com" } });
+    const denied = await line();
+    expect(denied.error.message).toMatch(/account changed/i);
+    expect(JSON.stringify(denied)).not.toContain("@example.com");
     send(socket, { type: "close", error: "Bridge connection lost" });
     expect(await result).toMatchObject({
       code: 1,

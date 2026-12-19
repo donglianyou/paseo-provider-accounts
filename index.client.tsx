@@ -12,6 +12,8 @@ import { messages } from "./client/messages";
 import { AccountsScreen, AccountsSettingsScreen } from "./client/manager-screen";
 
 import {
+  beginFleetRunRpc,
+  endFleetRunRpc,
   getRuntimeBundleRpc,
   reserveRemoteCheckinRpc,
   saveFleetCheckinRpc,
@@ -23,6 +25,8 @@ function AccountsSidebarItem({ currentScreen, host, layout, openScreen }: Plugin
   const { t } = useTranslation(messages);
   const hosts = useHosts();
   const opening = useRef(false);
+  const beginFleetRun = useRpc(beginFleetRunRpc);
+  const endFleetRun = useRpc(endFleetRunRpc);
   const reserve = useRpc(reserveRemoteCheckinRpc);
   const save = useRpc(saveFleetCheckinRpc);
   const getBundle = useRpc(getRuntimeBundleRpc);
@@ -32,7 +36,7 @@ function AccountsSidebarItem({ currentScreen, host, layout, openScreen }: Plugin
   useEffect(() => {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
-    const tick = async () => {
+    const sweep = async () => {
       let bundle: Awaited<ReturnType<typeof getBundle>> | undefined;
       for (const target of currentHosts.current) {
         if (stopped) return;
@@ -54,14 +58,22 @@ function AccountsSidebarItem({ currentScreen, host, layout, openScreen }: Plugin
           // The scheduling host may have disconnected. Retry on the next tick.
         }
       }
-      if (!stopped) timer = setTimeout(tick, 5 * 60 * 1000);
     };
-    timer = setTimeout(tick, 15_000);
+    const tick = async () => {
+      const runId = await beginFleetRun({}).catch(() => null);
+      try {
+        if (runId && !stopped) await sweep();
+      } finally {
+        if (runId) await endFleetRun({ runId }).catch(() => undefined);
+        if (!stopped) timer = setTimeout(tick, 5 * 60 * 1000);
+      }
+    };
+    timer = setTimeout(tick, 45_000);
     return () => {
       stopped = true;
       clearTimeout(timer);
     };
-  }, [host.id, host.label, reserve, save, getBundle]);
+  }, [host.id, host.label, reserve, save, getBundle, beginFleetRun, endFleetRun]);
 
   const openAccounts = useCallback(async () => {
     if (opening.current) return;

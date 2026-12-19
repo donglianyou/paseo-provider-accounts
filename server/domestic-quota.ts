@@ -137,6 +137,7 @@ export function parseQoderUsage(value: unknown, usageUrl: string): AccountQuotaR
     }
   }
   const usedPct = pct(usage.totalUsagePercentage);
+  const remainingPct = usedPct === undefined ? null : 100 - usedPct;
   const available =
     usage.isQuotaExceeded === false ||
     (usedPct !== undefined && usedPct < 100) ||
@@ -146,7 +147,7 @@ export function parseQoderUsage(value: unknown, usageUrl: string): AccountQuotaR
   if (!available && !exhausted) return empty("unknown", usageUrl);
   return {
     status: exhausted ? "exhausted" : "available",
-    remainingPct: usedPct === undefined ? null : 100 - usedPct,
+    remainingPct: exhausted ? 0 : remainingPct,
     resetsAt: null,
     usageUrl,
     windows,

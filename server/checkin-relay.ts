@@ -214,36 +214,36 @@ export async function executeRelayCheckin(
         ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "USD" }
         : {};
 
+    if (dedupKey !== initialDedupKey) {
+      const reusedCanonical = reuseDedupRecord(ctx, "relay", dedupKey);
+      if (reusedCanonical) return reusedCanonical;
+    }
+
+    if (selfBefore?.isChallenge) {
+      return makeRecord(ctx, "relay", "blocked", {
+        dedupKey,
+        message: "Relay check-in blocked by Cloudflare/CAPTCHA challenge.",
+      });
+    }
+    if (selfBefore && (selfBefore.status === 401 || selfBefore.status === 403)) {
+      return makeRecord(ctx, "relay", "auth_expired", {
+        dedupKey,
+        message: "Relay check-in credentials expired or unauthorized.",
+      });
+    }
+    if (selfBefore?.alreadyCheckedIn) {
+      return makeRecord(ctx, "relay", "already_checked_in", {
+        dedupKey,
+        ...balanceSameFields,
+        message: "Already checked in today.",
+      });
+    }
     if (inspectOnly) {
-      if (selfBefore?.isChallenge) {
-        return makeRecord(ctx, "relay", "blocked", {
-          dedupKey,
-          message: "Relay check-in blocked by Cloudflare/CAPTCHA challenge.",
-        });
-      }
-      if (selfBefore && (selfBefore.status === 401 || selfBefore.status === 403)) {
-        return makeRecord(ctx, "relay", "auth_expired", {
-          dedupKey,
-          message: "Relay check-in credentials expired or unauthorized.",
-        });
-      }
-      if (selfBefore?.alreadyCheckedIn) {
-        return makeRecord(ctx, "relay", "already_checked_in", {
-          dedupKey,
-          ...balanceSameFields,
-          message: "Already checked in today.",
-        });
-      }
       return makeRecord(ctx, "relay", "pending", {
         dedupKey,
         ...balanceSameFields,
         message: "Ready to claim today's check-in.",
       });
-    }
-
-    if (dedupKey !== initialDedupKey) {
-      const reusedCanonical = reuseDedupRecord(ctx, "relay", dedupKey);
-      if (reusedCanonical) return reusedCanonical;
     }
 
     let sawNotFound = false;

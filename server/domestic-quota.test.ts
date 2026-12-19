@@ -52,6 +52,10 @@ it("keeps Qoder session usage separate from the account's multiple credit bucket
     status: "available",
     windows: [{ remaining: 0 }, { remaining: 35 }],
   });
+  expect(parseQoderUsage({ totalUsagePercentage: 0, isQuotaExceeded: true }, portal)).toMatchObject({
+    status: "exhausted",
+    remainingPct: 0,
+  });
   expect(parseQoderUsage({ totalUsagePercentage: 38, isQuotaExceeded: true }, portal).status).toBe(
     "exhausted",
   );

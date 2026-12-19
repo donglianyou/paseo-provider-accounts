@@ -15,3 +15,7 @@ export const runScheduledRemoteCheckin = checkin.runScheduledRemoteCheckin.bind(
   getPaseoClient,
 );
 export const runFleetCheckin = checkin.runFleetCheckin.bind(null, getPaseoClient);
+export const readRemoteCheckinAccounts = checkin.readRemoteCheckinAccounts.bind(
+  null,
+  getPaseoClient,
+);

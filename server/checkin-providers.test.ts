@@ -710,6 +710,47 @@ describe("executeAccountCheckin", () => {
     }
   });
 
+  test("Relay checks the server identity and today's status before submitting a claim", async () => {
+    const account = makeAccount({
+      id: "relay-a",
+      kind: "claude-relay",
+      domesticPreset: null,
+      codebuddyRegion: null,
+      baseUrl: "https://relay.example.com/v1",
+      hasRelayCheckinConfig: true,
+    });
+    const httpRequest = vi.fn(async (req: CheckinHttpRequest) =>
+      okJson({
+        success: true,
+        data: { id: 99, quota: 500_000, checked_in: req.method === "GET" },
+      }),
+    );
+    const input = {
+      account,
+      config: { env: { [RELAY_CHECKIN_TOKEN_ENV]: "first-token" } },
+      dayKey: "2026-12-06",
+      timezone: "Asia/Shanghai",
+      deps: { httpRequest },
+    };
+    const existing = await executeAccountCheckin(input);
+    const dedupKey = "relay:https://relay.example.com:99";
+    expect(existing).toMatchObject({ status: "already_checked_in", dedupKey, balanceAfter: 1 });
+    httpRequest.mockImplementation(async () =>
+      okJson({ success: true, data: { id: 99, checked_in: false } }),
+    );
+    for (const mode of ["inspect", "claim"] as const) {
+      const shared = await executeAccountCheckin({
+        ...input,
+        mode,
+        account: { ...account, id: "relay-b" },
+        config: { env: { [RELAY_CHECKIN_TOKEN_ENV]: "second-token" } },
+        completedByDedupKey: new Map([[dedupKey, existing]]),
+      });
+      expect(shared).toMatchObject({ status: "already_checked_in", dedupKey, balanceAfter: 1 });
+    }
+    expect(httpRequest.mock.calls.map(([req]) => req.method)).toEqual(["GET", "GET", "GET"]);
+  });
+
   test("Relay supports inspect without POST, USD balance capture, cookie vs bearer, path fallback, and Cloudflare challenge blocking", async () => {
     let signedIn = false;
     const calls: CheckinHttpRequest[] = [];
@@ -835,4 +876,108 @@ describe("executeAccountCheckin", () => {
     expect(spaRes.status).toBe("unsupported");
     expect(spaRes.dedupKey).toBe("relay:https://relay.example.com:99");
   });
+});
+
+test("MiniMax confirms today's status when the balance does not move and ignores other days", async () => {
+  const home = await makeTempDir("checkin-minimax-");
+  const dir = path.join(home, ".minimax");
+  await mkdir(dir);
+  await writeFile(path.join(dir, "auth.json"), JSON.stringify({ accessToken: "fixture" }));
+  let claimed = false;
+  let claims = 0;
+  const httpRequest = async (req: CheckinHttpRequest) => {
+    if (req.url.includes("/user/info"))
+      return okJson({ data: { userInfo: { realUserID: "123" } } });
+    if (req.url.includes("/signin/status"))
+      return okJson({
+        data: {
+          days: [
+            { is_today: true, status: claimed ? 3 : 2, points: 400 },
+            { is_today: false, status: 2 },
+          ],
+        },
+      });
+    if (req.url.includes("/signin/claim")) {
+      claims++;
+      return okJson({ base_resp: { status_code: 0 }, data: {} });
+    }
+    return okJson({});
+  };
+  const run = () =>
+    executeAccountCheckin({
+      account: makeAccount({ id: "minimax-code", domesticPreset: "minimax-code" }),
+      config: {},
+      dayKey: "2026-12-19",
+      timezone: "Asia/Shanghai",
+      deps: { httpRequest, homedir: () => home, platform: "linux" },
+    });
+  const result = await run();
+  expect(result.status).toBe("error");
+  expect(result.rewardAmount).toBeUndefined();
+  claimed = true;
+  expect((await run()).status).toBe("already_checked_in");
+  expect(claims).toBe(1);
+});
+
+test("TRAE reconciles a lost claim response once without resubmitting", async () => {
+  const home = await makeTempDir("checkin-trae-");
+  const storage = path.join(home, "storage.json");
+  await writeFile(storage, JSON.stringify({ token: "fixture", userId: 42 }));
+  let submissions = 0;
+  const result = await executeAccountCheckin({
+    account: makeAccount({ id: "trae-cn", domesticPreset: "trae" }),
+    config: { env: { TRAE_CN_STORAGE_PATH: storage } },
+    dayKey: "2026-12-19",
+    timezone: "Asia/Shanghai",
+    deps: {
+      httpRequest: async (req) => {
+        if (req.url.endsWith("/claim")) {
+          submissions++;
+          throw new Error("connection lost");
+        }
+        if (req.url.endsWith("/status"))
+          return okJson({ checked_in: submissions === 1, credits: 50 });
+        return okJson({ total_balance: 300 });
+      },
+    },
+  });
+  expect(result).toMatchObject({
+    status: "already_checked_in",
+    rewardAmount: 50,
+    dedupKey: "trae-cn:42",
+  });
+  expect(submissions).toBe(1);
+});
+
+test("TRAE does not count a zero code alone as received or repeat an ambiguous submission", async () => {
+  const home = await makeTempDir("checkin-trae-ack-");
+  const storage = path.join(home, "storage.json");
+  await writeFile(storage, JSON.stringify({ token: "fixture", userId: 42 }));
+  let submissions = 0;
+  let checked = false;
+  const run = (previous?: AccountCheckinRecord) =>
+    executeAccountCheckin({
+      account: makeAccount({ id: "trae-cn", domesticPreset: "trae" }),
+      config: { env: { TRAE_CN_STORAGE_PATH: storage } },
+      dayKey: "2026-12-19",
+      timezone: "Asia/Shanghai",
+      mode: previous ? "inspect" : "claim",
+      completedByDedupKey: previous ? new Map([["trae-cn:42", previous]]) : undefined,
+      deps: {
+        httpRequest: async (req) => {
+          if (req.url.endsWith("/claim")) {
+            submissions++;
+            return okJson({ code: 0 });
+          }
+          if (req.url.endsWith("/status")) return okJson({ checked_in: checked, credits: 50 });
+          return okJson({ total_balance: 300 });
+        },
+      },
+    });
+  const first = await run();
+  expect(first).toMatchObject({ status: "error", awaitingConfirmation: true });
+  expect((await run(first)).awaitingConfirmation).toBe(true);
+  checked = true;
+  expect(await run(first)).toMatchObject({ status: "already_checked_in", rewardAmount: 50 });
+  expect(submissions).toBe(1);
 });

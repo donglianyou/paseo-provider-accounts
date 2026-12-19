@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { expect, test } from "vitest";
 import {
   prepareCodexSourceRequest,
+  createSourceCapacity,
   CREATE_SOURCE_DIRECTORY,
   DEFAULT_CODEX_SOURCE_IDLE_TIMEOUT_MS,
   createCodexSourceIdleTracker,
@@ -253,5 +254,50 @@ test("createCodexSourceIdleTracker waits for turns, pending requests, and canRec
     expect(idleCalls).toBe(1);
   } finally {
     tracker.dispose();
+  }
+});
+
+test("capacity cooldown survives a launcher restart and never crosses accounts", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "codex-capacity-"));
+  let now = Date.now();
+  const open = (email = "a@example.com") => createSourceCapacity({
+    home, sourceServer: "server", provider: "codex", email, now: () => now,
+  });
+  const model = "gpt-6.3-astra";
+  const fallback = "gpt-6.2-astra";
+  const catalog = [
+    { model },
+    { model: "gpt-6.2-sol" },
+    { model: "gpt-6.4-astra", hidden: true },
+    { model: "gpt-6.1-astra", supportedReasoningEfforts: [{ reasoningEffort: "low" }] },
+    { model: fallback, supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
+  ];
+  const params = { threadId: "thread", model, effort: "high", collaborationMode: { settings: { model } } };
+  const choose = (source) => source.select(params, model, async () => catalog);
+  try {
+    const source = open();
+    for (const error of [
+      { message: "Unauthorized" }, { message: "429" }, { message: "usage_limit_reached" },
+      { message: "Selected model is at capacity.", codexErrorInfo: "usageLimitExceeded" },
+    ]) {
+      expect(await source.record(model, error)).toBe(false);
+    }
+    expect(await choose(source)).toBe(model);
+    expect(await source.record(model, { message: "Reconnecting...", codexErrorInfo: "serverOverloaded" })).toBe(true);
+    expect(await choose(open())).toBe(fallback);
+    expect(await choose(open("other@example.com"))).toBe(model);
+    expect(await open().select(params, model, async () => [])).toBe(model);
+    expect(await open().select(params, model, async () => { throw new Error("offline"); })).toBe(model);
+    expect(await source.record(fallback, { message: "Selected model is at capacity. Please try a different model." })).toBe(true);
+    expect(await choose(open())).toBe(model);
+    // Once a retry succeeds, other launchers can use that model immediately.
+    await source.recovered(model);
+    expect(await choose(open())).toBe(model);
+    expect(await source.select({ ...params, model: fallback }, fallback, async () => catalog)).toBe(model);
+    await source.record(model, { codexErrorInfo: "serverOverloaded" });
+    now += 11 * 60_000;
+    expect(await choose(open())).toBe(model);
+  } finally {
+    await rm(home, { recursive: true, force: true });
   }
 });

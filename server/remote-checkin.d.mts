@@ -39,3 +39,10 @@ export function runRemoteCheckin(
   },
   deps?: RemoteCheckinDeps,
 ): Promise<FleetAccountCheckinEntry[]>;
+
+export function withCheckinLock<T>(home: string, run: () => Promise<T>): Promise<T>;
+export function runRemoteCheckinOnHost(
+  home: string,
+  payload: Parameters<typeof runRemoteCheckin>[0] & { scheduledBy?: string },
+  deps?: RemoteCheckinDeps,
+): Promise<FleetAccountCheckinEntry[]>;

@@ -196,7 +196,7 @@ test("saving a Codex source distinguishes pending snapshots from successful and 
       "target",
       codexSource,
       source,
-      { mode: "create", kind: "codex-official", label: "Source", enabled },
+      { mode: "create", kind: "codex-official", label: "Source", enabled, codexCapacityFallback: true },
       {
         skipRefresh,
         ensureRoute: async () => ({
@@ -218,6 +218,11 @@ test("saving a Codex source distinguishes pending snapshots from successful and 
   expect(host.providers.refresh).not.toHaveBeenCalled();
   const missing = await save();
   expect(missing.warning).toMatch(/not verified/i);
+  expect(host.config.patch.mock.lastCall?.[0].providers[missing.id].env).toMatchObject({
+    PASEO_CODEX_CAPACITY_FALLBACK: "1",
+    PASEO_CODEX_SOURCE_PROVIDER: "codex",
+    PASEO_CODEX_SOURCE_SERVER: "source",
+  });
   host.providers.snapshot.mockResolvedValue({
     entries: [{ provider: missing.id, status: "loading" }],
   });
@@ -1617,4 +1622,15 @@ test.each([
   expect(host.config.patch.mock.lastCall?.[0].providers["claude-extra"].env.CLAUDE_CONFIG_DIR).toBe(
     dir,
   );
+});
+
+test.each(["loading", "missing", "disabled"])("Claude deploy reports %s status instead of claiming readiness", async (status) => {
+  host.providers.snapshot.mockResolvedValue({
+    entries: status === "missing" ? [] : [{ provider: "claude", status }],
+  });
+  const saved = await saveAccountViaPaseoClient("target", {
+    id: "claude", mode: "edit", label: "Claude", kind: "claude-official",
+    apiKey: "test-key", enabled: true, isBuiltinEdit: true,
+  }, deploy);
+  expect(saved.warning).toMatch(/not verified/i);
 });

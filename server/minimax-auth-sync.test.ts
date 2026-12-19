@@ -441,6 +441,22 @@ describe("minimax-auth-sync", () => {
     const updatedDoc = JSON.parse(await readFile(localPaths.credentialPath, "utf8"));
     expect(updatedDoc.records[localPaths.recordKey].accessToken).toBe("mm-rotated-from-idc");
 
+    // A stale source snapshot must not undo a refresh on the target.
+    for (const [record, reason] of [
+      [{ ...rotatedRemote, expiresAtMs: now - 1, generation: 9 }, "source-expired"],
+      [{ ...rotatedRemote, expiresAtMs: now + 24 * 3600_000, generation: 7 }, "local-newer"],
+    ] as const) {
+      const result = syncMiniMaxAuthFromSource({
+        dataDir,
+        sourceServerId: "srv_idc",
+        paseoHome,
+        now: rotatedRemote.expiresAtMs - 60_000,
+        runSsh: () => JSON.stringify({ region: "cn", record }),
+      });
+      expect(result).toEqual({ updated: false, reason });
+      expect(JSON.parse(await readFile(localPaths.credentialPath, "utf8"))).toEqual(updatedDoc);
+    }
+
     // 4. Unknown source route (e.g. Aliyun US without SSH route) degrades cleanly without throwing.
     const noRoute = syncMiniMaxAuthFromSource({
       dataDir: path.join(tmpHome, ".minimax-unrouted"),
