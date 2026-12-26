@@ -46,7 +46,7 @@ function fixture(serverId: string, peers = [] as ReturnType<typeof peer>[]) {
     };
   });
   return {
-    hosts: { list },
+    hosts: { list, add: vi.fn(), remove: vi.fn() },
     config: { get, patch },
     providers: { snapshot, refresh: vi.fn() },
     workspaces: { list: vi.fn(async () => ({ entries: [] })) },
@@ -61,6 +61,114 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+const offer = {
+  v: 2,
+  serverId: "source",
+  daemonPublicKeyB64: "fixture-key",
+  relay: { endpoint: "relay.example:443", useTls: true },
+  minimumSecurityMode: "protected",
+};
+const pairing = {
+  link: "https://app.example/#offer=" + Buffer.from(JSON.stringify(offer)).toString("base64url"),
+  password: "private&value",
+};
+
+test("pairs independent hosts and waits for the target to confirm the source before setup", async () => {
+  const { hosts: directory, config } = clients.target;
+  directory.add.mockImplementation(async () => {
+    directory.list.mockResolvedValue({
+      self: online("target"),
+      hosts: [peer("source", { registrationId: "new", permissions: ["daemon.manage"] })],
+    });
+    return peer("source", { serverId: null, status: "connecting", registrationId: "new" });
+  });
+  await expect(prepareCodexPaseoLink(input, hosts, pairing)).resolves.toEqual({
+    coordinatorId: "target",
+    label: "Target",
+  });
+  expect(directory.add).toHaveBeenCalledOnce();
+  const uri = new URL(directory.add.mock.calls[0][0].connection);
+  expect(uri.host).toBe("relay.example:443");
+  expect(uri.pathname).toBe("/source");
+  expect(uri.searchParams.get("password")).toBe(pairing.password);
+  expect(uri.searchParams.get("security")).toBe("protected");
+  expect(uri.searchParams.get("ssl")).toBe("true");
+  expect(directory.remove).not.toHaveBeenCalled();
+  expect(JSON.stringify(config.patch.mock.calls)).not.toContain("private");
+  expect(clients.source.hosts.add).not.toHaveBeenCalled();
+});
+
+test("recognizes a reconnecting shared host without asking the user to pair again", async () => {
+  clients.mac = fixture("mac", [peer("source"), peer("target")]);
+  clients.mac.hosts.list.mockResolvedValueOnce({
+    self: online("mac"),
+    hosts: [peer("source"), peer("target", { status: "connecting" })],
+  });
+  await expect(prepareCodexPaseoLink(input, hosts)).resolves.toEqual({
+    coordinatorId: "mac",
+    label: "MacBook",
+  });
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+});
+
+test.each([
+  "ssh://untrusted",
+  "relay://relay.example:443/other?key=fixture&password=private",
+  "#offer=invalid",
+])("rejects an invalid or wrong-source pairing link before registration (%#)", async (link) => {
+  await expect(prepareCodexPaseoLink(input, hosts, { link, password: "" })).rejects.toEqual(
+    new Error("Use a pairing link from the selected Codex source host."),
+  );
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+});
+
+test("preserves a disabled registration and never adds a duplicate", async () => {
+  clients.target = fixture("target", [peer("source", { enabled: false })]);
+  await expect(prepareCodexPaseoLink(input, hosts, pairing)).rejects.toThrow(
+    /already has a connection/,
+  );
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+  expect(clients.target.hosts.remove).not.toHaveBeenCalled();
+});
+
+test.each([{ permissions: ["daemon.read"] }, { status: "error" }, { serverId: "wrong" }])(
+  "removes only the rejected new registration before account changes (%j)",
+  async (invalid) => {
+    const { hosts: directory, config } = clients.target;
+    directory.add.mockResolvedValue(peer("source", { registrationId: "new", ...invalid }));
+    await expect(prepareCodexPaseoLink(input, hosts, pairing)).rejects.toThrow(/Could not pair/);
+    expect(directory.remove).toHaveBeenCalledExactlyOnceWith("new");
+    expect(config.patch).not.toHaveBeenCalled();
+  },
+);
+
+test("rolls back a new pairing after bridge failure and keeps secrets out of diagnostics", async () => {
+  const { hosts: directory, config } = clients.target;
+  directory.add.mockResolvedValue(peer("source", { registrationId: "new" }));
+  config.get.mockRejectedValue(new Error("private"));
+  const uri = "relay://relay.example:443/source?key=fixture&password=private&security=protected";
+  const link = "#connect=" + encodeURIComponent(uri);
+  await expect(prepareCodexPaseoLink(input, hosts, { link, password: "" })).rejects.toEqual(
+    new Error(CODEX_BRIDGE_ERROR),
+  );
+  const saved = new URL(directory.add.mock.calls[0][0].connection);
+  expect(saved.searchParams.get("password")).toBe("private");
+  expect(saved.searchParams.get("security")).toBe("protected");
+  expect(directory.remove).toHaveBeenCalledExactlyOnceWith("new");
+});
+
+test("does not guess a registration ID if pairing acknowledgement is lost", async () => {
+  const { hosts: directory } = clients.target;
+  directory.add.mockRejectedValue(new Error(pairing.password));
+  await expect(prepareCodexPaseoLink(input, hosts, pairing)).rejects.toEqual(
+    new Error(
+      "Pairing failed. Check the saved connections on the target and remove the new entry if present.",
+    ),
+  );
+  expect(directory.remove).not.toHaveBeenCalled();
+  expect(directory.add).toHaveBeenCalledOnce();
 });
 
 test("prefers direct endpoints over a shared host, querying online hosts in parallel only once", async () => {

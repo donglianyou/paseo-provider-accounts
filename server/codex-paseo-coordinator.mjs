@@ -7,7 +7,7 @@ const options = { reconnect: { enabled: false }, connectTimeoutMs: 5500 };
 // Each peer is one hop from the elected host. Only the local connection
 // receives a local credential. Routed connections use the saved host grants.
 export async function connectCodexLink({ home, link, signal, onLost, onRemoved, restoring }) {
-  const { address, localCredential } = localPaseoConnection(home, link.coordinatorId);
+  const { address, legacyLocalCredential } = localPaseoConnection(home, link.coordinatorId);
   const clients = new Set();
   const releases = [];
   const peers = {};
@@ -22,7 +22,7 @@ export async function connectCodexLink({ home, link, signal, onLost, onRemoved, 
     closed = true;
     signal.removeEventListener("abort", close);
     for (const release of releases) release();
-    for (const client of [...clients].reverse()) void client.close().catch(() => {});
+    for (const client of [...clients].toReversed()) void client.close().catch(() => {});
     rejectLost(failure);
     onLost();
   };
@@ -46,7 +46,7 @@ export async function connectCodexLink({ home, link, signal, onLost, onRemoved, 
   async function start() {
     const origin = await connect(link.coordinatorId, {
       clientId: randomUUID(),
-      localCredential,
+      legacyLocalCredential,
     });
     const { hosts } = await origin.listHosts();
     async function peer(id) {
@@ -127,9 +127,9 @@ export async function connectCodexLink({ home, link, signal, onLost, onRemoved, 
           queue = queue
             .then(async () => {
               pending -= size;
-              if (closed) return;
+              if (closed) return undefined;
               const dst = peers[opposite];
-              await dst.client.invokePluginRpc(plugin, "accounts.codex.link.frame", {
+              return dst.client.invokePluginRpc(plugin, "accounts.codex.link.frame", {
                 key: dst.key,
                 id: event.id,
                 frame: event.frame,

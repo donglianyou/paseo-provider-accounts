@@ -1581,7 +1581,7 @@ export function AccountsManagerView({
             input,
             {
               targetLabel: hostEntries.find((entry) => entry.serverId === target)?.label,
-              preparePaseoLink: (link) => prepareCodexPaseoLink(link, hostEntries),
+              preparePaseoLink: (link) => prepareCodexPaseoLink(link, hostEntries, options.codexPairing),
               ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }),
             },
           );
@@ -1669,7 +1669,7 @@ export function AccountsManagerView({
             {
               ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }),
               targetLabel: hostEntries.find((entry) => entry.serverId === target)?.label,
-              preparePaseoLink: (link) => prepareCodexPaseoLink(link, hostEntries),
+              preparePaseoLink: (link) => prepareCodexPaseoLink(link, hostEntries, options.codexPairing),
               skipRefresh: skipPreLoginRefresh,
             },
           );

@@ -38,6 +38,8 @@ Keep the source signed in. The target checks the source login before each new tu
 
 New links prefer an existing Paseo connection. Either daemon can have the other registered, or a third daemon can have both registered. For example, a MacBook with connections to both servers can carry the session between them. Each connection needs `daemon.manage` permission. Saving both hosts in the app alone does not register them with a daemon.
 
+If both hosts are online in the app but have no route, copy a link from **Pair device** on the source. Select only trusted targets, enable **Pair targets with the source if needed**, paste the link and enter the source Paseo password if required. You need `tunnel.manage` on the target. A paired target saves the connection and any password and can manage the source even after you unlink Codex. To revoke this access, run `paseo host ls` on the target and remove the matching registration with `paseo host rm <registrationId>`.
+
 Keep the source, target, and any connecting host online throughout the session. You can close the Accounts page. If the connection fails, check the plugin version, permissions, and connection status on each host before retrying. An established Paseo link does not switch to SSH on failure.
 
 Existing working SSH links keep their configuration. If no eligible Paseo connection is available for a new link, the plugin can use a verified SSH route. That route requires SSH access from the target and the source Docker container and volume details.

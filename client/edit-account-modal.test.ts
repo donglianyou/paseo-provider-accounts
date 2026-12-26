@@ -458,6 +458,72 @@ describe("EditAccountModal save state and selection stability", () => {
     });
   });
 
+  it("scopes Codex pairing to the selected targets and keeps credentials out of the account", async () => {
+    const onSubmit = vi.fn<EditAccountModalProps["onSubmit"]>(async () => {});
+    const props = makeProps({
+      onSubmit,
+      hosts: [
+        { serverId: "srv_idc", label: "IDC", status: "online" },
+        { serverId: "srv_mac", label: "Mac", status: "online" },
+        { serverId: "srv_win", label: "Windows", status: "online" },
+      ],
+    });
+    let tree = renderModal(props);
+    const select = (name: string) => {
+      const [host] = findAll(tree, (el) => el.type === Pressable && collectText(el) === name);
+      (host!.props.onPress as () => void)();
+      tree = renderModal(props);
+    };
+    const pairing = () => findAll(tree, (el) =>
+      el.type === Switch && el.props.accessibilityLabel === lookupZh("editor.codexPair"),
+    )[0]!;
+    const enable = (value: boolean) => {
+      (pairing().props.onValueChange as (value: boolean) => void)(value);
+      tree = renderModal(props);
+    };
+    const field = (name: string) => findAll(tree, (el) =>
+      el.type === TextInput && el.props.placeholder === lookupZh(name),
+    )[0];
+    const submit = async () => {
+      const [button] = findAll(tree, (el) => el.type === ActionButton && el.props.variant === "primary");
+      await (button!.props.onPress as () => Promise<void>)();
+      tree = renderModal(props);
+    };
+
+    const [label] = findAll(tree, (el) => el.type === TextInput);
+    (label!.props.onChangeText as (value: string) => void)("Shared Codex");
+    select("Mac");
+    expect(pairing()?.props.value).toBe(false);
+    expect(field("editor.codexPairLink")).toBeUndefined();
+    enable(true);
+    await submit();
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(collectText(tree)).toContain(lookupZh("diagnostics.codexPairInvalid"));
+
+    const link = "relay://test.invalid:443/srv_idc?key=public";
+    const password = " secret ";
+    for (const [key, value] of [["editor.codexPairLink", link], ["editor.codexPairPassword", password]]) {
+      const input = field(key)!;
+      expect(input.props.secureTextEntry).toBe(true);
+      (input.props.onChangeText as (value: string) => void)(value);
+      tree = renderModal(props);
+    }
+    await submit();
+    const [account, options] = onSubmit.mock.calls[0]!;
+    expect(options.codexPairing).toEqual({ link, password });
+    expect(JSON.stringify(account)).not.toContain(password);
+    expect(JSON.stringify(account)).not.toContain(link);
+
+    select("Windows");
+    expect(pairing().props.value).toBe(false);
+    enable(true);
+    expect(field("editor.codexPairPassword")?.props.value).toBe("");
+    expect(field("editor.codexPairLink")?.props.value).toBe("");
+    enable(false);
+    await submit();
+    expect(onSubmit.mock.calls[1]?.[1].codexPairing).toBeUndefined();
+  });
+
   it.each(["qoder", "qoder-cn", "workbuddy", "minimax-code"] as const)(
     "requests source credentials for %s even if discovery returned no models",
     async (preset) => {

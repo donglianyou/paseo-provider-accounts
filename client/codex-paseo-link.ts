@@ -1,6 +1,14 @@
 import { getPaseoClient, type PluginHostSummary } from "@getpaseo/plugin/client";
+import { parseConnectionOfferFromUrl } from "@getpaseo/protocol/connection-offer-wire";
+import {
+  parseRelayConnectionUri,
+  serializeRelayConnectionUri,
+  shouldUseTlsForDefaultHostedRelay,
+} from "@getpaseo/protocol/daemon-endpoints";
+import type { HostSummary } from "@getpaseo/protocol/hosts";
 import { utf8ToBase64 } from "../shared/encoding";
 import {
+  delay,
   detectRemoteIsWindows,
   hasEnabledLocalPlugin,
   randomNonce,
@@ -19,6 +27,37 @@ export interface CodexPaseoLinkInput {
 export type PreparePaseoLink = (
   input: CodexPaseoLinkInput,
 ) => Promise<{ coordinatorId: string; label: string } | null>;
+
+export interface CodexPairing {
+  link: string;
+  password: string;
+}
+
+function sourceConnection(sourceId: string, pairing: CodexPairing): string {
+  try {
+    const link = pairing.link.trim();
+    const { offer, password } =
+      link.startsWith("relay://") || link.includes("#connect=")
+        ? parseRelayConnectionUri(link)
+        : { offer: parseConnectionOfferFromUrl(link), password: undefined };
+    if (offer?.serverId === sourceId && !/[/?#@\\]/.test(offer.relay.endpoint)) {
+      offer.relay.useTls ??= shouldUseTlsForDefaultHostedRelay(offer.relay.endpoint);
+      return serializeRelayConnectionUri({ offer, password: pairing.password || password });
+    }
+  } catch {
+    // Never surface a parser error containing the pasted connection.
+  }
+  throw new Error("Use a pairing link from the selected Codex source host.");
+}
+
+function eligible(peer: HostSummary, id: string) {
+  return (
+    peer.serverId === id &&
+    peer.enabled &&
+    !/^ssh:\/\//i.test(peer.targetDescription.trim()) &&
+    (peer.permissions === undefined || peer.permissions.includes("daemon.manage"))
+  );
+}
 
 async function bounded<T>(operation: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -45,35 +84,40 @@ async function findCoordinator(
     sourceId,
     ...hosts.filter((h) => h.status === "online").map((h) => h.serverId),
   ]);
-  const results = await Promise.allSettled(
-    [...ids].map(async (coordinatorId) => {
-      const { self, hosts: peers } = await bounded(
-        getPaseoClient(coordinatorId).hosts.list(),
-        4_000,
-      );
-      if (self.serverId !== coordinatorId) throw new Error(CODEX_BRIDGE_ERROR);
-      const reaches = (id: string) =>
-        id === coordinatorId ||
-        peers.some(
-          (peer) =>
-            peer.serverId === id &&
-            peer.enabled &&
-            peer.status === "online" &&
-            !/^ssh:\/\//i.test(peer.targetDescription.trim()) &&
-            (peer.permissions === undefined || peer.permissions.includes("daemon.manage")),
-        );
-      if (!reaches(sourceId) || !reaches(targetId)) return null;
-      const label =
-        hosts.find((h) => h.serverId === coordinatorId)?.label.trim() ||
-        self.label ||
-        coordinatorId;
-      return { coordinatorId, label };
-    }),
-  );
-  for (const result of results) {
-    if (result.status === "fulfilled" && result.value) return result.value;
+  const inspect = async (coordinatorId: string) => {
+    const { self, hosts: peers } = await bounded(getPaseoClient(coordinatorId).hosts.list(), 4_000);
+    if (self.serverId !== coordinatorId) throw new Error(CODEX_BRIDGE_ERROR);
+    const legs = [sourceId, targetId].filter((id) => id !== coordinatorId);
+    let connecting = false;
+    for (const id of legs) {
+      const peer = peers.find((entry) => eligible(entry, id));
+      if (peer?.status === "connecting") connecting = true;
+      else if (peer?.status !== "online") return null;
+    }
+    const label =
+      hosts.find((h) => h.serverId === coordinatorId)?.label.trim() || self.label || coordinatorId;
+    return { coordinatorId, label, connecting };
+  };
+  // During daemon startup the app can reconnect before the saved routes.
+  // Retry only plausible paths, without delaying an already usable one.
+  let candidates = [...ids];
+  let failed = false;
+  for (const wait of [0, 500, 1_500]) {
+    if (wait) await delay(wait);
+    const results = await Promise.allSettled(candidates.map(inspect));
+    candidates = [];
+    for (const result of results) {
+      if (result.status === "rejected") {
+        failed = true;
+      } else if (result.value) {
+        const { coordinatorId, label, connecting } = result.value;
+        if (!connecting) return { coordinatorId, label };
+        candidates.push(coordinatorId);
+      }
+    }
+    if (!candidates.length) break;
   }
-  if (results.some((result) => result.status === "rejected")) throw new Error(CODEX_BRIDGE_ERROR);
+  if (failed) throw new Error(CODEX_BRIDGE_ERROR);
   return null;
 }
 
@@ -112,10 +156,72 @@ try {
 export async function prepareCodexPaseoLink(
   input: CodexPaseoLinkInput,
   hosts: readonly PluginHostSummary[],
+  pairing?: CodexPairing,
 ): ReturnType<PreparePaseoLink> {
-  const { sourceId, targetId, providerId } = input;
   const coordinator = await findCoordinator(input, hosts);
-  if (!coordinator) return null;
+  if (coordinator) return setup(input, coordinator);
+  if (!pairing) return null;
+
+  // An app connection is not a daemon registration. Only the explicit pairing
+  // action may persist a management connection, and only on the selected target.
+  const { sourceId, targetId } = input;
+  const connection = sourceConnection(sourceId, pairing);
+  const directory = getPaseoClient(targetId).hosts;
+  const read = async () => {
+    const result = await bounded(directory.list(), 4_000);
+    if (result.self.serverId !== targetId) throw new Error(CODEX_BRIDGE_ERROR);
+    return result;
+  };
+  const { self, hosts: peers } = await read();
+  const target = {
+    coordinatorId: targetId,
+    label: hosts.find((h) => h.serverId === targetId)?.label.trim() || self.label || targetId,
+  };
+  const existing = peers.find((peer) => peer.serverId === sourceId);
+  const cleanupError =
+    "Pairing failed. Check the saved connections on the target and remove the new entry if present.";
+  let created: string | undefined;
+  let ready = false;
+  try {
+    let row: HostSummary | undefined = existing;
+    if (!row) {
+      // With no sourceKey, add always creates a fresh registration. Do not
+      // guess which one to remove if the acknowledgement is lost.
+      row = await bounded(directory.add({ connection }), 8_000);
+      created = row.registrationId;
+    }
+    const registrationId = row.registrationId;
+    const deadline = Date.now() + 15_000;
+    while (row?.enabled && row.status === "connecting" && Date.now() < deadline) {
+      await delay(400);
+      row = (await read()).hosts.find((peer) => peer.registrationId === registrationId);
+    }
+    if (row?.status !== "online" || !eligible(row, sourceId)) throw new Error(CODEX_BRIDGE_ERROR);
+    ready = true;
+    return await setup(input, target);
+  } catch {
+    if (created) {
+      try {
+        await bounded(directory.remove(created), 5_000);
+      } catch {
+        throw new Error(cleanupError);
+      }
+    } else if (!existing) {
+      throw new Error(cleanupError);
+    }
+    if (ready) throw new Error(CODEX_BRIDGE_ERROR);
+    throw new Error(
+      existing
+        ? "The target already has a connection to the source. Check its status and management permissions on the target."
+        : "Could not pair the hosts. Check the source password, relay, and management permissions.",
+    );
+  }
+}
+
+async function setup(
+  { sourceId, targetId, providerId }: CodexPaseoLinkInput,
+  coordinator: { coordinatorId: string; label: string },
+) {
   const { coordinatorId } = coordinator;
   const getClient = () => getPaseoClient(coordinatorId);
   const cleanupIds = new Set<string>();

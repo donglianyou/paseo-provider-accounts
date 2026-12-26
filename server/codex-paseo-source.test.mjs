@@ -7,6 +7,64 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openCodexSource } from "./codex-paseo-source.mjs";
+import { localPaseoConnection } from "./local-paseo.mjs";
+
+describe("Codex coordinator local connection", () => {
+  let dir;
+  const lock = { pid: process.pid, serverId: "source", listen: "0.0.0.0:6767" };
+  const ownerEndpoint =
+    process.platform === "win32"
+      ? "\\\\.\\pipe\\paseo-owner-" + "a".repeat(32)
+      : "/tmp/paseo-1000/owner-0123456789abcdef.sock";
+  const worker = {
+    pid: process.pid,
+    supervisorPid: lock.pid,
+    serverId: lock.serverId,
+    startedAt: new Date().toISOString(),
+    ownerEndpoint,
+  };
+  const save = (file, value) => writeFile(path.join(dir, file), JSON.stringify(value));
+  const connection = () => localPaseoConnection(dir, lock.serverId);
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), "paseo-local-"));
+    await save("paseo.pid", lock);
+  });
+  afterEach(async () => rm(dir, { recursive: true, force: true }));
+
+  it("uses owner IPC without reading a legacy credential or stale worker record", async () => {
+    await save("paseo.pid", { ...lock, ownerEndpoint });
+    await save("worker-owner-endpoint.json", { ...worker, serverId: "another" });
+    expect(connection()).toEqual({ address: ownerEndpoint });
+  });
+
+  it("resolves a live worker behind an older supervisor", async () => {
+    await save("worker-owner-endpoint.json", worker);
+    expect(connection()).toEqual({ address: ownerEndpoint });
+  });
+
+  it.each([
+    { serverId: "another" },
+    { supervisorPid: lock.pid + 1 },
+    { pid: -1 },
+    { startedAt: "1970-01-01T00:00:00Z" },
+    { ownerEndpoint: "tcp://127.0.0.1:6767" },
+  ])("rejects unrelated or invalid worker records %j", async (invalid) => {
+    await save("worker-owner-endpoint.json", { ...worker, ...invalid });
+    await writeFile(path.join(dir, "local-credential"), "old");
+    expect(connection).toThrow();
+  });
+
+  it("keeps pre-IPC daemons on verified loopback only", async () => {
+    await writeFile(path.join(dir, "local-credential"), "old\n");
+    expect(connection()).toEqual({ address: "127.0.0.1:6767", legacyLocalCredential: "old" });
+    await save("paseo.pid", { ...lock, listen: "example.com:6767" });
+    expect(connection).toThrow();
+    await save("paseo.pid", { ...lock, serverId: "another", ownerEndpoint });
+    expect(connection).toThrow();
+    await save("paseo.pid", { ...lock, ownerEndpoint: "wss://example.com" });
+    expect(connection).toThrow();
+  });
+});
 
 const fakeCodex = String.raw`#!/usr/bin/env node
 const readline = require("node:readline");
@@ -325,9 +383,9 @@ describe.skipIf(process.platform === "win32")("Paseo Codex source", () => {
     const line = Buffer.from('{"id":312,"method":"model/list","params":{"name":"汉"}}\n');
     await bridge.receive(data(line.subarray(0, -4)));
     await bridge.receive(data(line.subarray(-4)));
-    await vi.waitFor(() =>
-      expect(responses().find((reply) => reply.id === 312)?.result.data[0].name.length).toBe(25000),
-    );
+    const isModelReply = (reply) => reply.id === 312;
+    const modelReply = () => responses().find(isModelReply);
+    await vi.waitFor(() => expect(modelReply()?.result.data[0].name.length).toBe(25000));
     for (const frame of frames) {
       if (frame.type === "data")
         expect(Buffer.from(frame.data, "base64").length).toBeLessThanOrEqual(32768);
@@ -335,8 +393,9 @@ describe.skipIf(process.platform === "win32")("Paseo Codex source", () => {
     const socket = createConnection(port, "127.0.0.1");
     try {
       await once(socket, "connect");
-      await vi.waitFor(() => expect(frames.some((frame) => frame.type === "connect")).toBe(true));
-      const { stream } = frames.find((frame) => frame.type === "connect");
+      const isConnection = (frame) => frame.type === "connect";
+      const connection = () => frames.find(isConnection);
+      const { stream } = await vi.waitUntil(connection);
       const bytes = Buffer.from([0xff, 0, 1]);
       socket.write(bytes);
       await vi.waitFor(() => expect(frames).toContainEqual(data(bytes, stream)));

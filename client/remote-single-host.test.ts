@@ -267,6 +267,7 @@ describe("single-host remote pluginless operations", () => {
       PASEO_CODEX_SOURCE_SERVER: source.serverId,
       PASEO_CODEX_SOURCE_PROVIDER: source.providerId,
       PASEO_CODEX_SOURCE_LABEL: source.hostLabel,
+      PASEO_CODEX_CAPACITY_FALLBACK: "1",
     };
     const patched = () => mockClient.config.patch.mock.calls.at(-1)?.[0].providers;
 
@@ -443,7 +444,7 @@ describe("single-host remote pluginless operations", () => {
           preparePaseoLink: async () => null,
           ensureRoute: async () => ({ status: "missing", reason: "no-alias" }),
         }),
-      ).rejects.toThrow(/Connect the hosts directly/);
+      ).rejects.toThrow(/Enable pairing here or connect the hosts directly/);
       expect(mockClient.config.patch).not.toHaveBeenCalled();
     });
 

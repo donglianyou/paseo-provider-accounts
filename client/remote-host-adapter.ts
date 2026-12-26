@@ -2225,7 +2225,7 @@ async function prepareCodexSourceTransport(
   const route = await ensureRoute();
   if (!route.route && (!route.reason || route.reason === "no-alias")) {
     throw new Error(
-      "No Paseo connection is available for Codex. Connect the hosts directly or keep a host with management access to both online.",
+      "The app is connected, but the hosts have no Codex route. Enable pairing here or connect the hosts directly.",
     );
   }
   requireCodexSshRoute(route, source, target);

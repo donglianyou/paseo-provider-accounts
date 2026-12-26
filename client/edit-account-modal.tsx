@@ -1,4 +1,5 @@
 import { translateDiagnostic } from "./diagnostics";
+import type { CodexPairing } from "./codex-paseo-link";
 import { messages, type Translate } from "./messages";
 import { useTranslation } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -285,6 +286,7 @@ export class DeploymentError extends Error {
 export interface SaveAccountSubmitOptions {
   postCreateLogin: LoginMethod | null;
   targetServerIds: string[];
+  codexPairing?: CodexPairing;
   deployModelKey?: boolean;
   deployProxySource?: ProxySourceBinding | null;
   syncAntigravityAuth?: boolean;
@@ -526,6 +528,13 @@ export function EditAccountModal({
   const [deployFixedTunnelUrl, setDeployFixedTunnelUrl] = useState("");
   const [syncAntigravityAuth, setSyncAntigravityAuth] = useState(true);
   const [codexCapacityFallback, setCodexCapacityFallback] = useState(true);
+  const [codexPairing, setCodexPairing] = useState<CodexPairing | undefined>(undefined);
+  const changePairingLink = useCallback((link: string) => {
+    setCodexPairing({ link, password: "" });
+  }, []);
+  const changePairingPassword = useCallback((password: string) => {
+    setCodexPairing((current) => current && { ...current, password });
+  }, []);
   const [overwriteTargetBuiltin, setOverwriteTargetBuiltin] = useState(false);
 
   const onlineHosts = useMemo(() => hosts.filter((h) => h.status === "online"), [hosts]);
@@ -1147,6 +1156,10 @@ export function EditAccountModal({
     kind === "codex-official" &&
     !useLocalProxySource &&
     (isEdit || effectiveTargetIds.includes(activeHostId));
+  // Pairing grants host access. A different selection requires fresh consent.
+  useEffect(() => {
+    setCodexPairing(undefined);
+  }, [open, activeHostId, editing?.id, targetServerIds, supportsCrossHostCodexSourceDeploy]);
   const supportsBuiltinRelayCrossHostToggle =
     pushesToOtherHosts &&
     isEditingBuiltin &&
@@ -1192,6 +1205,10 @@ export function EditAccountModal({
     setError(null);
     if (effectiveTargetIds.length === 0 || effectiveTargetIds.length !== targetServerIds.length) {
       setError(t("editor.selectAtLeastOneOnlineTargetHost"));
+      return;
+    }
+    if (supportsCrossHostCodexSourceDeploy && codexPairing && !codexPairing.link.trim()) {
+      setError(t("diagnostics.codexPairInvalid"));
       return;
     }
     const trimmedLabel = isEditingBuiltin && !isAntigravityRelay
@@ -1357,6 +1374,7 @@ export function EditAccountModal({
       await onSubmit(payload, {
         postCreateLogin: nextLogin,
         targetServerIds: effectiveTargetIds,
+        ...(supportsCrossHostCodexSourceDeploy && codexPairing ? { codexPairing } : {}),
         deployProxySource,
         syncAntigravityAuth: Boolean(
           supportsCrossHostAntigravityAuthSync && (deployMode || syncAntigravityAuth),
@@ -1422,6 +1440,38 @@ export function EditAccountModal({
     hint: [modalStyles.fieldHint, { color: theme.colors.foregroundMuted }],
     track: { false: theme.colors.border, true: theme.colors.accent },
   }), [theme.colors]);
+
+  function renderPairingFields() {
+    if (!codexPairing) return null;
+    return (
+      <View style={modalStyles.field}>
+        <TextInput
+          value={codexPairing.link}
+          onChangeText={changePairingLink}
+          accessibilityLabel={t("editor.codexPairLink")}
+          placeholder={t("editor.codexPairLink")}
+          placeholderTextColor={theme.colors.foregroundMuted}
+          autoCapitalize="none"
+          autoCorrect={false}
+          secureTextEntry
+          style={inputStyle}
+          editable={!isSaving}
+        />
+        <TextInput
+          value={codexPairing.password}
+          onChangeText={changePairingPassword}
+          accessibilityLabel={t("editor.codexPairPassword")}
+          placeholder={t("editor.codexPairPassword")}
+          placeholderTextColor={theme.colors.foregroundMuted}
+          autoCapitalize="none"
+          autoCorrect={false}
+          secureTextEntry
+          style={inputStyle}
+          editable={!isSaving}
+        />
+      </View>
+    );
+  }
 
   function renderCodexSwitch(
     caption: string,
@@ -3144,6 +3194,13 @@ export function EditAccountModal({
                     overwriteTargetBuiltin,
                     setOverwriteTargetBuiltin,
                   )}
+                  {renderCodexSwitch(
+                    t("editor.codexPair"),
+                    t("editor.codexPairHint", { targetHostLabel }),
+                    Boolean(codexPairing),
+                    (enabled) => setCodexPairing(enabled ? { link: "", password: "" } : undefined),
+                  )}
+                  {renderPairingFields()}
                 </View>
               ) : null}
 
