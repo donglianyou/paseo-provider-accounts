@@ -389,7 +389,7 @@ describe("remote check-in client & standalone runner", () => {
       }) => {
         for (const [id, provider] of Object.entries(patch.providers ?? {})) {
           const result = spawnSync(process.execPath, provider.command.slice(1), {
-            env: { ...provider.env, HOME: home, PASEO_HOME: home },
+            env: { ...provider.env, HOME: home, USERPROFILE: home, PASEO_HOME: home },
             encoding: "utf8",
             timeout: 5000,
           });
@@ -548,6 +548,51 @@ describe("remote check-in client & standalone runner", () => {
     const seedForRemote = buildDedupSeedFromState(state, "srv_idc", "IDC美国服务器", "srv_mac");
     expect(seedForRemote["codebuddy:uid-1"]?.hostLabel).toBe("IDC美国服务器");
     expect(seedForRemote["minimax:cn:abc"]).toBeUndefined();
+  });
+
+  test("sharing a Qoder no-campaign check does not delay the next check or report a claim", async () => {
+    const { runRemoteCheckin } = await import("../server/remote-checkin.mjs");
+    const checkedAt = "2026-12-06T02:05:00.000Z";
+    const dayKey = "2026-12-06";
+    const now = new Date("2026-12-06T02:50:00.000Z");
+    const state: CheckinStateOutput = {
+      enabled: true,
+      scheduleTime: "10:05",
+      timezone: "Asia/Shanghai",
+      todayKey: dayKey,
+      lastSweepAt: checkedAt,
+      nextRunAt: null,
+      disabledAccountIds: [],
+      records: {
+        qoder: {
+          providerId: "qoder",
+          providerKind: "qoder",
+          status: "no_campaign",
+          checkedAt,
+          dayKey,
+          dedupKey: "qoder:alice",
+        },
+      },
+    };
+    const seed = buildDedupSeedFromState(state, "source", "Source", undefined, now.getTime());
+    const httpRequest = vi.fn(async () => ({
+      status: 200,
+      body: { user_id: "alice" },
+      rawText: "",
+      isChallenge: false,
+    }));
+    const [copy] = await runRemoteCheckin(
+      {
+        accounts: [{ id: "qoder", kind: "domestic-acp", domesticPreset: "qoder" }],
+        providers: { qoder: { env: { QODER_PERSONAL_ACCESS_TOKEN: "fixture" } } },
+        completedByDedupKey: { "qoder:alice": { ...seed["qoder:alice"] } },
+        dayKey,
+      },
+      { now: () => now, httpRequest, homedir: () => "/fixture" },
+    );
+    expect(httpRequest).toHaveBeenCalledTimes(1);
+    expect(copy).toMatchObject({ status: "no_campaign", checkedAt });
+    expect(copy?.message ?? "").not.toContain("Already checked in");
   });
 
   test("runFleetCheckin runs plugin host first, seeds cross-host dedup, and isolates offline/error hosts", async () => {
@@ -1586,7 +1631,11 @@ test("TRAE inspection reuses a single status for aliases, then claims once per u
   const file = path.join(home, "trae.json");
   const login = (userId: string) =>
     writeFile(file, JSON.stringify({ token: "fixture-" + userId, userId }));
-  const accounts = ["trae-cn", "traecli"].map((id) => ({ id, kind: "other-custom" }));
+  const accounts = [
+    { id: "desktop-trae-cn", kind: "domestic-acp", domesticPreset: "custom-acp" },
+    { id: "trae-cn", kind: "other-custom" },
+    { id: "traecli", kind: "other-custom" },
+  ];
   const providers = Object.fromEntries(
     accounts.map(({ id }) => [id, { env: { TRAE_CN_STORAGE_PATH: file } }]),
   );
@@ -1609,7 +1658,7 @@ test("TRAE inspection reuses a single status for aliases, then claims once per u
       },
     );
   await login("alice");
-  expect((await run("inspect")).map((r) => r.status)).toEqual(["pending", "pending"]);
+  expect((await run("inspect")).map((r) => r.status)).toEqual(["pending", "pending", "pending"]);
   expect([reads, claims]).toEqual([1, 0]);
   await run("claim");
   await run("claim");

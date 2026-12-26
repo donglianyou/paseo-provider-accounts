@@ -554,7 +554,7 @@ function addSeed(
     balanceUnit: rec.balanceUnit,
     streakDays: rec.streakDays,
     message: busy ? rec.message : undefined,
-    ...(busy ? { checkedAt: rec.checkedAt } : {}),
+    checkedAt: done ? undefined : rec.checkedAt,
     hostLabel,
   };
 }

@@ -271,9 +271,9 @@ export function reuseDedupRecord(
     balanceUnit: existing.balanceUnit,
     streakDays: existing.streakDays,
     dedupKey,
-    message: existing.message ?? "Already checked in today via shared account.",
+    message: existing.message,
   });
-  // Copying a busy response must not extend the retry window.
-  if (busy && existing.checkedAt) shared.checkedAt = existing.checkedAt;
+  // Copying a result must not restart its retry window.
+  if (!done) shared.checkedAt = existing.checkedAt;
   return shared;
 }

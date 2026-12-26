@@ -405,7 +405,9 @@ function getAccountCheckinCapability(account, env) {
     if (preset === "minimax-code") return { supported: true, kind: "minimax" };
     if (preset === "qoder-cn") return { supported: true, kind: "qoder-cn" };
     if (preset === "qoder") return { supported: true, kind: "qoder" };
-    if (preset === "trae") return { supported: true, kind: "trae-cn" };
+    if (preset === "trae" || (preset === "custom-acp" && account.id === "desktop-trae-cn")) {
+      return { supported: true, kind: "trae-cn" };
+    }
     return { supported: false, kind: null };
   }
   if (account.kind === "other-custom") {
@@ -466,6 +468,8 @@ function reuseDedupRecord(ctx, providerKind, dedupKey) {
   if (existing.dayKey !== ctx.dayKey) return null;
   const done = existing.status === "claimed" || existing.status === "already_checked_in";
   const busy = providerKind === "trae-cn" && isTraeBusy(existing.message);
+  // Older hosts sent no_campaign without the original check time. Recheck it locally.
+  if (existing.status === "no_campaign" && !existing.checkedAt) return null;
   if (
     !done &&
     !busy &&
@@ -473,8 +477,7 @@ function reuseDedupRecord(ctx, providerKind, dedupKey) {
     !(existing.status === "pending" && ctx.mode === "inspect")
   )
     return null;
-  const sharedWithHostLabel =
-    existing.hostLabel && existing.hostLabel !== ctx.hostLabel ? existing.hostLabel : undefined;
+  const sharedWithHostLabel = existing.hostLabel !== ctx.hostLabel ? existing.hostLabel : undefined;
   const shared = makeRecord(ctx, providerKind, done ? "already_checked_in" : existing.status, {
     rewardAmount: existing.rewardAmount,
     rewardUnit: existing.rewardUnit,
@@ -483,14 +486,14 @@ function reuseDedupRecord(ctx, providerKind, dedupKey) {
     balanceUnit: existing.balanceUnit,
     streakDays: existing.streakDays,
     dedupKey,
-    ...(sharedWithHostLabel ? { sharedWithHostLabel } : {}),
+    sharedWithHostLabel,
     message:
       done && sharedWithHostLabel
         ? `Already checked in today via ${sharedWithHostLabel}.`
-        : (existing.message ?? "Already checked in today via shared account."),
+        : existing.message,
   });
-  // Copying a busy response must not extend the retry window.
-  if (busy && existing.checkedAt) shared.checkedAt = existing.checkedAt;
+  // Copying a result must not restart its retry window.
+  if (!done && existing.checkedAt) shared.checkedAt = existing.checkedAt;
   return shared;
 }
 

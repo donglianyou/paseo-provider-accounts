@@ -202,6 +202,43 @@ describe("CheckinManager", () => {
     await mgr.dispose();
   });
 
+  test("schedules the TRAE CN desktop bridge alongside other providers without matching arbitrary ACPs", async () => {
+    const home = await makeTempHome();
+    const mgr = new CheckinManager({
+      paseoHome: () => home,
+      now: () => new Date("2026-12-06T03:00:00Z"),
+      staggerMaxMs: 0,
+      executeCheckin: async ({ account, dayKey }) => ({
+        providerId: account.id,
+        providerKind: null,
+        status: "claimed",
+        checkedAt: "2026-12-06T03:00:00Z",
+        dayKey,
+      }),
+    });
+    mgr.attachPaseo(
+      makeFakePaseo({
+        "codebuddy-code": { extends: "acp" },
+        "minimax-code": { extends: "acp" },
+        "desktop-trae-cn": {
+          extends: "acp",
+          env: { PASEO_TRAE_CN_DESKTOP: "1", PASEO_ACP_PRESET: "custom-acp" },
+        },
+        "other-desktop": { extends: "acp", env: { PASEO_ACP_PRESET: "custom-acp" } },
+      }),
+    );
+    try {
+      expect((await mgr.runScheduledTick()).map((r) => r.providerId).sort()).toEqual([
+        "codebuddy-code",
+        "desktop-trae-cn",
+        "minimax-code",
+      ]);
+      expect(await mgr.runScheduledTick()).toEqual([]);
+    } finally {
+      await mgr.dispose();
+    }
+  });
+
   test("retries temporary failures after cooldown without retrying risk blocks or successes", async () => {
     const home = await makeTempHome();
     let now = new Date("2026-12-06T03:00:00Z");

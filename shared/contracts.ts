@@ -1678,7 +1678,8 @@ export function getAccountCheckinCapability(
     if (preset === "qoder") {
       return { supported: true, kind: "qoder" };
     }
-    if (preset === "trae") {
+    // The desktop bridge runs its own ACP command but uses the TRAE CN desktop login.
+    if (preset === "trae" || (preset === "custom-acp" && account.id === "desktop-trae-cn")) {
       return { supported: true, kind: "trae-cn" };
     }
     return { supported: false, kind: null };
