@@ -1,5 +1,5 @@
 import { translateDiagnostic } from "./diagnostics";
-import type { CodexPairing } from "./codex-paseo-link";
+import { CodexPairingRequired, type CodexPairing } from "./codex-paseo-link";
 import { messages, type Translate } from "./messages";
 import { useTranslation } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -278,6 +278,7 @@ export class DeploymentError extends Error {
   constructor(
     message: string,
     readonly failedIds: string[],
+    readonly needsCodexPairing = false,
   ) {
     super(message);
   }
@@ -528,6 +529,7 @@ export function EditAccountModal({
   const [deployFixedTunnelUrl, setDeployFixedTunnelUrl] = useState("");
   const [syncAntigravityAuth, setSyncAntigravityAuth] = useState(true);
   const [codexCapacityFallback, setCodexCapacityFallback] = useState(true);
+  const pairingPrompt = useRef<string[] | null>(null);
   const [codexPairing, setCodexPairing] = useState<CodexPairing | undefined>(undefined);
   const changePairingLink = useCallback((link: string) => {
     setCodexPairing({ link, password: "" });
@@ -1158,7 +1160,9 @@ export function EditAccountModal({
     (isEdit || effectiveTargetIds.includes(activeHostId));
   // Pairing grants host access. A different selection requires fresh consent.
   useEffect(() => {
-    setCodexPairing(undefined);
+    const prompt = open && supportsCrossHostCodexSourceDeploy && pairingPrompt.current === targetServerIds;
+    pairingPrompt.current = null;
+    setCodexPairing(prompt ? { link: "", password: "" } : undefined);
   }, [open, activeHostId, editing?.id, targetServerIds, supportsCrossHostCodexSourceDeploy]);
   const supportsBuiltinRelayCrossHostToggle =
     pushesToOtherHosts &&
@@ -1200,15 +1204,27 @@ export function EditAccountModal({
     suggestedNextAntigravityId,
   ]);
 
+  function handleDeploymentFailure(err: unknown) {
+    if (err instanceof CodexPairingRequired && supportsCrossHostCodexSourceDeploy) {
+      setCodexPairing({ link: "", password: "" });
+      return;
+    }
+    if (!(err instanceof DeploymentError)) return;
+
+    // A partial deployment must never expand pairing to successful targets.
+    // Keep typed values when the same selection needs a password correction.
+    const unchanged = err.failedIds.length === targetServerIds.length &&
+      err.failedIds.every((id, i) => id === targetServerIds[i]);
+    if (unchanged && !err.needsCodexPairing) return;
+    pairingPrompt.current = err.needsCodexPairing ? err.failedIds : null;
+    setTargetServerIds(err.failedIds);
+  }
+
   const handleSave = async () => {
     if (isSaving) return;
     setError(null);
     if (effectiveTargetIds.length === 0 || effectiveTargetIds.length !== targetServerIds.length) {
       setError(t("editor.selectAtLeastOneOnlineTargetHost"));
-      return;
-    }
-    if (supportsCrossHostCodexSourceDeploy && codexPairing && !codexPairing.link.trim()) {
-      setError(t("diagnostics.codexPairInvalid"));
       return;
     }
     const trimmedLabel = isEditingBuiltin && !isAntigravityRelay
@@ -1389,7 +1405,7 @@ export function EditAccountModal({
         ),
       });
     } catch (err) {
-      if (err instanceof DeploymentError) setTargetServerIds(err.failedIds);
+      handleDeploymentFailure(err);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLocalSubmitting(false);
@@ -1440,6 +1456,12 @@ export function EditAccountModal({
     hint: [modalStyles.fieldHint, { color: theme.colors.foregroundMuted }],
     track: { false: theme.colors.border, true: theme.colors.accent },
   }), [theme.colors]);
+
+  function submitLabel() {
+    if (!supportsCrossHostCodexSourceDeploy || !codexPairing) return primaryLabel;
+    const count = effectiveTargetIds.filter((id) => id !== activeHostId).length;
+    return t("editor.codexPairSubmit", { count });
+  }
 
   function renderPairingFields() {
     if (!codexPairing) return null;
@@ -3581,7 +3603,7 @@ export function EditAccountModal({
               }}
             />
             <ActionButton
-              label={primaryLabel}
+              label={submitLabel()}
               loadingLabel={t("editor.saving")}
               icon="Check"
               variant="primary"

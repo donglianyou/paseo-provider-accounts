@@ -426,6 +426,15 @@ describe("single-host remote pluginless operations", () => {
       expect(patched()[suffixId].env.PASEO_CODEX_SOURCE_TRANSPORT).toBe("paseo");
     });
 
+    test("offers pairing for an existing SSH binding that lost its alias", async () => {
+      mockClient.config.get.mockResolvedValue({ config: { providers: { [suffixId]: { env } } } });
+      await expect(saveCodexSourceViaPaseoClient("target", source, baseCodexAccount, input, {
+        preparePaseoLink: async () => null,
+        ensureRoute: async () => ({ status: "missing", reason: "no-alias" }),
+      })).rejects.toThrow(/Confirm pairing/);
+      expect(mockClient.config.patch).not.toHaveBeenCalled();
+    });
+
     test("uses an existing SSH route when no paired route exists for a new binding", async () => {
       const ensureRoute = vi.fn().mockResolvedValue(configuredCodexRoute("source"));
       await saveCodexSourceViaPaseoClient("target", source, baseCodexAccount, input, {
@@ -444,7 +453,7 @@ describe("single-host remote pluginless operations", () => {
           preparePaseoLink: async () => null,
           ensureRoute: async () => ({ status: "missing", reason: "no-alias" }),
         }),
-      ).rejects.toThrow(/Enable pairing here or connect the hosts directly/);
+      ).rejects.toThrow(/Confirm pairing below or connect the hosts directly/);
       expect(mockClient.config.patch).not.toHaveBeenCalled();
     });
 
@@ -1813,6 +1822,7 @@ describe("single-host remote pluginless operations", () => {
       PASEO_CODEX_SOURCE_PROVIDER: "codex-official-2",
       PASEO_CODEX_SOURCE_LABEL: "Source",
       PASEO_CODEX_SOURCE_FOR_BUILTIN: "0",
+      PASEO_CODEX_CAPACITY_FALLBACK: "1",
       PASEO_ACCOUNT_EMAIL: "zhangjian@wisdomisp.com",
       PASEO_ACCOUNT_PLAN: "self_serve_business_prolite",
     });

@@ -118,6 +118,7 @@ function lookupZh(key: string, params?: Record<string, unknown>): string {
 }
 
 vi.mock("@getpaseo/plugin/client", () => ({
+  getPaseoClient: vi.fn(),
   defineTranslations: <T>(input: T) => input,
   useTranslation: () => ({ t: lookupZh, locale: "zh-CN" }),
 }));
@@ -148,6 +149,7 @@ import {
 import { ModelModal } from "./model-modal";
 import { fetchAccountModels, saveAccountModels } from "./model-management";
 vi.mock("./model-management", () => ({ fetchAccountModels: vi.fn(), saveAccountModels: vi.fn() }));
+import { CodexPairingRequired } from "./codex-paseo-link";
 import { ActionButton } from "./ui-kit";
 
 const theme = {
@@ -495,10 +497,15 @@ describe("EditAccountModal save state and selection stability", () => {
     select("Mac");
     expect(pairing()?.props.value).toBe(false);
     expect(field("editor.codexPairLink")).toBeUndefined();
-    enable(true);
+    onSubmit.mockRejectedValueOnce(new CodexPairingRequired());
     await submit();
-    expect(onSubmit).not.toHaveBeenCalled();
-    expect(collectText(tree)).toContain(lookupZh("diagnostics.codexPairInvalid"));
+    expect(onSubmit.mock.calls[0]?.[1].codexPairing).toBeUndefined();
+    expect(pairing().props.value).toBe(true);
+    expect(collectText(tree)).toContain(lookupZh("diagnostics.codexBridgeUnavailable"));
+    onSubmit.mockClear();
+    await submit();
+    expect(onSubmit.mock.calls[0]?.[1].codexPairing).toEqual({ link: "", password: "" });
+    onSubmit.mockClear();
 
     const link = "relay://test.invalid:443/srv_idc?key=public";
     const password = " secret ";
@@ -684,6 +691,17 @@ describe("EditAccountModal save state and selection stability", () => {
     expect(collectText(retry)).toContain("windows-dev offline");
     await send(retry);
     expect(onSubmit.mock.calls[1]?.[1].targetServerIds).toEqual(["srv_win"]);
+    onSubmit.mockClear();
+    onSubmit.mockRejectedValueOnce(new DeploymentError("missing route", ["srv_win"], true));
+    await send(renderModal(deployProps));
+    const prompt = renderModal(deployProps);
+    const [confirm] = findAll(prompt, (el) => el.type === ActionButton && el.props.variant === "primary");
+    expect(confirm!.props.label).toBe(lookupZh("editor.codexPairSubmit", { count: 1 }));
+    expect(onSubmit.mock.calls[0]?.[1].codexPairing).toBeUndefined();
+    await send(prompt);
+    expect(onSubmit.mock.calls[1]?.[1]).toMatchObject({
+      targetServerIds: ["srv_win"], codexPairing: { link: "", password: "" },
+    });
     onSubmit.mockClear();
     const disconnected = renderModal({ ...deployProps, hosts: deployProps.hosts.slice(0, 1) });
     const [submit] = findAll(

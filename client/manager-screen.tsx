@@ -4,7 +4,7 @@ import { exportClaudeAuthRpc, importClaudeAuthRpc, type ClaudeSyncedAuth } from 
 import { portableLoginEntry } from "../shared/portable-login.mjs";
 import { detectRemoteBrowserAccess } from "./web";
 import { codexSyncFeedback, translateDiagnostic } from "./diagnostics";
-import { prepareCodexPaseoLink } from "./codex-paseo-link";
+import { CodexPairingRequired, prepareCodexPaseoLink } from "./codex-paseo-link";
 import { messages, type Translate } from "./messages";
 import { useTranslation } from "@getpaseo/plugin/client";
 import type { PluginScreenProps, PluginSurfaceProps } from "@getpaseo/plugin/client";
@@ -2093,6 +2093,7 @@ export function AccountsManagerView({
             value: [...failed, warnedSummary].filter(Boolean).join("\n") + viaMessage,
           }),
           targets.filter((_, index) => results[index].status === "rejected"),
+          results.every((result) => result.status === "fulfilled" || result.reason instanceof CodexPairingRequired),
         );
       }
       setModalOpen(false);

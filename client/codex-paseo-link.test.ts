@@ -46,7 +46,7 @@ function fixture(serverId: string, peers = [] as ReturnType<typeof peer>[]) {
     };
   });
   return {
-    hosts: { list, add: vi.fn(), remove: vi.fn() },
+    hosts: { list, add: vi.fn(), remove: vi.fn(), pairingInfo: vi.fn() },
     config: { get, patch },
     providers: { snapshot, refresh: vi.fn() },
     workspaces: { list: vi.fn(async () => ({ entries: [] })) },
@@ -74,6 +74,124 @@ const pairing = {
   link: "https://app.example/#offer=" + Buffer.from(JSON.stringify(offer)).toString("base64url"),
   password: "private&value",
 };
+
+test("does not request a pairing offer without confirmation", async () => {
+  await expect(prepareCodexPaseoLink(input, hosts)).resolves.toBeNull();
+  expect(clients.source.hosts.pairingInfo).not.toHaveBeenCalled();
+  expect(clients.source.config.patch).not.toHaveBeenCalled();
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+});
+
+function sourceReply(reply: object) {
+  clients.source.hosts.pairingInfo.mockResolvedValue({ serverId: "source", ...reply });
+}
+
+test("automatically obtains the selected source offer after confirmation and keeps the password off probes", async () => {
+  sourceReply({ link: pairing.link, passwordRequired: true });
+  const target = clients.target.hosts;
+  target.add.mockResolvedValue(peer("source", { registrationId: "new" }));
+  await expect(
+    prepareCodexPaseoLink(input, hosts, { link: "", password: pairing.password }),
+  ).resolves.toEqual({
+    coordinatorId: "target",
+    label: "Target",
+  });
+  const uri = new URL(target.add.mock.calls[0][0].connection);
+  expect(uri.searchParams.get("password")).toBe(pairing.password);
+  expect(uri.searchParams.get("security")).toBe("protected");
+  expect(clients.source.config.patch).not.toHaveBeenCalled();
+  expect(clients.source.hosts.pairingInfo).toHaveBeenCalledOnce();
+  for (const client of Object.values(clients))
+    expect(JSON.stringify(client.config.patch.mock.calls)).not.toContain("private");
+});
+
+test.each([
+  [{ link: null }, /relay/i],
+  [{ link: pairing.link, passwordRequired: true }, /password/i],
+  [{ serverId: "other", link: "https://wrong.example" }, /Codex bridge/i],
+  [
+    {
+      link:
+        "#offer=" +
+        Buffer.from(JSON.stringify({ ...offer, serverId: "wrong" })).toString("base64url"),
+    },
+    /pairing link/i,
+  ],
+])(
+  "stops before registration when automatic pairing is unavailable (%#)",
+  async (reply, message) => {
+    sourceReply(reply);
+    await expect(prepareCodexPaseoLink(input, hosts, { link: "", password: "" })).rejects.toThrow(
+      message,
+    );
+    expect(clients.target.hosts.add).not.toHaveBeenCalled();
+  },
+);
+
+test("uses the connected HTTPS origin supplied by an upgraded app with relay disabled", async () => {
+  sourceReply({ link: "https://source.example:7443" });
+  clients.target.hosts.add.mockResolvedValue(peer("source", { registrationId: "new" }));
+  await prepareCodexPaseoLink(input, hosts, { link: "", password: "" });
+  expect(clients.target.hosts.add).toHaveBeenCalledWith({
+    connection: "tcp://source.example:7443?ssl=true",
+  });
+});
+
+test("does not pass untrusted directory failures or passwords into diagnostics", async () => {
+  clients.source.hosts.pairingInfo.mockRejectedValue(new Error(pairing.password));
+  await expect(
+    prepareCodexPaseoLink(input, hosts, { link: "", password: pairing.password }),
+  ).rejects.toEqual(
+    new Error(
+      "Cannot get a pairing link. Enable the source relay or enter the source HTTPS address or pairing link.",
+    ),
+  );
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+});
+
+test("does not register another connection when the target is already connected", async () => {
+  clients.target = fixture("target", [peer("source")]);
+  await expect(
+    prepareCodexPaseoLink(input, hosts, { link: "", password: "" }),
+  ).resolves.toMatchObject({
+    coordinatorId: "target",
+  });
+  expect(clients.source.hosts.pairingInfo).not.toHaveBeenCalled();
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+});
+
+test("waits for a retrying new registration to come online", async () => {
+  const target = clients.target.hosts;
+  target.add.mockImplementation(async () => {
+    target.list.mockResolvedValue({
+      self: online("target"),
+      hosts: [peer("source", { registrationId: "new" })],
+    });
+    return peer("source", {
+      registrationId: "new",
+      status: "offline",
+      nextRetryAt: new Date().toISOString(),
+    });
+  });
+  await expect(prepareCodexPaseoLink(input, hosts, pairing)).resolves.toMatchObject({
+    coordinatorId: "target",
+  });
+  expect(target.remove).not.toHaveBeenCalled();
+});
+
+test("uses a user-supplied HTTPS origin over TLS when relay is disabled", async () => {
+  const target = clients.target.hosts;
+  target.add.mockResolvedValue(peer("source", { registrationId: "new" }));
+  Reflect.deleteProperty(clients.source.hosts, "pairingInfo");
+  await prepareCodexPaseoLink(input, hosts, {
+    link: "https://source.example/",
+    password: pairing.password,
+  });
+  expect(clients.source.config.patch).not.toHaveBeenCalled();
+  expect(target.add).toHaveBeenCalledWith({
+    connection: "tcp://source.example:443?ssl=true&password=private%26value",
+  });
+});
 
 test("pairs independent hosts and waits for the target to confirm the source before setup", async () => {
   const { hosts: directory, config } = clients.target;
@@ -115,6 +233,10 @@ test("recognizes a reconnecting shared host without asking the user to pair agai
 
 test.each([
   "ssh://untrusted",
+  "http://source.example",
+  "https://user:secret@source.example",
+  "https://source.example/path",
+  "https://source.example/?password=x",
   "relay://relay.example:443/other?key=fixture&password=private",
   "#offer=invalid",
 ])("rejects an invalid or wrong-source pairing link before registration (%#)", async (link) => {

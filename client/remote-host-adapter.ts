@@ -5,7 +5,7 @@ import {
   ANTIGRAVITY_PROVIDER_ID_ENV, ANTIGRAVITY_AUTH_SOURCE_SERVER_ENV, ANTIGRAVITY_AUTH_SOURCE_HOME_ENV,
 } from "../shared/contracts";
 import { getPaseoClient } from "@getpaseo/plugin/client";
-import { CODEX_BRIDGE_ERROR, type PreparePaseoLink } from "./codex-paseo-link";
+import { CODEX_BRIDGE_ERROR, CodexPairingRequired, type PreparePaseoLink } from "./codex-paseo-link";
 import {
   ACCOUNT_EMAIL_ENV,
   ACCOUNT_PLAN_ENV,
@@ -2215,18 +2215,20 @@ async function prepareCodexSourceTransport(
       return null;
     } catch (error) {
       const repaired = await prepare(ids);
+      if (!repaired && !result.route && (!result.reason || result.reason === "no-alias")) {
+        throw new CodexPairingRequired();
+      }
       if (!repaired) throw error;
       return repaired;
     }
   }
   const link = await prepare(ids);
   if (link) return link;
-  if (wasPaseo || link !== null) throw new Error(CODEX_BRIDGE_ERROR);
+  if (link !== null) throw new Error(CODEX_BRIDGE_ERROR);
+  if (wasPaseo) throw new CodexPairingRequired();
   const route = await ensureRoute();
   if (!route.route && (!route.reason || route.reason === "no-alias")) {
-    throw new Error(
-      "The app is connected, but the hosts have no Codex route. Enable pairing here or connect the hosts directly.",
-    );
+    throw new CodexPairingRequired();
   }
   requireCodexSshRoute(route, source, target);
   return null;
