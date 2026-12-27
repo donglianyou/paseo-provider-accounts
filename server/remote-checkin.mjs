@@ -2179,16 +2179,44 @@ const vsix = "UEsDBBQAAAAIABV1m11w/PO+mgAAABEBAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbH
 
 // The remotely staged runner and the installed plugin can update at different times.
 export const supportsTraeColdStart = true;
+export const supportsTraeDesktopSession = true;
 
 // Prefer this session's running IDE. For a closed IDE, look up the registered
 // installation and validate the product before using its bundled CLI.
 const locateTrae = String.raw`
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $session = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
-if ($session -eq 0) { Write-Output 'no-desktop'; return }
-$live = [System.Diagnostics.Process]::GetProcessesByName('Trae CN') |
-  Where-Object { $_.SessionId -eq $session -and $_.Path } |
-  Select-Object -First 1 -ExpandProperty Path
+if ($session -eq 0) {
+  # A background logon has a user profile but no visible desktop. Only use
+  # a desktop owned by the same SID, including a signed-in Remote Desktop.
+  $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  $windows = @(Get-CimInstance Win32_Process -Filter "Name='Trae CN.exe' OR Name='explorer.exe'" -ErrorAction Stop |
+    Where-Object { $_.SessionId -gt 0 })
+  if (!$windows.Count) { Write-Output 'no-desktop'; return }
+  $sessions = @{}
+  foreach ($proc in $windows) {
+    $id = [int]$proc.SessionId
+    if ($sessions[$id]) { continue }
+    $owner = Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid -ErrorAction SilentlyContinue
+    if ($owner.Sid -ne $sid) { continue }
+    if ($proc.Name -eq 'Trae CN.exe' -and $proc.ExecutablePath) {
+      $sessions[$id] = $proc.ExecutablePath
+    } else {
+      $sessions[$id] = ''
+    }
+  }
+  if (!$sessions.Count) { Write-Output 'different-user'; return }
+  $ids = @($sessions.Keys | Where-Object { $sessions[$_] })
+  if (!$ids.Count) { $ids = @($sessions.Keys) }
+  if ($ids.Count -ne 1) { Write-Output 'ambiguous-desktop'; return }
+  $session = $ids[0]
+  Write-Output ("desktop-session:" + $session)
+  $live = $sessions[$session]
+} else {
+  $live = [System.Diagnostics.Process]::GetProcessesByName('Trae CN') |
+    Where-Object { $_.SessionId -eq $session -and $_.Path } |
+    Select-Object -First 1 -ExpandProperty Path
+}
 if ($live) { Write-Output $live; return }
 foreach ($base in 'HKCU:\Software', 'HKLM:\Software', 'HKLM:\Software\WOW6432Node') {
   $windows = "$base\Microsoft\Windows\CurrentVersion"
@@ -2205,15 +2233,80 @@ foreach ($base in 'HKCU:\Software', 'HKLM:\Software', 'HKLM:\Software\WOW6432Nod
 }
 `;
 
+// Only the GUI needs to cross sessions. Task Scheduler starts the verified
+// IDE with a fixed argument, as the current user, with no trigger or password.
+// Deleting the registration must never close the new or existing IDE windows.
+const openTraeWindow = String.raw`
+$ErrorActionPreference = 'Stop'
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$session = [int]$env:PASEO_TRAE_SESSION
+if ($session -le 0) { throw 'Invalid desktop' }
+try {
+  $service = New-Object -ComObject Schedule.Service
+  $service.Connect()
+  $folder = $service.GetFolder('\')
+  $definition = $service.NewTask(0)
+  $definition.Principal.RunLevel = 0
+  $definition.Settings.DisallowStartIfOnBatteries = $false
+  $definition.Settings.StopIfGoingOnBatteries = $false
+  $definition.Settings.ExecutionTimeLimit = 'PT0S'
+  $action = $definition.Actions.Create(0)
+  $action.Path = $env:PASEO_TRAE_EXE
+  $action.Arguments = '--new-window'
+  $name = 'Paseo-TraeCN-' + [Guid]::NewGuid().ToString('N')
+  # TASK_CREATE, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUN_USE_SESSION_ID
+  $task = $folder.RegisterTaskDefinition($name, $definition, 2, $user, $null, 3)
+  try {
+    $instance = $task.RunEx($null, 4, $session, $user)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+      $instance.Refresh()
+      if ($instance.State -eq 4) { Write-Output 'launched'; return }
+      $task = $folder.GetTask($name)
+      if ($task.State -ne 2 -and $task.LastTaskResult -eq 0) { Write-Output 'launched'; return }
+      if ($task.State -notin 2,4 -and $task.LastTaskResult -notin 0x41301,0x41303) { break }
+      Start-Sleep -Milliseconds 200
+    } while ($timer.ElapsedMilliseconds -lt 12000)
+  } finally {
+    $folder.DeleteTask($name, 0)
+  }
+} catch {
+  if ($_.Exception.HResult -eq -2147024891) { Write-Output 'denied'; return }
+}
+Write-Output 'failed'
+`;
+
+// Some background logons supply USERPROFILE without the shell's LOCALAPPDATA.
+// Keep CLI discovery, bridge lookup and the local dedup key on the same profile.
+function traeLocalAppData(procEnv) {
+  if (procEnv.LOCALAPPDATA) return procEnv.LOCALAPPDATA;
+  const profile = procEnv.USERPROFILE;
+  return profile && path.isAbsolute(profile) ? path.join(profile, "AppData", "Local") : undefined;
+}
+
+function desktopPowerShell(procEnv) {
+  const root = procEnv.SystemRoot || procEnv.SYSTEMROOT || procEnv.windir;
+  return path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+}
+
 async function findTraeDesktop(procEnv, run) {
-  const systemRoot = procEnv.SystemRoot || procEnv.SYSTEMROOT || procEnv.windir;
-  const { stdout } = await run(path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+  const { stdout } = await run(desktopPowerShell(procEnv),
     ["-NoProfile", "-NonInteractive", "-Command", locateTrae],
     { windowsHide: true, timeout: 15000 });
-  if (stdout.trim() === "no-desktop") return { noDesktop: true };
-
   const candidates = stdout.split(/\r?\n/).map((file) => file.trim().replace(/^"|"$/g, ""));
-  if (procEnv.LOCALAPPDATA) candidates.push(path.join(procEnv.LOCALAPPDATA, "Programs", "Trae CN", "Trae CN.exe"));
+  const first = candidates[0];
+  if (first === "no-desktop") return { error: "未找到已登录的 Windows 桌面，请先登录这台电脑。" };
+  if (first === "different-user") return { error: "请用同一个 Windows 账号运行 Paseo 并登录 TRAE CN 桌面。" };
+  if (first === "ambiguous-desktop") return { error: "同一账号有多个 Windows 桌面，无法确定 TRAE CN 所在的会话。" };
+  let session;
+  if (first.startsWith("desktop-session:")) {
+    session = first.slice("desktop-session:".length);
+    if (!/^[1-9]\d{0,9}$/.test(session) || Number(session) > 0x7fffffff)
+      return { error: "Windows 桌面会话无效，请重新登录后重试。" };
+    candidates.shift();
+  }
+  const local = traeLocalAppData(procEnv);
+  if (local) candidates.push(path.join(local, "Programs", "Trae CN", "Trae CN.exe"));
   for (const root of [procEnv.ProgramFiles, procEnv["ProgramFiles(x86)"]]) {
     if (root) candidates.push(path.join(root, "Trae CN", "Trae CN.exe"));
   }
@@ -2224,7 +2317,7 @@ async function findTraeDesktop(procEnv, run) {
     const app = path.join(path.dirname(exe), "resources", "app");
     const product = await readJsonFile(path.join(app, "product.json"));
     const cli = path.join(app, "out", "cli.js");
-    if (product?.applicationName === "trae-cn" && existsSync(exe) && existsSync(cli)) return { exe, cli };
+    if (product?.applicationName === "trae-cn" && existsSync(exe) && existsSync(cli)) return { exe, cli, session };
   }
   return {};
 }
@@ -2266,7 +2359,7 @@ export async function installTraeDesktop(procEnv, activate = false, run = execFi
   let stage = "查找桌面程序";
   try {
     const app = await findTraeDesktop(procEnv, run);
-    if (app.noDesktop) return { ok: false, message: "请在已登录的 Windows 桌面会话中运行 Paseo。" };
+    if (app.error) return { ok: false, message: app.error };
     if (!app.exe) return { ok: false, message: "未在这台 Windows 电脑上找到 TRAE CN 国内版，请检查安装位置。" };
     const env = { ...procEnv, ELECTRON_RUN_AS_NODE: "1" };
     delete env.VSCODE_DEV;
@@ -2286,7 +2379,19 @@ export async function installTraeDesktop(procEnv, activate = false, run = execFi
     }
     if (activate) {
       stage = "打开新窗口";
-      await cli("--new-window");
+      if (app.session) {
+        const { stdout } = await run(desktopPowerShell(procEnv),
+          ["-NoProfile", "-NonInteractive", "-Command", openTraeWindow],
+          { windowsHide: true, timeout: 20000, env: {
+            ...procEnv, PASEO_TRAE_SESSION: app.session, PASEO_TRAE_EXE: app.exe,
+          } });
+        if (stdout.trim() === "denied")
+          return { ok: false, message: "扩展已验证，Windows 拒绝打开新窗口。请在 TRAE CN 中新建窗口后重试。" };
+        if (stdout.trim() !== "launched")
+          return { ok: false, message: "扩展已验证，未能在已登录的桌面打开 TRAE CN 新窗口，请手动新建窗口后重试。" };
+      } else {
+        await cli("--new-window");
+      }
     }
     return { ok: true, version };
   } catch (error) {
@@ -2300,7 +2405,7 @@ export async function prepareTraeProbe(config, phase, procEnv = process.env, run
   const provider = (config.agents?.providers ?? config.providers)?.["desktop-trae-cn"];
   if (!provider || provider.enabled === false || provider.env?.TRAE_CN_STORAGE_PATH ||
       procEnv.TRAE_CN_STORAGE_PATH || isEnterpriseTraeHost(provider.env?.TRAECLI_HOST)) return {};
-  const snapshot = await checkinViaTraeDesktop(procEnv.LOCALAPPDATA, "inspect");
+  const snapshot = await checkinViaTraeDesktop(traeLocalAppData(procEnv), "inspect");
   if (snapshot && (snapshot.status !== "error" || phase === "finish")) return {};
   if (phase === "finish") return { error: "TRAE CN 窗口未连接签到扩展，请检查扩展是否已启用。" };
   if (!snapshot && phase === "start") {
@@ -2321,11 +2426,11 @@ async function startDesktopCheckin(ctx, procEnv, mode) {
   let warmupChecks = 0;
   for (let i = 0; i < 120 && Date.now() < deadline; i++) {
     await sleep(snapshot ? 3000 : 1000);
-    snapshot = await checkinViaTraeDesktop(procEnv.LOCALAPPDATA, "inspect");
+    snapshot = await checkinViaTraeDesktop(traeLocalAppData(procEnv), "inspect");
     if (!snapshot) continue;
     if (snapshot.status === "error" && ++warmupChecks < 10) continue;
     if (snapshot.status !== "pending" || mode === "inspect") return snapshot;
-    return (await checkinViaTraeDesktop(procEnv.LOCALAPPDATA, "claim")) ??
+    return (await checkinViaTraeDesktop(traeLocalAppData(procEnv), "claim")) ??
       { status: "error", message: "TRAE CN 桌面窗口已断开，请重新签到。" };
   }
   return snapshot ?? { status: "error", message: "TRAE CN 窗口未连接签到扩展，请检查扩展是否已启用。" };
@@ -2387,7 +2492,7 @@ async function checkinViaTraeDesktop(localAppData, mode) {
 }
 
 async function desktopReceipt(ctx, procEnv, mode) {
-  const desktop = await checkinViaTraeDesktop(procEnv.LOCALAPPDATA, mode);
+  const desktop = await checkinViaTraeDesktop(traeLocalAppData(procEnv), mode);
   if (desktop || !ctx.manualFleet || ctx.mode !== "claim" || ctx.account.id !== "desktop-trae-cn")
     return desktop;
   if (ctx.desktopProbe) {
@@ -2397,16 +2502,17 @@ async function desktopReceipt(ctx, procEnv, mode) {
 }
 
 export async function executeTraeDesktop(ctx, env, platform, procEnv, accountKey, reused) {
+  const local = traeLocalAppData(procEnv);
   if (
     platform !== "win32" ||
     !["desktop-trae-cn", "trae-cn"].includes(ctx.account.id) ||
     env.TRAE_CN_STORAGE_PATH ||
     procEnv.TRAE_CN_STORAGE_PATH ||
-    !procEnv.LOCALAPPDATA
+    !local
   ) return null;
 
   // The IDE can still be signed in when local storage has not yet been flushed.
-  const localKey = "trae-cn:desktop:" + sha256Short(os.hostname() + procEnv.LOCALAPPDATA);
+  const localKey = "trae-cn:desktop:" + sha256Short(os.hostname() + local);
   const dedupKey = accountKey ?? localKey;
   const confirming = [dedupKey, localKey].some(
     (key) => ctx.completedByDedupKey?.get(key)?.awaitingConfirmation,
@@ -3081,6 +3187,8 @@ async function executeSingleRemoteAccount(ctx, env) {
     case "qoder-cn":
       return executeQoder(ctx, env);
     case "trae-cn":
+      if (ctx.manualFleet && ctx.deps?.oncePerDesktopClaim)
+        return ctx.deps.oncePerDesktopClaim(() => executeTrae(ctx, env));
       return executeTrae(ctx, env);
     case "relay":
       return executeRelay(ctx, env);
@@ -3185,8 +3293,9 @@ export async function withCheckinLock(home, run) {
 }
 
 // Registering a temporary provider and refreshing its snapshot can start two
-// processes. Keep a bounded set of receipts so late probes do not reinstall or
-// open a second window. A new manual request always rechecks the current IDE.
+// processes. Keep a bounded set of receipts so late probes do not reinstall,
+// open a second window or replay a claim before the IDE flushes its account ID.
+// A new manual request always rechecks the current IDE.
 export async function withDesktopSetup(home, requestId, run) {
   return withHostLock(home, "trae-setup.lock", 135_000, async () => {
     const file = path.join(home, "plugin-data", "provider-accounts", "trae-setup.json");
@@ -3343,6 +3452,9 @@ export async function runRemoteCheckinOnHost(home, payload, deps) {
       { ...payload, accounts, providers, completedByDedupKey },
       {
         ...deps,
+        oncePerDesktopClaim: /^claim-[a-z0-9]{1,40}$/i.test(payload.desktopRequestId ?? "")
+          ? (run) => withDesktopSetup(home, payload.desktopRequestId, run)
+          : undefined,
         onRecord: (result) => writeReceipt(file, records, result),
       },
     );

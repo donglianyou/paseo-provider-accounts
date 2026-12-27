@@ -19,10 +19,13 @@ Open **Accounts** from the Paseo sidebar or **Provider accounts and relays** fro
 ## TRAE CN desktop check-in
 
 Sign in to TRAE CN once on each Windows host with an enabled `desktop-trae-cn` account.
-You can then close the IDE. Keep Paseo running in the same signed-in Windows session.
+You can then close the IDE. Keep the same Windows account signed in. Provider
+Accounts 1.4.14 supports Paseo running in the background in Windows session 0
+under that account. If more than one desktop is signed in under the same
+account, open TRAE CN on just the desktop you want to use.
 
-In Provider Accounts 1.4.13 you can also choose **Install TRAE check-in on all
-PCs** to install or verify the extension without checking in or opening a
+Choose **Install TRAE check-in on all PCs** to verify the extension and
+install or upgrade it as needed without checking in or opening a
 window. Each host reports its installed version or the step that failed.
 The installer uses a temporary provider when no workspace terminal is available.
 Repeated probes for the same click share the result.

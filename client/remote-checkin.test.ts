@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { QueryClient } from "@tanstack/react-query";
 import { accountListOptions, accountLoadErrorKey } from "./account-loading";
 import { createCipheriv } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -45,6 +45,7 @@ import {
   type ManagedAccount,
 } from "../shared/contracts";
 import { utf8ToBase64 } from "../shared/encoding";
+import { buildRuntimeBundle } from "../server/runtime-bundle";
 import {
   clearStagedRuntimeCache,
   stageRuntimeBundleViaPaseoClient,
@@ -416,10 +417,10 @@ describe("remote check-in client & standalone runner", () => {
     const other = { ...peer, replicaOf: "unrelated" };
     expect(await runRemoteHostCheckinViaPaseoClient(other)).toEqual([]);
     if (process.platform === "win32") {
-      // A cached 1.4.10 runner has probes but cannot start a closed IDE. The
+      // A cached 1.4.13 runner has probes but rejects Windows session 0. The
       // installed plugin must win, even without a terminal on this host.
       await writeFile(path.join(runtime, "remote-checkin.mjs"),
-        "export function prepareTraeProbe() { return {}; } export function runRemoteCheckinOnHost() { return []; }");
+        "export const supportsTraeColdStart = true; export function prepareTraeProbe() { return {}; } export function runRemoteCheckinOnHost() { return []; }");
       const installed = path.join(home, "current");
       await mkdir(path.join(installed, "server"), { recursive: true });
       await writeFile(path.join(home, "config.json"), JSON.stringify({
@@ -427,6 +428,7 @@ describe("remote check-in client & standalone runner", () => {
       }));
       await writeFile(path.join(installed, "server", "remote-checkin.mjs"), [
         "export const supportsTraeColdStart = true;",
+        "export const supportsTraeDesktopSession = true;",
         "export const prepareTraeProbe = (_, phase) => ({ waitingForTrae: phase === 'start' });",
         "export function runRemoteCheckinOnHost(home, payload) {",
         " if (payload.desktopPhase !== 'wait') throw new Error('premature claim');",
@@ -635,6 +637,7 @@ describe("remote check-in client & standalone runner", () => {
       "import {appendFileSync} from 'node:fs';",
       "const log = (event) => appendFileSync(" + JSON.stringify(events) + ", event + '\\n');",
       "export const supportsTraeColdStart = true;",
+      "export const supportsTraeDesktopSession = true;",
       "export function installTraeDesktop(_, activate) {",
       " if (activate !== false) throw Error('install-only must not open a window');",
       " log('install'); return {ok: true, version: '1.2.1'};",
@@ -642,13 +645,19 @@ describe("remote check-in client & standalone runner", () => {
       "export function prepareTraeProbe(_, phase) { log(phase); return { waitingForTrae: phase === 'start' }; }",
       "export function runRemoteCheckinOnHost(_, payload) {",
       " if (payload.prepareOnly || !payload.manualFleet || payload.desktopProbe?.waitingForTrae !== false) throw Error('premature claim');",
+      " if (!payload.desktopRequestId?.startsWith('claim-')) throw Error('no click id');",
       " log('claim');",
       " return [{ providerId: 'desktop-trae-cn', providerKind: 'trae-cn', status: 'claimed',",
       "   dayKey: payload.dayKey, checkedAt: new Date().toISOString(), rewardAmount: 50 }];",
       "}",
     ].join("\n");
-    const outdated = "export function runRemoteCheckinOnHost() { throw Error('old runner'); } " +
-      "export function prepareTraeProbe() { throw Error('old probe'); }";
+    const outdated = [
+      "export const supportsTraeColdStart = true;",
+      "export const withDesktopSetup = (_, id, run) => run();",
+      "export function installTraeDesktop() { return {ok:false, message:'session zero'}; }",
+      "export function runRemoteCheckinOnHost() { throw Error('old runner'); }",
+      "export function prepareTraeProbe() { throw Error('old probe'); }",
+    ].join("\n");
     await writeFile(runner, transport === "outdated" ? outdated : current);
     const ensureRuntime = vi.fn(async () => {
       const runtime = path.join(home, "plugin-data", "provider-accounts", "runtime");
@@ -751,6 +760,7 @@ describe("remote check-in client & standalone runner", () => {
     ].join("\n"));
     await writeFile(current, [
       "export const supportsTraeColdStart = true;",
+      "export const supportsTraeDesktopSession = true;",
       "export const withDesktopSetup = (_, id, run) => id.startsWith('install-') && run();",
       "export const installTraeDesktop = () => ({ ok: false, message: 'TRAE CN install denied' });",
     ].join("\n"));
@@ -779,8 +789,18 @@ describe("remote check-in client & standalone runner", () => {
       ok: false, code: "desktop", message: "TRAE CN install denied",
     });
     await writeFile(current, "throw new Error('invalid staged module')");
-    expect(await installDesktopCheckin(host, stage)).toEqual({ ok: true, version: "1.2.1" });
     expect(stage).not.toHaveBeenCalled();
+    // A legacy installer cannot verify the requested desktop. Upgrade first.
+    const update = vi.fn(async () => {
+      await writeFile(current, [
+        "export const supportsTraeColdStart = true;",
+        "export const supportsTraeDesktopSession = true;",
+        "export function installTraeDesktop() { return {ok:true, version:'1.2.2'}; }",
+      ].join("\n"));
+    });
+    expect(await installDesktopCheckin(host, update)).toEqual({ ok: true, version: "1.2.2" });
+    expect(update).toHaveBeenCalledOnce();
+    await rm(current);
     await rm(old);
     expect(await installDesktopCheckin(host, stage)).toEqual({ ok: false, code: "runtime" });
     expect(stage).toHaveBeenCalledOnce();
@@ -1625,6 +1645,45 @@ describe("remote check-in client & standalone runner", () => {
     expect(results).toEqual(fallbackOutput);
     expect(mockClient.config.patch).toHaveBeenCalledWith({ removeProviders: [tempId] });
   });
+
+  test("an automatic second probe of the final runtime chunk recognizes a completed upgrade", async () => {
+    const home = await makeTempDir("trae-duplicate-stage-");
+    const runtime = path.join(home, "plugin-data", "provider-accounts", "runtime");
+    const bundle = await buildRuntimeBundle({
+      config: { get: async () => ({ config: {} }) },
+    } as Parameters<typeof buildRuntimeBundle>[0]);
+    expect(bundle.gzipBase64.length).toBeGreaterThan(20_000);
+    mockClient.config.get.mockResolvedValue({ config: { providers: {} } });
+    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+    let entry = { provider: "", error: "" };
+    let repeatFinal: (() => string) | undefined;
+    mockClient.config.patch.mockImplementation(async (patch: {
+      providers?: Record<string, { env: Record<string, string>; command: string[] }>;
+    }) => {
+      for (const [provider, item] of Object.entries(patch.providers ?? {})) {
+        const probe = () => spawnSync(process.execPath, item.command.slice(1), {
+          env: { ...item.env, PASEO_HOME: home }, encoding: "utf8", timeout: 5000,
+        }).stderr;
+        entry = { provider, error: probe() };
+        if (item.env.PASEO_RT_FINAL === "1") {
+          expect(entry.error).toContain("PASEO_RT_OK:");
+          repeatFinal = probe;
+          entry.error = probe();
+        }
+      }
+    });
+    mockClient.providers.snapshot.mockImplementation(async () => ({ entries: [entry] }));
+    await stageRuntimeBundleViaPaseoClient("win-repeated-probe", bundle, { forceWhenPluginEnabled: true });
+    expect(entry.error).toContain("PASEO_RT_OK:");
+    expect((await readFile(path.join(runtime, ".version"), "utf8")).trim()).toBe(bundle.version);
+    const runner = path.join(runtime, "remote-checkin.mjs");
+    expect(await readFile(runner, "utf8")).toContain("supportsTraeDesktopSession");
+    expect((await readdir(runtime)).some((file) => file.endsWith(".part"))).toBe(false);
+    await rm(runner);
+    expect(repeatFinal).toBeDefined();
+    expect(repeatFinal!()).not.toContain("PASEO_RT_OK:");
+    expect((await readdir(runtime)).some((file) => file.endsWith(".part"))).toBe(false);
+  }, 30000);
 
   test("stageRuntimeBundleViaPaseoClient uses check-first and <=14KB idempotent chunks on macOS/Linux and Windows", async () => {
     mockClient.config.get.mockResolvedValue({

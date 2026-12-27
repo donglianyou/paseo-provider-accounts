@@ -1,5 +1,6 @@
 import { createServer } from "node:net";
 import { once } from "node:events";
+import { execFileSync } from "node:child_process";
 import { withDesktopSetup, installTraeDesktop, prepareTraeProbe, runRemoteCheckin, runRemoteCheckinOnHost, type RemoteCheckinDeps } from "./remote-checkin.mjs";
 import { createCipheriv, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -1120,17 +1121,19 @@ test("desktop install reports CLI failures without exposing arguments or login d
   }
 });
 
-test("a closed desktop starts from the default location, waits for the IDE and claims once", async () => {
+test.each(["interactive", "background"])("%s desktop starts at the default location, waits for the IDE and claims once", async (session) => {
   const home = await makeTempDir("trae-slow-host-");
-  await makeDesktopInstallation(path.join(home, "Programs", "Trae CN"));
+  const background = session === "background";
+  const local = background ? path.join(home, "AppData", "Local") : home;
+  await makeDesktopInstallation(path.join(local, "Programs", "Trae CN"));
   const id = randomUUID();
   const token = randomUUID();
-  const dir = path.join(home, "Paseo", "trae-cn", "checkin");
+  const dir = path.join(local, "Paseo", "trae-cn", "checkin");
   await mkdir(dir, { recursive: true });
   const account = makeAccount({ id: "desktop-trae-cn", domesticPreset: "custom-acp" });
   const providers = { [account.id]: { enabled: true } };
   await writeFile(path.join(home, "config.json"), JSON.stringify({ agents: { providers } }));
-  const payload = { mode: "claim" as const, manualFleet: true, dayKey: "2026-12-27", accounts: [{ ...account }] };
+  const payload = { mode: "claim" as const, manualFleet: true, desktopRequestId: "claim-first", dayKey: "2026-12-27", accounts: [{ ...account }] };
   const actions: string[] = [];
   const requests: string[] = [];
   const server = createServer((socket) => {
@@ -1147,11 +1150,15 @@ test("a closed desktop starts from the default location, waits for the IDE and c
   let version = "1.1.0";
   const httpRequest = vi.fn(async () => okJson({ checked_in: false }));
   const deps: RemoteCheckinDeps = {
-    env: { LOCALAPPDATA: home, APPDATA: home, SystemRoot: "C:\\Windows" },
+    env: { USERPROFILE: home, LOCALAPPDATA: background ? undefined : local, APPDATA: home, SystemRoot: "C:\\Windows" },
     platform: "win32",
     httpRequest,
-    desktopExec: async (exe, args) => {
-      if (exe.endsWith("powershell.exe")) return { stdout: "" };
+    desktopExec: async (exe, args, opts) => {
+      if (opts.env?.PASEO_TRAE_SESSION === "2") {
+        actions.push("desktop");
+        return { stdout: "launched" };
+      }
+      if (exe.endsWith("powershell.exe")) return { stdout: background ? "desktop-session:2" : "" };
       if (args[1] === "--list-extensions") return { stdout: "paseo-local.trae-cn-desktop@" + version };
       actions.push(args[1]!);
       if (args[1] === "--install-extension") version = "1.2.1";
@@ -1165,10 +1172,18 @@ test("a closed desktop starts from the default location, waits for the IDE and c
     },
   };
   try {
-    const [record] = await runRemoteCheckinOnHost(home, payload, deps);
+    const [first, replay] = await Promise.all([
+      runRemoteCheckinOnHost(home, payload, deps),
+      runRemoteCheckinOnHost(home, payload, deps),
+    ]);
+    const [record] = first;
+    expect(replay).toEqual(first);
     expect(record).toMatchObject({ status: "claimed", rewardAmount: 50 });
-    expect(actions).toEqual(["--install-extension", "--new-window"]);
+    expect(actions).toEqual(["--install-extension", background ? "desktop" : "--new-window"]);
     expect(requests).toEqual([...Array(7).fill("inspect"), "claim"]);
+    // A new click can check a different IDE login, even before storage.json is flushed.
+    await runRemoteCheckinOnHost(home, { ...payload, desktopRequestId: "claim-next" }, deps);
+    expect(requests).toHaveLength(9);
     expect(httpRequest).not.toHaveBeenCalled();
   } finally {
     server.close();
@@ -1241,13 +1256,115 @@ test("install-only setup finds a system installation without opening a window", 
   expect(actions).toEqual(["--list-extensions"]);
 });
 
-test("a non-interactive Windows service cannot launch TRAE into session zero", async () => {
+test.runIf(process.platform === "win32")("Windows session selection checks the owner and prefers the user's running IDE", async () => {
+  const home = await makeTempDir("trae-win-owners-");
+  const cn = await makeDesktopInstallation(path.join(home, "用户's Apps", "Trae CN"));
+  let discovery = "";
+  await installTraeDesktop(process.env, false, async (_, args) => {
+    discovery = args.at(-1)!;
+    return { stdout: "no-desktop" };
+  });
+  const script = discovery
+    .replace("[System.Diagnostics.Process]::GetCurrentProcess().SessionId", "0")
+    .replace("Get-CimInstance Win32_Process", "Get-FixtureWindows")
+    .replace("Invoke-CimMethod", "Read-FixtureOwner");
+  const output = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", [
+    "function Get-FixtureWindows { $windowsForTest }",
+    "function Read-FixtureOwner { param($InputObject) @{ Sid = $InputObject.Owner } }",
+    "$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+    "$find = {", script, "}",
+    "$windowsForTest = @(@{Name='Trae CN.exe'; SessionId=0; Owner=$me; ExecutablePath='invisible'})",
+    "& $find",
+    "$windowsForTest += @{Name='Trae CN.exe'; SessionId=3; Owner='other'; ExecutablePath='other'}",
+    "& $find",
+    "$windowsForTest += @{Name='explorer.exe'; SessionId=6; Owner=$me}",
+    "$windowsForTest += @{Name='Trae CN.exe'; SessionId=7; Owner=$me; ExecutablePath=$env:TEST_TRAE_CN}",
+    "& $find",
+    "$windowsForTest += @{Name='Trae CN.exe'; SessionId=6; Owner=$me; ExecutablePath='duplicate'}",
+    "& $find",
+  ].join("\n")], { windowsHide: true, encoding: "utf8", timeout: 15000, env: { ...process.env, TEST_TRAE_CN: cn } });
+  expect(output.trim().split(/\r?\n/)).toEqual(["no-desktop", "different-user", "desktop-session:7", cn, "ambiguous-desktop"]);
+}, 20000);
+
+test("background install upgrades and verifies the desktop user's extension without a window", async () => {
+  const home = await makeTempDir("trae-session-install-");
+  const cn = await makeDesktopInstallation(path.join(home, "Custom", "Trae CN"));
+  const env = { SystemRoot: "C:\\Windows", LOCALAPPDATA: home };
+  const actions: string[] = [];
+  let version = "1.1.0";
+  const setup = await installTraeDesktop(env, false, async (exe, args) => {
+    if (exe.endsWith("powershell.exe")) {
+      expect(args.at(-1)).toContain("GetOwnerSid");
+      return { stdout: "desktop-session:7\r\n" + cn };
+    }
+    expect(exe).toBe(cn);
+    actions.push(args[1]!);
+    if (args[1] === "--install-extension") version = "1.2.1";
+    return { stdout: "paseo-local.trae-cn-desktop@" + version };
+  });
+  expect(setup).toEqual({ ok: true, version: "1.2.1" });
+  expect(actions).toEqual(["--list-extensions", "--install-extension", "--list-extensions"]);
+});
+
+test("background fleet startup sends only --new-window to the matching Windows desktop", async () => {
+  const home = await makeTempDir("trae-session-start-");
+  const cn = await makeDesktopInstallation(path.join(home, "用户's 程序", "Trae CN"));
+  const env = { SystemRoot: "C:\\Windows", LOCALAPPDATA: home };
+  const actions: string[] = [];
+  const config = { providers: { "desktop-trae-cn": { enabled: true } } };
+  const run: NonNullable<RemoteCheckinDeps["desktopExec"]> = async (exe, args, options) => {
+    if (exe === cn) {
+      actions.push(args[1]!);
+      return { stdout: "paseo-local.trae-cn-desktop@1.2.1" };
+    }
+    expect(exe).toMatch(/powershell\.exe$/);
+    if (!options.env?.PASEO_TRAE_EXE) return { stdout: "desktop-session:9\r\n" + cn };
+    const script = args.at(-1)!;
+    expect(options.windowsHide).toBe(true);
+    expect(options.env.PASEO_TRAE_EXE).toBe(cn);
+    expect(options.env.PASEO_TRAE_SESSION).toBe("9");
+    expect(script).toContain("RunEx(");
+    expect(script).toContain("DeleteTask(");
+    expect(script).toContain("RunLevel = 0");
+    expect(script).not.toContain(cn);
+    expect(script).not.toMatch(/\.Triggers|RunLevel\s*=\s*1|Stop-Process|--reuse-window/);
+    actions.push("desktop");
+    return { stdout: "launched\r\n" };
+  };
+  expect(await prepareTraeProbe(config, "start", env, run)).toEqual({ waitingForTrae: true });
+  expect(await prepareTraeProbe(config, "wait", env, run)).toEqual({ waitingForTrae: true });
+  expect(actions).toEqual(["--list-extensions", "desktop"]);
+});
+
+test.each([
+  ["no-desktop", "登录"],
+  ["different-user", "同一个 Windows"],
+  ["ambiguous-desktop", "多个"],
+  ["desktop-session:0", "会话"],
+])("desktop detection fails closed for %s even when a default installation exists", async (reason, text) => {
   const home = await makeTempDir("trae-no-session-");
   await makeDesktopInstallation(path.join(home, "Programs", "Trae CN"));
-  const run = vi.fn(async () => ({ stdout: "no-desktop\r\n" }));
+  const run = vi.fn(async () => ({ stdout: reason + "\r\n" }));
   const setup = await installTraeDesktop({ SystemRoot: "C:\\Windows", LOCALAPPDATA: home }, true, run);
-  expect(setup).toMatchObject({ ok: false, message: expect.stringContaining("Windows") });
+  expect(setup).toMatchObject({ ok: false, message: expect.stringContaining(text) });
   expect(run).toHaveBeenCalledOnce();
+});
+
+test("a failed desktop launch never falls back to an invisible window or discloses the host path", async () => {
+  const home = await makeTempDir("trae-session-blocked-");
+  const cn = await makeDesktopInstallation(path.join(home, "Trae CN"));
+  const cli: string[] = [];
+  const result = await installTraeDesktop({ SystemRoot: "C:\\Windows", LOCALAPPDATA: home }, true, async (exe, args, opts) => {
+    if (exe === cn) {
+      cli.push(args[1]!);
+      return { stdout: "paseo-local.trae-cn-desktop@1.2.1" };
+    }
+    if (opts.env?.PASEO_TRAE_EXE) return { stdout: "denied " + home };
+    return { stdout: "desktop-session:3\n" + cn };
+  });
+  expect(result).toMatchObject({ ok: false, message: expect.stringContaining("新窗口") });
+  expect(result.message).not.toContain(home);
+  expect(cli).toEqual(["--list-extensions"]);
 });
 
 test("no-workspace startup opens one new window and subsequent probes never relaunch or submit", async () => {

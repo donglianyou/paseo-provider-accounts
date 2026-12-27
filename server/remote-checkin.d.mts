@@ -32,6 +32,7 @@ export function runRemoteCheckin(
     mode?: CheckinMode;
     dayKey?: string;
     manualFleet?: boolean;
+    desktopRequestId?: string;
     timezone?: string;
     hostLabel?: string;
     providerId?: string;
@@ -64,6 +65,7 @@ type DesktopExec = (exe: string, args: string[], opts: {
 }) => Promise<{ stdout: string }>;
 
 export const supportsTraeColdStart: true;
+export const supportsTraeDesktopSession: true;
 
 export function installTraeDesktop(
   procEnv: NodeJS.ProcessEnv,

@@ -331,18 +331,20 @@ for (const file of files) {
   if (!mod) continue;
   if (payload.installOnly || payload.prepareOnly) {
     const method = payload.installOnly ? mod.installTraeDesktop : mod.prepareTraeProbe;
-    if (!mod.supportsTraeColdStart || typeof method !== 'function') continue;
-    runner ??= mod;
-    // Use the installer that can coalesce duplicate probes during an upgrade.
-    if (typeof mod.withDesktopSetup !== 'function') continue;
+    // A 1.4.13 or older runner rejects session 0 before looking for the IDE.
+    // Request a new runtime before doing any work on that host.
+    if (!mod.supportsTraeDesktopSession || typeof method !== 'function') continue;
     runner = mod;
     break;
   }
   if (typeof mod.runRemoteCheckinOnHost !== 'function') continue;
   if (desktop && typeof mod.prepareTraeProbe !== 'function') continue;
-  // Prefer a cold-start capable runner, keeping 1.4.10 usable during upgrades.
-  runner = mod;
-  if (!desktop || mod.supportsTraeColdStart) break;
+  if (!desktop || mod.supportsTraeDesktopSession) {
+    runner = mod;
+    break;
+  }
+  // A running bridge can still handle a direct claim during a rolling upgrade.
+  if (!runner || mod.supportsTraeColdStart) runner = mod;
 }
 // A startup request is read-only with respect to credits, even for an older
 // runner, a stale account catalog, or an incorrect client platform hint.
@@ -686,6 +688,7 @@ export async function runRemoteHostCheckinViaPaseoClient(
     timezone: string;
     completedByDedupKey?: Record<string, CheckinDedupSeedEntry>;
     desktopProbe?: DesktopPreparation;
+    desktopRequestId?: string;
     ensureRuntime?: () => Promise<void>;
   },
 ): Promise<FleetAccountCheckinEntry[]> {
@@ -711,7 +714,9 @@ export async function runRemoteHostCheckinViaPaseoClient(
   const client = getPaseoClient(opts.serverId);
   const defaultTimeout = opts.providerId ? 35_000 : 65_000;
   const payload = {
-    ...(manualFleet ? { manualFleet: true, desktopProbe } : {}),
+    ...(manualFleet ? {
+      manualFleet: true, desktopProbe, desktopRequestId: opts.desktopRequestId ?? "claim-" + randomNonce(),
+    } : {}),
     mode,
     dayKey: opts.dayKey,
     timezone: opts.timezone,
@@ -1072,6 +1077,8 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: FleetSe
     }
 
     const desktopProbe = await startup;
+    // Keep the same click ID across terminal fallback, provider probes and reconnects.
+    const desktopRequestId = "claim-" + randomNonce();
     const runOneRemoteHost = async () => {
       // The selected host's UI may still be loading, or show a previous login.
       const remoteAccounts = await readRemoteCheckinAccounts(getPaseoClient, hostItem.serverId)
@@ -1086,6 +1093,7 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: FleetSe
         accounts: remoteAccounts,
         manualFleet: opts.mode === "claim",
         desktopProbe,
+        desktopRequestId,
         mode: opts.mode,
         dayKey,
         timezone,
