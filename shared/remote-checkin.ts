@@ -824,7 +824,7 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
     if (hostItem.serverId === opts.pluginHostId) {
       try {
         const [localRes, localList] = await Promise.all([
-          opts.runLocalCheckin({ force: opts.mode === "inspect", mode: opts.mode }),
+          opts.runLocalCheckin({ force: true, mode: opts.mode }),
           opts.activeHostId === opts.pluginHostId
             ? Promise.resolve({ accounts: [...opts.activeHostAccounts] })
             : opts.listLocalAccounts().catch(() => ({ accounts: [] as ManagedAccount[] })),
@@ -890,10 +890,13 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
     }
 
     const runOneRemoteHost = async () => {
-      const remoteAccounts =
-        hostItem.serverId === opts.activeHostId
-          ? opts.activeHostAccounts
-          : await readRemoteCheckinAccounts(getPaseoClient, hostItem.serverId);
+      // The selected host's UI may still be loading, or show a previous login.
+      const remoteAccounts = await readRemoteCheckinAccounts(getPaseoClient, hostItem.serverId)
+        .catch((error) => {
+          if (hostItem.serverId === opts.activeHostId && opts.activeHostAccounts.length)
+            return opts.activeHostAccounts;
+          throw error;
+        });
       return runRemoteHostCheckinViaPaseoClient(getPaseoClient, {
         serverId: hostItem.serverId,
         hostLabel: hostItem.label,

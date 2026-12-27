@@ -608,7 +608,7 @@ describe("remote check-in client & standalone runner", () => {
         label: "WorkBuddy",
         providerKind: "codebuddy",
         status: "already_checked_in",
-        checkedAt: "2026-12-06T03:01:00.000Z",
+        checkedAt: new Date().toISOString(),
         dayKey: "2026-12-06",
         rewardAmount: 100,
         rewardUnit: "credits",
@@ -708,8 +708,9 @@ describe("remote check-in client & standalone runner", () => {
       ],
       pluginHostId: "srv_idc",
       pluginHostLabel: "IDC美国服务器",
-      activeHostId: "srv_idc",
-      activeHostAccounts: [makeAccount({ id: "workbuddy", label: "WorkBuddy" })],
+      // The selected remote is still loading. Its live config must be queried.
+      activeHostId: "srv_mac",
+      activeHostAccounts: [],
       currentState: localState,
       mode: "claim",
       // Simulate local workbuddy already claimed earlier today -> empty results, state still has today's record.
@@ -1775,4 +1776,12 @@ test("a delayed scheduler respects TRAE congestion observed by the local daemon"
   expect(claims).toBe(0);
   expect((await run(16))[0]?.status).toBe("claimed");
   expect(claims).toBe(1);
+  await writeFile(storage, JSON.stringify({
+    "iCubeAuthInfo://icube.cloudide": { token: "expired", userId: "43", expiresAt: 1600000000 },
+    "iCubeAuthInfo://other": { token: "wrong", userId: "44" },
+    "iCubeAuthInfo://icube-dc": { token: "renewed", userId: "43", expiresAt: 2000000000 },
+  }));
+  expect((await run(17))[0]).toMatchObject({ status: "claimed", dedupKey: "trae-cn:43" });
+  expect((await run(18))[0]?.status).toBe("already_checked_in");
+  expect(claims).toBe(2);
 });

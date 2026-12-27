@@ -522,6 +522,8 @@ describe("buildFleetCheckinOverview", () => {
     ];
 
     const deduped = deduplicateCheckinResults(raw);
+    const unknown = { ...raw[0]!, dedupKey: undefined, status: "auth_expired" as const };
+    expect(deduplicateCheckinResults([unknown, { ...unknown }])).toHaveLength(2);
     expect(deduped).toHaveLength(2);
     expect(deduped[0]?.status).toBe("claimed");
     expect(deduped[1]?.status).toBe("no_campaign");
@@ -734,4 +736,32 @@ test("an account with a single online target can be claimed before the first sch
     ],
   });
   expect(overview.accounts[0]?.claimTarget).toEqual({ serverId: "mac", providerId: "trae-cn" });
+});
+
+test("unidentified desktops keep separate manual actions until the login is known", () => {
+  const hosts = ["mac", "win"].map((serverId) => ({ serverId, label: serverId, status: "online" as const }));
+  const overview = buildFleetCheckinOverview({
+    pluginHostId: "mac",
+    todayKey: "2026-12-14",
+    state: makeState({
+      records: {
+        "desktop-trae-cn": {
+          providerId: "desktop-trae-cn",
+          providerKind: "trae-cn",
+          status: "auth_expired",
+          checkedAt: "2026-12-14T02:05:00Z",
+          dayKey: "2026-12-14",
+        },
+      },
+    }),
+    hosts,
+    fleetCatalog: hosts.map(({ serverId, label, status }) => ({
+      serverId,
+      hostLabel: label,
+      hostStatus: status,
+      relayUnconfiguredCount: 0,
+      agents: [{ providerId: "desktop-trae-cn", label: "TRAE", providerKind: "trae-cn" as const }],
+    })),
+  });
+  expect(overview.accounts.map((row) => row.claimTarget?.serverId).sort()).toEqual(["mac", "win"]);
 });

@@ -37,14 +37,18 @@ export function shouldSkipCheckin(
 ): boolean {
   if (!record || record.dayKey !== todayKey || record.status === "pending") return false;
   if (isUnverifiedCheckin(record)) return false;
-  if (record.status === "claimed" || record.status === "already_checked_in") return true;
+  const age = nowMs - Date.parse(record.checkedAt);
+  if (record.status === "claimed" || record.status === "already_checked_in") {
+    // A provider slot can switch logins. Periodically resolve its identity again.
+    // The executor still reuses today's receipt for the same account.
+    return !scheduled || !record.dedupKey || (age >= 0 && age < RETRY_COOLDOWN_MS);
+  }
   // Older versions saved transient TRAE congestion as a device restriction.
   if (
     record.status === "blocked" &&
     !(record.providerKind === "trae-cn" && isTraeBusy(record.message))
   )
     return true;
-  const age = nowMs - Date.parse(record.checkedAt);
   if (record.providerKind === "trae-cn" && isTraeBusy(record.message)) {
     return scheduled && age >= 0 && age < 15 * 60_000;
   }

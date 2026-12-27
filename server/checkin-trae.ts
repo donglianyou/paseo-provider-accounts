@@ -222,6 +222,7 @@ function decodeStorageAuthCandidate(value: unknown): Row | null {
 
 async function resolveTraeDesktopSession(
   storagePath: string,
+  nowMs: number,
 ): Promise<TraeDesktopSession | null> {
   const storage = await readJsonFile(storagePath);
   if (!storage) return null;
@@ -246,41 +247,46 @@ async function resolveTraeDesktopSession(
     candidates.push(storage);
   }
 
-  let authObj: Row | null = null;
+  let selected: TraeDesktopSession | undefined;
   for (const candidate of candidates) {
     const decoded = decodeStorageAuthCandidate(candidate);
-    if (decoded && (asString(decoded.token) || asString(decoded.accessToken) || asString(decoded.jwt))) {
-      authObj = decoded;
-      break;
-    }
+    if (!decoded) continue;
+    const authObj = decoded;
+    const token = asString(authObj.token) || asString(authObj.accessToken) || asString(authObj.jwt);
+    if (!token) continue;
+    const account = asRow(authObj.account);
+    const userId = [
+      authObj.userId,
+      authObj.user_id,
+      authObj.uid,
+      account.userId,
+      account.user_id,
+    ]
+      .map((value) =>
+        typeof value === "number" && Number.isSafeInteger(value) && value > 0
+          ? String(value)
+          : asString(value),
+      )
+      .find((value) => value && value !== "0");
+    const expiredAtMs = parseTimestampMs(
+      authObj.expiredAt ?? authObj.expiresAt ?? authObj.expired_at ?? authObj.expires_at,
+    );
+    // Never switch to a different cached account when the primary login expires.
+    if (selected && (!userId || userId !== selected.userId)) continue;
+    selected = {
+      token,
+      userId,
+      expiredAtMs,
+      deviceId: asString(authObj.deviceId) || asString(authObj.device_id),
+    };
+    if (expiredAtMs === undefined || expiredAtMs > nowMs) break;
   }
-  if (!authObj) return null;
-
-  const token = asString(authObj.token) || asString(authObj.accessToken) || asString(authObj.jwt);
-  if (!token) return null;
-
-  const account = asRow(authObj.account);
-  const userId = [
-    authObj.userId,
-    authObj.user_id,
-    authObj.uid,
-    account.userId,
-    account.user_id,
-    storage.userId,
-  ]
-    .map((value) =>
-      typeof value === "number" && Number.isSafeInteger(value) && value > 0
-        ? String(value)
-        : asString(value),
-    )
-    .find((value) => value && value !== "0");
-  const expiredAtMs = parseTimestampMs(
-    authObj.expiredAt ?? authObj.expiresAt ?? authObj.expired_at ?? authObj.expires_at,
-  );
-
+  if (!selected) return null;
+  const { token, expiredAtMs } = selected;
+  const storedId = asString(storage.userId);
+  const userId = selected.userId || (storedId !== "0" ? storedId : undefined);
   const deviceId =
-    asString(authObj.deviceId) ||
-    asString(authObj.device_id) ||
+    selected.deviceId ||
     asString(storage.deviceId) ||
     asString(storage.device_id) ||
     asString(storage["telemetry.devDeviceId"]) ||
@@ -347,7 +353,8 @@ export async function executeTraeCheckin(
   const procEnv = resolveProcessEnv(ctx.deps);
   const storagePath = resolveTraeStoragePath(env, homeDir, platform, procEnv);
 
-  const session = await resolveTraeDesktopSession(storagePath);
+  const nowMs = resolveNow(ctx.deps).getTime();
+  const session = await resolveTraeDesktopSession(storagePath, nowMs);
   if (!session) {
     return makeRecord(ctx, "trae-cn", "auth_expired", {
       message: "TRAE CN desktop sign-in is required for daily check-in.",
@@ -356,7 +363,7 @@ export async function executeTraeCheckin(
 
   const dedupKey = `trae-cn:${session.userId || sha256Short(session.token)}`;
 
-  if (session.expiredAtMs !== undefined && session.expiredAtMs <= resolveNow(ctx.deps).getTime()) {
+  if (session.expiredAtMs !== undefined && session.expiredAtMs <= nowMs) {
     return makeRecord(ctx, "trae-cn", "auth_expired", {
       dedupKey,
       message: "TRAE CN desktop session has expired. Please sign in again.",

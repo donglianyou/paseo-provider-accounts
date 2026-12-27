@@ -78,6 +78,11 @@ describe("getAccountCheckinCapability", () => {
   test("recognizes other-custom provider IDs matching supported domestic check-in providers", () => {
     expect(
       getAccountCheckinCapability(
+        makeAccount({ id: "desktop-trae-cn", kind: "other-custom", domesticPreset: null }),
+      ),
+    ).toEqual({ supported: true, kind: "trae-cn" });
+    expect(
+      getAccountCheckinCapability(
         makeAccount({ id: "traecli-work", kind: "other-custom", domesticPreset: null }),
       ),
     ).toEqual({ supported: true, kind: "trae-cn" });
@@ -980,4 +985,27 @@ test("TRAE does not count a zero code alone as received or repeat an ambiguous s
   checked = true;
   expect(await run(first)).toMatchObject({ status: "already_checked_in", rewardAmount: 50 });
   expect(submissions).toBe(1);
+});
+
+test("TRAE can use a fresh desktop session for the same user only", async () => {
+  const storage = path.join(await makeTempDir("trae-renewed-"), "storage.json");
+  const run = async (userId: string) => {
+    await writeFile(storage, JSON.stringify({
+      "iCubeAuthInfo://icube.cloudide": { token: "old", userId: "42", expiredAt: 1600000000 },
+      "iCubeAuthInfo://icube-dc": { token: "new", userId, expiredAt: 2000000000 },
+    }));
+    return executeAccountCheckin({
+      account: makeAccount({ id: "desktop-trae-cn", domesticPreset: "custom-acp" }),
+      config: { env: { TRAE_CN_STORAGE_PATH: storage } },
+      dayKey: "2026-12-06",
+      timezone: "Asia/Shanghai",
+      mode: "inspect",
+      deps: {
+        now: () => new Date("2026-12-06T03:00:00Z"),
+        httpRequest: async () => okJson({ code: 0, checked_in: true, credits: 20 }),
+      },
+    });
+  };
+  expect((await run("43")).status).toBe("auth_expired");
+  expect(await run("42")).toMatchObject({ status: "already_checked_in", dedupKey: "trae-cn:42" });
 });

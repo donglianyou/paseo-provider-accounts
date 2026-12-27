@@ -1643,6 +1643,7 @@ export function isTraeCheckinProviderId(id: string | undefined | null): boolean 
   return (
     normalized === "trae" ||
     normalized === "trae-cn" ||
+    normalized === "desktop-trae-cn" ||
     normalized === "traecli" ||
     normalized.startsWith("traecli-") ||
     normalized.startsWith("trae-")

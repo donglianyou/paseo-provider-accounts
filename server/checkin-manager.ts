@@ -671,7 +671,7 @@ export class CheckinManager {
       const targets = listed.accounts.filter((acc) => {
         if (opts.provider) return acc.id === opts.provider && acc.enabled;
         if (!acc.enabled) return false;
-        if (!inspectOnly && disabledSet.has(acc.id)) return false;
+        if (!inspectOnly && !opts.force && disabledSet.has(acc.id)) return false;
         const cap = getAccountCheckinCapability(acc);
         if (!cap.supported) return false;
         if (

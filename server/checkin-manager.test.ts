@@ -518,6 +518,9 @@ describe("CheckinManager", () => {
       balanceUnit: "credits",
     });
     expect(seenModes.some((m) => m.id === "workbuddy" && m.mode === "inspect")).toBe(true);
+    const forced = await mgr.runCheckin(fakePaseo, { mode: "claim", force: true });
+    expect(forced.results.map((r) => r.providerId)).toContain("minimax-code");
+    expect(forced.state.disabledAccountIds).toEqual(["minimax-code"]);
     await mgr.dispose();
   });
 
@@ -772,5 +775,35 @@ test("a headless scheduler acquires its plugin session once before listing conne
     expect(list).toHaveBeenCalledTimes(2);
   } finally {
     await manager.dispose();
+  }
+});
+
+test("a scheduled sweep resolves a changed login behind the same desktop provider", async () => {
+  const home = await makeTempHome();
+  let now = new Date("2026-12-06T03:00:00Z");
+  let login = "trae-cn:one";
+  const mgr = new CheckinManager({
+    paseoHome: () => home,
+    now: () => now,
+    listAccounts: async () => makeListed([makeAccount("desktop-trae-cn", { domesticPreset: "custom-acp" })]),
+    executeCheckin: async ({ account, dayKey, completedByDedupKey }) => ({
+      providerId: account.id,
+      providerKind: "trae-cn",
+      status: completedByDedupKey?.has(login) ? "already_checked_in" : "claimed",
+      dedupKey: login,
+      checkedAt: now.toISOString(),
+      dayKey,
+    }),
+  });
+  try {
+    expect((await mgr.runScheduledTick())[0]?.dedupKey).toBe(login);
+    expect(await mgr.runScheduledTick()).toEqual([]);
+    login = "trae-cn:two";
+    now = new Date("2026-12-06T04:00:00Z");
+    expect((await mgr.runScheduledTick())[0]).toMatchObject({ dedupKey: login, status: "claimed" });
+    now = new Date("2026-12-06T05:00:00Z");
+    expect((await mgr.runScheduledTick())[0]?.status).toBe("already_checked_in");
+  } finally {
+    await mgr.dispose();
   }
 });

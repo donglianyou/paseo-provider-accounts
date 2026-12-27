@@ -174,6 +174,10 @@ function selectClaimTarget(
       (entry.providerKind === "trae-cn" &&
         entry.status === "blocked" &&
         isTraeBusy(entry.message)));
+  if (record.status === "auth_expired" && !needsConfirmation(record)) {
+    // Allow an immediate retry after the user signs back in on this host.
+    return online.find((item) => item.record?.status === "auth_expired");
+  }
   if (!retryable(record)) return undefined;
   const candidates = online.filter(
     (item) => item.record && retryable(item.record) && item.record.dedupKey === record.dedupKey,
@@ -385,7 +389,7 @@ export function buildFleetCheckinOverview(opts: {
     const hintKey = normalizeHintKey(item.providerKind, item.accountHint);
     const isUnidentified = !effectiveDedup && !hintKey;
     const unidentifiedKey = isUnidentified
-      ? `unidentified:${item.providerKind ?? "unknown"}:${item.providerId}`
+      ? `unidentified:${item.serverId}:${item.providerId}`
       : undefined;
 
     const dedupCandidate = effectiveDedup ? byDedupKey.get(effectiveDedup) : undefined;
@@ -578,7 +582,8 @@ export function deduplicateCheckinResults(
   const order: string[] = [];
 
   for (const rec of results) {
-    const key = rec.dedupKey || `${rec.providerKind ?? "unknown"}:${rec.providerId}`;
+    // Different hosts can use the same provider ID without sharing a login.
+    const key = rec.dedupKey || `unresolved:${order.length}`;
     const existing = byKey.get(key);
     if (!existing) {
       order.push(key);
