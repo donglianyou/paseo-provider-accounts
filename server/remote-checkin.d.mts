@@ -24,12 +24,14 @@ export interface RemoteCheckinDeps {
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
+  desktopExec?: DesktopExec;
 }
 
 export function runRemoteCheckin(
   payload: {
     mode?: CheckinMode;
     dayKey?: string;
+    manualFleet?: boolean;
     timezone?: string;
     hostLabel?: string;
     providerId?: string;
@@ -55,3 +57,20 @@ export function executeTraeDesktop(
   accountKey: string | undefined,
   reused: AccountCheckinRecord | null,
 ): Promise<AccountCheckinRecord | null>;
+
+type DesktopExec = (exe: string, args: string[], opts: {
+  env?: NodeJS.ProcessEnv; windowsHide: boolean; timeout: number;
+}) => Promise<{ stdout: string }>;
+
+export function installTraeDesktop(
+  procEnv: NodeJS.ProcessEnv,
+  activate?: boolean,
+  run?: DesktopExec,
+): Promise<{ ok: boolean; message?: string }>;
+
+export function prepareTraeProbe(
+  config: Record<string, unknown>,
+  phase: "start" | "wait" | "finish",
+  procEnv?: NodeJS.ProcessEnv,
+  run?: DesktopExec,
+): Promise<{ waitingForTrae?: boolean; error?: string }>;

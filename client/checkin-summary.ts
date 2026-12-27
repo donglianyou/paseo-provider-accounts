@@ -276,6 +276,11 @@ function mergeGroupRecords(items: readonly RawHostAgentItem[]): {
   return { record: merged, winner: bestItem };
 }
 
+function unavailableTrae(record: FleetAccountCheckinEntry | null): boolean {
+  return record?.providerKind === "trae-cn" &&
+    !["claimed", "already_checked_in", "pending"].includes(record.status);
+}
+
 export function buildFleetCheckinOverview(opts: {
   hosts: readonly FleetHostEntryLike[];
   fleetCatalog: readonly FleetCheckinHostCatalog[];
@@ -484,6 +489,9 @@ export function buildFleetCheckinOverview(opts: {
   );
   for (const group of groups) {
     const { record, winner } = mergeGroupRecords(group.items);
+    // Filter the merged account, never the execution catalog. A working copy
+    // on another host still counts once, and failed desktops remain eligible.
+    if (unavailableTrae(record)) continue;
     const target = selectClaimTarget(group, record, onlineIds);
 
     const primaryLabel = winner.label;

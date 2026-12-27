@@ -807,3 +807,29 @@ test("a scheduled sweep resolves a changed login behind the same desktop provide
     await mgr.dispose();
   }
 });
+
+test("only a forced manual fleet claim enables in-host desktop provisioning", async () => {
+  const home = await makeTempHome();
+  const flags: boolean[] = [];
+  const mgr = new CheckinManager({
+    paseoHome: () => home,
+    now: () => new Date("2026-12-06T03:00:00Z"),
+    listAccounts: async () => makeListed([makeAccount("desktop-trae-cn", { domesticPreset: "custom-acp" })]),
+    executeCheckin: async ({ account, manualFleet, dayKey }) => {
+      flags.push(manualFleet === true);
+      return {
+        providerId: account.id, providerKind: "trae-cn", status: "pending",
+        checkedAt: "2026-12-06T03:00:00Z", dayKey,
+      };
+    },
+  });
+  try {
+    await mgr.runScheduledTick();
+    await mgr.runCheckin(makeFakePaseo(), { mode: "inspect", force: true });
+    await mgr.runCheckin(makeFakePaseo(), { provider: "desktop-trae-cn", force: true });
+    await mgr.runCheckin(makeFakePaseo(), { mode: "claim", force: true });
+    expect(flags).toEqual([false, false, false, true]);
+  } finally {
+    await mgr.dispose();
+  }
+});

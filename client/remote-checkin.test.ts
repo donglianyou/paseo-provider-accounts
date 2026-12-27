@@ -415,6 +415,30 @@ describe("remote check-in client & standalone runner", () => {
     expect(await runRemoteHostCheckinViaPaseoClient(peer)).toEqual([rec]);
     const other = { ...peer, replicaOf: "unrelated" };
     expect(await runRemoteHostCheckinViaPaseoClient(other)).toEqual([]);
+    if (process.platform === "win32") {
+      // An older 1.4.9 runner exists but lacks in-host desktop setup. The
+      // installed plugin must win, even without a terminal on this host.
+      await writeFile(path.join(runtime, "remote-checkin.mjs"),
+        "export function runRemoteCheckinOnHost() { return []; }");
+      const installed = path.join(home, "current");
+      await mkdir(path.join(installed, "server"), { recursive: true });
+      await writeFile(path.join(home, "config.json"), JSON.stringify({
+        plugins: { "provider-accounts": { enabled: true, path: installed } },
+      }));
+      await writeFile(path.join(installed, "server", "remote-checkin.mjs"), [
+        "export const prepareTraeProbe = (_, phase) => ({ waitingForTrae: phase === 'start' });",
+        "export function runRemoteCheckinOnHost(home, payload) {",
+        " if (payload.desktopPhase !== 'wait') throw new Error('premature claim');",
+        " return [" + JSON.stringify({ ...rec, providerId: "desktop-trae-cn" }) + "];",
+        "}",
+      ].join("\n"));
+      const result = await runRemoteHostCheckinViaPaseoClient({
+        ...opts, mode: "claim", manualFleet: true,
+        accounts: [makeAccount({ id: "desktop-trae-cn", domesticPreset: "custom-acp" })],
+      });
+      expect(result[0]?.providerId).toBe("desktop-trae-cn");
+      expect(result[0]?.rewardAmount).toBe(50);
+    }
   });
 
   test("runRemoteHostCheckinViaPaseoClient falls back to one-shot provider when target host has no workspace", async () => {
@@ -595,49 +619,6 @@ describe("remote check-in client & standalone runner", () => {
     expect(copy?.message ?? "").not.toContain("Already checked in");
   });
 
-  test("only a manual fleet claim prepares enabled desktops before local and remote execution", async () => {
-    const state: CheckinStateOutput = {
-      enabled: true, scheduleTime: "10:05", timezone: "Asia/Shanghai", todayKey: "2026-12-27",
-      lastSweepAt: null, nextRunAt: null, disabledAccountIds: [], records: {},
-      fleetLastRunAt: null, fleetHosts: {},
-    };
-    const account = makeAccount({ id: "desktop-trae-cn", domesticPreset: "custom-acp" });
-    const events: string[] = [];
-    mockClient.config.get.mockResolvedValue({ config: { providers: {
-      "desktop-trae-cn": { enabled: true, extends: "acp", env: { PASEO_ACP_PRESET: "custom-acp" } },
-    } } });
-    mockClient.config.patch.mockRejectedValue(new Error("test transport unavailable"));
-    const run = (mode: "inspect" | "claim", enabled: boolean) => runFleetCheckin({
-      hosts: [
-        { serverId: "local", label: "local", status: "online" },
-        { serverId: "remote", label: "remote", status: "online" },
-        { serverId: "offline", label: "offline", status: "offline" },
-      ],
-      pluginHostId: "local", pluginHostLabel: "local", activeHostId: "local",
-      activeHostAccounts: [account], currentState: state, mode,
-      listLocalAccounts: async () => ({ accounts: [{ ...account, enabled }] }),
-      prepareDesktop: async (id) => {
-        events.push("prepare:" + id);
-        if (id === "local") throw new Error("No desktop");
-        return true;
-      },
-      runLocalCheckin: async () => {
-        events.push("run:local");
-        return { results: [], state };
-      },
-      ensureRuntime: async (id) => { events.push("run:" + id); },
-      retryDelayMs: 0,
-    });
-    await run("inspect", true);
-    expect(events).toEqual(["run:local", "run:remote"]);
-    events.length = 0;
-    await run("claim", true);
-    expect(events).toEqual(["prepare:local", "run:local", "prepare:remote", "run:remote"]);
-    events.length = 0;
-    await run("claim", false);
-    expect(events).toEqual(["run:local", "prepare:remote", "run:remote"]);
-  });
-
   test("runFleetCheckin runs plugin host first, seeds cross-host dedup, and isolates offline/error hosts", async () => {
     // Configure remote terminal runner for srv_mac
     mockClient.workspaces.list.mockResolvedValue({
@@ -660,6 +641,14 @@ describe("remote check-in client & standalone runner", () => {
         balanceUnit: "credits",
         dedupKey: "codebuddy:uid-shared",
         sharedWithHostLabel: "IDC美国服务器",
+      },
+      {
+        providerId: "desktop-trae-cn",
+        providerKind: "trae-cn",
+        status: "already_checked_in",
+        dayKey: "2026-12-06",
+        checkedAt: new Date().toISOString(),
+        dedupKey: "trae-cn:42",
       },
     ];
     let stdinBuf = "";
@@ -705,6 +694,10 @@ describe("remote check-in client & standalone runner", () => {
     mockClient.config.get.mockResolvedValue({
       config: {
         providers: {
+          "desktop-trae-cn": {
+            extends: "acp", enabled: true, label: "TRAE CN",
+            env: { PASEO_ACP_PRESET: "custom-acp" },
+          },
           workbuddy: {
             extends: "acp",
             label: "WorkBuddy",
@@ -769,6 +762,7 @@ describe("remote check-in client & standalone runner", () => {
       "srv_win:offline",
       "srv_broken:error",
     ]);
+    expect(captured.payload?.manualFleet).toBe(true);
     const seededDedup = (captured.payload?.completedByDedupKey ?? {}) as Record<
       string,
       { hostLabel?: string }
@@ -781,6 +775,7 @@ describe("remote check-in client & standalone runner", () => {
     const stage = vi.fn(async () => undefined);
     const scheduled = await runScheduledRemoteCheckin(remote, origin, localState, stage);
     expect(scheduled?.records[0]?.status).toBe("already_checked_in");
+    expect(captured.payload?.manualFleet).toBeUndefined();
     expect(stage).toHaveBeenCalledOnce();
     expect(
       await runScheduledRemoteCheckin(
@@ -804,8 +799,9 @@ describe("remote check-in client & standalone runner", () => {
       await runScheduledRemoteCheckin(remote, origin, { ...localState, enabled: false }, stage),
     ).toBeNull();
     expect(stage).toHaveBeenCalledOnce();
-    // Both already-claimed local account and deduped remote account show up in summary.
-    expect(fleet.allResults.filter((r) => r.status === "already_checked_in")).toHaveLength(2);
+    // Retain both WorkBuddy copies plus the independent desktop receipt.
+    expect(fleet.allResults.filter((r) => r.status === "already_checked_in").map(r => r.providerId).sort())
+      .toEqual(["desktop-trae-cn", "workbuddy", "workbuddy"]);
   });
 
   test("remote-checkin.mjs runs all 5 provider kinds with inspect/claim/balance/cross-host dedup without leaking secrets", async () => {
@@ -1842,52 +1838,4 @@ test("desktop extension setup only targets online hosts with the desktop provide
   const load = vi.fn();
   expect(await execute({ platform: "linux" }, load, "")).toBe(false);
   expect(load).not.toHaveBeenCalled();
-});
-
-test("Windows desktop setup preserves windows, waits for the pipe and never downgrades", async () => {
-  const { installScript } = await import("./trae-checkin-install");
-  const execute = new Function("process", "require", "payload", "setTimeout",
-    "return (async () => {" + installScript + "})()");
-  const run = async (version: string, live: boolean, enabled = true, running = true) => {
-    const actions: string[] = [];
-    const proc = { platform: "win32", env: { SystemRoot: "C:\\Windows", LOCALAPPDATA: "C:\\Local", PASEO_HOME: "C:\\Paseo" } };
-    const modules: Record<string, unknown> = {
-      "node:path": path.win32,
-      "node:os": { tmpdir: () => "C:\\Temp" },
-      "node:fs/promises": {
-        readFile: async () => JSON.stringify({ agents: { providers: { "desktop-trae-cn": { enabled } } } }),
-        access: async () => undefined, mkdtemp: async () => "C:\\Temp\\test",
-        writeFile: async () => undefined, rm: async () => undefined, rmdir: async () => undefined,
-        readdir: async () => ["11111111-2222-3333-4444-555555555555.json"],
-      },
-      "node:child_process": {
-        execFile: async (exe: string, args: string[]) => {
-          if (exe.endsWith("powershell.exe"))
-            return { stdout: running ? "C:\\Programs\\Trae CN\\Trae CN.exe" : "" };
-          if (args[1] === "--list-extensions") return { stdout: "paseo-local.trae-cn-desktop@" + version };
-          actions.push(args[1]!);
-          if (args[1] === "--install-extension") version = "1.2.1";
-          if (args[1] === "--new-window") live = true;
-          return { stdout: "" };
-        },
-      },
-      "node:util": { promisify: (fn: unknown) => fn },
-      "node:net": {
-        createConnection: () => ({
-          once: (event: string, callback: () => void) => {
-            if (event === (live ? "connect" : "error")) callback();
-          },
-          setTimeout: () => undefined, destroy: () => undefined,
-        }),
-      },
-    };
-    const ready = await execute(proc, (id: string) => modules[id], { vsix: "WA==", activate: true },
-      (callback: () => void) => callback());
-    return { ready, actions };
-  };
-  expect(await run("1.1.0", false)).toEqual({ ready: true, actions: ["--install-extension", "--new-window"] });
-  expect(await run("1.2.1", false)).toEqual({ ready: true, actions: ["--new-window"] });
-  expect(await run("2.0.0", true)).toEqual({ ready: true, actions: [] });
-  expect(await run("1.1.0", false, false)).toEqual({ ready: false, actions: [] });
-  expect(await run("1.1.0", false, true, false)).toEqual({ ready: false, actions: [] });
 });

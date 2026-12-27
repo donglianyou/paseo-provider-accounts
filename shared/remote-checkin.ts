@@ -314,6 +314,14 @@ if (enabled && inst?.path) files.push(join(inst.path, 'server', 'remote-checkin.
 for (const file of files) {
   if (!fs.existsSync(file)) continue;
   const mod = await import(pathToFileURL(file).href);
+  if (payload.manualFleet && process.platform === 'win32') {
+    if (typeof mod.prepareTraeProbe !== 'function') continue;
+    if (payload.desktopPhase) {
+      const probe = await mod.prepareTraeProbe(cfg, payload.desktopPhase);
+      if (probe.waitingForTrae) return probe;
+      payload.desktopProbe = probe;
+    }
+  }
   if (typeof mod.runRemoteCheckinOnHost === 'function') return await mod.runRemoteCheckinOnHost(home, payload);
 }
 return { checkinError: 'Remote check-in runtime is missing or outdated. Update Provider Accounts and retry.' };
@@ -593,6 +601,15 @@ export function buildDedupSeedFromState(
   return seed;
 }
 
+function manualDesktopSweep(
+  opts: { manualFleet?: boolean; providerId?: string; scheduledBy?: string },
+  mode: CheckinMode,
+  targets: readonly { id: string }[],
+): boolean {
+  return opts.manualFleet === true && mode === "claim" && !opts.providerId &&
+    !opts.scheduledBy && targets.some((account) => account.id === "desktop-trae-cn");
+}
+
 export async function runRemoteHostCheckinViaPaseoClient(
   getPaseoClient: ResolveHost,
   opts: {
@@ -601,6 +618,7 @@ export async function runRemoteHostCheckinViaPaseoClient(
     accounts: readonly (ManagedAccount | MinimalCheckinAccount)[];
     providerId?: string;
     scheduledBy?: string;
+    manualFleet?: boolean;
     replicaOf?: string;
     mode?: CheckinMode;
     dayKey: string;
@@ -626,7 +644,10 @@ export async function runRemoteHostCheckinViaPaseoClient(
   }
 
   const client = getPaseoClient(opts.serverId);
+  const manualFleet = manualDesktopSweep(opts, mode, targets);
+  const defaultTimeout = opts.providerId ? 35_000 : 65_000;
   const payload = {
+    ...(manualFleet ? { manualFleet: true } : {}),
     mode,
     dayKey: opts.dayKey,
     timezone: opts.timezone,
@@ -650,21 +671,33 @@ export async function runRemoteHostCheckinViaPaseoClient(
       client,
       config as Parameters<typeof detectRemoteIsWindows>[1],
     );
-    const nonce = randomNonce();
-    const beginMarker = `PASEO_CK_B_${nonce}:`;
-    const endMarker = `:PASEO_CK_E_${nonce}`;
-    return runRemoteOneShotProviderJson<unknown>(client, {
-      idPrefix: "paseo-checkin",
-      script: REMOTE_CHECKIN_ONESHOT_SCRIPT,
-      env: {
-        PASEO_CK_B: beginMarker,
-        PASEO_CK_E: endMarker,
-        PASEO_CK_DATA: utf8ToBase64(JSON.stringify(payload)),
-      },
-      beginMarker,
-      endMarker,
-      isWindows,
-    });
+    const invoke = async (desktopPhase?: "start" | "wait" | "finish") => {
+      const nonce = randomNonce();
+      const beginMarker = `PASEO_CK_B_${nonce}:`;
+      const endMarker = `:PASEO_CK_E_${nonce}`;
+      return runRemoteOneShotProviderJson<unknown>(client, {
+        idPrefix: "paseo-checkin",
+        script: REMOTE_CHECKIN_ONESHOT_SCRIPT,
+        env: {
+          PASEO_CK_B: beginMarker,
+          PASEO_CK_E: endMarker,
+          PASEO_CK_DATA: utf8ToBase64(JSON.stringify({ ...payload, desktopPhase })),
+        },
+        beginMarker,
+        endMarker,
+        isWindows,
+      });
+    };
+    if (!manualFleet) return invoke();
+    const waiting = z.object({ waitingForTrae: z.literal(true) });
+    let result = await invoke("start");
+    const deadline = Date.now() + 60_000;
+    while (waiting.safeParse(result).success) {
+      if (Date.now() >= deadline) return invoke("finish");
+      await delay(2_000);
+      result = await invoke("wait");
+    }
+    return result;
   };
 
   const canOneShot =
@@ -679,7 +712,7 @@ export async function runRemoteHostCheckinViaPaseoClient(
           name: "provider-accounts-checkin",
           script: REMOTE_CHECKIN_TERMINAL_SCRIPT,
           payload,
-          timeoutMs: opts.providerId ? 35_000 : 65_000,
+          timeoutMs: manualFleet ? 300_000 : defaultTimeout,
         });
       } catch (termErr) {
         if (!canOneShot) throw termErr;
@@ -778,7 +811,6 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
   listLocalAccounts: () => Promise<{ accounts: ManagedAccount[] }>;
   ensureRuntime: (serverId: string) => Promise<void>;
   retryDelayMs?: number;
-  prepareDesktop?: (serverId: string) => Promise<boolean>;
 }): Promise<{
   checkedAt: string;
   hosts: FleetHostCheckinSnapshot[];
@@ -798,15 +830,6 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
 
   const registerCompleted = (rec: AccountCheckinRecord, hostLabel: string) =>
     addSeed(dedupSeed, rec, hostLabel, dayKey, true);
-
-  const prepared = new Set<string>();
-  const prepareDesktop = async (serverId: string, accounts: readonly Pick<ManagedAccount, "id" | "enabled">[]) => {
-    if (opts.mode !== "claim" || !opts.prepareDesktop || prepared.has(serverId)) return;
-    if (!accounts.some((a) => a.id === "desktop-trae-cn" && a.enabled)) return;
-    prepared.add(serverId);
-    // An unavailable installer must not block other accounts or the HTTP fallback.
-    await opts.prepareDesktop(serverId).catch(() => false);
-  };
 
   // Run plugin host first so local credentials seed cross-host dedup cleanly.
   const orderedHosts = [
@@ -836,7 +859,6 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
         const localList = await opts.listLocalAccounts().catch(() => ({
           accounts: opts.activeHostId === opts.pluginHostId ? [...opts.activeHostAccounts] : [],
         }));
-        await prepareDesktop(hostItem.serverId, localList.accounts);
         const localRes = await opts.runLocalCheckin({ force: true, mode: opts.mode });
         latestLocalState = localRes.state;
         dayKey = localRes.state.todayKey;
@@ -906,11 +928,11 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
             return opts.activeHostAccounts;
           throw error;
         });
-      await prepareDesktop(hostItem.serverId, remoteAccounts);
       return runRemoteHostCheckinViaPaseoClient(getPaseoClient, {
         serverId: hostItem.serverId,
         hostLabel: hostItem.label,
         accounts: remoteAccounts,
+        manualFleet: opts.mode === "claim",
         mode: opts.mode,
         dayKey,
         timezone,

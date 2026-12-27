@@ -19,14 +19,19 @@ Open **Accounts** from the Paseo sidebar or **Provider accounts and relays** fro
 ## TRAE CN desktop check-in
 
 Open TRAE CN and sign in on each Windows host with an enabled `desktop-trae-cn` account.
-Choose **Check in all hosts** in Accounts. On a manual run, Paseo uses the running IDE's
-CLI to install or upgrade the bundled Paseo TRAE CN extension if needed. It opens a new
-empty window when the check-in bridge needs to load. Existing windows stay open. The host
-needs a Paseo workspace with a working Node terminal for setup.
+Choose **Check in all hosts**. Provider Accounts 1.4.10 runs setup on the target host,
+including machines without a Paseo workspace. If the check-in bridge is unavailable,
+Paseo checks the installed extension, installs or upgrades it when needed and opens
+a new empty window. Existing windows stay open. The host waits up to a minute for
+the bridge before reporting a startup failure.
 
-Inspections, individual claims and scheduled runs do not install extensions or open windows.
-If the bridge is unavailable, the existing HTTP check-in remains available. When a desktop
-claim loses its reply, the next run checks its status before any further claim.
+Inspections, individual claims and scheduled runs do not install extensions or open
+windows. The manual desktop action reports setup failures and does not resubmit a claim
+over HTTP. A lost reply requires a status check before another submission.
+
+The rewards list omits unavailable TRAE accounts. An unsuccessful desktop is still
+eligible on the next manual run. Distinct successful logins count separately.
+Select a host to see the latest account result.
 
 ## Use Codex on another host
 

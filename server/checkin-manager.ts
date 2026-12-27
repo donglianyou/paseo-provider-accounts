@@ -288,7 +288,7 @@ export class CheckinManager {
   private state: PersistedCheckinState = defaultState();
   private loadPromise: Promise<void> | null = null;
   private saveChain: Promise<void> = Promise.resolve();
-  private readonly activeSweeps = new Map<CheckinMode, Promise<AccountCheckinRecord[]>>();
+  private readonly activeSweeps = new Map<CheckinMode | "manualFleet", Promise<AccountCheckinRecord[]>>();
   private sweepQueue: Promise<void> = Promise.resolve();
   private deferredTick = false;
   private clientRun?: { id: string; expiresAt: number };
@@ -611,8 +611,11 @@ export class CheckinManager {
     opts: { provider?: string; force: boolean; scheduled: boolean; mode: CheckinMode },
   ): Promise<AccountCheckinRecord[]> {
     const inspectOnly = opts.mode === "inspect";
+    // A scheduled sweep may be in flight, but it cannot provision an IDE.
+    const manualFleet = !opts.scheduled && !opts.provider && opts.force && !inspectOnly;
+    const sweepKey = manualFleet ? "manualFleet" : opts.mode;
     if (!opts.provider) {
-      const existingSweep = this.activeSweeps.get(opts.mode);
+      const existingSweep = this.activeSweeps.get(sweepKey);
       if (existingSweep) return existingSweep;
     }
 
@@ -722,6 +725,7 @@ export class CheckinManager {
             dayKey: todayKey,
             timezone: tz,
             mode: opts.mode,
+            manualFleet,
             completedByDedupKey,
             deps: this.deps.providerDeps ?? (this.deps.now ? { now: this.deps.now } : undefined),
           });
@@ -772,11 +776,11 @@ export class CheckinManager {
     );
     if (!opts.provider) {
       const p = queued.finally(() => {
-        if (this.activeSweeps.get(opts.mode) === p) {
-          this.activeSweeps.delete(opts.mode);
+        if (this.activeSweeps.get(sweepKey) === p) {
+          this.activeSweeps.delete(sweepKey);
         }
       });
-      this.activeSweeps.set(opts.mode, p);
+      this.activeSweeps.set(sweepKey, p);
       return p;
     }
     return queued;

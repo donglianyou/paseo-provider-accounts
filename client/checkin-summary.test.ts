@@ -639,7 +639,7 @@ describe("buildFleetCheckinOverview", () => {
   });
 });
 
-test("a shared row offers one retry on the online host that actually has the login", () => {
+test("a shared TRAE account with only busy and expired logins stays out of the rewards list", () => {
   const record = {
     providerKind: "trae-cn" as const,
     status: "error" as const,
@@ -671,9 +671,9 @@ test("a shared row offers one retry on the online host that actually has the log
       },
     }),
   });
-  expect(overview.accounts).toHaveLength(1);
-  expect(overview.accounts[0]?.claimTarget).toEqual({ serverId: "win", providerId: "traecli" });
-  expect(overview.accounts[0]?.record?.status).toBe("error");
+  expect(overview.accounts).toEqual([]);
+  expect(overview.totalAgents).toBe(0);
+  expect(overview.onlineHostCount).toBe(2);
 });
 
 test("an offline pending copy does not hide the online TRAE retry or select an expired login", () => {
@@ -738,7 +738,7 @@ test("an account with a single online target can be claimed before the first sch
   expect(overview.accounts[0]?.claimTarget).toEqual({ serverId: "mac", providerId: "trae-cn" });
 });
 
-test("unidentified desktops keep separate manual actions until the login is known", () => {
+test("an expired desktop is hidden without suppressing a new uninspected desktop", () => {
   const hosts = ["mac", "win"].map((serverId) => ({ serverId, label: serverId, status: "online" as const }));
   const overview = buildFleetCheckinOverview({
     pluginHostId: "mac",
@@ -763,5 +763,39 @@ test("unidentified desktops keep separate manual actions until the login is know
       agents: [{ providerId: "desktop-trae-cn", label: "TRAE", providerKind: "trae-cn" as const }],
     })),
   });
-  expect(overview.accounts.map((row) => row.claimTarget?.serverId).sort()).toEqual(["mac", "win"]);
+  expect(overview.accounts.map((row) => row.claimTarget?.serverId)).toEqual(["win"]);
+});
+
+test("TRAE rows and totals exclude failed logins but reflect a second desktop once it succeeds", () => {
+  const dayKey = "2026-12-27";
+  const checkedAt = dayKey + "T07:30:00Z";
+  const hosts = ["high", "mac", "idc", "low"].map(serverId => ({ serverId, label: serverId, status: "online" }));
+  const overview = (fixed: boolean) => buildFleetCheckinOverview({
+    hosts, pluginHostId: "high", fleetCatalog: [], todayKey: dayKey,
+    state: makeState({
+      todayKey: dayKey,
+      fleetHosts: Object.fromEntries(hosts.map(({serverId}) => {
+        let status: FleetAccountCheckinEntry["status"] = "auth_expired";
+        if (serverId === "high") status = "already_checked_in";
+        if (serverId === "low") status = fixed ? "claimed" : "error";
+        const record: FleetAccountCheckinEntry = {
+          dayKey, checkedAt, label: "TRAE 国内版", providerId: "desktop-trae-cn", providerKind: "trae-cn",
+          dedupKey: { low: "trae-cn:2", high: "trae-cn:1", mac: "trae-cn:1" }[serverId],
+          status,
+          rewardAmount: 50,
+          ...(serverId === "low" && !fixed ? { message: "当前参与用户太多，请稍后再试", balanceAfter: 123 } : {}),
+        };
+        return [serverId, { serverId, hostLabel: serverId, status: "ok", dayKey, checkedAt, records: [record] }];
+      })),
+    }),
+  });
+  const before = overview(false);
+  expect(before.accounts).toHaveLength(1);
+  expect(before.accounts[0]?.hostLabels).toEqual(["high", "mac"]);
+  expect(before.totalAgents).toBe(1);
+  expect(before.claimedTotals.get("credits")).toBe(50);
+  expect(before.balanceTotals.size).toBe(0);
+  const after = overview(true);
+  expect(after.doneAgents).toBe(2);
+  expect(after.claimedTotals.get("credits")).toBe(100);
 });

@@ -1,5 +1,4 @@
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { prepareDesktopCheckin } from "./trae-checkin-install";
 import { accountListOptions, accountLoadErrorKey, type LoadReason } from "./account-loading";
 import { exportClaudeAuthRpc, importClaudeAuthRpc, type ClaudeSyncedAuth } from "../shared/contracts";
 import { portableLoginEntry } from "../shared/portable-login.mjs";
@@ -2429,7 +2428,6 @@ export function AccountsManagerView({
           activeHostAccounts: accounts,
           currentState: await getCheckinState({}),
           mode,
-          prepareDesktop: prepareDesktopCheckin,
           runLocalCheckin: runCheckin,
           listLocalAccounts: () => listAccounts({ quick: true }),
           ensureRuntime: (serverId) =>
@@ -2467,15 +2465,19 @@ export function AccountsManagerView({
         const failed = uniqueResults.filter(
           (r) => r.status === "error" || r.status === "auth_expired" || r.status === "blocked",
         ).length;
+        const desktopIssues = fleet.hosts.flatMap((item) => item.status !== "ok" ? [] :
+          item.records.filter((r) => r.providerId === "desktop-trae-cn" &&
+            r.status !== "claimed" && r.status !== "already_checked_in" && r.message)
+            .map((r) => item.hostLabel + " · " + r.message));
         toast.show(
-          t("checkin.toastFleetSummary", {
+          [t("checkin.toastFleetSummary", {
             ok: okHosts,
             total: fleet.hosts.length,
             claimed,
             already,
             failed,
-          }),
-          { variant: failed > 0 || okHosts < fleet.hosts.length ? "warning" : "success" },
+          }), ...desktopIssues].join("\n"),
+          { variant: failed > 0 || desktopIssues.length > 0 || okHosts < fleet.hosts.length ? "warning" : "success" },
         );
       } catch (err) {
         toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
