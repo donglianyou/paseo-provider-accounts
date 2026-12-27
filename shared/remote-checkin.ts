@@ -285,6 +285,7 @@ export async function discoverFleetCheckinCatalog(getPaseoClient: ResolveHost, o
 // Both transports must select the same runner while an installation is being
 // updated. Only fall back before starting an operation, never after submitting.
 const REMOTE_CHECKIN_TERMINAL_SCRIPT = `
+if (payload.installOnly && process.platform !== 'win32') return { ok: false, code: 'platform' };
 const fs = require('node:fs');
 const { homedir } = require('node:os');
 const { join } = require('node:path');
@@ -312,11 +313,31 @@ if (payload.replicaOf) {
 }
 const files = [join(dir, 'runtime', 'remote-checkin.mjs')];
 if (enabled && inst?.path) files.push(join(inst.path, 'server', 'remote-checkin.mjs'));
-const desktop = payload.manualFleet && process.platform === 'win32';
+const desktop = (payload.manualFleet || payload.installOnly) && process.platform === 'win32';
+if (payload.installOnly || payload.prepareOnly) {
+  const provider = (cfg.agents?.providers ?? cfg.providers)?.['desktop-trae-cn'];
+  if (!desktop || !provider || provider.enabled === false ||
+      provider.env?.TRAE_CN_STORAGE_PATH || process.env.TRAE_CN_STORAGE_PATH)
+    return payload.installOnly ? { ok: false, code: 'account' } : { prepared: false };
+  // A previous synchronization may have left a stale or broken staged copy.
+  files.reverse();
+}
+const oncePerClick = (mod, run) => payload.setupId && typeof mod.withDesktopSetup === 'function'
+  ? mod.withDesktopSetup(home, payload.setupId, run) : run();
 let runner;
 for (const file of files) {
   if (!fs.existsSync(file)) continue;
-  const mod = await import(pathToFileURL(file).href);
+  const mod = await import(pathToFileURL(file).href).catch(() => null);
+  if (!mod) continue;
+  if (payload.installOnly || payload.prepareOnly) {
+    const method = payload.installOnly ? mod.installTraeDesktop : mod.prepareTraeProbe;
+    if (!mod.supportsTraeColdStart || typeof method !== 'function') continue;
+    runner ??= mod;
+    // Use the installer that can coalesce duplicate probes during an upgrade.
+    if (typeof mod.withDesktopSetup !== 'function') continue;
+    runner = mod;
+    break;
+  }
   if (typeof mod.runRemoteCheckinOnHost !== 'function') continue;
   if (desktop && typeof mod.prepareTraeProbe !== 'function') continue;
   // Prefer a cold-start capable runner, keeping 1.4.10 usable during upgrades.
@@ -325,12 +346,13 @@ for (const file of files) {
 }
 // A startup request is read-only with respect to credits, even for an older
 // runner, a stale account catalog, or an incorrect client platform hint.
+if ((payload.installOnly || payload.prepareOnly) && !runner) return { needsRuntime: true };
+if (payload.installOnly) {
+  return await oncePerClick(runner, () => runner.installTraeDesktop(process.env, false));
+}
 if (payload.prepareOnly) {
-  const provider = (cfg.agents?.providers ?? cfg.providers)?.['desktop-trae-cn'];
-  if (!desktop || !provider || provider.enabled === false ||
-      provider.env?.TRAE_CN_STORAGE_PATH || process.env.TRAE_CN_STORAGE_PATH) return { prepared: false };
-  if (!runner?.supportsTraeColdStart) return { needsRuntime: true };
-  return { prepared: true, ...await runner.prepareTraeProbe(cfg, 'start') };
+  const probe = await oncePerClick(runner, () => runner.prepareTraeProbe(cfg, 'start'));
+  return { prepared: true, ...probe };
 }
 if (runner) {
   if (desktop && !payload.desktopPhase && payload.desktopProbe?.waitingForTrae) {
@@ -713,13 +735,13 @@ export async function runRemoteHostCheckinViaPaseoClient(
 
 async function sendRemoteCheckin(
   client: ReturnType<ResolveHost>,
-  payload: { manualFleet?: boolean; prepareOnly?: boolean; desktopProbe?: DesktopPreparation },
+  payload: { manualFleet?: boolean; prepareOnly?: boolean; installOnly?: boolean; desktopProbe?: DesktopPreparation },
   timeoutMs: number,
   stageError?: unknown,
 ): Promise<unknown> {
-  const { manualFleet, prepareOnly, desktopProbe } = payload;
+  const { manualFleet, prepareOnly, installOnly, desktopProbe } = payload;
   const runViaOneShot = async () => {
-    const isWindows = prepareOnly || !!desktopProbe || await detectRemoteIsWindows(
+    const isWindows = installOnly || prepareOnly || !!desktopProbe || await detectRemoteIsWindows(
       client,
       (await client.config.get()).config as Parameters<typeof detectRemoteIsWindows>[1],
     );
@@ -761,7 +783,7 @@ async function sendRemoteCheckin(
     if (workspaceId && typeof client.terminals?.create === "function") {
       try {
         rawResult = await runRemoteNodeJson<unknown>(client, {
-          name: "provider-accounts-checkin",
+          name: installOnly ? "provider-accounts-install-trae-checkin" : "provider-accounts-checkin",
           script: REMOTE_CHECKIN_TERMINAL_SCRIPT,
           payload,
           timeoutMs,
@@ -791,6 +813,23 @@ async function sendRemoteCheckin(
   return rawResult;
 }
 
+// Both user actions can run without a workspace. Only stage the runtime and
+// retry when the target confirms that it could not run the requested setup.
+export async function runDesktopSetup(
+  resolve: ResolveHost,
+  serverId: string,
+  action: "install" | "start",
+  ensureRuntime: (serverId: string) => Promise<void>,
+): Promise<unknown> {
+  const setupId = action + "-" + randomNonce();
+  const payload = action === "install" ? { installOnly: true, setupId } : { manualFleet: true, prepareOnly: true, setupId };
+  const request = () => sendRemoteCheckin(resolve(serverId), payload, 150_000);
+  const result = await request();
+  if (!z.object({ needsRuntime: z.literal(true) }).safeParse(result).success) return result;
+  await ensureRuntime(serverId);
+  return request();
+}
+
 // Start each configured desktop independently of provider snapshots, runtime
 // transfers and other hosts. Claims still use the ordered, deduplicated sweep.
 async function prepareFleetDesktop(
@@ -808,13 +847,7 @@ async function prepareFleetDesktop(
   if (!isWindowsRemoteConfig(hints) && !(await detectRemoteIsWindows(client, hints))) return;
   desktops.add(serverId);
   report?.(serverId, "sending");
-  const start = () => sendRemoteCheckin(resolve(serverId), { manualFleet: true, prepareOnly: true }, 150_000);
-  let result = await start();
-  // Only repeat startup when the target confirms it could not run any setup.
-  if (z.object({ needsRuntime: z.literal(true) }).safeParse(result).success) {
-    await ensureRuntime(serverId);
-    result = await start();
-  }
+  const result = await runDesktopSetup(resolve, serverId, "start", ensureRuntime);
   const probe = DesktopPreparationSchema.safeParse(result).data;
   if (!probe) report?.(serverId, "retrying");
   else if (probe.error) report?.(serverId, { error: probe.error });

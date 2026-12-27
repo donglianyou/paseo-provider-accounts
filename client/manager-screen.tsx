@@ -599,7 +599,7 @@ export function AccountsManagerView({
     [host.id, getRuntimeBundle],
   );
 
-  const ensureResetRuntime = useCallback(
+  const ensureHostRuntime = useCallback(
     (id: string) => ensureRemoteRuntime(id, { forceWhenPluginEnabled: true }),
     [ensureRemoteRuntime],
   );
@@ -3111,6 +3111,7 @@ export function AccountsManagerView({
           inspectingFleet={inspectingFleetCheckin}
           runningFleet={runningFleetCheckin}
           desktopProgress={desktopProgress}
+          ensureRuntime={ensureHostRuntime}
           compact={compact}
           theme={theme}
           onToggleGlobal={(enabled) => void handleUpdateCheckinSettings({ enabled })}
@@ -3211,7 +3212,7 @@ export function AccountsManagerView({
               hostHome={data?.hostHome ?? ""}
               pluginHostId={host.id}
               activeHostId={activeHost.serverId}
-              ensureRuntime={ensureResetRuntime}
+              ensureRuntime={ensureHostRuntime}
               readQuota={readQuotaForActiveHost}
               openQuotaOnHost={undefined}
               initialQuota={isLocalPluginHost && account.id === pendingQuotaProvider}

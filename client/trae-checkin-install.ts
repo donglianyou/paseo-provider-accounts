@@ -1,43 +1,81 @@
 import { getPaseoClient } from "@getpaseo/plugin/client";
-import { runRemoteNodeJson } from "../shared/remote-node";
-import type { FleetCheckinHostCatalog } from "../shared/remote-checkin";
+import { z } from "zod";
+import type { Translate } from "./messages";
+import { isTransientHostError } from "../shared/remote-exec";
+import { runDesktopSetup, type FleetCheckinHostCatalog } from "../shared/remote-checkin";
 
-// The VSIX stays on the target, alongside the standalone check-in runner.
-export const installScript = String.raw`
-if (process.platform !== "win32") return false;
-const path = require("node:path");
-const home = process.env.PASEO_HOME?.trim() || path.join(require("node:os").homedir(), ".paseo");
-const config = JSON.parse(await require("node:fs/promises").readFile(path.join(home, "config.json"), "utf8"));
-const account = (config.agents?.providers ?? config.providers)?.["desktop-trae-cn"];
-if (!account || account.enabled === false || account.env?.TRAE_CN_STORAGE_PATH || process.env.TRAE_CN_STORAGE_PATH) return false;
-const inst = config.plugins?.["provider-accounts"];
-const files = [path.join(home, "plugin-data", "provider-accounts", "runtime", "remote-checkin.mjs")];
-if (config.pluginsEnabled !== false && inst?.enabled !== false && inst?.path)
-  files.push(path.join(inst.path, "server", "remote-checkin.mjs"));
-for (const file of files) {
-  if (!require("node:fs").existsSync(file)) continue;
-  const mod = await import(require("node:url").pathToFileURL(file).href);
-  if (typeof mod.installTraeDesktop === "function")
-    return (await mod.installTraeDesktop(process.env)).ok;
-}
-return false;
-`;
+const InstallReply = z.discriminatedUnion("ok", [
+  z.object({ ok: z.literal(true), version: z.string().regex(/^\d+\.\d+\.\d+$/).optional() }),
+  z.object({
+    ok: z.literal(false),
+    code: z.enum(["platform", "account"]).optional(),
+    message: z.string().max(220).optional(),
+  }),
+]);
+
+export type DesktopInstallResult =
+  | { ok: true; version?: string }
+  | { ok: false; code: "platform" | "account" | "runtime" | "timeout" | "permission" |
+      "node" | "offline" | "transport" | "desktop"; message?: string };
 
 export function desktopTargets(catalog: readonly FleetCheckinHostCatalog[]) {
-  return catalog.filter((host) =>
+  const online = catalog.filter((host) =>
     host.hostStatus === "online" && host.agents.some((agent) => agent.providerId === "desktop-trae-cn"),
   );
+  return [...new Map(online.map((host) => [host.serverId, host])).values()];
 }
 
-export async function installDesktopCheckin(host: FleetCheckinHostCatalog): Promise<boolean> {
+// Transport exceptions can contain the full command line or provider environment.
+// Show only the failure category. The desktop runner returns its own safe message.
+function transportFailure(error: unknown): DesktopInstallResult {
+  const message = error instanceof Error ? error.message : String(error);
+  if (isTransientHostError(error)) return { ok: false, code: "offline" };
+  if (/timed? ?out|ETIMEDOUT|deadline/i.test(message)) return { ok: false, code: "timeout" };
+  if (/access denied|permission|EACCES|EPERM|forbidden/i.test(message)) return { ok: false, code: "permission" };
+  if (/node(\.exe)?.{0,30}(not found|ENOENT|not recognized)|ENOENT.*node/i.test(message))
+    return { ok: false, code: "node" };
+  return { ok: false, code: "transport" };
+}
+
+export async function installDesktopCheckin(
+  host: FleetCheckinHostCatalog,
+  ensureRuntime: (serverId: string) => Promise<void>,
+): Promise<DesktopInstallResult> {
+  let staging = false;
   try {
-    return await runRemoteNodeJson<boolean>(getPaseoClient(host.serverId), {
-      name: "provider-accounts-install-trae-checkin",
-      script: installScript,
-      payload: {},
-      timeoutMs: 150000,
-    }) === true;
-  } catch {
-    return false;
+    const result = await runDesktopSetup(getPaseoClient, host.serverId, "install", async (id) => {
+      staging = true;
+      await ensureRuntime(id);
+      staging = false;
+    });
+    if (z.object({ needsRuntime: z.literal(true) }).safeParse(result).success)
+      return { ok: false, code: "runtime" };
+    const reply = InstallReply.safeParse(result);
+    if (!reply.success) return { ok: false, code: "transport" };
+    if (reply.data.ok) return reply.data;
+    return { ok: false, code: reply.data.code ?? "desktop", message: reply.data.message };
+  } catch (error) {
+    return staging ? { ok: false, code: "runtime" } : transportFailure(error);
   }
+}
+
+export function formatDesktopInstall(hosts: string, result: DesktopInstallResult | undefined, t: Translate) {
+  if (!result) return t("checkin.traeInstalling", { hosts });
+  if (result.ok) {
+    const version = result.version ? " v" + result.version : "";
+    return t("checkin.traeInstalled", { hosts, version });
+  }
+  const messages = {
+    account: "checkin.traeInstallAccount",
+    platform: "checkin.traeInstallPlatform",
+    runtime: "checkin.traeInstallRuntime",
+    timeout: "checkin.traeInstallTimeout",
+    permission: "checkin.traeInstallPermission",
+    node: "checkin.traeInstallNode",
+    offline: "checkin.traeInstallOffline",
+    transport: "checkin.traeInstallTransport",
+    desktop: "checkin.traeInstallDesktop",
+  } as const;
+  const reason = result.message || t(messages[result.code]);
+  return t("checkin.traeInstallFailed", { hosts, reason });
 }

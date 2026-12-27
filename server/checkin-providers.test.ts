@@ -1,6 +1,6 @@
 import { createServer } from "node:net";
 import { once } from "node:events";
-import { installTraeDesktop, prepareTraeProbe, runRemoteCheckin, runRemoteCheckinOnHost, type RemoteCheckinDeps } from "./remote-checkin.mjs";
+import { withDesktopSetup, installTraeDesktop, prepareTraeProbe, runRemoteCheckin, runRemoteCheckinOnHost, type RemoteCheckinDeps } from "./remote-checkin.mjs";
 import { createCipheriv, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -1083,6 +1083,42 @@ async function makeDesktopInstallation(root: string, applicationName = "trae-cn"
   await writeFile(path.join(app, "product.json"), JSON.stringify({ applicationName }));
   return exe;
 }
+
+test("two provider probes for a single install share one result, but a new click rechecks", async () => {
+  const home = await makeTempDir("trae-setup-dedup-");
+  const install = vi.fn(async () => ({ ok: true, version: "1.2.1" }));
+  const results = await Promise.all([
+    withDesktopSetup(home, "install-first", install),
+    withDesktopSetup(home, "install-first", install),
+  ]);
+  expect(results).toEqual([{ ok: true, version: "1.2.1" }, { ok: true, version: "1.2.1" }]);
+  expect(install).toHaveBeenCalledOnce();
+  await withDesktopSetup(home, "install-second", install);
+  await withDesktopSetup(home, "install-first", install);
+  expect(install).toHaveBeenCalledTimes(2);
+});
+
+test("desktop install reports CLI failures without exposing arguments or login data", async () => {
+  const home = await makeTempDir("trae-error-");
+  const exe = await makeDesktopInstallation(path.join(home, "Trae CN"));
+  const env = { SYSTEMROOT: "C:\\Windows", LOCALAPPDATA: home };
+  for (const [error, expected] of [
+    [{ code: "EACCES" }, "权限不足"],
+    [{ killed: true }, "超时"],
+    [{ code: 1, stderr: "Extension not compatible" }, "升级"],
+    [{ code: 2 }, "退出码 2"],
+  ] as const) {
+    const result = await installTraeDesktop(env, false, async (file, args) => {
+      if (file.endsWith("powershell.exe")) return { stdout: exe };
+      if (args[1] === "--list-extensions") return { stdout: "" };
+      throw Object.assign(new Error("private-command"), { stdout: "token=secret", ...error });
+    });
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("安装签到扩展");
+    expect(result.message).toContain(expected);
+    expect(result.message).not.toMatch(/private-command|secret/);
+  }
+});
 
 test("a closed desktop starts from the default location, waits for the IDE and claims once", async () => {
   const home = await makeTempDir("trae-slow-host-");

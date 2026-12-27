@@ -2206,7 +2206,8 @@ foreach ($base in 'HKCU:\Software', 'HKLM:\Software', 'HKLM:\Software\WOW6432Nod
 `;
 
 async function findTraeDesktop(procEnv, run) {
-  const { stdout } = await run(path.join(procEnv.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+  const systemRoot = procEnv.SystemRoot || procEnv.SYSTEMROOT || procEnv.windir;
+  const { stdout } = await run(path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
     ["-NoProfile", "-NonInteractive", "-Command", locateTrae],
     { windowsHide: true, timeout: 15000 });
   if (stdout.trim() === "no-desktop") return { noDesktop: true };
@@ -2229,8 +2230,22 @@ async function findTraeDesktop(procEnv, run) {
 }
 
 function currentBridgeVersion(output) {
-  const m = /^paseo-local\.trae-cn-desktop@(\d+)\.(\d+)\.(\d+)\s*$/im.exec(output);
-  return m && (+m[1] > 1 || (+m[1] === 1 && (+m[2] > 2 || (+m[2] === 2 && +m[3] >= 1))));
+  const m = /^\s*paseo-local\.trae-cn-desktop@(\d+)\.(\d+)\.(\d+)\s*$/im.exec(output);
+  if (!m || +m[1] < 1 || (+m[1] === 1 && (+m[2] < 2 || (+m[2] === 2 && +m[3] < 1)))) return;
+  return m.slice(1).join(".");
+}
+
+function desktopSetupError(stage, error) {
+  // Never forward CLI arguments, profile paths or raw command output.
+  const prefix = "TRAE CN " + stage;
+  if (error?.killed || error?.code === "ETIMEDOUT") return prefix + "超时，请稍后重试。";
+  const output = String(error?.stderr || "") + " " + String(error?.stdout || "");
+  if (["EPERM", "EACCES"].includes(error?.code) || /access is denied|permission denied|拒绝访问/i.test(output))
+    return prefix + "失败，权限不足。请用登录 TRAE CN 的 Windows 用户运行 Paseo。";
+  if (/not compatible|incompatible|不兼容/i.test(output)) return prefix + "失败，请升级 TRAE CN 桌面版。";
+  if (error?.code === "ENOENT") return prefix + "失败，找不到所需的程序或文件。";
+  const code = Number.isInteger(error?.code) ? "（退出码 " + error.code + "）" : "";
+  return prefix + "失败" + code + "，请检查桌面程序和扩展状态。";
 }
 
 async function installBridge(cli) {
@@ -2261,19 +2276,21 @@ export async function installTraeDesktop(procEnv, activate = false, run = execFi
     });
     stage = "检查扩展版本";
     const installed = async () => currentBridgeVersion((await cli("--list-extensions", "--show-versions")).stdout);
-    if (!(await installed())) {
+    let version = await installed();
+    if (!version) {
       stage = "安装签到扩展";
       await installBridge(cli);
       stage = "验证签到扩展";
-      if (!(await installed())) return { ok: false, message: "TRAE CN 未加载签到扩展，请检查扩展是否已安装并启用。" };
+      version = await installed();
+      if (!version) return { ok: false, message: "安装后未检测到 TRAE CN 签到扩展 1.2.1 或更高版本。" };
     }
     if (activate) {
       stage = "打开新窗口";
       await cli("--new-window");
     }
-    return { ok: true };
-  } catch {
-    return { ok: false, message: "TRAE CN " + stage + "失败，请检查桌面程序和扩展状态。" };
+    return { ok: true, version };
+  } catch (error) {
+    return { ok: false, message: desktopSetupError(stage, error) };
   }
 }
 
@@ -3164,10 +3181,30 @@ async function lockOwnerGone(lock) {
 }
 
 export async function withCheckinLock(home, run) {
+  return withHostLock(home, "checkin.lock", 15_000, run);
+}
+
+// Registering a temporary provider and refreshing its snapshot can start two
+// processes. Keep a bounded set of receipts so late probes do not reinstall or
+// open a second window. A new manual request always rechecks the current IDE.
+export async function withDesktopSetup(home, requestId, run) {
+  return withHostLock(home, "trae-setup.lock", 135_000, async () => {
+    const file = path.join(home, "plugin-data", "provider-accounts", "trae-setup.json");
+    const recent = await readJsonFile(file);
+    const entries = Array.isArray(recent?.entries) ? recent.entries.slice(-8) : [];
+    const existing = entries.find((entry) => entry?.id === requestId);
+    if (existing) return existing.result;
+    const result = await run();
+    await writeJsonAtomic(file, { entries: [...entries.slice(-7), { id: requestId, result }] });
+    return result;
+  });
+}
+
+async function withHostLock(home, name, timeoutMs, run) {
   const dir = path.join(home, "plugin-data", "provider-accounts");
   await mkdir(dir, { recursive: true, mode: 0o700 });
-  const lock = path.join(dir, "checkin.lock");
-  const deadline = Date.now() + 15000;
+  const lock = path.join(dir, name);
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
       await writeFile(lock, String(process.pid), { flag: "wx", mode: 0o600 });
@@ -3259,6 +3296,10 @@ async function writeReceipt(file, records, result) {
   )
     return;
   records[result.providerId] = result;
+  await writeJsonAtomic(file, records);
+}
+
+async function writeJsonAtomic(file, records) {
   const tmp = file + "." + process.pid + ".tmp";
   try {
     await writeFile(tmp, JSON.stringify(records), { mode: 0o600 });

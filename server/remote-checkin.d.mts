@@ -42,6 +42,7 @@ export function runRemoteCheckin(
   deps?: RemoteCheckinDeps,
 ): Promise<FleetAccountCheckinEntry[]>;
 
+export function withDesktopSetup<T>(home: string, requestId: string, run: () => Promise<T>): Promise<T>;
 export function withCheckinLock<T>(home: string, run: () => Promise<T>): Promise<T>;
 export function runRemoteCheckinOnHost(
   home: string,
@@ -68,7 +69,7 @@ export function installTraeDesktop(
   procEnv: NodeJS.ProcessEnv,
   activate?: boolean,
   run?: DesktopExec,
-): Promise<{ ok: boolean; message?: string }>;
+): Promise<{ ok: boolean; version?: string; message?: string }>;
 
 export function prepareTraeProbe(
   config: Record<string, unknown>,

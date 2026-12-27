@@ -620,7 +620,7 @@ describe("remote check-in client & standalone runner", () => {
     expect(copy?.message ?? "").not.toContain("Already checked in");
   });
 
-  test.each(["terminal", "provider", "outdated"])("%s starts the target desktop once before claiming", async (transport) => {
+  test.each(["terminal", "provider", "outdated", "terminal-unavailable"])("%s verifies installation without claiming and starts the desktop only on a fleet claim", async (transport) => {
     const home = await makeTempDir("checkin-desktop-transport-");
     const installed = path.join(home, "current");
     const events = path.join(home, "events");
@@ -635,6 +635,10 @@ describe("remote check-in client & standalone runner", () => {
       "import {appendFileSync} from 'node:fs';",
       "const log = (event) => appendFileSync(" + JSON.stringify(events) + ", event + '\\n');",
       "export const supportsTraeColdStart = true;",
+      "export function installTraeDesktop(_, activate) {",
+      " if (activate !== false) throw Error('install-only must not open a window');",
+      " log('install'); return {ok: true, version: '1.2.1'};",
+      "}",
       "export function prepareTraeProbe(_, phase) { log(phase); return { waitingForTrae: phase === 'start' }; }",
       "export function runRemoteCheckinOnHost(_, payload) {",
       " if (payload.prepareOnly || !payload.manualFleet || payload.desktopProbe?.waitingForTrae !== false) throw Error('premature claim');",
@@ -680,6 +684,10 @@ describe("remote check-in client & standalone runner", () => {
       });
       mockClient.config.patch.mockRejectedValue(new Error("unexpected transport fallback"));
     } else {
+      if (transport === "terminal-unavailable") {
+        mockClient.workspaces.list.mockResolvedValue({ entries: [{ id: "stale", workspaceDirectory: "C:\\work" }] });
+        mockClient.terminals.create.mockRejectedValue(new Error("The workspace is unavailable"));
+      }
       let entry: { provider: string; error: string } | null = null;
       mockClient.config.patch.mockImplementation(async (patch: {
         providers?: Record<string, { env: Record<string, string>; command: string[] }>;
@@ -693,6 +701,17 @@ describe("remote check-in client & standalone runner", () => {
       });
       mockClient.providers.snapshot.mockImplementation(async () => ({ entries: entry ? [entry] : [] }));
     }
+    const { installDesktopCheckin } = await import("./trae-checkin-install");
+    const host = {
+      serverId: "low", hostLabel: "Low", hostStatus: "online", relayUnconfiguredCount: 0,
+      agents: [{ providerId: "desktop-trae-cn", label: "TRAE", providerKind: "trae-cn" as const }],
+    };
+    const setup = await installDesktopCheckin(host, ensureRuntime);
+    expect(setup).toEqual({ ok: true, version: "1.2.1" });
+    expect(await readFile(events, "utf8")).toBe("install\n");
+    if (transport !== "terminal") {
+      expect(mockClient.config.patch).toHaveBeenLastCalledWith({ removeProviders: [expect.stringMatching(/^paseo-checkin-/)] });
+    }
     const progress = vi.fn();
     const fleet = await runFleetCheckin({
       hosts: [{ serverId: "low", label: "Low", status: "online" }],
@@ -705,8 +724,81 @@ describe("remote check-in client & standalone runner", () => {
     expect(fleet.hosts[0]?.status, fleet.hosts[0]?.error).toBe("ok");
     expect(fleet.allResults[0]?.rewardAmount).toBe(50);
     expect(ensureRuntime).toHaveBeenCalledTimes(transport === "outdated" ? 1 : 0);
-    expect(await readFile(events, "utf8")).toBe("start\nwait\nclaim\n");
+    expect(await readFile(events, "utf8")).toBe("install\nstart\nwait\nclaim\n");
     expect(progress.mock.calls).toEqual([["low", "sending"], ["low", "waiting"]]);
+  });
+
+  test("install-only checks the actual host, selects a current installer and preserves safe errors", async () => {
+    const { installDesktopCheckin } = await import("./trae-checkin-install");
+    const host = {
+      serverId: "win", hostLabel: "PC", hostStatus: "online", relayUnconfiguredCount: 0,
+      agents: [{ providerId: "desktop-trae-cn", label: "TRAE", providerKind: "trae-cn" as const }],
+    };
+    const home = await makeTempDir("install-checkin-");
+    const installed = path.join(home, "plugin");
+    const staged = path.join(home, "plugin-data", "provider-accounts", "runtime");
+    const config = (enabled: boolean) => writeFile(path.join(home, "config.json"), JSON.stringify({
+      agents: { providers: { "desktop-trae-cn": { enabled } } },
+      plugins: { "provider-accounts": { enabled: true, path: installed } },
+    }));
+    await mkdir(path.join(installed, "server"), { recursive: true });
+    await mkdir(staged, { recursive: true });
+    const old = path.join(installed, "server", "remote-checkin.mjs");
+    const current = path.join(staged, "remote-checkin.mjs");
+    await writeFile(old, [
+      "export const supportsTraeColdStart = true;",
+      "export function installTraeDesktop() { return { ok: true, version: '1.2.1' }; }",
+    ].join("\n"));
+    await writeFile(current, [
+      "export const supportsTraeColdStart = true;",
+      "export const withDesktopSetup = (_, id, run) => id.startsWith('install-') && run();",
+      "export const installTraeDesktop = () => ({ ok: false, message: 'TRAE CN install denied' });",
+    ].join("\n"));
+    let platform = "win32";
+    let entry: { provider: string; error: string } | null = null;
+    mockClient.config.patch.mockImplementation(async (patch: {
+      providers?: Record<string, { env: Record<string, string>; command: string[] }>;
+    }) => {
+      for (const [provider, item] of Object.entries(patch.providers ?? {})) {
+        const script = "Object.defineProperty(process, 'platform', {value:" + JSON.stringify(platform) + "});" + item.command.at(-1);
+        const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+          env: { ...item.env, PASEO_HOME: home }, encoding: "utf8", timeout: 5000,
+        });
+        entry = { provider, error: result.stderr };
+      }
+    });
+    mockClient.providers.snapshot.mockImplementation(async () => ({ entries: entry ? [entry] : [] }));
+    const stage = vi.fn(async () => undefined);
+    await config(false);
+    expect(await installDesktopCheckin(host, stage)).toMatchObject({ ok: false, code: "account" });
+    await config(true);
+    platform = "linux";
+    expect(await installDesktopCheckin(host, stage)).toMatchObject({ ok: false, code: "platform" });
+    platform = "win32";
+    expect(await installDesktopCheckin(host, stage)).toEqual({
+      ok: false, code: "desktop", message: "TRAE CN install denied",
+    });
+    await writeFile(current, "throw new Error('invalid staged module')");
+    expect(await installDesktopCheckin(host, stage)).toEqual({ ok: true, version: "1.2.1" });
+    expect(stage).not.toHaveBeenCalled();
+    await rm(old);
+    expect(await installDesktopCheckin(host, stage)).toEqual({ ok: false, code: "runtime" });
+    expect(stage).toHaveBeenCalledOnce();
+  });
+
+  test("failed desktop transports report the cause without displaying raw commands", async () => {
+    const { installDesktopCheckin } = await import("./trae-checkin-install");
+    const host = { serverId: "pc", hostLabel: "PC", hostStatus: "online", relayUnconfiguredCount: 0, agents: [] };
+    for (const [error, code] of [
+      ["Paseo host is disconnected", "offline"],
+      ["spawn node.exe ENOENT", "node"],
+      ["Permission denied", "permission"],
+      ["Timed out waiting for provider", "timeout"],
+      ["Unknown problem", "transport"],
+    ]) {
+      mockClient.config.patch.mockRejectedValue(new Error(error + " token=do-not-display"));
+      expect(await installDesktopCheckin(host, vi.fn())).toEqual({ ok: false, code });
+    }
   });
 
   test("manual fleet sends desktop startup before local and slow hosts finish, and saves the desktop result early", async () => {
@@ -2019,7 +2111,7 @@ test("a delayed scheduler respects TRAE congestion observed by the local daemon"
 });
 
 test("desktop extension setup only targets online hosts with the desktop provider", async () => {
-  const { desktopTargets, installScript } = await import("./trae-checkin-install");
+  const { desktopTargets } = await import("./trae-checkin-install");
   const host = {
     serverId: "pc", hostLabel: "PC", hostStatus: "online", relayUnconfiguredCount: 0,
     agents: [{ providerId: "desktop-trae-cn", label: "TRAE", providerKind: "trae-cn" as const }],
@@ -2027,8 +2119,5 @@ test("desktop extension setup only targets online hosts with the desktop provide
   expect(desktopTargets([host, { ...host, hostStatus: "offline" }, {
     ...host, agents: [{ ...host.agents[0]!, providerId: "trae-cli" }],
   }])).toEqual([host]);
-  const execute = new Function("process", "require", "payload", "return (async () => {" + installScript + "})()");
-  const load = vi.fn();
-  expect(await execute({ platform: "linux" }, load, "")).toBe(false);
-  expect(load).not.toHaveBeenCalled();
+  expect(desktopTargets([host, host])).toEqual([host]);
 });

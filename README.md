@@ -21,7 +21,13 @@ Open **Accounts** from the Paseo sidebar or **Provider accounts and relays** fro
 Sign in to TRAE CN once on each Windows host with an enabled `desktop-trae-cn` account.
 You can then close the IDE. Keep Paseo running in the same signed-in Windows session.
 
-Choose **Check in all hosts** in Provider Accounts 1.4.12. The app sends startup
+In Provider Accounts 1.4.13 you can also choose **Install TRAE check-in on all
+PCs** to install or verify the extension without checking in or opening a
+window. Each host reports its installed version or the step that failed.
+The installer uses a temporary provider when no workspace terminal is available.
+Repeated probes for the same click share the result.
+
+Choose **Check in all hosts** to collect rewards. The app sends startup
 requests to online Windows desktops in parallel before other hosts finish their
 check-ins. The panel shows which hosts have acknowledged startup. Keep the app
 connected until the results appear. Each host's result is saved as it finishes.

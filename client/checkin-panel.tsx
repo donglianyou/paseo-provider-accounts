@@ -15,7 +15,12 @@ import {
 } from "./checkin-summary";
 import { messages, type Translate } from "./messages";
 import type { DesktopProgress, FleetCheckinHostCatalog, FleetHostEntryLike } from "./remote-checkin";
-import { desktopTargets, installDesktopCheckin } from "./trae-checkin-install";
+import {
+  desktopTargets,
+  formatDesktopInstall,
+  installDesktopCheckin,
+  type DesktopInstallResult,
+} from "./trae-checkin-install";
 import { ActionButton, MetaChip, StatusPill, type PillTone } from "./ui-kit";
 
 const panelStyles = StyleSheet.create({
@@ -345,6 +350,7 @@ export interface CheckinPanelProps {
   inspectingFleet: boolean;
   runningFleet: boolean;
   desktopProgress: Record<string, DesktopProgress>;
+  ensureRuntime: (serverId: string) => Promise<void>;
   compact: boolean;
   theme: PluginTheme;
   onToggleGlobal: (enabled: boolean) => void;
@@ -466,6 +472,7 @@ export function CheckinPanel({
   inspectingFleet,
   runningFleet,
   desktopProgress,
+  ensureRuntime,
   compact,
   theme,
   onToggleGlobal,
@@ -570,23 +577,19 @@ export function CheckinPanel({
     retrying: t("checkin.traeRetrying"),
   };
   const [installing, setInstalling] = useState(false);
-  const [installResult, setInstallResult] = useState("");
+  const [installResults, setInstallResults] = useState<Record<string, DesktopInstallResult>>({});
   const installDesktops = useCallback(async () => {
     setInstalling(true);
-    setInstallResult("");
+    setInstallResults({});
     try {
-      const results = await Promise.all(desktops.map(installDesktopCheckin));
-      const names = (ok: boolean) => desktops.filter((_, i) => results[i] === ok).map((host) => host.hostLabel).join(", ");
-      const success = names(true);
-      const failed = names(false);
-      setInstallResult([
-        success && t("checkin.traeInstalled", { hosts: success }),
-        failed && t("checkin.traeInstallFailed", { hosts: failed }),
-      ].filter(Boolean).join(" "));
+      await Promise.all(desktops.map(async (host) => {
+        const result = await installDesktopCheckin(host, ensureRuntime);
+        setInstallResults((prev) => ({ ...prev, [host.serverId]: result }));
+      }));
     } finally {
       setInstalling(false);
     }
-  }, [desktops, t]);
+  }, [desktops, ensureRuntime]);
   const anyBusy = installing || savingSettings || inspectingFleet || runningFleet || runningAccount;
 
   let pillLabel = t("checkin.paused");
@@ -836,11 +839,15 @@ export function CheckinPanel({
               </Text>
             );
           })}
-          {installResult ? (
-            <Text accessibilityLanguage={locale} style={resultStyle}>
-              {installResult}
-            </Text>
-          ) : null}
+          {desktops.map((host) => {
+            const result = installResults[host.serverId];
+            if (!result && !installing) return null;
+            return (
+              <Text key={host.serverId} accessibilityLanguage={locale} style={resultStyle}>
+                {formatDesktopInstall(host.hostLabel, result, t)}
+              </Text>
+            );
+          })}
           {isLocalHost && showTimeError ? (
             <Text
               accessibilityLanguage={locale}
