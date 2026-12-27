@@ -62,6 +62,8 @@ type DesktopExec = (exe: string, args: string[], opts: {
   env?: NodeJS.ProcessEnv; windowsHide: boolean; timeout: number;
 }) => Promise<{ stdout: string }>;
 
+export const supportsTraeColdStart: true;
+
 export function installTraeDesktop(
   procEnv: NodeJS.ProcessEnv,
   activate?: boolean,

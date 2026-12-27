@@ -1049,10 +1049,14 @@ test("local and fleet TRAE desktop check-in use the IDE and never retry a lost c
       platform: "win32" as const,
       env: { APPDATA: root, LOCALAPPDATA: root },
       httpRequest,
+      desktopExec: vi.fn(async () => ({ stdout: "" })),
     };
     const ctx = { account, config: {}, dayKey: "2026-12-27", timezone: "Asia/Shanghai", deps };
     expect(await executeAccountCheckin({ ...ctx, mode: "inspect" })).toMatchObject({ status: "pending" });
-    const payload = { dayKey: ctx.dayKey, accounts: [{ ...account }], mode: "claim" as const };
+    const payload = {
+      dayKey: ctx.dayKey, accounts: [{ ...account }], mode: "claim" as const,
+      manualFleet: true, providers: { [account.id]: { enabled: true } },
+    };
     expect((await runRemoteCheckin(payload, deps))[0]).toMatchObject({
       status: "claimed", rewardAmount: 50, rewardUnit: "credits", dedupKey: "trae-cn:42",
     });
@@ -1064,13 +1068,25 @@ test("local and fleet TRAE desktop check-in use the IDE and never retry a lost c
     }, deps))[0]).toMatchObject({ status: "error", awaitingConfirmation: true });
     expect(modes).toEqual(["inspect", "claim", "claim", "inspect"]);
     expect(httpRequest).not.toHaveBeenCalled();
+    expect(deps.desktopExec).not.toHaveBeenCalled();
   } finally {
     server.close();
   }
 });
 
-test("a slow desktop starts inside the host sweep, waits for the IDE and claims once", async () => {
+async function makeDesktopInstallation(root: string, applicationName = "trae-cn") {
+  const app = path.join(root, "resources", "app");
+  await mkdir(path.join(app, "out"), { recursive: true });
+  const exe = path.join(root, "Trae CN.exe");
+  await writeFile(exe, "");
+  await writeFile(path.join(app, "out", "cli.js"), "");
+  await writeFile(path.join(app, "product.json"), JSON.stringify({ applicationName }));
+  return exe;
+}
+
+test("a closed desktop starts from the default location, waits for the IDE and claims once", async () => {
   const home = await makeTempDir("trae-slow-host-");
+  await makeDesktopInstallation(path.join(home, "Programs", "Trae CN"));
   const id = randomUUID();
   const token = randomUUID();
   const dir = path.join(home, "Paseo", "trae-cn", "checkin");
@@ -1087,7 +1103,7 @@ test("a slow desktop starts inside the host sweep, waits for the IDE and claims 
       expect(req.token).toBe(token);
       requests.push(req.mode);
       let status = req.mode === "inspect" ? "pending" : "claimed";
-      if (requests.length === 1) status = "error";
+      if (requests.length <= 6) status = "error";
       socket.end(JSON.stringify({ status, credits: 50 }));
     });
   });
@@ -1099,14 +1115,14 @@ test("a slow desktop starts inside the host sweep, waits for the IDE and claims 
     platform: "win32",
     httpRequest,
     desktopExec: async (exe, args) => {
-      if (exe.endsWith("powershell.exe")) return { stdout: "D:\\Programs\\Trae CN\\Trae CN.exe" };
+      if (exe.endsWith("powershell.exe")) return { stdout: "" };
       if (args[1] === "--list-extensions") return { stdout: "paseo-local.trae-cn-desktop@" + version };
       actions.push(args[1]!);
       if (args[1] === "--install-extension") version = "1.2.1";
       return { stdout: "" };
     },
     sleep: async () => {
-      if (++ticks !== 32) return;
+      if (++ticks !== 75) return;
       server.listen("\\\\.\\pipe\\paseo-trae-" + id);
       await once(server, "listening");
       await writeFile(path.join(dir, id + ".json"), JSON.stringify({ id, token }));
@@ -1116,7 +1132,7 @@ test("a slow desktop starts inside the host sweep, waits for the IDE and claims 
     const [record] = await runRemoteCheckinOnHost(home, payload, deps);
     expect(record).toMatchObject({ status: "claimed", rewardAmount: 50 });
     expect(actions).toEqual(["--install-extension", "--new-window"]);
-    expect(requests).toEqual(["inspect", "inspect", "claim"]);
+    expect(requests).toEqual([...Array(7).fill("inspect"), "claim"]);
     expect(httpRequest).not.toHaveBeenCalled();
   } finally {
     server.close();
@@ -1149,24 +1165,63 @@ test("manual desktop failures are actionable and never fall back to a second HTT
   expect(desktopExec).not.toHaveBeenCalled();
 });
 
-test("desktop setup does not downgrade an existing extension or close windows", async () => {
-  const actions: string[] = [];
-  const setup = await installTraeDesktop({ SystemRoot: "C:\\Windows" }, true, async (exe, args) => {
-    if (exe.endsWith("powershell.exe")) return { stdout: "D:\\Programs\\Trae CN\\Trae CN.exe" };
-    actions.push(args[1]!);
+test("desktop setup uses only the CN installation and keeps the signed-in profile and windows", async () => {
+  const home = await makeTempDir("trae-custom-");
+  const other = await makeDesktopInstallation(path.join(home, "Other"), "trae");
+  const cn = await makeDesktopInstallation(path.join(home, "应用", "Trae CN"));
+  const env = {
+    SystemRoot: "C:\\Windows",
+    APPDATA: home,
+    VSCODE_DEV: "1",
+    VSCODE_IPC_HOOK_CLI: "unrelated-editor",
+  };
+  const actions: { exe: string; args: string[]; env?: NodeJS.ProcessEnv }[] = [];
+  const setup = await installTraeDesktop(env, true, async (exe, args, options) => {
+    if (exe.endsWith("powershell.exe")) return { stdout: [other, '"' + cn + '"'].join("\r\n") };
+    actions.push({ exe, args, env: options.env });
     return { stdout: "paseo-local.trae-cn-desktop@2.0.0" };
   });
   expect(setup.ok).toBe(true);
-  expect(actions).toEqual(["--list-extensions", "--new-window"]);
+  const cli = path.join(path.dirname(cn), "resources", "app", "out", "cli.js");
+  const profile = { SystemRoot: env.SystemRoot, APPDATA: home, ELECTRON_RUN_AS_NODE: "1" };
+  expect(actions).toEqual([
+    { exe: cn, args: [cli, "--list-extensions", "--show-versions"], env: profile },
+    { exe: cn, args: [cli, "--new-window"], env: profile },
+  ]);
+  expect(env.VSCODE_DEV).toBe("1");
+});
+
+test("install-only setup finds a system installation without opening a window", async () => {
+  const home = await makeTempDir("trae-system-");
+  const cn = await makeDesktopInstallation(path.join(home, "Trae CN"));
+  const actions: string[] = [];
+  const setup = await installTraeDesktop({ SystemRoot: "C:\\Windows", ProgramFiles: home }, false,
+    async (exe, args) => {
+      if (exe === cn) actions.push(args[1]!);
+      return { stdout: exe === cn ? "paseo-local.trae-cn-desktop@1.2.1" : "" };
+    },
+  );
+  expect(setup.ok).toBe(true);
+  expect(actions).toEqual(["--list-extensions"]);
+});
+
+test("a non-interactive Windows service cannot launch TRAE into session zero", async () => {
+  const home = await makeTempDir("trae-no-session-");
+  await makeDesktopInstallation(path.join(home, "Programs", "Trae CN"));
+  const run = vi.fn(async () => ({ stdout: "no-desktop\r\n" }));
+  const setup = await installTraeDesktop({ SystemRoot: "C:\\Windows", LOCALAPPDATA: home }, true, run);
+  expect(setup).toMatchObject({ ok: false, message: expect.stringContaining("Windows") });
+  expect(run).toHaveBeenCalledOnce();
 });
 
 test("no-workspace startup opens one new window and subsequent probes never relaunch or submit", async () => {
   const home = await makeTempDir("trae-probe-");
+  const cn = await makeDesktopInstallation(path.join(home, "Trae CN"));
   const env = { SystemRoot: "C:\\Windows", LOCALAPPDATA: home };
   const config = { agents: { providers: { "desktop-trae-cn": { enabled: true } } } };
   const actions: string[] = [];
   const exec = async (exe: string, args: string[]) => {
-    if (exe.endsWith("powershell.exe")) return { stdout: "C:\\Apps\\Trae CN\\Trae CN.exe" };
+    if (exe.endsWith("powershell.exe")) return { stdout: cn };
     actions.push(args[1]!);
     return { stdout: "paseo-local.trae-cn-desktop@1.2.1" };
   };

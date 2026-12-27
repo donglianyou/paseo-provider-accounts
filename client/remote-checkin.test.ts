@@ -416,16 +416,17 @@ describe("remote check-in client & standalone runner", () => {
     const other = { ...peer, replicaOf: "unrelated" };
     expect(await runRemoteHostCheckinViaPaseoClient(other)).toEqual([]);
     if (process.platform === "win32") {
-      // An older 1.4.9 runner exists but lacks in-host desktop setup. The
+      // A cached 1.4.10 runner has probes but cannot start a closed IDE. The
       // installed plugin must win, even without a terminal on this host.
       await writeFile(path.join(runtime, "remote-checkin.mjs"),
-        "export function runRemoteCheckinOnHost() { return []; }");
+        "export function prepareTraeProbe() { return {}; } export function runRemoteCheckinOnHost() { return []; }");
       const installed = path.join(home, "current");
       await mkdir(path.join(installed, "server"), { recursive: true });
       await writeFile(path.join(home, "config.json"), JSON.stringify({
         plugins: { "provider-accounts": { enabled: true, path: installed } },
       }));
       await writeFile(path.join(installed, "server", "remote-checkin.mjs"), [
+        "export const supportsTraeColdStart = true;",
         "export const prepareTraeProbe = (_, phase) => ({ waitingForTrae: phase === 'start' });",
         "export function runRemoteCheckinOnHost(home, payload) {",
         " if (payload.desktopPhase !== 'wait') throw new Error('premature claim');",

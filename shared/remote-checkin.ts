@@ -311,18 +311,24 @@ if (payload.replicaOf) {
 }
 const files = [join(dir, 'runtime', 'remote-checkin.mjs')];
 if (enabled && inst?.path) files.push(join(inst.path, 'server', 'remote-checkin.mjs'));
+const desktop = payload.manualFleet && process.platform === 'win32';
+let runner;
 for (const file of files) {
   if (!fs.existsSync(file)) continue;
   const mod = await import(pathToFileURL(file).href);
-  if (payload.manualFleet && process.platform === 'win32') {
-    if (typeof mod.prepareTraeProbe !== 'function') continue;
-    if (payload.desktopPhase) {
-      const probe = await mod.prepareTraeProbe(cfg, payload.desktopPhase);
-      if (probe.waitingForTrae) return probe;
-      payload.desktopProbe = probe;
-    }
+  if (typeof mod.runRemoteCheckinOnHost !== 'function') continue;
+  if (desktop && typeof mod.prepareTraeProbe !== 'function') continue;
+  // Prefer a cold-start capable runner, keeping 1.4.10 usable during upgrades.
+  runner = mod;
+  if (!desktop || mod.supportsTraeColdStart) break;
+}
+if (runner) {
+  if (desktop && payload.desktopPhase) {
+    const probe = await runner.prepareTraeProbe(cfg, payload.desktopPhase);
+    if (probe.waitingForTrae) return probe;
+    payload.desktopProbe = probe;
   }
-  if (typeof mod.runRemoteCheckinOnHost === 'function') return await mod.runRemoteCheckinOnHost(home, payload);
+  return await runner.runRemoteCheckinOnHost(home, payload);
 }
 return { checkinError: 'Remote check-in runtime is missing or outdated. Update Provider Accounts and retry.' };
 `;
@@ -691,7 +697,7 @@ export async function runRemoteHostCheckinViaPaseoClient(
     if (!manualFleet) return invoke();
     const waiting = z.object({ waitingForTrae: z.literal(true) });
     let result = await invoke("start");
-    const deadline = Date.now() + 60_000;
+    const deadline = Date.now() + 120_000;
     while (waiting.safeParse(result).success) {
       if (Date.now() >= deadline) return invoke("finish");
       await delay(2_000);
