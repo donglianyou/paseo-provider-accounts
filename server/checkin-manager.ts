@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { withCheckinLock } from "./remote-checkin.mjs";
-import { runScheduledRemoteCheckin } from "../shared/remote-checkin";
+import { prioritizeManualDesktop, runScheduledRemoteCheckin } from "../shared/remote-checkin";
 import { stageRuntimeBundle } from "../shared/remote-exec";
 import { buildRuntimeBundle } from "./runtime-bundle";
 import {
@@ -698,6 +698,7 @@ export class CheckinManager {
         return [];
       }
 
+      prioritizeManualDesktop(targets, manualFleet);
       const staggerMax = this.deps.staggerMaxMs ?? DEFAULT_STAGGER_MAX_MS;
       const randomFn = this.deps.random ?? Math.random;
       const sleepFn =

@@ -35,6 +35,7 @@ import {
   extractProviderSnapshotEntries,
   isDisconnectedHostError,
   isTransientHostError,
+  isWindowsRemoteConfig,
   pickRemoteWorkspaceId,
   randomNonce,
   runRemoteNodeJson,
@@ -322,7 +323,25 @@ for (const file of files) {
   runner = mod;
   if (!desktop || mod.supportsTraeColdStart) break;
 }
+// A startup request is read-only with respect to credits, even for an older
+// runner, a stale account catalog, or an incorrect client platform hint.
+if (payload.prepareOnly) {
+  const provider = (cfg.agents?.providers ?? cfg.providers)?.['desktop-trae-cn'];
+  if (!desktop || !provider || provider.enabled === false ||
+      provider.env?.TRAE_CN_STORAGE_PATH || process.env.TRAE_CN_STORAGE_PATH) return { prepared: false };
+  if (!runner?.supportsTraeColdStart) return { needsRuntime: true };
+  return { prepared: true, ...await runner.prepareTraeProbe(cfg, 'start') };
+}
 if (runner) {
+  if (desktop && !payload.desktopPhase && payload.desktopProbe?.waitingForTrae) {
+    const deadline = Date.now() + 120000;
+    do {
+      const phase = Date.now() < deadline ? 'wait' : 'finish';
+      payload.desktopProbe = await runner.prepareTraeProbe(cfg, phase);
+      if (!payload.desktopProbe.waitingForTrae || phase === 'finish') break;
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    } while (true);
+  }
   if (desktop && payload.desktopPhase) {
     const probe = await runner.prepareTraeProbe(cfg, payload.desktopPhase);
     if (probe.waitingForTrae) return probe;
@@ -346,6 +365,14 @@ process.exitCode = 1;
 `;
 
 const RemoteCheckinResultArraySchema = z.array(FleetAccountCheckinEntrySchema);
+const DesktopPreparationSchema = z.object({
+  prepared: z.literal(true),
+  waitingForTrae: z.boolean().optional(),
+  error: z.string().optional(),
+});
+type DesktopPreparation = z.infer<typeof DesktopPreparationSchema>;
+export type DesktopProgress = "sending" | "waiting" | "connected" | "retrying" | { error: string };
+type ReportDesktop = (serverId: string, progress: DesktopProgress) => void;
 
 type MinimalCheckinAccount = ReturnType<typeof toMinimalAccountPayload>;
 
@@ -607,6 +634,12 @@ export function buildDedupSeedFromState(
   return seed;
 }
 
+export function prioritizeManualDesktop(targets: { id: string }[], manualFleet: boolean): void {
+  if (manualFleet) {
+    targets.sort((a, b) => Number(b.id === "desktop-trae-cn") - Number(a.id === "desktop-trae-cn"));
+  }
+}
+
 function manualDesktopSweep(
   opts: { manualFleet?: boolean; providerId?: string; scheduledBy?: string },
   mode: CheckinMode,
@@ -630,6 +663,7 @@ export async function runRemoteHostCheckinViaPaseoClient(
     dayKey: string;
     timezone: string;
     completedByDedupKey?: Record<string, CheckinDedupSeedEntry>;
+    desktopProbe?: DesktopPreparation;
     ensureRuntime?: () => Promise<void>;
   },
 ): Promise<FleetAccountCheckinEntry[]> {
@@ -639,8 +673,11 @@ export async function runRemoteHostCheckinViaPaseoClient(
     : opts.accounts.filter((a) => a.enabled && getAccountCheckinCapability(a).supported);
   if (targets.length === 0) return [];
 
+  const manualFleet = manualDesktopSweep(opts, mode, targets);
+  const desktopProbe = manualFleet ? opts.desktopProbe : undefined;
+  prioritizeManualDesktop(targets, manualFleet);
   let stageError: unknown = null;
-  if (opts.ensureRuntime && !opts.replicaOf) {
+  if (opts.ensureRuntime && !opts.replicaOf && !desktopProbe) {
     try {
       await opts.ensureRuntime();
     } catch (err) {
@@ -650,10 +687,9 @@ export async function runRemoteHostCheckinViaPaseoClient(
   }
 
   const client = getPaseoClient(opts.serverId);
-  const manualFleet = manualDesktopSweep(opts, mode, targets);
   const defaultTimeout = opts.providerId ? 35_000 : 65_000;
   const payload = {
-    ...(manualFleet ? { manualFleet: true } : {}),
+    ...(manualFleet ? { manualFleet: true, desktopProbe } : {}),
     mode,
     dayKey: opts.dayKey,
     timezone: opts.timezone,
@@ -671,11 +707,21 @@ export async function runRemoteHostCheckinViaPaseoClient(
       : {}),
   };
 
+  const result = await sendRemoteCheckin(client, payload, manualFleet ? 300_000 : defaultTimeout, stageError);
+  return RemoteCheckinResultArraySchema.parse(result);
+}
+
+async function sendRemoteCheckin(
+  client: ReturnType<ResolveHost>,
+  payload: { manualFleet?: boolean; prepareOnly?: boolean; desktopProbe?: DesktopPreparation },
+  timeoutMs: number,
+  stageError?: unknown,
+): Promise<unknown> {
+  const { manualFleet, prepareOnly, desktopProbe } = payload;
   const runViaOneShot = async () => {
-    const { config } = await client.config.get();
-    const isWindows = await detectRemoteIsWindows(
+    const isWindows = prepareOnly || !!desktopProbe || await detectRemoteIsWindows(
       client,
-      config as Parameters<typeof detectRemoteIsWindows>[1],
+      (await client.config.get()).config as Parameters<typeof detectRemoteIsWindows>[1],
     );
     const invoke = async (desktopPhase?: "start" | "wait" | "finish") => {
       const nonce = randomNonce();
@@ -694,9 +740,9 @@ export async function runRemoteHostCheckinViaPaseoClient(
         isWindows,
       });
     };
-    if (!manualFleet) return invoke();
+    if (!manualFleet || prepareOnly || (desktopProbe && !desktopProbe.waitingForTrae)) return invoke();
     const waiting = z.object({ waitingForTrae: z.literal(true) });
-    let result = await invoke("start");
+    let result = await invoke(desktopProbe ? "wait" : "start");
     const deadline = Date.now() + 120_000;
     while (waiting.safeParse(result).success) {
       if (Date.now() >= deadline) return invoke("finish");
@@ -718,7 +764,7 @@ export async function runRemoteHostCheckinViaPaseoClient(
           name: "provider-accounts-checkin",
           script: REMOTE_CHECKIN_TERMINAL_SCRIPT,
           payload,
-          timeoutMs: manualFleet ? 300_000 : defaultTimeout,
+          timeoutMs,
         });
       } catch (termErr) {
         if (!canOneShot) throw termErr;
@@ -742,7 +788,38 @@ export async function runRemoteHostCheckinViaPaseoClient(
     if (stageError) throw stageError;
     throw new Error(failure.data.checkinError);
   }
-  return RemoteCheckinResultArraySchema.parse(rawResult);
+  return rawResult;
+}
+
+// Start each configured desktop independently of provider snapshots, runtime
+// transfers and other hosts. Claims still use the ordered, deduplicated sweep.
+async function prepareFleetDesktop(
+  resolve: ResolveHost,
+  serverId: string,
+  desktops: Set<string>,
+  ensureRuntime: (serverId: string) => Promise<void>,
+  report?: ReportDesktop,
+): Promise<DesktopPreparation | undefined> {
+  const client = resolve(serverId);
+  const { config } = await client.config.get();
+  const account = config.providers?.["desktop-trae-cn"];
+  if (!account || account.enabled === false || asStringMap(account.env).TRAE_CN_STORAGE_PATH) return;
+  const hints = config as Parameters<typeof isWindowsRemoteConfig>[0];
+  if (!isWindowsRemoteConfig(hints) && !(await detectRemoteIsWindows(client, hints))) return;
+  desktops.add(serverId);
+  report?.(serverId, "sending");
+  const start = () => sendRemoteCheckin(resolve(serverId), { manualFleet: true, prepareOnly: true }, 150_000);
+  let result = await start();
+  // Only repeat startup when the target confirms it could not run any setup.
+  if (z.object({ needsRuntime: z.literal(true) }).safeParse(result).success) {
+    await ensureRuntime(serverId);
+    result = await start();
+  }
+  const probe = DesktopPreparationSchema.safeParse(result).data;
+  if (!probe) report?.(serverId, "retrying");
+  else if (probe.error) report?.(serverId, { error: probe.error });
+  else report?.(serverId, probe.waitingForTrae ? "waiting" : "connected");
+  return probe;
 }
 
 export async function runScheduledRemoteCheckin(
@@ -802,20 +879,56 @@ export async function runScheduledRemoteCheckin(
   }
 }
 
-export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
+interface FleetSetup {
   hosts: readonly FleetHostEntryLike[];
   pluginHostId: string;
+  currentState: CheckinStateOutput | null;
+  mode: CheckinMode;
+  ensureRuntime: (serverId: string) => Promise<void>;
+  onDesktopProgress?: ReportDesktop;
+}
+
+// Queue all startup requests before yielding the local host. Each confirmation
+// can move its desktop ahead of slower non-desktop hosts still in the queue.
+function* planFleetCheckin(resolve: ResolveHost, opts: FleetSetup) {
+  const hosts = new Map(opts.hosts.map((host) => [host.serverId, host]));
+  const local = hosts.get(opts.pluginHostId);
+  hosts.delete(opts.pluginHostId);
+  const remaining = [...hosts.values()];
+  const desktops = new Set<string>();
+  const preparation = new Map<string, Promise<DesktopPreparation | undefined>>();
+  if (opts.mode === "claim") {
+    for (const host of remaining) {
+      if (host.status !== "online") continue;
+      const previous = opts.currentState?.fleetHosts?.[host.serverId];
+      if (previous?.records.some((r) => r.providerId === "desktop-trae-cn")) desktops.add(host.serverId);
+      const started = prepareFleetDesktop(
+        resolve, host.serverId, desktops, opts.ensureRuntime, opts.onDesktopProgress,
+      ).catch(() => {
+        if (desktops.has(host.serverId)) opts.onDesktopProgress?.(host.serverId, "retrying");
+        return undefined;
+      });
+      preparation.set(host.serverId, started);
+    }
+  }
+  if (local) yield { hostItem: local, startup: undefined };
+  while (remaining.length) {
+    const next = remaining.findIndex((host) => desktops.has(host.serverId));
+    const hostItem = remaining.splice(Math.max(0, next), 1)[0]!;
+    yield { hostItem, startup: preparation.get(hostItem.serverId) };
+  }
+}
+
+export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: FleetSetup & {
   pluginHostLabel: string;
   activeHostId: string;
   activeHostAccounts: readonly ManagedAccount[];
-  currentState: CheckinStateOutput | null;
-  mode: CheckinMode;
   runLocalCheckin: (input: {
     force?: boolean;
     mode?: CheckinMode;
   }) => Promise<{ results: AccountCheckinRecord[]; state: CheckinStateOutput }>;
   listLocalAccounts: () => Promise<{ accounts: ManagedAccount[] }>;
-  ensureRuntime: (serverId: string) => Promise<void>;
+  onHostComplete?: (snapshot: FleetHostCheckinSnapshot) => Promise<void>;
   retryDelayMs?: number;
 }): Promise<{
   checkedAt: string;
@@ -837,19 +950,18 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
   const registerCompleted = (rec: AccountCheckinRecord, hostLabel: string) =>
     addSeed(dedupSeed, rec, hostLabel, dayKey, true);
 
-  // Run plugin host first so local credentials seed cross-host dedup cleanly.
-  const orderedHosts = [
-    ...opts.hosts.filter((h) => h.serverId === opts.pluginHostId),
-    ...opts.hosts.filter((h) => h.serverId !== opts.pluginHostId),
-  ];
-
-  for (const hostItem of new Map(orderedHosts.map((host) => [host.serverId, host])).values()) {
+  const save = async (snapshot: FleetHostCheckinSnapshot) => {
+    hostSnapshots.push(snapshot);
+    // The caller also persists the final batch. A UI update must never retry a claim.
+    if (opts.onHostComplete) await opts.onHostComplete(snapshot).catch(() => undefined);
+  };
+  for (const { hostItem, startup } of planFleetCheckin(getPaseoClient, opts)) {
     const existingSnap = opts.currentState?.fleetHosts?.[hostItem.serverId];
     const existingRecords =
       existingSnap && existingSnap.dayKey === dayKey ? existingSnap.records : [];
 
     if (hostItem.status !== "online") {
-      hostSnapshots.push({
+      await save({
         serverId: hostItem.serverId,
         hostLabel: hostItem.label,
         status: "offline",
@@ -904,7 +1016,7 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
             }
           }
         }
-        hostSnapshots.push({
+        await save({
           serverId: hostItem.serverId,
           hostLabel: hostItem.label,
           status: "ok",
@@ -913,7 +1025,7 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
           records: localEntries,
         });
       } catch (err) {
-        hostSnapshots.push({
+        await save({
           serverId: hostItem.serverId,
           hostLabel: hostItem.label,
           status: "error",
@@ -926,6 +1038,7 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
       continue;
     }
 
+    const desktopProbe = await startup;
     const runOneRemoteHost = async () => {
       // The selected host's UI may still be loading, or show a previous login.
       const remoteAccounts = await readRemoteCheckinAccounts(getPaseoClient, hostItem.serverId)
@@ -939,6 +1052,7 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
         hostLabel: hostItem.label,
         accounts: remoteAccounts,
         manualFleet: opts.mode === "claim",
+        desktopProbe,
         mode: opts.mode,
         dayKey,
         timezone,
@@ -962,7 +1076,7 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
         registerCompleted(rec, hostItem.label);
       }
       allResults.push(...runResults);
-      hostSnapshots.push({
+      await save({
         serverId: hostItem.serverId,
         hostLabel: hostItem.label,
         status: "ok",
@@ -972,7 +1086,7 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
       });
     } catch (err) {
       if (isDisconnectedHostError(err)) {
-        hostSnapshots.push({
+        await save({
           serverId: hostItem.serverId,
           hostLabel: hostItem.label,
           status: "offline",
@@ -981,7 +1095,7 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
           records: existingRecords,
         });
       } else {
-        hostSnapshots.push({
+        await save({
           serverId: hostItem.serverId,
           hostLabel: hostItem.label,
           status: "error",

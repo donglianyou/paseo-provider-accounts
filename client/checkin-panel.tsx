@@ -14,7 +14,7 @@ import {
   type UnifiedCheckinAccountRow,
 } from "./checkin-summary";
 import { messages, type Translate } from "./messages";
-import type { FleetCheckinHostCatalog, FleetHostEntryLike } from "./remote-checkin";
+import type { DesktopProgress, FleetCheckinHostCatalog, FleetHostEntryLike } from "./remote-checkin";
 import { desktopTargets, installDesktopCheckin } from "./trae-checkin-install";
 import { ActionButton, MetaChip, StatusPill, type PillTone } from "./ui-kit";
 
@@ -344,6 +344,7 @@ export interface CheckinPanelProps {
   savingSettings: boolean;
   inspectingFleet: boolean;
   runningFleet: boolean;
+  desktopProgress: Record<string, DesktopProgress>;
   compact: boolean;
   theme: PluginTheme;
   onToggleGlobal: (enabled: boolean) => void;
@@ -464,6 +465,7 @@ export function CheckinPanel({
   savingSettings,
   inspectingFleet,
   runningFleet,
+  desktopProgress,
   compact,
   theme,
   onToggleGlobal,
@@ -561,6 +563,12 @@ export function CheckinPanel({
   const showTimeError = timeDraft.length > 0 && !timeValid;
   const desktops = useMemo(() => desktopTargets(fleetCatalog), [fleetCatalog]);
   const resultStyle = useMemo(() => ({ color: theme.colors.foreground }), [theme.colors.foreground]);
+  const progressLabels = {
+    sending: t("checkin.traeSending"),
+    waiting: t("checkin.traeWaiting"),
+    connected: t("checkin.traeConnected"),
+    retrying: t("checkin.traeRetrying"),
+  };
   const [installing, setInstalling] = useState(false);
   const [installResult, setInstallResult] = useState("");
   const installDesktops = useCallback(async () => {
@@ -818,6 +826,16 @@ export function CheckinPanel({
             </View>
           </View>
 
+          {hosts.map((host) => {
+            const progress = desktopProgress[host.serverId];
+            if (!progress) return null;
+            const label = typeof progress === "string" ? progressLabels[progress] : progress.error;
+            return (
+              <Text key={host.serverId} accessibilityLanguage={locale} style={resultStyle}>
+                {host.label} · TRAE CN · {label}
+              </Text>
+            );
+          })}
           {installResult ? (
             <Text accessibilityLanguage={locale} style={resultStyle}>
               {installResult}

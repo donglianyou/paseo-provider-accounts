@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { QueryClient } from "@tanstack/react-query";
 import { accountListOptions, accountLoadErrorKey } from "./account-loading";
 import { createCipheriv } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -618,6 +618,198 @@ describe("remote check-in client & standalone runner", () => {
     expect(httpRequest).toHaveBeenCalledTimes(1);
     expect(copy).toMatchObject({ status: "no_campaign", checkedAt });
     expect(copy?.message ?? "").not.toContain("Already checked in");
+  });
+
+  test.each(["terminal", "provider", "outdated"])("%s starts the target desktop once before claiming", async (transport) => {
+    const home = await makeTempDir("checkin-desktop-transport-");
+    const installed = path.join(home, "current");
+    const events = path.join(home, "events");
+    const providers = {
+      "desktop-trae-cn": { extends: "acp", command: ["node.exe"], enabled: true, env: { PASEO_ACP_PRESET: "custom-acp" } },
+    };
+    const config = { providers, plugins: { "provider-accounts": { enabled: true, path: installed } } };
+    await mkdir(path.join(installed, "server"), { recursive: true });
+    await writeFile(path.join(home, "config.json"), JSON.stringify({ ...config, agents: { providers } }));
+    const runner = path.join(installed, "server", "remote-checkin.mjs");
+    const current = [
+      "import {appendFileSync} from 'node:fs';",
+      "const log = (event) => appendFileSync(" + JSON.stringify(events) + ", event + '\\n');",
+      "export const supportsTraeColdStart = true;",
+      "export function prepareTraeProbe(_, phase) { log(phase); return { waitingForTrae: phase === 'start' }; }",
+      "export function runRemoteCheckinOnHost(_, payload) {",
+      " if (payload.prepareOnly || !payload.manualFleet || payload.desktopProbe?.waitingForTrae !== false) throw Error('premature claim');",
+      " log('claim');",
+      " return [{ providerId: 'desktop-trae-cn', providerKind: 'trae-cn', status: 'claimed',",
+      "   dayKey: payload.dayKey, checkedAt: new Date().toISOString(), rewardAmount: 50 }];",
+      "}",
+    ].join("\n");
+    const outdated = "export function runRemoteCheckinOnHost() { throw Error('old runner'); } " +
+      "export function prepareTraeProbe() { throw Error('old probe'); }";
+    await writeFile(runner, transport === "outdated" ? outdated : current);
+    const ensureRuntime = vi.fn(async () => {
+      const runtime = path.join(home, "plugin-data", "provider-accounts", "runtime");
+      await mkdir(runtime, { recursive: true });
+      await writeFile(path.join(runtime, "remote-checkin.mjs"), current);
+    });
+    mockClient.config.get.mockResolvedValue({ config });
+    const platform = "Object.defineProperty(process,'platform',{value:'win32'});";
+    const env = { PASEO_HOME: home, HOME: home, USERPROFILE: home };
+    if (transport === "terminal") {
+      mockClient.workspaces.list.mockResolvedValue({ entries: [{ id: "w", workspaceDirectory: "C:\\work" }] });
+      mockClient.terminals.create.mockImplementation(async () => {
+        let nonce = "";
+        let input = "";
+        return {
+          write(chunk: string) {
+            nonce ||= chunk.match(/const n='([a-z0-9]+)'/i)?.[1] ?? "";
+            input += chunk;
+          },
+          async capture() {
+            const start = "ST_" + nonce;
+            const end = "END_" + nonce;
+            if (!input.includes(end)) return { lines: ["RN_R_" + nonce] };
+            const packet = JSON.parse(Buffer.from(input.split(start)[1]!.split(end)[0]!, "base64").toString());
+            const code = platform + "const payload=" + JSON.stringify(packet.payload) + ";(async()=>{" +
+              packet.script + "})().then(x=>console.log(JSON.stringify(x)))";
+            const result = spawnSync(process.execPath, ["-e", code], { env, encoding: "utf8", timeout: 5000 });
+            expect(result.status, result.stderr).toBe(0);
+            return { lines: ["RN_O_" + nonce, utf8ToBase64(result.stdout), "RN_OE_" + nonce] };
+          },
+          kill: async () => undefined,
+        };
+      });
+      mockClient.config.patch.mockRejectedValue(new Error("unexpected transport fallback"));
+    } else {
+      let entry: { provider: string; error: string } | null = null;
+      mockClient.config.patch.mockImplementation(async (patch: {
+        providers?: Record<string, { env: Record<string, string>; command: string[] }>;
+      }) => {
+        for (const [provider, item] of Object.entries(patch.providers ?? {})) {
+          const result = spawnSync(process.execPath, ["--input-type=module", "-e", platform + item.command.at(-1)], {
+            env: { ...env, ...item.env }, encoding: "utf8", timeout: 5000,
+          });
+          entry = { provider, error: result.stderr };
+        }
+      });
+      mockClient.providers.snapshot.mockImplementation(async () => ({ entries: entry ? [entry] : [] }));
+    }
+    const progress = vi.fn();
+    const fleet = await runFleetCheckin({
+      hosts: [{ serverId: "low", label: "Low", status: "online" }],
+      onDesktopProgress: progress,
+      pluginHostId: "high", pluginHostLabel: "High", activeHostId: "high", activeHostAccounts: [],
+      currentState: null, mode: "claim", listLocalAccounts: vi.fn(), runLocalCheckin: vi.fn(),
+      ensureRuntime,
+      onHostComplete: async () => { throw new Error("UI disconnected"); },
+    });
+    expect(fleet.hosts[0]?.status, fleet.hosts[0]?.error).toBe("ok");
+    expect(fleet.allResults[0]?.rewardAmount).toBe(50);
+    expect(ensureRuntime).toHaveBeenCalledTimes(transport === "outdated" ? 1 : 0);
+    expect(await readFile(events, "utf8")).toBe("start\nwait\nclaim\n");
+    expect(progress.mock.calls).toEqual([["low", "sending"], ["low", "waiting"]]);
+  });
+
+  test("manual fleet sends desktop startup before local and slow hosts finish, and saves the desktop result early", async () => {
+    const actions: string[] = [];
+    const desktop = {
+      serverId: "low", label: "Low", status: "online",
+    };
+    const dayKey = "2026-12-27";
+    const rec: FleetAccountCheckinEntry = {
+      providerId: "desktop-trae-cn", providerKind: "trae-cn", dayKey,
+      status: "claimed", checkedAt: dayKey + "T02:06:00.000Z", rewardAmount: 50,
+    };
+    const state: CheckinStateOutput = {
+      enabled: true, scheduleTime: "10:05", timezone: "Asia/Shanghai", todayKey: dayKey,
+      lastSweepAt: null, nextRunAt: null, disabledAccountIds: [], records: {},
+      fleetLastRunAt: null, fleetHosts: {},
+    };
+    const config = {
+      providers: {
+        "desktop-trae-cn": { enabled: true, extends: "acp", command: ["node.exe"],
+          env: { PASEO_ACP_PRESET: "custom-acp" } },
+      },
+      plugins: { "provider-accounts": { enabled: true, path: "D:\\Paseo\\plugin" } },
+    };
+    let response: { provider: string; error: string } | null = null;
+    const patch = vi.fn(async (input: {
+      providers?: Record<string, { env: Record<string, string> }>;
+    }) => {
+      for (const [provider, value] of Object.entries(input.providers ?? {})) {
+        const env = value.env;
+        const payload = JSON.parse(Buffer.from(env.PASEO_CK_DATA!, "base64").toString("utf8"));
+        actions.push(payload.prepareOnly ? "start" : payload.desktopPhase ?? "sweep");
+        const result = payload.prepareOnly ? { prepared: true, waitingForTrae: true } : [rec];
+        response = { provider, error: env.PASEO_CK_B + utf8ToBase64(JSON.stringify(result)) + env.PASEO_CK_E };
+      }
+      return { config: {} };
+    });
+    const target = {
+      ...mockClient,
+      config: { get: vi.fn(async () => ({ config })), patch },
+      providers: { refresh: vi.fn(), snapshot: vi.fn(async () => ({ entries: response ? [response] : [] })) },
+      projects: { list: vi.fn(async () => ({ entries: [] })) },
+      workspaces: { list: vi.fn(async () => ({ entries: [] })) },
+    };
+    const slow = {
+      ...mockClient,
+      config: { ...mockClient.config, get: vi.fn(async () => ({ config: { providers: {} } })) },
+      providers: { ...mockClient.providers, snapshot: vi.fn(async () => ({ entries: [] })) },
+    };
+    getPaseoClientMock.mockImplementation((id) => (id === "low" ? target : slow) as typeof mockClient);
+    let allowLocal!: () => void;
+    const local = new Promise<void>((resolve) => { allowLocal = resolve; });
+    const ensureRuntime = vi.fn(async () => undefined);
+    const pending = runFleetCheckin({
+      hosts: [
+        { serverId: "high", label: "High", status: "online" },
+        { serverId: "slow", label: "Slow", status: "online" },
+        desktop, desktop,
+        { serverId: "offline", label: "Off", status: "offline" },
+      ],
+      pluginHostId: "high", pluginHostLabel: "High", activeHostId: "high",
+      activeHostAccounts: [], currentState: state, mode: "claim",
+      listLocalAccounts: async () => ({ accounts: [] }),
+      runLocalCheckin: async () => {
+        await local;
+        actions.push("local");
+        return { results: [], state };
+      },
+      ensureRuntime,
+      onHostComplete: async (host) => { actions.push("saved-" + host.serverId); },
+    });
+    try {
+      await vi.waitFor(() => expect(actions).toEqual(["start"]), { timeout: 1500 });
+      expect(ensureRuntime).not.toHaveBeenCalled();
+    } finally {
+      allowLocal();
+    }
+    const fleet = await pending;
+    expect(actions).toEqual(["start", "local", "saved-high", "wait", "saved-low", "saved-slow", "saved-offline"]);
+    expect(ensureRuntime).not.toHaveBeenCalledWith("low");
+    expect(fleet.allResults).toEqual([rec]);
+    expect(fleet.hosts.find((h) => h.serverId === "low")?.records).toEqual([rec]);
+  });
+
+  test("manual startup ignores offline and disabled desktop hosts", async () => {
+    const provider = { enabled: false, extends: "acp", command: ["node.exe"] };
+    mockClient.config.get.mockResolvedValue({ config: { providers: { "desktop-trae-cn": provider } } });
+    const progress = vi.fn();
+    const ensureRuntime = vi.fn();
+    await runFleetCheckin({
+      hosts: [
+        { serverId: "off", label: "Off", status: "offline" },
+        { serverId: "disabled", label: "Disabled", status: "online" },
+      ],
+      pluginHostId: "other", pluginHostLabel: "Other", activeHostId: "other", activeHostAccounts: [],
+      currentState: null, mode: "claim", listLocalAccounts: vi.fn(), runLocalCheckin: vi.fn(),
+      ensureRuntime, onDesktopProgress: progress,
+    });
+    expect(getPaseoClientMock).not.toHaveBeenCalledWith("off");
+    expect(progress).not.toHaveBeenCalled();
+    expect(ensureRuntime).not.toHaveBeenCalled();
+    expect(mockClient.config.patch).not.toHaveBeenCalled();
+    expect(mockClient.terminals.create).not.toHaveBeenCalled();
   });
 
   test("runFleetCheckin runs plugin host first, seeds cross-host dedup, and isolates offline/error hosts", async () => {

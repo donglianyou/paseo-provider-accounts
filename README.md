@@ -21,9 +21,13 @@ Open **Accounts** from the Paseo sidebar or **Provider accounts and relays** fro
 Sign in to TRAE CN once on each Windows host with an enabled `desktop-trae-cn` account.
 You can then close the IDE. Keep Paseo running in the same signed-in Windows session.
 
-Choose **Check in all hosts**. Provider Accounts 1.4.11 can start the installed TRAE CN
-on that computer, even without a Paseo workspace. If the check-in bridge is unavailable,
-Paseo installs or upgrades the extension as needed and opens one new empty window
+Choose **Check in all hosts** in Provider Accounts 1.4.12. The app sends startup
+requests to online Windows desktops in parallel before other hosts finish their
+check-ins. The panel shows which hosts have acknowledged startup. Keep the app
+connected until the results appear. Each host's result is saved as it finishes.
+
+Paseo can start TRAE CN even without a Paseo workspace. If the check-in bridge
+is unavailable, Paseo installs or upgrades the extension and opens an empty window
 with your existing profile. Existing windows stay open. The host waits up to two
 minutes for the bridge to connect.
 

@@ -833,3 +833,27 @@ test("only a forced manual fleet claim enables in-host desktop provisioning", as
     await mgr.dispose();
   }
 });
+
+test("a manual fleet claim checks the local TRAE desktop before other providers", async () => {
+  const home = await makeTempHome();
+  const order: string[] = [];
+  const mgr = new CheckinManager({
+    paseoHome: () => home,
+    listAccounts: async () => makeListed([
+      makeAccount("workbuddy"), makeAccount("desktop-trae-cn", { domesticPreset: "custom-acp" }),
+    ]),
+    executeCheckin: async ({ account, dayKey }) => {
+      order.push(account.id);
+      return {
+        providerId: account.id, providerKind: account.id === "workbuddy" ? "codebuddy" : "trae-cn",
+        status: "pending", checkedAt: new Date().toISOString(), dayKey,
+      };
+    },
+  });
+  try {
+    await mgr.runCheckin(makeFakePaseo(), { mode: "claim", force: true });
+    expect(order).toEqual(["desktop-trae-cn", "workbuddy"]);
+  } finally {
+    await mgr.dispose();
+  }
+});

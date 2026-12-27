@@ -133,6 +133,7 @@ import {
 } from "./remote-login";
 import { readRemoteAccountQuotaViaPaseoClient } from "./remote-quota";
 import {
+  type DesktopProgress,
   buildDedupSeedFromState,
   discoverFleetCheckinCatalog,
   extractHostCheckinCatalogFromAccounts,
@@ -504,6 +505,7 @@ export function AccountsManagerView({
   const [savingCheckinSettings, setSavingCheckinSettings] = useState(false);
   const [inspectingFleetCheckin, setInspectingFleetCheckin] = useState(false);
   const [runningFleetCheckin, setRunningFleetCheckin] = useState(false);
+  const [desktopProgress, setDesktopProgress] = useState<Record<string, DesktopProgress>>({});
   const [runningCheckinIds, setRunningCheckinIds] = useState<Record<string, boolean>>({});
 
   const [modalOpen, setModalOpen] = useState(false);
@@ -2428,6 +2430,25 @@ export function AccountsManagerView({
           activeHostAccounts: accounts,
           currentState: await getCheckinState({}),
           mode,
+          onDesktopProgress: (id, progress) => {
+            setDesktopProgress((prev) => ({ ...prev, [id]: progress }));
+          },
+          onHostComplete: async (snapshot) => {
+            if (mode !== "claim") return;
+            setDesktopProgress((prev) => {
+              if (!prev[snapshot.serverId]) return prev;
+              const next = { ...prev };
+              const desktop = snapshot.records.find((r) => r.providerId === "desktop-trae-cn");
+              if (snapshot.status === "ok" && desktop?.status === "error" && desktop.message) {
+                next[snapshot.serverId] = { error: desktop.message };
+              } else {
+                delete next[snapshot.serverId];
+              }
+              return next;
+            });
+            const saved = await saveFleetCheckin({ checkedAt: snapshot.checkedAt, hosts: [snapshot] });
+            setCheckinState(saved);
+          },
           runLocalCheckin: runCheckin,
           listLocalAccounts: () => listAccounts({ quick: true }),
           ensureRuntime: (serverId) =>
@@ -2484,7 +2505,10 @@ export function AccountsManagerView({
       } finally {
         if (runId) await endFleetRun({ runId }).catch(() => undefined);
         if (mode === "inspect") setInspectingFleetCheckin(false);
-        else setRunningFleetCheckin(false);
+        else {
+          setRunningFleetCheckin(false);
+          setDesktopProgress({});
+        }
       }
     },
     [
@@ -3086,6 +3110,7 @@ export function AccountsManagerView({
           savingSettings={savingCheckinSettings}
           inspectingFleet={inspectingFleetCheckin}
           runningFleet={runningFleetCheckin}
+          desktopProgress={desktopProgress}
           compact={compact}
           theme={theme}
           onToggleGlobal={(enabled) => void handleUpdateCheckinSettings({ enabled })}
