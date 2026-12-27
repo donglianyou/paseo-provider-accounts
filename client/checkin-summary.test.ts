@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { CheckinStateOutput, FleetAccountCheckinEntry } from "../shared/contracts";
-import { buildFleetCheckinOverview, deduplicateCheckinResults } from "./checkin-summary";
+import { buildFleetCheckinOverview, deduplicateCheckinResults, desktopAttempt } from "./checkin-summary";
 import type { FleetCheckinHostCatalog, FleetHostEntryLike } from "./remote-checkin";
 
 function makeState(overrides: Partial<CheckinStateOutput> = {}): CheckinStateOutput {
@@ -798,4 +798,29 @@ test("TRAE rows and totals exclude failed logins but reflect a second desktop on
   const after = overview(true);
   expect(after.doneAgents).toBe(2);
   expect(after.claimedTotals.get("credits")).toBe(100);
+});
+
+test("desktop progress never treats a verified install or an earlier claim as this run's receipt", () => {
+  const checkedAt = "2026-12-27T11:08:03.000Z";
+  const dayKey = "2026-12-27";
+  const record = {
+    providerId: "desktop-trae-cn", providerKind: "trae-cn" as const, dayKey,
+    status: "error" as const, checkedAt: "2026-12-27T11:08:41.000Z", message: "Window closed",
+  };
+  const host = { serverId: "low", hostLabel: "Low", status: "ok" as const, checkedAt, dayKey, records: [record] };
+  const state = makeState({
+    todayKey: dayKey, fleetLastRunAt: checkedAt,
+    fleetHosts: { low: { ...host, desktopAttempt: record }, mac: { ...host, serverId: "mac" } },
+  });
+  expect(desktopAttempt(state, "mac", undefined, false)).toBeUndefined();
+  expect(desktopAttempt(state, "low", "waiting", true)).toBe("waiting");
+  expect(desktopAttempt(state, "low", "waiting", false)).toBe("unconfirmed");
+  expect(desktopAttempt(state, "low", undefined, false)).toEqual({ record });
+  const current = { record: { ...record, status: "claimed" as const, checkedAt: "2026-12-27T11:09:01.000Z" } };
+  expect(desktopAttempt(state, "low", current, false)).toEqual(current);
+  // A different target clock must not hide a real receipt from the current run.
+  record.checkedAt = "2026-12-27T11:08:00.000Z";
+  expect(desktopAttempt(state, "low", undefined, false)).toEqual({ record });
+  state.fleetLastRunAt = "2026-12-27T12:00:00.000Z";
+  expect(desktopAttempt(state, "low", undefined, false)).toBeUndefined();
 });

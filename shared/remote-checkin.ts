@@ -314,21 +314,30 @@ if (payload.replicaOf) {
 const files = [join(dir, 'runtime', 'remote-checkin.mjs')];
 if (enabled && inst?.path) files.push(join(inst.path, 'server', 'remote-checkin.mjs'));
 const desktop = (payload.manualFleet || payload.installOnly) && process.platform === 'win32';
-if (payload.installOnly || payload.prepareOnly) {
+if (payload.installOnly || payload.prepareOnly || payload.desktopProbe?.prepared) {
   const provider = (cfg.agents?.providers ?? cfg.providers)?.['desktop-trae-cn'];
   if (!desktop || !provider || provider.enabled === false ||
       provider.env?.TRAE_CN_STORAGE_PATH || process.env.TRAE_CN_STORAGE_PATH)
-    return payload.installOnly ? { ok: false, code: 'account' } : { prepared: false };
+    return payload.installOnly ? { ok: false, code: 'account' } : payload.prepareOnly ? { prepared: false } : [];
   // A previous synchronization may have left a stale or broken staged copy.
   files.reverse();
 }
 const oncePerClick = (mod, run) => payload.setupId && typeof mod.withDesktopSetup === 'function'
   ? mod.withDesktopSetup(home, payload.setupId, run) : run();
 let runner;
+let previous;
+const waitForDesktop = payload.prepareOnly || payload.desktopProbe?.prepared;
 for (const file of files) {
   if (!fs.existsSync(file)) continue;
   const mod = await import(pathToFileURL(file).href).catch(() => null);
   if (!mod) continue;
+  // A 1.4.14 installation can launch the window, but cannot poll the
+  // bridge locally. Prefer the updated runner throughout the same click.
+  if (waitForDesktop && !mod.supportsTraeDesktopWait) {
+    if (mod.supportsTraeDesktopSession && typeof mod.prepareTraeProbe === 'function' &&
+        typeof mod.runRemoteCheckinOnHost === 'function') previous ??= mod;
+    continue;
+  }
   if (payload.installOnly || payload.prepareOnly) {
     const method = payload.installOnly ? mod.installTraeDesktop : mod.prepareTraeProbe;
     // A 1.4.13 or older runner rejects session 0 before looking for the IDE.
@@ -348,26 +357,29 @@ for (const file of files) {
 }
 // A startup request is read-only with respect to credits, even for an older
 // runner, a stale account catalog, or an incorrect client platform hint.
-if ((payload.installOnly || payload.prepareOnly) && !runner) return { needsRuntime: true };
+if (!runner && previous && (!payload.prepareOnly || payload.allowPrevious)) runner = previous;
+if ((payload.installOnly || payload.prepareOnly) && !runner) return { needsRuntime: true, compatible: !!previous };
 if (payload.installOnly) {
   return await oncePerClick(runner, () => runner.installTraeDesktop(process.env, false));
 }
 if (payload.prepareOnly) {
   const probe = await oncePerClick(runner, () => runner.prepareTraeProbe(cfg, 'start'));
-  return { prepared: true, ...probe };
+  return { prepared: true, ...probe, ...(probe.waitingForTrae ? { startedAt: Date.now() } : {}) };
 }
 if (runner) {
+  const startedAt = payload.desktopProbe?.startedAt;
+  const checkDesktop = phase => runner.prepareTraeProbe(cfg, phase, process.env, undefined, startedAt);
   if (desktop && !payload.desktopPhase && payload.desktopProbe?.waitingForTrae) {
     const deadline = Date.now() + 120000;
     do {
       const phase = Date.now() < deadline ? 'wait' : 'finish';
-      payload.desktopProbe = await runner.prepareTraeProbe(cfg, phase);
+      payload.desktopProbe = await checkDesktop(phase);
       if (!payload.desktopProbe.waitingForTrae || phase === 'finish') break;
       await new Promise(resolve => setTimeout(resolve, 2000));
     } while (true);
   }
   if (desktop && payload.desktopPhase) {
-    const probe = await runner.prepareTraeProbe(cfg, payload.desktopPhase);
+    const probe = await checkDesktop(payload.desktopPhase);
     if (probe.waitingForTrae) return probe;
     payload.desktopProbe = probe;
   }
@@ -392,10 +404,13 @@ const RemoteCheckinResultArraySchema = z.array(FleetAccountCheckinEntrySchema);
 const DesktopPreparationSchema = z.object({
   prepared: z.literal(true),
   waitingForTrae: z.boolean().optional(),
+  loginGroup: z.string().optional(),
+  startedAt: z.number().optional(),
   error: z.string().optional(),
 });
 type DesktopPreparation = z.infer<typeof DesktopPreparationSchema>;
-export type DesktopProgress = "sending" | "waiting" | "connected" | "retrying" | { error: string };
+export type DesktopProgress = "sending" | "waiting" | "connected" | "retrying" |
+  { error: string } | { record: FleetAccountCheckinEntry };
 type ReportDesktop = (serverId: string, progress: DesktopProgress) => void;
 
 type MinimalCheckinAccount = ReturnType<typeof toMinimalAccountPayload>;
@@ -453,6 +468,72 @@ export async function readRemoteCheckinAccounts(
   }
   const rawProviders = ((config as { providers?: Record<string, Record<string, unknown>> })
     ?.providers ?? {}) as Record<string, Record<string, unknown>>;
+  return checkinAccounts(rawProviders, snapshot);
+}
+
+type CheckinMeta = ReturnType<typeof classifyProviderMeta>;
+
+function checkinBaseUrl(meta: CheckinMeta, env: Record<string, string>) {
+  let baseUrl: string | null = null;
+  if (meta.kind === "claude-relay") {
+    baseUrl = env.ANTHROPIC_BASE_URL ?? null;
+  } else if (meta.kind === "codex-relay") {
+    baseUrl = env.OPENAI_BASE_URL ?? null;
+  } else if (meta.kind === "antigravity" && meta.antigravityMode === "relay") {
+    baseUrl = env.ANTHROPIC_BASE_URL || env.OPENAI_BASE_URL || null;
+  } else if (meta.kind === "domestic-acp" && meta.domesticPreset) {
+    const presetMeta = DOMESTIC_ACP_PRESETS[meta.domesticPreset];
+    if (presetMeta?.hostEnv) baseUrl = env[presetMeta.hostEnv] ?? null;
+  }
+  return baseUrl;
+}
+
+function checkinRoute(meta: CheckinMeta, env: Record<string, string>) {
+  const isRelay = isRelayAccountKind(meta);
+  const hasRelayCheckinConfig = Boolean(isRelay && env[RELAY_CHECKIN_TOKEN_ENV]?.trim());
+  const relayCheckinPath = isRelay ? env[RELAY_CHECKIN_PATH_ENV]?.trim() || null : null;
+  const relayCheckinUser = isRelay ? env[RELAY_CHECKIN_USER_ENV]?.trim() || null : null;
+  const proxyUrl =
+    env.ALL_PROXY ||
+    env.all_proxy ||
+    env.HTTPS_PROXY ||
+    env.https_proxy ||
+    env.HTTP_PROXY ||
+    env.http_proxy ||
+    null;
+  const proxySource = readProxySourceBinding(env);
+  return { hasRelayCheckinConfig, relayCheckinPath, relayCheckinUser, proxyUrl, proxySource };
+}
+
+function checkinLabel(id: string, label: unknown, fallback: string | undefined, meta: CheckinMeta) {
+  return (typeof label === "string" && label.trim()) || (typeof fallback === "string" && fallback.trim()) ||
+    (meta.domesticPreset ? DOMESTIC_ACP_PRESETS[meta.domesticPreset]?.title : "") || id;
+}
+
+function checkinConnection(id: string, cfg: Record<string, unknown>) {
+  const env = asStringMap(cfg.env);
+  const cmd = Array.isArray(cfg.command)
+    ? cfg.command.filter((v): v is string => typeof v === "string")
+    : undefined;
+  const meta = classifyProviderMeta(id, {
+    extends: typeof cfg.extends === "string" ? cfg.extends : undefined,
+    command: cmd,
+    env,
+  });
+
+  const baseUrl = checkinBaseUrl(meta, env);
+  const route = checkinRoute(meta, env);
+  const acpEnv = meta.domesticPreset
+    ? resolveAcpEnvironment(meta.domesticPreset, cmd, env)
+    : null;
+  const isolatedDir = acpEnv?.isolatedDirEnv ? env[acpEnv.isolatedDirEnv] ?? null : null;
+  return { meta, baseUrl, route, isolatedDir };
+}
+
+function checkinAccounts(
+  rawProviders: Record<string, Record<string, unknown>>,
+  snapshot: unknown,
+): MinimalCheckinAccount[] {
   const snapEntries = extractProviderSnapshotEntries(snapshot) as Array<{
     provider?: string;
     label?: string;
@@ -470,55 +551,9 @@ export async function readRemoteCheckinAccounts(
   for (const id of allIds) {
     const cfg = rawProviders[id] ?? {};
     const snapEntry = snapById.get(id);
-    const enabled =
-      typeof cfg.enabled === "boolean"
-        ? cfg.enabled
-        : typeof snapEntry?.enabled === "boolean"
-          ? snapEntry.enabled
-          : true;
+    const enabled = typeof cfg.enabled === "boolean" ? cfg.enabled : snapEntry?.enabled !== false;
     if (!enabled) continue;
-
-    const env = asStringMap(cfg.env);
-    const cmd = Array.isArray(cfg.command)
-      ? cfg.command.filter((v): v is string => typeof v === "string")
-      : undefined;
-    const meta = classifyProviderMeta(id, {
-      extends: typeof cfg.extends === "string" ? cfg.extends : undefined,
-      command: cmd,
-      env,
-    });
-
-    let baseUrl: string | null = null;
-    if (meta.kind === "claude-relay") {
-      baseUrl = env.ANTHROPIC_BASE_URL ?? null;
-    } else if (meta.kind === "codex-relay") {
-      baseUrl = env.OPENAI_BASE_URL ?? null;
-    } else if (meta.kind === "antigravity" && meta.antigravityMode === "relay") {
-      baseUrl = env.ANTHROPIC_BASE_URL || env.OPENAI_BASE_URL || null;
-    } else if (meta.kind === "domestic-acp" && meta.domesticPreset) {
-      const presetMeta = DOMESTIC_ACP_PRESETS[meta.domesticPreset];
-      if (presetMeta?.hostEnv) baseUrl = env[presetMeta.hostEnv] ?? null;
-    }
-
-    const acpEnv = meta.domesticPreset
-      ? resolveAcpEnvironment(meta.domesticPreset, cmd, env)
-      : null;
-    const isolatedDir = acpEnv?.isolatedDirEnv ? env[acpEnv.isolatedDirEnv] ?? null : null;
-
-    const isRelay = isRelayAccountKind(meta);
-    const hasRelayCheckinConfig = Boolean(isRelay && env[RELAY_CHECKIN_TOKEN_ENV]?.trim());
-    const relayCheckinPath = isRelay ? env[RELAY_CHECKIN_PATH_ENV]?.trim() || null : null;
-    const relayCheckinUser = isRelay ? env[RELAY_CHECKIN_USER_ENV]?.trim() || null : null;
-    const proxyUrl =
-      env.ALL_PROXY ||
-      env.all_proxy ||
-      env.HTTPS_PROXY ||
-      env.https_proxy ||
-      env.HTTP_PROXY ||
-      env.http_proxy ||
-      null;
-    const proxySource = readProxySourceBinding(env);
-
+    const { meta, baseUrl, route, isolatedDir } = checkinConnection(id, cfg);
     const cap = getAccountCheckinCapability({
       id,
       kind: meta.kind,
@@ -526,16 +561,11 @@ export async function readRemoteCheckinAccounts(
       domesticPreset: meta.domesticPreset,
       codebuddyRegion: meta.codebuddyRegion,
       baseUrl,
-      hasRelayCheckinConfig,
+      hasRelayCheckinConfig: route.hasRelayCheckinConfig,
     });
     if (!cap.supported) continue;
 
-    const label =
-      (typeof cfg.label === "string" && cfg.label.trim()) ||
-      (typeof snapEntry?.label === "string" && snapEntry.label.trim()) ||
-      (meta.domesticPreset ? DOMESTIC_ACP_PRESETS[meta.domesticPreset]?.title : "") ||
-      id;
-
+    const label = checkinLabel(id, cfg.label, snapEntry?.label, meta);
     accounts.push({
       id,
       label,
@@ -545,11 +575,7 @@ export async function readRemoteCheckinAccounts(
       codebuddyRegion: meta.codebuddyRegion ?? null,
       baseUrl,
       isolatedDir,
-      hasRelayCheckinConfig,
-      relayCheckinPath,
-      relayCheckinUser,
-      proxyUrl,
-      proxySource,
+      ...route,
       enabled,
     });
   }
@@ -740,7 +766,13 @@ export async function runRemoteHostCheckinViaPaseoClient(
 
 async function sendRemoteCheckin(
   client: ReturnType<ResolveHost>,
-  payload: { manualFleet?: boolean; prepareOnly?: boolean; installOnly?: boolean; desktopProbe?: DesktopPreparation },
+  payload: {
+    manualFleet?: boolean;
+    prepareOnly?: boolean;
+    installOnly?: boolean;
+    allowPrevious?: boolean;
+    desktopProbe?: DesktopPreparation;
+  },
   timeoutMs: number,
   stageError?: unknown,
 ): Promise<unknown> {
@@ -828,36 +860,102 @@ export async function runDesktopSetup(
 ): Promise<unknown> {
   const setupId = action + "-" + randomNonce();
   const payload = action === "install" ? { installOnly: true, setupId } : { manualFleet: true, prepareOnly: true, setupId };
-  const request = () => sendRemoteCheckin(resolve(serverId), payload, 150_000);
+  const request = (allowPrevious = false) => sendRemoteCheckin(resolve(serverId), { ...payload, allowPrevious }, 150_000);
   const result = await request();
-  if (!z.object({ needsRuntime: z.literal(true) }).safeParse(result).success) return result;
-  await ensureRuntime(serverId);
-  return request();
+  const missing = z.object({ needsRuntime: z.literal(true), compatible: z.boolean().optional() }).safeParse(result);
+  if (!missing.success) return result;
+  try {
+    await ensureRuntime(serverId);
+  } catch (error) {
+    if (!missing.data.compatible) throw error;
+  }
+  return request(true);
 }
 
-// Start each configured desktop independently of provider snapshots, runtime
-// transfers and other hosts. Claims still use the ordered, deduplicated sweep.
-async function prepareFleetDesktop(
+const desktopId = "desktop-trae-cn";
+
+function desktopError(dayKey: string, message: string): FleetAccountCheckinEntry {
+  return {
+    providerId: desktopId, providerKind: "trae-cn", status: "error", dayKey,
+    checkedAt: new Date().toISOString(), message,
+  };
+}
+
+interface DesktopSweep {
+  dayKey: string;
+  timezone: string;
+  checkedAt: string;
+  seed: () => Record<string, CheckinDedupSeedEntry>;
+  completed: (record: FleetAccountCheckinEntry, label: string) => void;
+  logins: Map<string, Promise<FleetAccountCheckinEntry>>;
+}
+
+// Send the actual desktop request as soon as setup finishes. In particular,
+// don't make the IDE wait for the plugin host's RPC or a provider snapshot.
+async function runFleetDesktop(
   resolve: ResolveHost,
-  serverId: string,
+  host: FleetHostEntryLike,
   desktops: Set<string>,
-  ensureRuntime: (serverId: string) => Promise<void>,
-  report?: ReportDesktop,
-): Promise<DesktopPreparation | undefined> {
+  opts: FleetSetup,
+  sweep: DesktopSweep,
+): Promise<FleetAccountCheckinEntry | undefined> {
+  const { serverId, label } = host;
   const client = resolve(serverId);
   const { config } = await client.config.get();
-  const account = config.providers?.["desktop-trae-cn"];
-  if (!account || account.enabled === false || asStringMap(account.env).TRAE_CN_STORAGE_PATH) return;
+  const provider = config.providers?.[desktopId];
+  if (!provider || provider.enabled === false || asStringMap(provider.env).TRAE_CN_STORAGE_PATH) return;
   const hints = config as Parameters<typeof isWindowsRemoteConfig>[0];
   if (!isWindowsRemoteConfig(hints) && !(await detectRemoteIsWindows(client, hints))) return;
+  const [account] = checkinAccounts({ [desktopId]: provider }, null);
+  if (!account || getAccountCheckinCapability(account).kind !== "trae-cn") return;
+
   desktops.add(serverId);
-  report?.(serverId, "sending");
-  const result = await runDesktopSetup(resolve, serverId, "start", ensureRuntime);
-  const probe = DesktopPreparationSchema.safeParse(result).data;
-  if (!probe) report?.(serverId, "retrying");
-  else if (probe.error) report?.(serverId, { error: probe.error });
-  else report?.(serverId, probe.waitingForTrae ? "waiting" : "connected");
-  return probe;
+  opts.onDesktopProgress?.(serverId, "sending");
+  const requestId = "claim-" + randomNonce();
+  const { dayKey, timezone } = sweep;
+  const check = async () => {
+    const result = await runDesktopSetup(resolve, serverId, "start", opts.ensureRuntime);
+    if (z.object({ prepared: z.literal(false) }).safeParse(result).success) return;
+    const probe = DesktopPreparationSchema.safeParse(result).data;
+    if (!probe) return desktopError(dayKey, "TRAE CN 签到组件未就绪，请检查插件是否已同步。");
+    if (probe.error) return desktopError(dayKey, probe.error);
+    opts.onDesktopProgress?.(serverId, probe.waitingForTrae ? "waiting" : "connected");
+
+    // Only desktops known to share a login need to wait for each other.
+    const prior = opts.currentState?.fleetHosts?.[serverId]?.records.find(r => r.providerId === desktopId);
+    const login = probe.loginGroup ?? prior?.dedupKey;
+    const previous = login ? sweep.logins.get(login) : undefined;
+    const submit = async () => {
+      if (previous) await previous.catch(() => undefined);
+      const invoke = () => runRemoteHostCheckinViaPaseoClient(resolve, {
+        serverId, hostLabel: label, accounts: [account], mode: "claim", manualFleet: true,
+        desktopRequestId: requestId, desktopProbe: probe, dayKey, timezone,
+        completedByDedupKey: sweep.seed(),
+      });
+      const results = await invoke().catch((error) => {
+        if (!isTransientHostError(error)) throw error;
+        return invoke();
+      });
+      const record = results.find(r => r.providerId === desktopId);
+      if (!record) return desktopError(dayKey, "未收到 TRAE CN 的签到结果，请查询积分确认。");
+      sweep.completed(record, label);
+      return record;
+    };
+    const pending = submit();
+    if (login) sweep.logins.set(login, pending);
+    return pending;
+  };
+  const record = await check().catch(() =>
+    desktopError(dayKey, "未能确认 TRAE CN 签到结果，请保持窗口打开并查询积分。"));
+  if (!record) return;
+  opts.onDesktopProgress?.(serverId, { record });
+  if (opts.onDesktopComplete) {
+    await opts.onDesktopComplete({
+      serverId, hostLabel: label, dayKey, checkedAt: sweep.checkedAt,
+      desktopAttempt: record, records: [record], status: "ok",
+    }).catch(() => undefined);
+  }
+  return record;
 }
 
 export async function runScheduledRemoteCheckin(
@@ -924,32 +1022,31 @@ interface FleetSetup {
   mode: CheckinMode;
   ensureRuntime: (serverId: string) => Promise<void>;
   onDesktopProgress?: ReportDesktop;
+  onDesktopComplete?: (snapshot: FleetHostCheckinSnapshot) => Promise<void>;
 }
 
-// Queue all startup requests before yielding the local host. Each confirmation
-// can move its desktop ahead of slower non-desktop hosts still in the queue.
-function* planFleetCheckin(resolve: ResolveHost, opts: FleetSetup) {
+// Desktop jobs start together. Keep the other accounts in the normal order
+// so they can reuse each earlier host's receipts.
+function* planFleetCheckin(resolve: ResolveHost, opts: FleetSetup, sweep: DesktopSweep) {
   const hosts = new Map(opts.hosts.map((host) => [host.serverId, host]));
   const local = hosts.get(opts.pluginHostId);
   hosts.delete(opts.pluginHostId);
   const remaining = [...hosts.values()];
   const desktops = new Set<string>();
-  const preparation = new Map<string, Promise<DesktopPreparation | undefined>>();
+  const preparation = new Map<string, Promise<FleetAccountCheckinEntry | undefined>>();
   if (opts.mode === "claim") {
-    for (const host of remaining) {
+    for (const host of local ? [local, ...remaining] : remaining) {
       if (host.status !== "online") continue;
       const previous = opts.currentState?.fleetHosts?.[host.serverId];
-      if (previous?.records.some((r) => r.providerId === "desktop-trae-cn")) desktops.add(host.serverId);
-      const started = prepareFleetDesktop(
-        resolve, host.serverId, desktops, opts.ensureRuntime, opts.onDesktopProgress,
-      ).catch(() => {
+      if (previous?.desktopAttempt) desktops.add(host.serverId);
+      const started = runFleetDesktop(resolve, host, desktops, opts, sweep).catch(() => {
         if (desktops.has(host.serverId)) opts.onDesktopProgress?.(host.serverId, "retrying");
         return undefined;
       });
       preparation.set(host.serverId, started);
     }
   }
-  if (local) yield { hostItem: local, startup: undefined };
+  if (local) yield { hostItem: local, startup: preparation.get(local.serverId) };
   while (remaining.length) {
     const next = remaining.findIndex((host) => desktops.has(host.serverId));
     const hostItem = remaining.splice(Math.max(0, next), 1)[0]!;
@@ -957,18 +1054,97 @@ function* planFleetCheckin(resolve: ResolveHost, opts: FleetSetup) {
   }
 }
 
-export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: FleetSetup & {
+interface FleetRunOptions extends FleetSetup {
   pluginHostLabel: string;
   activeHostId: string;
   activeHostAccounts: readonly ManagedAccount[];
   runLocalCheckin: (input: {
     force?: boolean;
     mode?: CheckinMode;
+    skipDesktop?: boolean;
   }) => Promise<{ results: AccountCheckinRecord[]; state: CheckinStateOutput }>;
   listLocalAccounts: () => Promise<{ accounts: ManagedAccount[] }>;
   onHostComplete?: (snapshot: FleetHostCheckinSnapshot) => Promise<void>;
   retryDelayMs?: number;
-}): Promise<{
+}
+
+async function runLocalFleetAccounts(opts: FleetRunOptions, desktop?: FleetAccountCheckinEntry) {
+  const local = await opts.listLocalAccounts().catch(() => ({
+    accounts: opts.activeHostId === opts.pluginHostId ? [...opts.activeHostAccounts] : [],
+  }));
+  const { state, results } = await opts.runLocalCheckin({
+    force: true, mode: opts.mode, ...(desktop ? { skipDesktop: true } : {}),
+  });
+  const labels = new Map(local.accounts.map(a => [a.id, a.label]));
+  const labeled = (rec: AccountCheckinRecord): FleetAccountCheckinEntry => {
+    const label = labels.get(rec.providerId);
+    return label ? { ...rec, label } : rec;
+  };
+  const ordinary = (rec: AccountCheckinRecord) => !desktop || rec.providerId !== desktopId;
+  const entries = Object.values(state.records)
+    .filter(rec => rec.dayKey === state.todayKey && ordinary(rec))
+    .map(labeled);
+  const current = results.filter(ordinary).map(labeled);
+  if (opts.mode === "claim") {
+    const ranIds = new Set(current.map(r => r.providerId));
+    for (const entry of entries) {
+      if (!ranIds.has(entry.providerId) && (entry.status === "claimed" || entry.status === "already_checked_in"))
+        current.push({ ...entry, status: "already_checked_in" });
+    }
+  }
+  if (desktop) entries.unshift(desktop);
+  return { state, results: current, entries };
+}
+
+async function runRemoteFleetAccounts(
+  getPaseoClient: ResolveHost,
+  opts: FleetRunOptions,
+  hostItem: FleetHostEntryLike,
+  desktop: FleetAccountCheckinEntry | undefined,
+  dayKey: string,
+  timezone: string,
+  dedupSeed: Record<string, CheckinDedupSeedEntry>,
+) {
+  // Keep the same click ID across terminal fallback, provider probes and reconnects.
+  const desktopRequestId = "claim-" + randomNonce();
+  const runOneRemoteHost = async () => {
+    // The selected host's UI may still be loading, or show a previous login.
+    const remoteAccounts = await readRemoteCheckinAccounts(getPaseoClient, hostItem.serverId)
+      .catch((error) => {
+        if (hostItem.serverId === opts.activeHostId && opts.activeHostAccounts.length)
+          return opts.activeHostAccounts;
+        throw error;
+      });
+    return runRemoteHostCheckinViaPaseoClient(getPaseoClient, {
+      serverId: hostItem.serverId,
+      hostLabel: hostItem.label,
+      accounts: desktop ? remoteAccounts.filter(a => a.id !== desktopId) : remoteAccounts,
+      manualFleet: opts.mode === "claim",
+      desktopRequestId,
+      mode: opts.mode,
+      dayKey,
+      timezone,
+      completedByDedupKey: dedupSeed,
+      ensureRuntime: desktop && desktop.status !== "error" ? undefined : () => opts.ensureRuntime(hostItem.serverId),
+    });
+  };
+  try {
+    return await runOneRemoteHost();
+  } catch (firstErr) {
+    if (!isTransientHostError(firstErr)) throw firstErr;
+    const backoff = opts.retryDelayMs ?? 1_500;
+    if (backoff > 0) await delay(backoff);
+    return runOneRemoteHost();
+  }
+}
+
+function hostFailure(err: unknown, remote: boolean) {
+  if (remote && isDisconnectedHostError(err)) return { status: "offline" as const };
+  const message = err instanceof Error ? err.message : String(err);
+  return { status: "error" as const, error: message.slice(0, 200) };
+}
+
+export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: FleetRunOptions): Promise<{
   checkedAt: string;
   hosts: FleetHostCheckinSnapshot[];
   allResults: FleetAccountCheckinEntry[];
@@ -993,159 +1169,52 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: FleetSe
     // The caller also persists the final batch. A UI update must never retry a claim.
     if (opts.onHostComplete) await opts.onHostComplete(snapshot).catch(() => undefined);
   };
-  for (const { hostItem, startup } of planFleetCheckin(getPaseoClient, opts)) {
+  const desktopSweep: DesktopSweep = {
+    dayKey, timezone, checkedAt, seed: () => dedupSeed,
+    completed: registerCompleted, logins: new Map(),
+  };
+  for (const { hostItem, startup } of planFleetCheckin(getPaseoClient, opts, desktopSweep)) {
     const existingSnap = opts.currentState?.fleetHosts?.[hostItem.serverId];
-    const existingRecords =
-      existingSnap && existingSnap.dayKey === dayKey ? existingSnap.records : [];
+    const desktop = await startup;
+    const previous = existingSnap?.dayKey === dayKey ? existingSnap.records : [];
+    const existingRecords = desktop ? mergeHostCheckinRecords(previous, [desktop], dayKey, opts.mode) : previous;
+    const host = {
+      serverId: hostItem.serverId, hostLabel: hostItem.label, checkedAt,
+      ...(desktop ? { desktopAttempt: desktop } : {}),
+    };
+    if (desktop) allResults.push(desktop);
 
     if (hostItem.status !== "online") {
-      await save({
-        serverId: hostItem.serverId,
-        hostLabel: hostItem.label,
-        status: "offline",
-        checkedAt,
-        dayKey,
-        records: existingRecords,
-      });
+      await save({ ...host, status: "offline", dayKey, records: existingRecords });
       continue;
     }
 
-    if (hostItem.serverId === opts.pluginHostId) {
-      try {
-        const localList = await opts.listLocalAccounts().catch(() => ({
-          accounts: opts.activeHostId === opts.pluginHostId ? [...opts.activeHostAccounts] : [],
-        }));
-        const localRes = await opts.runLocalCheckin({ force: true, mode: opts.mode });
-        latestLocalState = localRes.state;
-        dayKey = localRes.state.todayKey;
-        if (opts.mode === "claim") {
-          dedupSeed = buildDedupSeedFromState(
-            localRes.state,
-            opts.pluginHostId,
-            opts.pluginHostLabel,
-          );
-        }
-
-        const labelById = new Map(localList.accounts.map((a) => [a.id, a.label]));
-        const localEntries: FleetAccountCheckinEntry[] = [];
-        for (const rec of Object.values(localRes.state.records)) {
-          if (rec.dayKey !== dayKey) continue;
-          const entry: FleetAccountCheckinEntry = {
-            ...rec,
-            ...(labelById.get(rec.providerId) ? { label: labelById.get(rec.providerId) } : {}),
-          };
-          localEntries.push(entry);
-          registerCompleted(rec, hostItem.label);
-        }
-        const ranIds = new Set(localRes.results.map((r) => r.providerId));
-        for (const rec of localRes.results) {
-          allResults.push({
-            ...rec,
-            ...(labelById.get(rec.providerId) ? { label: labelById.get(rec.providerId) } : {}),
-          });
-        }
-        if (opts.mode === "claim") {
-          for (const entry of localEntries) {
-            if (
-              !ranIds.has(entry.providerId) &&
-              (entry.status === "claimed" || entry.status === "already_checked_in")
-            ) {
-              allResults.push({ ...entry, status: "already_checked_in" });
-            }
-          }
-        }
-        await save({
-          serverId: hostItem.serverId,
-          hostLabel: hostItem.label,
-          status: "ok",
-          checkedAt,
-          dayKey,
-          records: localEntries,
-        });
-      } catch (err) {
-        await save({
-          serverId: hostItem.serverId,
-          hostLabel: hostItem.label,
-          status: "error",
-          checkedAt,
-          dayKey,
-          error: err instanceof Error ? err.message.slice(0, 200) : String(err),
-          records: existingRecords,
-        });
-      }
-      continue;
-    }
-
-    const desktopProbe = await startup;
-    // Keep the same click ID across terminal fallback, provider probes and reconnects.
-    const desktopRequestId = "claim-" + randomNonce();
-    const runOneRemoteHost = async () => {
-      // The selected host's UI may still be loading, or show a previous login.
-      const remoteAccounts = await readRemoteCheckinAccounts(getPaseoClient, hostItem.serverId)
-        .catch((error) => {
-          if (hostItem.serverId === opts.activeHostId && opts.activeHostAccounts.length)
-            return opts.activeHostAccounts;
-          throw error;
-        });
-      return runRemoteHostCheckinViaPaseoClient(getPaseoClient, {
-        serverId: hostItem.serverId,
-        hostLabel: hostItem.label,
-        accounts: remoteAccounts,
-        manualFleet: opts.mode === "claim",
-        desktopProbe,
-        desktopRequestId,
-        mode: opts.mode,
-        dayKey,
-        timezone,
-        completedByDedupKey: dedupSeed,
-        ensureRuntime: () => opts.ensureRuntime(hostItem.serverId),
-      });
-    };
-
+    const remote = hostItem.serverId !== opts.pluginHostId;
     try {
-      let runResults: FleetAccountCheckinEntry[];
-      try {
-        runResults = await runOneRemoteHost();
-      } catch (firstErr) {
-        if (!isTransientHostError(firstErr)) throw firstErr;
-        const backoff = opts.retryDelayMs ?? 1_500;
-        if (backoff > 0) await delay(backoff);
-        runResults = await runOneRemoteHost();
+      if (!remote) {
+        const local = await runLocalFleetAccounts(opts, desktop);
+        latestLocalState = local.state;
+        dayKey = local.state.todayKey;
+        if (opts.mode === "claim") {
+          const saved = buildDedupSeedFromState(local.state, opts.pluginHostId, opts.pluginHostLabel);
+          // A concurrently completed desktop may not be in the RPC snapshot yet.
+          dedupSeed = Object.assign(saved, dedupSeed);
+        }
+        for (const rec of local.entries) registerCompleted(rec, hostItem.label);
+        allResults.push(...local.results);
+        await save({ ...host, status: "ok", dayKey, records: local.entries });
+        continue;
       }
+
+      const runResults = await runRemoteFleetAccounts(
+        getPaseoClient, opts, hostItem, desktop, dayKey, timezone, dedupSeed,
+      );
       const merged = mergeHostCheckinRecords(existingRecords, runResults, dayKey, opts.mode);
-      for (const rec of runResults) {
-        registerCompleted(rec, hostItem.label);
-      }
+      for (const rec of runResults) registerCompleted(rec, hostItem.label);
       allResults.push(...runResults);
-      await save({
-        serverId: hostItem.serverId,
-        hostLabel: hostItem.label,
-        status: "ok",
-        checkedAt,
-        dayKey,
-        records: merged,
-      });
+      await save({ ...host, status: "ok", dayKey, records: merged });
     } catch (err) {
-      if (isDisconnectedHostError(err)) {
-        await save({
-          serverId: hostItem.serverId,
-          hostLabel: hostItem.label,
-          status: "offline",
-          checkedAt,
-          dayKey,
-          records: existingRecords,
-        });
-      } else {
-        await save({
-          serverId: hostItem.serverId,
-          hostLabel: hostItem.label,
-          status: "error",
-          checkedAt,
-          dayKey,
-          error: err instanceof Error ? err.message.slice(0, 200) : String(err),
-          records: existingRecords,
-        });
-      }
+      await save({ ...host, ...hostFailure(err, remote), dayKey, records: existingRecords });
     }
   }
 

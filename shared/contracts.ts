@@ -1604,6 +1604,8 @@ export const FleetHostCheckinSnapshotSchema = z.object({
   checkedAt: z.string().datetime(),
   dayKey: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   error: z.string().optional(),
+  // The receipt from this manual desktop attempt can differ from the day's best result.
+  desktopAttempt: FleetAccountCheckinEntrySchema.optional(),
   records: z.array(FleetAccountCheckinEntrySchema),
 });
 export type FleetHostCheckinSnapshot = z.infer<typeof FleetHostCheckinSnapshotSchema>;
@@ -1754,6 +1756,7 @@ export const runCheckinRpc = defineRpc({
   input: z.object({
     provider: z.string().regex(PROVIDER_ID_REGEX).optional(),
     force: z.boolean().optional(),
+    skipDesktop: z.boolean().optional(),
     mode: CheckinModeSchema.optional(),
   }),
   output: z.object({

@@ -84,6 +84,7 @@ export interface UpdateCheckinSettingsInput {
 
 export interface RunCheckinInput {
   provider?: string;
+  skipDesktop?: boolean;
   force?: boolean;
   mode?: CheckinMode;
 }
@@ -571,6 +572,7 @@ export class CheckinManager {
     const results = await this.executeSweep(paseo, {
       provider: input.provider,
       force: Boolean(input.force),
+      skipDesktop: input.skipDesktop,
       scheduled: false,
       mode: input.mode ?? "claim",
     });
@@ -608,7 +610,7 @@ export class CheckinManager {
 
   private async executeSweep(
     paseo: PaseoApi,
-    opts: { provider?: string; force: boolean; scheduled: boolean; mode: CheckinMode },
+    opts: { provider?: string; force: boolean; scheduled: boolean; mode: CheckinMode; skipDesktop?: boolean },
   ): Promise<AccountCheckinRecord[]> {
     const inspectOnly = opts.mode === "inspect";
     // A scheduled sweep may be in flight, but it cannot provision an IDE.
@@ -673,6 +675,7 @@ export class CheckinManager {
 
       const targets = listed.accounts.filter((acc) => {
         if (opts.provider) return acc.id === opts.provider && acc.enabled;
+        if (manualFleet && opts.skipDesktop && acc.id === "desktop-trae-cn") return false;
         if (!acc.enabled) return false;
         if (!inspectOnly && !opts.force && disabledSet.has(acc.id)) return false;
         const cap = getAccountCheckinCapability(acc);

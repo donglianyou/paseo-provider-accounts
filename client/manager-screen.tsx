@@ -2422,6 +2422,12 @@ export function AccountsManagerView({
           toast.show(t("checkin.running"), { variant: "info" });
           return;
         }
+        setDesktopProgress({});
+        const saveHost = async (snapshot: FleetHostCheckinSnapshot) => {
+          if (mode !== "claim") return;
+          const saved = await saveFleetCheckin({ checkedAt: snapshot.checkedAt, hosts: [snapshot] });
+          setCheckinState(saved);
+        };
         const fleet = await runFleetCheckin({
           hosts: hostEntries,
           pluginHostId: host.id,
@@ -2433,22 +2439,8 @@ export function AccountsManagerView({
           onDesktopProgress: (id, progress) => {
             setDesktopProgress((prev) => ({ ...prev, [id]: progress }));
           },
-          onHostComplete: async (snapshot) => {
-            if (mode !== "claim") return;
-            setDesktopProgress((prev) => {
-              if (!prev[snapshot.serverId]) return prev;
-              const next = { ...prev };
-              const desktop = snapshot.records.find((r) => r.providerId === "desktop-trae-cn");
-              if (snapshot.status === "ok" && desktop?.status === "error" && desktop.message) {
-                next[snapshot.serverId] = { error: desktop.message };
-              } else {
-                delete next[snapshot.serverId];
-              }
-              return next;
-            });
-            const saved = await saveFleetCheckin({ checkedAt: snapshot.checkedAt, hosts: [snapshot] });
-            setCheckinState(saved);
-          },
+          onDesktopComplete: saveHost,
+          onHostComplete: saveHost,
           runLocalCheckin: runCheckin,
           listLocalAccounts: () => listAccounts({ quick: true }),
           ensureRuntime: (serverId) =>
@@ -2505,10 +2497,7 @@ export function AccountsManagerView({
       } finally {
         if (runId) await endFleetRun({ runId }).catch(() => undefined);
         if (mode === "inspect") setInspectingFleetCheckin(false);
-        else {
-          setRunningFleetCheckin(false);
-          setDesktopProgress({});
-        }
+        else setRunningFleetCheckin(false);
       }
     },
     [

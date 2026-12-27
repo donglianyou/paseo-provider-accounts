@@ -66,6 +66,7 @@ type DesktopExec = (exe: string, args: string[], opts: {
 
 export const supportsTraeColdStart: true;
 export const supportsTraeDesktopSession: true;
+export const supportsTraeDesktopWait: true;
 
 export function installTraeDesktop(
   procEnv: NodeJS.ProcessEnv,
@@ -78,4 +79,5 @@ export function prepareTraeProbe(
   phase: "start" | "wait" | "finish",
   procEnv?: NodeJS.ProcessEnv,
   run?: DesktopExec,
-): Promise<{ waitingForTrae?: boolean; error?: string }>;
+  startedAt?: number,
+): Promise<{ waitingForTrae?: boolean; error?: string; loginGroup?: string }>;

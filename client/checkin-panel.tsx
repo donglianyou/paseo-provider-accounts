@@ -10,6 +10,7 @@ import {
 } from "../shared/contracts";
 import {
   buildFleetCheckinOverview,
+  desktopAttempt,
   checkinNotice,
   type UnifiedCheckinAccountRow,
 } from "./checkin-summary";
@@ -570,14 +571,24 @@ export function CheckinPanel({
   const showTimeError = timeDraft.length > 0 && !timeValid;
   const desktops = useMemo(() => desktopTargets(fleetCatalog), [fleetCatalog]);
   const resultStyle = useMemo(() => ({ color: theme.colors.foreground }), [theme.colors.foreground]);
+  const desktopColors = useMemo(() => ({
+    normal: resultStyle,
+    warning: { color: theme.colors.statusWarning },
+    success: { color: theme.colors.statusSuccess },
+  }), [resultStyle, theme.colors.statusWarning, theme.colors.statusSuccess]);
   const progressLabels = {
     sending: t("checkin.traeSending"),
     waiting: t("checkin.traeWaiting"),
     connected: t("checkin.traeConnected"),
     retrying: t("checkin.traeRetrying"),
+    unconfirmed: t("checkin.traeUnconfirmed"),
   };
   const [installing, setInstalling] = useState(false);
   const [installResults, setInstallResults] = useState<Record<string, DesktopInstallResult>>({});
+  const runAll = useCallback(() => {
+    setInstallResults({});
+    onRunFleetAll();
+  }, [onRunFleetAll]);
   const installDesktops = useCallback(async () => {
     setInstalling(true);
     setInstallResults({});
@@ -824,17 +835,31 @@ export function CheckinPanel({
                 loading={runningFleet}
                 disabled={anyBusy || onlineHostCount === 0}
                 theme={theme}
-                onPress={onRunFleetAll}
+                onPress={runAll}
               />
             </View>
           </View>
 
           {hosts.map((host) => {
-            const progress = desktopProgress[host.serverId];
+            if (installing || installResults[host.serverId]) return null;
+            const progress = desktopAttempt(state, host.serverId, desktopProgress[host.serverId], runningFleet);
             if (!progress) return null;
-            const label = typeof progress === "string" ? progressLabels[progress] : progress.error;
+            let tone: keyof typeof desktopColors = "normal";
+            let label: string;
+            if (typeof progress === "string") {
+              label = progressLabels[progress];
+            } else if ("error" in progress) {
+              tone = "warning";
+              label = progress.error;
+            } else {
+              const visual = resolveAgentVisual(progress.record, locale, t);
+              const done = visual.tone === "success";
+              tone = done ? "success" : "warning";
+              label = [visual.label, visual.detail, done ? t("checkin.traeCanClose") : null]
+                .filter(Boolean).join(" · ");
+            }
             return (
-              <Text key={host.serverId} accessibilityLanguage={locale} style={resultStyle}>
+              <Text key={host.serverId} accessibilityLanguage={locale} style={desktopColors[tone]}>
                 {host.label} · TRAE CN · {label}
               </Text>
             );

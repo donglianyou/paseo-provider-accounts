@@ -2180,6 +2180,7 @@ const vsix = "UEsDBBQAAAAIABV1m11w/PO+mgAAABEBAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbH
 // The remotely staged runner and the installed plugin can update at different times.
 export const supportsTraeColdStart = true;
 export const supportsTraeDesktopSession = true;
+export const supportsTraeDesktopWait = true;
 
 // Prefer this session's running IDE. For a closed IDE, look up the registered
 // installation and validate the product before using its bundled CLI.
@@ -2399,20 +2400,63 @@ export async function installTraeDesktop(procEnv, activate = false, run = execFi
   }
 }
 
-// Without a workspace Paseo uses short-lived provider probes. Let the client
-// poll the booting window across probes without repeating setup or a claim.
-export async function prepareTraeProbe(config, phase, procEnv = process.env, run = execFileAsync) {
+const desktopDisconnected = "TRAE CN 窗口已关闭或连接已断开。请重新点击全机一键签到，保留窗口直到显示签到结果。";
+
+// A missing pipe can mean either a slow launch or a window the user closed.
+// Never reopen a dismissed window, and allow the full startup time when we
+// cannot determine whether the application is still running.
+async function traeExited(procEnv, run) {
+  try {
+    const root = procEnv.SystemRoot || procEnv.SYSTEMROOT || procEnv.windir;
+    const { stdout } = await run(path.join(root, "System32", "tasklist.exe"),
+      ["/FI", "IMAGENAME eq Trae CN.exe", "/FO", "CSV", "/NH"],
+      { windowsHide: true, timeout: 4000 });
+    return !!stdout.trim() && !/Trae CN\.exe/i.test(stdout);
+  } catch {
+    return false;
+  }
+}
+
+async function desktopLoginGroup(procEnv) {
+  if (!procEnv.APPDATA && !procEnv.USERPROFILE) return {};
+  const storage = resolveTraeStoragePath({}, procEnv.USERPROFILE || os.homedir(), "win32", procEnv);
+  const session = await resolveTraeDesktopSession(storage, Date.now()).catch(() => null);
+  // Match logins across hosts without exporting the session or the user ID.
+  return session ? { loginGroup: sha256Short(String(session.userId || session.token)) } : {};
+}
+
+async function probeRunningDesktop(procEnv, run, startedAt) {
+  const dir = traeLocalAppData(procEnv);
+  let snapshot = await checkinViaTraeDesktop(dir, "inspect");
+  if (snapshot || !Number.isFinite(startedAt)) return { snapshot };
+  if (Date.now() - startedAt > 12000 && await traeExited(procEnv, run)) return { closed: true };
+  for (let i = 0; i < 14 && !snapshot; i++) {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    snapshot = await checkinViaTraeDesktop(dir, "inspect");
+  }
+  return { snapshot };
+}
+
+function usesNativeDesktop(config, procEnv) {
   const provider = (config.agents?.providers ?? config.providers)?.["desktop-trae-cn"];
-  if (!provider || provider.enabled === false || provider.env?.TRAE_CN_STORAGE_PATH ||
-      procEnv.TRAE_CN_STORAGE_PATH || isEnterpriseTraeHost(provider.env?.TRAECLI_HOST)) return {};
-  const snapshot = await checkinViaTraeDesktop(traeLocalAppData(procEnv), "inspect");
-  if (snapshot && (snapshot.status !== "error" || phase === "finish")) return {};
-  if (phase === "finish") return { error: "TRAE CN 窗口未连接签到扩展，请检查扩展是否已启用。" };
+  return provider && provider.enabled !== false && !provider.env?.TRAE_CN_STORAGE_PATH &&
+    !procEnv.TRAE_CN_STORAGE_PATH && !isEnterpriseTraeHost(provider.env?.TRAECLI_HOST);
+}
+
+// Look for a booting IDE on the target. Waiting for a new remote round trip
+// for each poll could miss a window that connects for only a few seconds.
+export async function prepareTraeProbe(config, phase, procEnv = process.env, run = execFileAsync, startedAt) {
+  if (!usesNativeDesktop(config, procEnv)) return {};
+  const { snapshot, closed } = await probeRunningDesktop(procEnv, run, phase === "wait" ? startedAt : undefined);
+  if (closed) return { error: desktopDisconnected };
+  const group = phase === "start" ? await desktopLoginGroup(procEnv) : {};
+  if (snapshot && (snapshot.status !== "error" || phase === "finish")) return group;
+  if (phase === "finish") return { error: "TRAE CN 窗口未连接签到扩展，请保持窗口打开并检查扩展是否已启用。" };
   if (!snapshot && phase === "start") {
     const setup = await installTraeDesktop(procEnv, true, run);
     if (!setup.ok) return { error: setup.message };
   }
-  return { waitingForTrae: true };
+  return { waitingForTrae: true, ...group };
 }
 
 async function startDesktopCheckin(ctx, procEnv, mode) {
@@ -2431,7 +2475,7 @@ async function startDesktopCheckin(ctx, procEnv, mode) {
     if (snapshot.status === "error" && ++warmupChecks < 10) continue;
     if (snapshot.status !== "pending" || mode === "inspect") return snapshot;
     return (await checkinViaTraeDesktop(traeLocalAppData(procEnv), "claim")) ??
-      { status: "error", message: "TRAE CN 桌面窗口已断开，请重新签到。" };
+      { status: "error", message: desktopDisconnected };
   }
   return snapshot ?? { status: "error", message: "TRAE CN 窗口未连接签到扩展，请检查扩展是否已启用。" };
 }
@@ -2496,7 +2540,7 @@ async function desktopReceipt(ctx, procEnv, mode) {
   if (desktop || !ctx.manualFleet || ctx.mode !== "claim" || ctx.account.id !== "desktop-trae-cn")
     return desktop;
   if (ctx.desktopProbe) {
-    return { status: "error", message: ctx.desktopProbe.error || "TRAE CN 桌面窗口已断开，请重新签到。" };
+    return { status: "error", message: ctx.desktopProbe.error || desktopDisconnected };
   }
   return startDesktopCheckin(ctx, procEnv, mode);
 }

@@ -853,6 +853,12 @@ test("a manual fleet claim checks the local TRAE desktop before other providers"
   try {
     await mgr.runCheckin(makeFakePaseo(), { mode: "claim", force: true });
     expect(order).toEqual(["desktop-trae-cn", "workbuddy"]);
+    order.length = 0;
+    await mgr.runCheckin(makeFakePaseo(), { mode: "claim", force: true, skipDesktop: true });
+    expect(order).toEqual(["workbuddy"]);
+    order.length = 0;
+    await mgr.runCheckin(makeFakePaseo(), { mode: "inspect", force: true, skipDesktop: true });
+    expect(order).toContain("desktop-trae-cn");
   } finally {
     await mgr.dispose();
   }

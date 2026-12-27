@@ -622,7 +622,7 @@ describe("remote check-in client & standalone runner", () => {
     expect(copy?.message ?? "").not.toContain("Already checked in");
   });
 
-  test.each(["terminal", "provider", "outdated", "terminal-unavailable"])("%s verifies installation without claiming and starts the desktop only on a fleet claim", async (transport) => {
+  test.each(["terminal", "provider", "outdated", "previous", "stage-failed", "terminal-unavailable"])("%s verifies installation without claiming and starts the desktop only on a fleet claim", async (transport) => {
     const home = await makeTempDir("checkin-desktop-transport-");
     const installed = path.join(home, "current");
     const events = path.join(home, "events");
@@ -638,6 +638,7 @@ describe("remote check-in client & standalone runner", () => {
       "const log = (event) => appendFileSync(" + JSON.stringify(events) + ", event + '\\n');",
       "export const supportsTraeColdStart = true;",
       "export const supportsTraeDesktopSession = true;",
+      "export const supportsTraeDesktopWait = true;",
       "export function installTraeDesktop(_, activate) {",
       " if (activate !== false) throw Error('install-only must not open a window');",
       " log('install'); return {ok: true, version: '1.2.1'};",
@@ -658,8 +659,13 @@ describe("remote check-in client & standalone runner", () => {
       "export function runRemoteCheckinOnHost() { throw Error('old runner'); }",
       "export function prepareTraeProbe() { throw Error('old probe'); }",
     ].join("\n");
-    await writeFile(runner, transport === "outdated" ? outdated : current);
+    const compatible = transport === "previous" || transport === "stage-failed";
+    const previous = current.replace("export const supportsTraeDesktopWait = true;", "")
+      .replace("log(phase)", "log('previous-' + phase)").replace("log('claim')", "log('previous-claim')");
+    const installedVersion = compatible ? previous : current;
+    await writeFile(runner, transport === "outdated" ? outdated : installedVersion);
     const ensureRuntime = vi.fn(async () => {
+      if (transport === "stage-failed") throw new Error("Staging unavailable");
       const runtime = path.join(home, "plugin-data", "provider-accounts", "runtime");
       await mkdir(runtime, { recursive: true });
       await writeFile(path.join(runtime, "remote-checkin.mjs"), current);
@@ -732,9 +738,14 @@ describe("remote check-in client & standalone runner", () => {
     });
     expect(fleet.hosts[0]?.status, fleet.hosts[0]?.error).toBe("ok");
     expect(fleet.allResults[0]?.rewardAmount).toBe(50);
-    expect(ensureRuntime).toHaveBeenCalledTimes(transport === "outdated" ? 1 : 0);
-    expect(await readFile(events, "utf8")).toBe("install\nstart\nwait\nclaim\n");
-    expect(progress.mock.calls).toEqual([["low", "sending"], ["low", "waiting"]]);
+    expect(ensureRuntime).toHaveBeenCalledTimes(transport === "outdated" || compatible ? 1 : 0);
+    const expected = transport === "stage-failed"
+      ? "install\nprevious-start\nprevious-wait\nprevious-claim\n"
+      : "install\nstart\nwait\nclaim\n";
+    expect(await readFile(events, "utf8")).toBe(expected);
+    expect(progress.mock.calls).toEqual([
+      ["low", "sending"], ["low", "waiting"], ["low", { record: expect.objectContaining({ status: "claimed" }) }],
+    ]);
   });
 
   test("install-only checks the actual host, selects a current installer and preserves safe errors", async () => {
@@ -821,7 +832,7 @@ describe("remote check-in client & standalone runner", () => {
     }
   });
 
-  test("manual fleet sends desktop startup before local and slow hosts finish, and saves the desktop result early", async () => {
+  test("a remote desktop finishes before the local sweep returns, without running twice", async () => {
     const actions: string[] = [];
     const desktop = {
       serverId: "low", label: "Low", status: "online",
@@ -888,19 +899,99 @@ describe("remote check-in client & standalone runner", () => {
         return { results: [], state };
       },
       ensureRuntime,
+      onDesktopComplete: async (host) => {
+        if (host.desktopAttempt === host.records[0]) actions.push("receipt-" + host.serverId);
+      },
       onHostComplete: async (host) => { actions.push("saved-" + host.serverId); },
     });
     try {
-      await vi.waitFor(() => expect(actions).toEqual(["start"]), { timeout: 1500 });
+      await vi.waitFor(() => expect(actions).toEqual(["start", "wait", "receipt-low"]), { timeout: 1500 });
       expect(ensureRuntime).not.toHaveBeenCalled();
     } finally {
       allowLocal();
     }
     const fleet = await pending;
-    expect(actions).toEqual(["start", "local", "saved-high", "wait", "saved-low", "saved-slow", "saved-offline"]);
+    expect(actions).toEqual(["start", "wait", "receipt-low", "local", "saved-high", "saved-low", "saved-slow", "saved-offline"]);
     expect(ensureRuntime).not.toHaveBeenCalledWith("low");
     expect(fleet.allResults).toEqual([rec]);
-    expect(fleet.hosts.find((h) => h.serverId === "low")?.records).toEqual([rec]);
+    expect(fleet.hosts.find((h) => h.serverId === "low")).toMatchObject({ records: [rec], desktopAttempt: rec });
+  });
+
+  test.each([false, true])("the local and remote desktop run independently unless they share a login (%s)", async (shared) => {
+    const dayKey = "2026-12-27";
+    const state: CheckinStateOutput = {
+      enabled: true, scheduleTime: "10:05", timezone: "Asia/Shanghai", todayKey: dayKey,
+      lastSweepAt: null, nextRunAt: null, disabledAccountIds: [], records: {},
+      fleetLastRunAt: null, fleetHosts: {},
+    };
+    const hosts = ["high", "low"].map(serverId => ({ serverId, label: serverId, status: "online" }));
+    const events: string[] = [];
+    let releaseHigh!: () => void;
+    let highStarted!: () => void;
+    const pendingHigh = new Promise<void>(resolve => { releaseHigh = resolve; });
+    const entered = new Promise<void>(resolve => { highStarted = resolve; });
+    const clients = new Map<string, typeof mockClient>();
+    for (const { serverId } of hosts) {
+      const config = {
+        providers: { "desktop-trae-cn": { enabled: true, extends: "acp", command: ["node.exe"],
+          env: { PASEO_ACP_PRESET: "custom-acp" } } },
+        plugins: { "provider-accounts": { enabled: true, path: "C:\\plugins" } },
+      };
+      let entry = { provider: "", error: "" };
+      const patch = vi.fn(async (input: {
+        providers?: Record<string, { env: Record<string, string> }>;
+      }) => {
+        for (const [provider, item] of Object.entries(input.providers ?? {})) {
+          const env = item.env;
+          const payload = JSON.parse(Buffer.from(env.PASEO_CK_DATA!, "base64").toString("utf8"));
+          let result;
+          const group = shared ? "same" : serverId;
+          if (payload.prepareOnly) {
+            if (serverId === "low") await entered;
+            events.push(serverId + "-prepared");
+            result = { prepared: true, waitingForTrae: true, loginGroup: group };
+          } else {
+            const key = "trae-cn:" + group;
+            const seen = !!payload.completedByDedupKey?.[key];
+            events.push(serverId + (seen ? "-inspect" : "-claim"));
+            if (serverId === "high") {
+              highStarted();
+              await pendingHigh;
+            }
+            result = [{ providerId: "desktop-trae-cn", providerKind: "trae-cn", dayKey,
+              checkedAt: dayKey + "T11:08:04.000Z", dedupKey: key, status: seen ? "already_checked_in" : "claimed" }];
+          }
+          entry = { provider, error: env.PASEO_CK_B + utf8ToBase64(JSON.stringify(result)) + env.PASEO_CK_E };
+        }
+      });
+      clients.set(serverId, {
+        ...mockClient,
+        config: { get: vi.fn(async () => ({ config })), patch },
+        providers: { refresh: vi.fn(), snapshot: vi.fn(async () => ({ entries: [entry] })) },
+        workspaces: { list: vi.fn(async () => ({ entries: [] })) },
+      });
+    }
+    getPaseoClientMock.mockImplementation(id => clients.get(id!)!);
+    const local = vi.fn(async () => ({ results: [], state }));
+    const pending = runFleetCheckin({
+      hosts, pluginHostId: "high", pluginHostLabel: "high", activeHostId: "high",
+      activeHostAccounts: [], currentState: state, mode: "claim", listLocalAccounts: async () => ({ accounts: [] }),
+      runLocalCheckin: local, ensureRuntime: vi.fn(),
+      onDesktopComplete: async (snapshot) => { events.push(snapshot.serverId + "-saved"); },
+    });
+    try {
+      await vi.waitFor(() => expect(events).toContain(shared ? "low-prepared" : "low-saved"));
+      expect(local).not.toHaveBeenCalled();
+      if (shared) expect(events).not.toContain("low-claim");
+    } finally {
+      releaseHigh();
+    }
+    const result = await pending;
+    expect(local).toHaveBeenCalledWith({ mode: "claim", force: true, skipDesktop: true });
+    expect(events.filter(item => item.endsWith("-claim"))).toHaveLength(shared ? 1 : 2);
+    if (shared) expect(events).toContain("low-inspect");
+    expect(result.allResults).toHaveLength(2);
+    expect(result.hosts.map(host => host.records.length)).toEqual([1, 1]);
   });
 
   test("manual startup ignores offline and disabled desktop hosts", async () => {

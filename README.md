@@ -20,7 +20,7 @@ Open **Accounts** from the Paseo sidebar or **Provider accounts and relays** fro
 
 Sign in to TRAE CN once on each Windows host with an enabled `desktop-trae-cn` account.
 You can then close the IDE. Keep the same Windows account signed in. Provider
-Accounts 1.4.14 supports Paseo running in the background in Windows session 0
+Accounts 1.4.15 supports Paseo running in the background in Windows session 0
 under that account. If more than one desktop is signed in under the same
 account, open TRAE CN on just the desktop you want to use.
 
@@ -30,15 +30,16 @@ window. Each host reports its installed version or the step that failed.
 The installer uses a temporary provider when no workspace terminal is available.
 Repeated probes for the same click share the result.
 
-Choose **Check in all hosts** to collect rewards. The app sends startup
-requests to online Windows desktops in parallel before other hosts finish their
-check-ins. The panel shows which hosts have acknowledged startup. Keep the app
-connected until the results appear. Each host's result is saved as it finishes.
+Choose **Check in all hosts** to collect rewards. Keep Paseo connected and
+**leave each new TRAE CN window open until that PC reports success**. The
+extension performs check-in inside the window. Closing it early disconnects
+the extension. If that happens, choose **Check in all hosts** again.
 
-Paseo can start TRAE CN even without a Paseo workspace. If the check-in bridge
-is unavailable, Paseo installs or upgrades the extension and opens an empty window
-with your existing profile. Existing windows stay open. The host waits up to two
-minutes for the bridge to connect.
+Each desktop checks in as soon as its extension is ready. PCs with different
+logins can finish independently, and each result appears below the buttons
+even when the rewards list is collapsed. A verified installation alone does
+not mean a check-in succeeded. If the extension is inactive, Paseo opens an
+empty window in the existing profile and leaves your other windows intact.
 
 Inspections, individual claims and scheduled runs do not install extensions or open
 windows. The manual desktop action reports setup failures and does not resubmit a claim

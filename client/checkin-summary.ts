@@ -7,7 +7,7 @@ import type {
   FleetAccountCheckinEntry,
   FleetHostCheckinSnapshot,
 } from "../shared/contracts";
-import type { FleetCheckinHostCatalog, FleetHostEntryLike } from "./remote-checkin";
+import type { DesktopProgress, FleetCheckinHostCatalog, FleetHostEntryLike } from "./remote-checkin";
 
 export interface FleetCheckinHostStatus {
   serverId: string;
@@ -43,6 +43,30 @@ export interface FleetCheckinOverview {
   claimedTotals: Map<string, number>;
   balanceTotals: Map<string, number>;
   totalUnconfiguredRelays: number;
+}
+
+function lastDesktopReceipt(state: CheckinStateOutput | null, serverId: string) {
+  const host = state?.fleetHosts?.[serverId];
+  if (!host || host.dayKey !== state?.todayKey || host.checkedAt !== state.fleetLastRunAt) return;
+  const result = host.desktopAttempt;
+  if (result?.providerId === "desktop-trae-cn" && result.dayKey === host.dayKey) return result;
+}
+
+// Extension verification and a desktop claim are separate actions. Restore
+// the last attempt even when failed accounts are hidden from the rewards list.
+export function desktopAttempt(
+  state: CheckinStateOutput | null,
+  serverId: string,
+  progress: DesktopProgress | undefined,
+  running: boolean,
+): DesktopProgress | "unconfirmed" | undefined {
+  if (typeof progress === "string") return running ? progress : "unconfirmed";
+  if (progress && "error" in progress) return progress;
+  const live = progress?.record;
+  if (running) return progress;
+  const saved = lastDesktopReceipt(state, serverId);
+  if (saved && (!live || saved.checkedAt > live.checkedAt)) return { record: saved };
+  return live && (!state || live.dayKey === state.todayKey) ? progress : undefined;
 }
 
 export function checkinNotice(

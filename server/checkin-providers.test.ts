@@ -1384,3 +1384,45 @@ test("no-workspace startup opens one new window and subsequent probes never rela
   expect((await prepareTraeProbe(config, "finish", env, exec)).error).toContain("TRAE CN");
   expect(actions).toEqual(["--list-extensions", "--new-window"]);
 });
+
+test("a dismissed window ends the wait without launching or claiming again", async () => {
+  const home = await makeTempDir("trae-dismissed-");
+  const env = { SystemRoot: "C:\\Windows", LOCALAPPDATA: home };
+  const config = { providers: { "desktop-trae-cn": { enabled: true } } };
+  const run = vi.fn(async (exe: string, args: string[]) => {
+    expect(exe.endsWith("tasklist.exe")).toBe(true);
+    expect(args).toContain("IMAGENAME eq Trae CN.exe");
+    return { stdout: "No matching tasks." };
+  });
+  const closed = await prepareTraeProbe(config, "wait", env, run, Date.now() - 15000);
+  expect(closed.error).toContain("保留窗口");
+  expect(run).toHaveBeenCalledOnce();
+});
+
+test("a waiting probe connects locally without reopening the IDE and never claims on its own", async () => {
+  const home = await makeTempDir("trae-warmup-");
+  const dir = path.join(home, "Paseo", "trae-cn", "checkin");
+  const id = randomUUID();
+  const token = randomUUID();
+  const commands: string[] = [];
+  const server = createServer(socket => socket.once("data", data => {
+    const request = JSON.parse(data.toString());
+    commands.push(request.mode);
+    socket.end(JSON.stringify({ status: "pending", credits: 50 }));
+  }));
+  const config = { providers: { "desktop-trae-cn": { enabled: true } } };
+  const exec = vi.fn(async () => ({ stdout: "" }));
+  await mkdir(dir, { recursive: true });
+  server.listen("\\\\.\\pipe\\paseo-trae-" + id);
+  await once(server, "listening");
+  try {
+    const probe = prepareTraeProbe(config, "wait", { LOCALAPPDATA: home }, exec, Date.now());
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await writeFile(path.join(dir, id + ".json"), JSON.stringify({ id, token }));
+    expect(await probe).toEqual({});
+    expect(commands).toEqual(["inspect"]);
+    expect(exec).not.toHaveBeenCalled();
+  } finally {
+    server.close();
+  }
+});
