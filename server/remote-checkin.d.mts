@@ -1,4 +1,4 @@
-import type { CheckinMode, FleetAccountCheckinEntry } from "../shared/contracts";
+import type { AccountCheckinRecord, CheckinMode, FleetAccountCheckinEntry } from "../shared/contracts";
 
 export interface RemoteCheckinHttpRequest {
   url: string;
@@ -46,3 +46,12 @@ export function runRemoteCheckinOnHost(
   payload: Parameters<typeof runRemoteCheckin>[0] & { scheduledBy?: string },
   deps?: RemoteCheckinDeps,
 ): Promise<FleetAccountCheckinEntry[]>;
+
+export function executeTraeDesktop(
+  ctx: import("./checkin-utils").CheckinExecutionContext,
+  env: Record<string, string>,
+  platform: NodeJS.Platform,
+  procEnv: NodeJS.ProcessEnv,
+  accountKey: string | undefined,
+  reused: AccountCheckinRecord | null,
+): Promise<AccountCheckinRecord | null>;

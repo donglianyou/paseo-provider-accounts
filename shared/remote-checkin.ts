@@ -778,6 +778,7 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
   listLocalAccounts: () => Promise<{ accounts: ManagedAccount[] }>;
   ensureRuntime: (serverId: string) => Promise<void>;
   retryDelayMs?: number;
+  prepareDesktop?: (serverId: string) => Promise<boolean>;
 }): Promise<{
   checkedAt: string;
   hosts: FleetHostCheckinSnapshot[];
@@ -797,6 +798,15 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
 
   const registerCompleted = (rec: AccountCheckinRecord, hostLabel: string) =>
     addSeed(dedupSeed, rec, hostLabel, dayKey, true);
+
+  const prepared = new Set<string>();
+  const prepareDesktop = async (serverId: string, accounts: readonly Pick<ManagedAccount, "id" | "enabled">[]) => {
+    if (opts.mode !== "claim" || !opts.prepareDesktop || prepared.has(serverId)) return;
+    if (!accounts.some((a) => a.id === "desktop-trae-cn" && a.enabled)) return;
+    prepared.add(serverId);
+    // An unavailable installer must not block other accounts or the HTTP fallback.
+    await opts.prepareDesktop(serverId).catch(() => false);
+  };
 
   // Run plugin host first so local credentials seed cross-host dedup cleanly.
   const orderedHosts = [
@@ -823,12 +833,11 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
 
     if (hostItem.serverId === opts.pluginHostId) {
       try {
-        const [localRes, localList] = await Promise.all([
-          opts.runLocalCheckin({ force: true, mode: opts.mode }),
-          opts.activeHostId === opts.pluginHostId
-            ? Promise.resolve({ accounts: [...opts.activeHostAccounts] })
-            : opts.listLocalAccounts().catch(() => ({ accounts: [] as ManagedAccount[] })),
-        ]);
+        const localList = await opts.listLocalAccounts().catch(() => ({
+          accounts: opts.activeHostId === opts.pluginHostId ? [...opts.activeHostAccounts] : [],
+        }));
+        await prepareDesktop(hostItem.serverId, localList.accounts);
+        const localRes = await opts.runLocalCheckin({ force: true, mode: opts.mode });
         latestLocalState = localRes.state;
         dayKey = localRes.state.todayKey;
         if (opts.mode === "claim") {
@@ -897,6 +906,7 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: {
             return opts.activeHostAccounts;
           throw error;
         });
+      await prepareDesktop(hostItem.serverId, remoteAccounts);
       return runRemoteHostCheckinViaPaseoClient(getPaseoClient, {
         serverId: hostItem.serverId,
         hostLabel: hostItem.label,

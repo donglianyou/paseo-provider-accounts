@@ -1,3 +1,4 @@
+import { executeTraeDesktop } from "./remote-checkin.mjs";
 import { isTraeBusy } from "../shared/checkin-schedule";
 import { createDecipheriv, createHash, timingSafeEqual } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
@@ -355,13 +356,15 @@ export async function executeTraeCheckin(
 
   const nowMs = resolveNow(ctx.deps).getTime();
   const session = await resolveTraeDesktopSession(storagePath, nowMs);
-  if (!session) {
+  const dedupKey = session ? `trae-cn:${session.userId || sha256Short(session.token)}` : undefined;
+  const reused = dedupKey ? reuseDedupRecord(ctx, "trae-cn", dedupKey) : null;
+  const native = await executeTraeDesktop(ctx, env, platform, procEnv, dedupKey, reused);
+  if (native) return native;
+  if (!session || !dedupKey) {
     return makeRecord(ctx, "trae-cn", "auth_expired", {
       message: "TRAE CN desktop sign-in is required for daily check-in.",
     });
   }
-
-  const dedupKey = `trae-cn:${session.userId || sha256Short(session.token)}`;
 
   if (session.expiredAtMs !== undefined && session.expiredAtMs <= nowMs) {
     return makeRecord(ctx, "trae-cn", "auth_expired", {
@@ -370,7 +373,6 @@ export async function executeTraeCheckin(
     });
   }
 
-  const reused = reuseDedupRecord(ctx, "trae-cn", dedupKey);
   if (reused) return reused;
 
   const headers: Record<string, string> = {

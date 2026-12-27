@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import { createConnection } from "node:net";
 import { execFile } from "node:child_process";
 import { createDecipheriv, createHash, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -2172,6 +2174,89 @@ function isTraeBusy(message) {
   return /^(?:当前)?参与用户(?:太多|过多)[，,\s]*请稍后再试[。！!]?$/u.test(message?.trim() ?? "");
 }
 
+// The extension owns the signed-in IDE session. Only the operation and its
+// receipt cross the local pipe. Never retry a claim after handing it off.
+async function sendDesktopCheckin(id, token, mode) {
+  const uncertain = {
+    status: "error",
+    awaitingConfirmation: mode === "claim",
+    message: "TRAE CN desktop did not confirm check-in.",
+  };
+  const socket = createConnection("\\\\.\\pipe\\paseo-trae-" + id);
+  const timer = setTimeout(() => socket.destroy(new Error("Desktop timeout")), 25000);
+  let sent = false;
+  try {
+    await once(socket, "connect");
+    socket.setEncoding("utf8");
+    sent = true;
+    socket.write(JSON.stringify({ token, mode }) + "\n");
+    let data = "";
+    for await (const chunk of socket) {
+      data += chunk;
+      if (data.length > 4096) return uncertain;
+    }
+    const reply = JSON.parse(data);
+    if (reply.status === "unsupported") return null;
+    if (!["already_checked_in", "claimed", "pending", "blocked", "no_campaign", "error"].includes(reply.status))
+      return uncertain;
+    return reply;
+  } catch {
+    return sent ? uncertain : null;
+  } finally {
+    clearTimeout(timer);
+    socket.destroy();
+  }
+}
+
+async function checkinViaTraeDesktop(localAppData, mode) {
+  if (!localAppData) return null;
+  const dir = path.join(localAppData, "Paseo", "trae-cn", "checkin");
+  const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+  for (const name of await readdir(dir).catch(() => [])) {
+    if (!name.endsWith(".json") || !uuid.test(name.slice(0, -5))) continue;
+    const entry = await readJsonFile(path.join(dir, name));
+    if (entry?.id !== name.slice(0, -5) || !uuid.test(entry.token)) continue;
+    const reply = await sendDesktopCheckin(entry.id, entry.token, mode);
+    if (!reply) continue;
+    return {
+      status: reply.status,
+      message: sanitizeMessage(asString(reply.message)),
+      ...(Number.isFinite(reply.credits) ? { rewardAmount: reply.credits, rewardUnit: "credits" } : {}),
+      ...(reply.awaitingConfirmation === true ? { awaitingConfirmation: true } : {}),
+    };
+  }
+  return null;
+}
+
+export async function executeTraeDesktop(ctx, env, platform, procEnv, accountKey, reused) {
+  if (
+    platform !== "win32" ||
+    !["desktop-trae-cn", "trae-cn"].includes(ctx.account.id) ||
+    env.TRAE_CN_STORAGE_PATH ||
+    procEnv.TRAE_CN_STORAGE_PATH ||
+    !procEnv.LOCALAPPDATA
+  ) return null;
+
+  // The IDE can still be signed in when local storage has not yet been flushed.
+  const localKey = "trae-cn:desktop:" + sha256Short(os.hostname() + procEnv.LOCALAPPDATA);
+  const dedupKey = accountKey ?? localKey;
+  const confirming = [dedupKey, localKey].some(
+    (key) => ctx.completedByDedupKey?.get(key)?.awaitingConfirmation,
+  );
+  const mode = confirming || reused ? "inspect" : ctx.mode ?? "claim";
+  const desktop = await checkinViaTraeDesktop(procEnv.LOCALAPPDATA, mode);
+  if (!desktop) return null;
+  const { status, awaitingConfirmation, ...fields } = desktop;
+  if (awaitingConfirmation || (confirming && status !== "already_checked_in")) {
+    return {
+      ...makeRecord(ctx, "trae-cn", "error", { dedupKey, message: desktop.message }),
+      awaitingConfirmation: true,
+    };
+  }
+  if (status === "pending" && reused && isTraeBusy(reused.message)) return reused;
+  return makeRecord(ctx, "trae-cn", status, { dedupKey, ...fields });
+}
+
 async function executeTrae(ctx, env) {
   if (isEnterpriseTraeHost(env.TRAECLI_HOST)) {
     return makeRecord(ctx, "trae-cn", "unsupported", {
@@ -2184,13 +2269,16 @@ async function executeTrae(ctx, env) {
   const storagePath = resolveTraeStoragePath(env, homeDir, platform, procEnv);
   const nowMs = ctx.deps?.now ? ctx.deps.now().getTime() : Date.now();
   const session = await resolveTraeDesktopSession(storagePath, nowMs);
-  if (!session) {
+  const dedupKey = session ? `trae-cn:${session.userId || sha256Short(session.token)}` : undefined;
+  const reused = dedupKey ? reuseDedupRecord(ctx, "trae-cn", dedupKey) : null;
+  const native = await executeTraeDesktop(ctx, env, platform, procEnv, dedupKey, reused);
+  if (native) return native;
+  if (!session || !dedupKey) {
     return makeRecord(ctx, "trae-cn", "auth_expired", {
       message: "TRAE CN desktop sign-in is required for daily check-in.",
     });
   }
 
-  const dedupKey = `trae-cn:${session.userId || sha256Short(session.token)}`;
   if (session.expiredAtMs !== undefined && session.expiredAtMs <= nowMs) {
     return makeRecord(ctx, "trae-cn", "auth_expired", {
       dedupKey,
@@ -2198,7 +2286,6 @@ async function executeTrae(ctx, env) {
     });
   }
 
-  const reused = reuseDedupRecord(ctx, "trae-cn", dedupKey);
   if (reused) return reused;
 
   const headers = { Authorization: `Cloud-IDE-JWT ${session.token}` };

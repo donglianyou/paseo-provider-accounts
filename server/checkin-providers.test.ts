@@ -1,4 +1,7 @@
-import { createCipheriv } from "node:crypto";
+import { createServer } from "node:net";
+import { once } from "node:events";
+import { runRemoteCheckin } from "./remote-checkin.mjs";
+import { createCipheriv, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -1008,4 +1011,60 @@ test("TRAE can use a fresh desktop session for the same user only", async () => 
   };
   expect((await run("43")).status).toBe("auth_expired");
   expect(await run("42")).toMatchObject({ status: "already_checked_in", dedupKey: "trae-cn:42" });
+});
+
+test("local and fleet TRAE desktop check-in use the IDE and never retry a lost claim over HTTP", async () => {
+  const root = await makeTempDir("trae-ide-");
+  const dir = path.join(root, "Paseo", "trae-cn", "checkin");
+  await mkdir(dir, { recursive: true });
+  const id = randomUUID();
+  const token = randomUUID();
+  await writeFile(path.join(dir, id + ".json"), JSON.stringify({ id, token }));
+  const storage = path.join(root, "Trae CN", "User", "globalStorage");
+  await mkdir(storage, { recursive: true });
+  await writeFile(path.join(storage, "storage.json"), JSON.stringify({ token: "test", userId: "42" }));
+  const modes: string[] = [];
+  let drop = false;
+  const server = createServer((socket) => {
+    let input = "";
+    socket.on("data", (chunk) => {
+      input += chunk;
+      if (!input.includes("\n")) return;
+      const request = JSON.parse(input);
+      expect(request.token).toBe(token);
+      modes.push(request.mode);
+      if (drop && request.mode === "claim") return socket.destroy();
+      socket.end(JSON.stringify({
+        status: request.mode === "inspect" ? "pending" : "claimed",
+        credits: 50,
+      }));
+    });
+  });
+  server.listen("\\\\.\\pipe\\paseo-trae-" + id);
+  await once(server, "listening");
+  try {
+    const account = makeAccount({ id: "desktop-trae-cn", domesticPreset: "custom-acp" });
+    const httpRequest = vi.fn(async () => okJson({ checked_in: false }));
+    const deps = {
+      platform: "win32" as const,
+      env: { APPDATA: root, LOCALAPPDATA: root },
+      httpRequest,
+    };
+    const ctx = { account, config: {}, dayKey: "2026-12-27", timezone: "Asia/Shanghai", deps };
+    expect(await executeAccountCheckin({ ...ctx, mode: "inspect" })).toMatchObject({ status: "pending" });
+    const payload = { dayKey: ctx.dayKey, accounts: [{ ...account }], mode: "claim" as const };
+    expect((await runRemoteCheckin(payload, deps))[0]).toMatchObject({
+      status: "claimed", rewardAmount: 50, rewardUnit: "credits", dedupKey: "trae-cn:42",
+    });
+    drop = true;
+    const lost = await executeAccountCheckin({ ...ctx, mode: "claim" });
+    expect(lost).toMatchObject({ status: "error", awaitingConfirmation: true });
+    expect((await runRemoteCheckin({
+      ...payload, completedByDedupKey: { "trae-cn:42": { ...lost } },
+    }, deps))[0]).toMatchObject({ status: "error", awaitingConfirmation: true });
+    expect(modes).toEqual(["inspect", "claim", "claim", "inspect"]);
+    expect(httpRequest).not.toHaveBeenCalled();
+  } finally {
+    server.close();
+  }
 });

@@ -15,6 +15,7 @@ import {
 } from "./checkin-summary";
 import { messages, type Translate } from "./messages";
 import type { FleetCheckinHostCatalog, FleetHostEntryLike } from "./remote-checkin";
+import { desktopTargets, installDesktopCheckin } from "./trae-checkin-install";
 import { ActionButton, MetaChip, StatusPill, type PillTone } from "./ui-kit";
 
 const panelStyles = StyleSheet.create({
@@ -558,7 +559,27 @@ export function CheckinPanel({
   const timeValid = CHECKIN_TIME_REGEX.test(trimmedTime);
   const timeModified = Boolean(state && trimmedTime !== state.scheduleTime);
   const showTimeError = timeDraft.length > 0 && !timeValid;
-  const anyBusy = savingSettings || inspectingFleet || runningFleet || runningAccount;
+  const desktops = useMemo(() => desktopTargets(fleetCatalog), [fleetCatalog]);
+  const resultStyle = useMemo(() => ({ color: theme.colors.foreground }), [theme.colors.foreground]);
+  const [installing, setInstalling] = useState(false);
+  const [installResult, setInstallResult] = useState("");
+  const installDesktops = useCallback(async () => {
+    setInstalling(true);
+    setInstallResult("");
+    try {
+      const results = await Promise.all(desktops.map(installDesktopCheckin));
+      const names = (ok: boolean) => desktops.filter((_, i) => results[i] === ok).map((host) => host.hostLabel).join(", ");
+      const success = names(true);
+      const failed = names(false);
+      setInstallResult([
+        success && t("checkin.traeInstalled", { hosts: success }),
+        failed && t("checkin.traeInstallFailed", { hosts: failed }),
+      ].filter(Boolean).join(" "));
+    } finally {
+      setInstalling(false);
+    }
+  }, [desktops, t]);
+  const anyBusy = installing || savingSettings || inspectingFleet || runningFleet || runningAccount;
 
   let pillLabel = t("checkin.paused");
   let pillTone: PillTone = "muted";
@@ -763,6 +784,17 @@ export function CheckinPanel({
             ) : null}
 
             <View style={panelStyles.runActionWrap}>
+              {desktops.length > 0 ? (
+                <ActionButton
+                  label={t("checkin.installTrae")}
+                  variant="outline"
+                  size="sm"
+                  disabled={anyBusy}
+                  loading={installing}
+                  theme={theme}
+                  onPress={installDesktops}
+                />
+              ) : null}
               <ActionButton
                 label={totalHostCount > 1 ? t("checkin.fleetInspectAll") : t("checkin.inspectAll")}
                 icon="RefreshCw"
@@ -786,6 +818,11 @@ export function CheckinPanel({
             </View>
           </View>
 
+          {installResult ? (
+            <Text accessibilityLanguage={locale} style={resultStyle}>
+              {installResult}
+            </Text>
+          ) : null}
           {isLocalHost && showTimeError ? (
             <Text
               accessibilityLanguage={locale}

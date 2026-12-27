@@ -1,4 +1,5 @@
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { prepareDesktopCheckin } from "./trae-checkin-install";
 import { accountListOptions, accountLoadErrorKey, type LoadReason } from "./account-loading";
 import { exportClaudeAuthRpc, importClaudeAuthRpc, type ClaudeSyncedAuth } from "../shared/contracts";
 import { portableLoginEntry } from "../shared/portable-login.mjs";
@@ -2428,6 +2429,7 @@ export function AccountsManagerView({
           activeHostAccounts: accounts,
           currentState: await getCheckinState({}),
           mode,
+          prepareDesktop: prepareDesktopCheckin,
           runLocalCheckin: runCheckin,
           listLocalAccounts: () => listAccounts({ quick: true }),
           ensureRuntime: (serverId) =>
