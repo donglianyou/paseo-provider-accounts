@@ -874,6 +874,7 @@
     "running": "正在签到，请稍后查看结果。",
     "awaitingConfirmation": "已提交，待确认",
     "busy": "服务繁忙",
+    "loginWorkBuddy": "WorkBuddy 桌面登录已加密。请在此电脑的独立 CodeBuddy 命令行登录同一账号，再重试签到。",
     "loginMiniMax": "请登录此账号的 MiniMax Code，API Key 无法签到。",
     "loginTrae": "请在此主机登录 TRAE 国内版桌面端。",
     "statusUnsupported": "不支持自动签到",

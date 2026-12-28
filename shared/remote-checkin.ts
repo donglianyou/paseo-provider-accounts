@@ -4,6 +4,7 @@ import {
   needsConfirmation,
   isUnverifiedCheckin,
   shouldSkipCheckin,
+  windowsLogins,
 } from "./checkin-schedule";
 import type { ResolveHost } from "./remote-exec";
 import { z } from "zod";
@@ -331,6 +332,11 @@ for (const file of files) {
   if (!fs.existsSync(file)) continue;
   const mod = await import(pathToFileURL(file).href).catch(() => null);
   if (!mod) continue;
+  if (payload.accounts?.some(a => a.nativeLogin) && !mod.hasNativeCheckinLogin) {
+    if (desktop && !mod.supportsTraeDesktopSession) continue;
+    if (typeof mod.runRemoteCheckinOnHost === 'function') previous ??= mod;
+    continue;
+  }
   // A 1.4.14 installation can launch the window, but cannot poll the
   // bridge locally. Prefer the updated runner throughout the same click.
   if (waitForDesktop && !mod.supportsTraeDesktopWait) {
@@ -367,6 +373,10 @@ if (payload.prepareOnly) {
   return { prepared: true, ...probe, ...(probe.waitingForTrae ? { startedAt: Date.now() } : {}) };
 }
 if (runner) {
+  if (!runner.hasNativeCheckinLogin && payload.accounts?.some(a => a.nativeLogin)) {
+    payload.accounts = payload.accounts.filter(a => !a.nativeLogin);
+    if (!payload.accounts.length) return [];
+  }
   const startedAt = payload.desktopProbe?.startedAt;
   const checkDesktop = phase => runner.prepareTraeProbe(cfg, phase, process.env, undefined, startedAt);
   if (desktop && !payload.desktopPhase && payload.desktopProbe?.waitingForTrae) {
@@ -413,7 +423,9 @@ export type DesktopProgress = "sending" | "waiting" | "connected" | "retrying" |
   { error: string } | { record: FleetAccountCheckinEntry };
 type ReportDesktop = (serverId: string, progress: DesktopProgress) => void;
 
-type MinimalCheckinAccount = ReturnType<typeof toMinimalAccountPayload>;
+export type MinimalCheckinAccount = ReturnType<typeof toMinimalAccountPayload> & {
+  nativeLogin?: true;
+};
 
 function toMinimalAccountPayload(account: ManagedAccount) {
   return {
@@ -468,7 +480,73 @@ export async function readRemoteCheckinAccounts(
   }
   const rawProviders = ((config as { providers?: Record<string, Record<string, unknown>> })
     ?.providers ?? {}) as Record<string, Record<string, unknown>>;
-  return checkinAccounts(rawProviders, snapshot);
+  const accounts = checkinAccounts(rawProviders, snapshot);
+  if (await shouldProbeWindowsLogins(client, config, accounts.length)) {
+    accounts.push(
+      ...windowsLoginCandidates(rawProviders, extractProviderSnapshotEntries(snapshot)),
+    );
+  }
+  return accounts;
+}
+
+async function shouldProbeWindowsLogins(
+  client: ReturnType<ResolveHost>,
+  config: Awaited<ReturnType<typeof client.config.get>>["config"],
+  accountCount: number,
+) {
+  const hints = config as Parameters<typeof isWindowsRemoteConfig>[0];
+  const plugin = config.plugins?.["provider-accounts"];
+  if (config.pluginsEnabled === false || plugin?.enabled === false || (!plugin && !accountCount))
+    return false;
+  return isWindowsRemoteConfig(hints) || detectRemoteIsWindows(client, hints);
+}
+
+// Probes are never saved as providers. Only the target can verify the login.
+// Do not create another route around a managed or disabled account.
+export function windowsLoginCandidates(
+  providers: Record<string, Record<string, unknown>>,
+  entries: readonly {
+    provider?: string;
+    id?: string;
+    enabled?: boolean;
+    domesticPreset?: string | null;
+  }[],
+): MinimalCheckinAccount[] {
+  const reserved = new Set<string>();
+  for (const [id, config] of Object.entries(providers)) {
+    reserved.add(id);
+    const preset = checkinConnection(id, config).meta.domesticPreset;
+    if (preset) reserved.add(preset);
+    if (id === "codebuddy-code" && config.enabled === false) reserved.add("workbuddy");
+  }
+  for (const entry of entries) {
+    const id = entry.provider ?? entry.id;
+    if (id) reserved.add(id);
+    if (entry.domesticPreset) reserved.add(entry.domesticPreset);
+    if (id === "codebuddy-code" && entry.enabled === false) reserved.add("workbuddy");
+  }
+  const candidates = [];
+  for (const [id, { preset, label }] of windowsLogins) {
+    if (reserved.has(id) || reserved.has(preset)) continue;
+    candidates.push({
+      id,
+      label,
+      enabled: true,
+      kind: "domestic-acp" as const,
+      domesticPreset: preset,
+      nativeLogin: true as const,
+      antigravityMode: null,
+      codebuddyRegion: null,
+      isolatedDir: null,
+      baseUrl: null,
+      proxyUrl: null,
+      proxySource: null,
+      hasRelayCheckinConfig: false,
+      relayCheckinPath: null,
+      relayCheckinUser: null,
+    });
+  }
+  return candidates;
 }
 
 type CheckinMeta = ReturnType<typeof classifyProviderMeta>;
@@ -1077,7 +1155,7 @@ async function runLocalFleetAccounts(opts: FleetRunOptions, desktop?: FleetAccou
   });
   const labels = new Map(local.accounts.map(a => [a.id, a.label]));
   const labeled = (rec: AccountCheckinRecord): FleetAccountCheckinEntry => {
-    const label = labels.get(rec.providerId);
+    const label = labels.get(rec.providerId) ?? windowsLogins.get(rec.providerId)?.label;
     return label ? { ...rec, label } : rec;
   };
   const ordinary = (rec: AccountCheckinRecord) => !desktop || rec.providerId !== desktopId;

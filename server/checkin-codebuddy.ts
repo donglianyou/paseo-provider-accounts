@@ -1,4 +1,4 @@
-import path from "node:path";
+import { encryptedWorkBuddyReceipt, resolveCodeBuddySession } from "./remote-checkin.mjs";
 import type { AccountCheckinRecord } from "../shared/contracts";
 import { asStringRecord } from "./accounts";
 import type { CheckinHttpResponse } from "./checkin-http";
@@ -8,15 +8,9 @@ import {
   asNumber,
   asRow,
   asString,
-  decodePortableLoginPayload,
-  expandHomeWithBase,
   makeRecord,
   readBalanceAfterClaim,
-  readJsonFile,
-  resolveHomeDir,
   resolveHttpRequest,
-  resolvePlatform,
-  resolveProcessEnv,
   reuseDedupRecord,
   roundBalance,
   sanitizeMessage,
@@ -37,79 +31,6 @@ const ACCEPTED_DOMAINS = new Set([
 ]);
 
 const RISK_BLOCK_PATTERN = /risk|device|turing|风控|设备|风险/i;
-
-function hasPlainAccessToken(session: Row | null): session is Row {
-  if (!session) return false;
-  const auth = asRow(session.auth);
-  return Boolean(asString(auth.accessToken));
-}
-
-function getDesktopAuthDir(
-  homeDir: string,
-  platform: NodeJS.Platform,
-  procEnv: NodeJS.ProcessEnv,
-): string {
-  const base =
-    platform === "darwin"
-      ? path.join(homeDir, "Library", "Application Support")
-      : platform === "win32"
-        ? procEnv.LOCALAPPDATA || path.join(homeDir, "AppData", "Local")
-        : path.join(homeDir, ".local", "share");
-  return path.join(base, "CodeBuddyExtension", "Data", "Public", "auth");
-}
-
-async function resolveCodeBuddySession(
-  ctx: CheckinExecutionContext,
-  env: Record<string, string>,
-): Promise<Row | null> {
-  const homeDir = resolveHomeDir(ctx.deps);
-  const platform = resolvePlatform(ctx.deps);
-  const procEnv = resolveProcessEnv(ctx.deps);
-
-  const idLower = ctx.account.id.toLowerCase();
-  const isWorkBuddy =
-    ctx.account.domesticPreset === "workbuddy" ||
-    idLower === "workbuddy" ||
-    idLower.startsWith("workbuddy-");
-  const defaultDir = path.resolve(homeDir, isWorkBuddy ? ".workbuddy" : ".codebuddy");
-  const configuredDir = env.CODEBUDDY_CONFIG_DIR || ctx.account.isolatedDir || defaultDir;
-  const dir = path.resolve(expandHomeWithBase(configuredDir, homeDir));
-
-  // 1) Explicit snapshot path or <dir>/paseo-auth-snapshot.json
-  const snapshotPath = env.CODEBUDDY_AUTH_SNAPSHOT_PATH
-    ? expandHomeWithBase(env.CODEBUDDY_AUTH_SNAPSHOT_PATH, homeDir)
-    : path.join(dir, "paseo-auth-snapshot.json");
-  const snapshot = await readJsonFile(snapshotPath);
-  if (snapshot) {
-    const nested = asRow(snapshot.session);
-    if (hasPlainAccessToken(nested)) return nested;
-    if (hasPlainAccessToken(snapshot)) return snapshot;
-  }
-
-  // 2) Portable login payload via PASEO_ACCOUNT_LOGIN
-  const portable = decodePortableLoginPayload(env.PASEO_ACCOUNT_LOGIN);
-  if (portable) {
-    const nested = asRow(portable.session);
-    if (hasPlainAccessToken(nested)) return nested;
-    if (hasPlainAccessToken(portable)) return portable;
-  }
-
-  // 3) OS desktop auth files when using the default directory (and no explicit snapshot override)
-  if (!env.CODEBUDDY_AUTH_SNAPSHOT_PATH && dir === defaultDir) {
-    const authDir = getDesktopAuthDir(homeDir, platform, procEnv);
-    const filenames = isWorkBuddy
-      ? ["workbuddy-desktop.info", "Tencent-Cloud.coding-copilot.info"]
-      : ["Tencent-Cloud.coding-copilot.info", "workbuddy-desktop.info"];
-    for (const filename of filenames) {
-      const candidate = await readJsonFile(path.join(authDir, filename));
-      if (hasPlainAccessToken(candidate)) {
-        return candidate;
-      }
-    }
-  }
-
-  return null;
-}
 
 function extractMessage(body: Row, data: Row, rawText: string): string | undefined {
   return (
@@ -214,6 +135,8 @@ export async function executeCodeBuddyCheckin(
   const user = asRow(session.user);
 
   const accessToken = asString(auth.accessToken);
+  const protectedReceipt = encryptedWorkBuddyReceipt(ctx, session);
+  if (protectedReceipt) return protectedReceipt;
   if (!accessToken) {
     return makeRecord(ctx, "codebuddy", "unsupported", {
       message: "CodeBuddy / WorkBuddy OAuth access token is missing.",

@@ -16,6 +16,20 @@ paseo plugin add github:donglianyou/paseo-provider-accounts
 
 Open **Accounts** from the Paseo sidebar or **Provider accounts and relays** from the Command Center. Select a host to inspect its providers and login status. Use **Add account** for an isolated account, or edit a built-in provider to change its endpoint or proxy.
 
+## WorkBuddy and MiniMax Code on Windows
+
+Provider Accounts 1.4.16 checks the Windows user's default WorkBuddy and
+MiniMax Code logins during scheduled runs, **Check in all hosts** and status
+refreshes. You can use these logins without adding a provider. Refresh the
+check-in panel to see each detected account and its individual action.
+The plugin reads the login on that PC and saves only the check-in result.
+
+Sign in to MiniMax Code with OAuth. API keys cannot claim rewards. If
+WorkBuddy protects the desktop login and there is no matching receipt for
+today, sign in once to the standalone CodeBuddy CLI on the same PC with
+the same personal account. The plugin checks the user ID before using it.
+An explicitly configured account takes precedence over automatic discovery.
+
 ## TRAE CN desktop check-in
 
 Sign in to TRAE CN once on each Windows host with an enabled `desktop-trae-cn` account.

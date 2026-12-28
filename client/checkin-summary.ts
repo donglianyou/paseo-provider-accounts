@@ -1,5 +1,5 @@
 import type { Translate } from "./messages";
-import { isTraeBusy, needsConfirmation } from "../shared/checkin-schedule";
+import { isTraeBusy, needsConfirmation, windowsLogins } from "../shared/checkin-schedule";
 import type {
   CheckinProviderKind,
   CheckinStateOutput,
@@ -80,6 +80,16 @@ export function checkinNotice(
     return { label: t("checkin.busy"), tone: "warning", detail: record.message ?? null };
   }
   if (record.status === "auth_expired" || record.status === "unsupported") {
+    if (
+      record.providerKind === "codebuddy" &&
+      record.message?.startsWith("WorkBuddy desktop login is encrypted.")
+    ) {
+      return {
+        label: t("account.signedOut"),
+        tone: "warning",
+        detail: t("checkin.loginWorkBuddy"),
+      };
+    }
     if (
       record.providerKind === "minimax" &&
       (record.message === "No MiniMax OAuth credentials found." ||
@@ -305,6 +315,18 @@ function unavailableTrae(record: FleetAccountCheckinEntry | null): boolean {
     !["claimed", "already_checked_in", "pending"].includes(record.status);
 }
 
+function redundantCodeBuddyEntry(
+  record: FleetAccountCheckinEntry | null,
+  records: Map<string, FleetAccountCheckinEntry>,
+) {
+  return (
+    record?.providerId === "codebuddy-code" &&
+    record.status === "unsupported" &&
+    record.message === "No CodeBuddy / WorkBuddy OAuth session found." &&
+    records.has("desktop-workbuddy")
+  );
+}
+
 export function buildFleetCheckinOverview(opts: {
   hosts: readonly FleetHostEntryLike[];
   fleetCatalog: readonly FleetCheckinHostCatalog[];
@@ -359,6 +381,7 @@ export function buildFleetCheckinOverview(opts: {
       for (const agent of cat.agents) {
         seenAgentIds.add(agent.providerId);
         const rec = todayRecordById.get(agent.providerId) ?? null;
+        if (redundantCodeBuddyEntry(rec, todayRecordById)) continue;
         rawItems.push({
           serverId: hostItem.serverId,
           hostLabel: hostItem.label,
@@ -372,21 +395,21 @@ export function buildFleetCheckinOverview(opts: {
         });
       }
     }
-    if (!cat) {
-      for (const [providerId, rec] of todayRecordById) {
-        if (seenAgentIds.has(providerId)) continue;
-        seenAgentIds.add(providerId);
-        rawItems.push({
-          serverId: hostItem.serverId,
-          hostLabel: hostItem.label,
-          providerId,
-          label: rec.label || providerId,
-          providerKind: rec.providerKind ?? null,
-          record: rec,
-          todayDedupKey: rec.dedupKey,
-          historicalDedupKey: historicalDedupById.get(providerId),
-        });
-      }
+    for (const [providerId, rec] of todayRecordById) {
+      // Desktop/CLI logins have receipts but no provider catalog entries.
+      if (cat && !windowsLogins.has(providerId)) continue;
+      if (seenAgentIds.has(providerId)) continue;
+      seenAgentIds.add(providerId);
+      rawItems.push({
+        serverId: hostItem.serverId,
+        hostLabel: hostItem.label,
+        providerId,
+        label: rec.label || windowsLogins.get(providerId)?.label || providerId,
+        providerKind: rec.providerKind ?? null,
+        record: rec,
+        todayDedupKey: rec.dedupKey,
+        historicalDedupKey: historicalDedupById.get(providerId),
+      });
     }
   }
 

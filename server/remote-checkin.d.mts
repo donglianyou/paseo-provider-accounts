@@ -27,6 +27,27 @@ export interface RemoteCheckinDeps {
   desktopExec?: DesktopExec;
 }
 
+export function nativeLoginPaused(
+  account: import("../shared/remote-checkin").MinimalCheckinAccount,
+  disabledIds: readonly string[],
+): boolean;
+
+export function hasNativeCheckinLogin(
+  account: import("../shared/remote-checkin").MinimalCheckinAccount,
+  deps?: Pick<RemoteCheckinDeps, "platform" | "homedir" | "env">,
+  providers?: Record<string, unknown>,
+): Promise<boolean>;
+
+export function encryptedWorkBuddyReceipt(
+  ctx: import("./checkin-utils").CheckinExecutionContext,
+  session: Record<string, unknown>,
+): AccountCheckinRecord | null;
+
+export function resolveCodeBuddySession(
+  ctx: import("./checkin-utils").CheckinExecutionContext,
+  env: Record<string, string>,
+): Promise<Record<string, unknown> | null>;
+
 export function runRemoteCheckin(
   payload: {
     mode?: CheckinMode;

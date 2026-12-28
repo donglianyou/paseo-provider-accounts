@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -80,6 +80,90 @@ function makeListed(accounts: ManagedAccount[]): ListAccountsOutput {
 }
 
 describe("CheckinManager", () => {
+  test("Windows standalone logins work without configured providers, including scheduled and individual claims", async () => {
+    const home = await makeTempHome();
+    const now = () => new Date("2026-12-06T03:00:00Z");
+    const paseo = makeFakePaseo();
+    const calls: string[] = [];
+    const manager = new CheckinManager({
+      paseoHome: () => home,
+      now,
+      staggerMaxMs: 0,
+      listAccounts: async () => makeListed([]),
+      providerDeps: {
+        homedir: () => home,
+        platform: "win32",
+        env: {},
+        now,
+        httpRequest: async ({ url }) => {
+          const json = (body: unknown) => ({ status: 200, body, rawText: "", isChallenge: false });
+          if (url.includes("checkin-activity-status"))
+            return json({ code: 0, data: { active: true, today_checked_in: false } });
+          if (url.includes("get-user-resource-summary"))
+            return json({
+              code: 0,
+              data: { Packages: [{ CycleRemainCapacity: calls.includes("wb") ? 70 : 20 }] },
+            });
+          if (url.includes("daily-checkin")) {
+            calls.push("wb");
+            return json({ code: 0, data: { credit: 50 } });
+          }
+          if (url.includes("/user/info"))
+            return json({ data: { userInfo: { realUserID: "mm-user" } } });
+          if (url.includes("get_user_extra_info"))
+            return json({
+              workspaces: [
+                {
+                  workspace_type: 0,
+                  op_credit_summary: { total_remaining_amount: calls.includes("mm") ? 300 : 200 },
+                },
+              ],
+            });
+          if (url.includes("/signin/status"))
+            return json({ data: { days: [{ is_today: true, status: 2, points: 100 }] } });
+          if (url.includes("/signin/claim")) {
+            calls.push("mm");
+            return json({ data: { claim_result: 1, points: 100 } });
+          }
+          throw Error("Unexpected request");
+        },
+      },
+    });
+    try {
+      expect((await manager.runCheckin(paseo, { force: true })).results).toEqual([]);
+      const wb = path.join(home, ".workbuddy", "auth");
+      const mm = path.join(home, ".minimax", "auth", "prod", "cn", "mcode-public");
+      await mkdir(wb, { recursive: true });
+      await mkdir(mm, { recursive: true });
+      await writeFile(
+        path.join(wb, "workbuddy-desktop.info"),
+        JSON.stringify({
+          account: { type: "personal", uid: "desktop-user" },
+          auth: { accessToken: "wb-secret", domain: "www.workbuddy.cn" },
+        }),
+      );
+      await writeFile(path.join(mm, "auth.json"), JSON.stringify({ accessToken: "mm-secret" }));
+      const inspection = await manager.runCheckin(paseo, { mode: "inspect" });
+      expect(inspection.results.map((r) => r.status)).toEqual(["pending", "pending"]);
+      expect(calls).toEqual([]);
+      await manager.updateSettings({ accountId: "cli-minimax-code", accountEnabled: false });
+      expect(await manager.runScheduledTick()).toMatchObject([
+        { providerId: "desktop-workbuddy", status: "claimed" },
+      ]);
+      expect(calls).toEqual(["wb"]);
+      const manual = await manager.runCheckin(paseo, { provider: "cli-minimax-code", force: true });
+      expect(manual.results).toMatchObject([{ providerId: "cli-minimax-code", status: "claimed" }]);
+      expect(JSON.stringify(manual.state)).not.toContain("secret");
+      expect(
+        (await manager.runCheckin(paseo, { force: true })).results.map((r) => r.status),
+      ).toEqual(["already_checked_in", "already_checked_in"]);
+      expect(calls).toEqual(["wb", "mm"]);
+      expect(await manager.runScheduledTick()).toEqual([]);
+    } finally {
+      await manager.dispose();
+    }
+  });
+
   test("computes timezone dayKey and nextRunAt before/after schedule time", () => {
     // 2026-12-06 09:30 Asia/Shanghai == 2026-12-06T01:30:00Z
     const morning = new Date("2026-12-06T01:30:00.000Z");
@@ -208,6 +292,7 @@ describe("CheckinManager", () => {
       paseoHome: () => home,
       now: () => new Date("2026-12-06T03:00:00Z"),
       staggerMaxMs: 0,
+      providerDeps: { homedir: () => home, env: {} },
       executeCheckin: async ({ account, dayKey }) => ({
         providerId: account.id,
         providerKind: null,
@@ -261,7 +346,7 @@ describe("CheckinManager", () => {
         providerKind: "trae-cn",
         dayKey,
         checkedAt: now.toISOString(),
-        status: statuses[accounts.indexOf(account)]!,
+        status: statuses[accounts.findIndex((item) => item.id === account.id)]!,
         message: account === accounts[0] ? "当前参与用户太多，请稍后再试" : "device limit reached",
       }),
     });
@@ -372,47 +457,52 @@ describe("CheckinManager", () => {
     await mgr.dispose();
   });
 
-  test.each(["nested", "flat"])("runs unattended scheduled ticks from %s disk config before any RPC attaches", async (layout) => {
-    const home = await makeTempHome();
-    const { writeFile } = await import("node:fs/promises");
-    const providers = {
-      "minimax-code": {
-        extends: "acp",
-        label: "MiniMax Code",
-        command: ["mcode", "acp"],
-        env: { PASEO_ACP_PRESET: "minimax-code" },
-      },
-    };
-    await writeFile(
-      path.join(home, "config.json"),
-      JSON.stringify(layout === "nested" ? { agents: { providers } } : { providers }),
-    );
+  test.each(["nested", "flat"])(
+    "runs unattended scheduled ticks from %s disk config before any RPC attaches",
+    async (layout) => {
+      const home = await makeTempHome();
+      const providers = {
+        "minimax-code": {
+          extends: "acp",
+          label: "MiniMax Code",
+          command: ["mcode", "acp"],
+          env: { PASEO_ACP_PRESET: "minimax-code" },
+        },
+      };
+      await writeFile(
+        path.join(home, "config.json"),
+        JSON.stringify(layout === "nested" ? { agents: { providers } } : { providers }),
+      );
 
-    const executeCheckin = vi.fn(async (ctx: CheckinExecutionContext): Promise<AccountCheckinRecord> => ({
-      providerId: ctx.account.id,
-      providerKind: "minimax",
-      status: "claimed",
-      checkedAt: "2026-12-06T03:00:00.000Z",
-      dayKey: ctx.dayKey,
-      rewardAmount: 400,
-      rewardUnit: "credits",
-    }));
+      const executeCheckin = vi.fn(
+        async (ctx: CheckinExecutionContext): Promise<AccountCheckinRecord> => ({
+          providerId: ctx.account.id,
+          providerKind: "minimax",
+          status: "claimed",
+          checkedAt: "2026-12-06T03:00:00.000Z",
+          dayKey: ctx.dayKey,
+          rewardAmount: 400,
+          rewardUnit: "credits",
+        }),
+      );
 
-    const mgr = new CheckinManager({
-      paseoHome: () => home,
-      now: () => new Date("2026-12-06T03:00:00.000Z"),
-      executeCheckin,
-      staggerMaxMs: 0,
-      pollIntervalMs: 999_999,
-      startupDelayMs: 999_999,
-    });
-    mgr.start(); // No PaseoApi passed!
-    const results = await mgr.runScheduledTick();
-    expect(results).toHaveLength(1);
-    expect(results[0]?.providerId).toBe("minimax-code");
-    expect(results[0]?.status).toBe("claimed");
-    await mgr.dispose();
-  });
+      const mgr = new CheckinManager({
+        paseoHome: () => home,
+        now: () => new Date("2026-12-06T03:00:00.000Z"),
+        executeCheckin,
+        staggerMaxMs: 0,
+        pollIntervalMs: 999_999,
+        startupDelayMs: 999_999,
+        providerDeps: { homedir: () => home, env: {} },
+      });
+      mgr.start(); // No PaseoApi passed!
+      const results = await mgr.runScheduledTick();
+      expect(results).toHaveLength(1);
+      expect(results[0]?.providerId).toBe("minimax-code");
+      expect(results[0]?.status).toBe("claimed");
+      await mgr.dispose();
+    },
+  );
 
   test("inspect mode records pending without setting lastSweepAt, allows subsequent claim, and preserves claimed delta on re-inspect", async () => {
     const home = await makeTempHome();
@@ -604,7 +694,6 @@ describe("CheckinManager", () => {
 
   test("re-verifies legacy Qoder already_checked_in records without rewardAmount and corrects them to no_campaign", async () => {
     const home = await makeTempHome();
-    const { mkdir, writeFile } = await import("node:fs/promises");
     const stateDir = path.join(home, "plugin-data", "provider-accounts");
     await mkdir(stateDir, { recursive: true });
     await writeFile(
@@ -736,7 +825,6 @@ test("only one client sweeps the fleet, and a disconnected client cannot stall t
 
 test("a shared replica identifies its source before scheduling another computer", async () => {
   const home = await makeTempHome();
-  const { writeFile } = await import("node:fs/promises");
   await writeFile(
     path.join(home, "config.json"),
     JSON.stringify({

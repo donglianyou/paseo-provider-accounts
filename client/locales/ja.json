@@ -874,6 +874,7 @@
     "running": "チェックイン中です。しばらくしてから結果をご確認ください。",
     "awaitingConfirmation": "送信済み・確認待ち",
     "busy": "混雑中",
+    "loginWorkBuddy": "WorkBuddy のデスクトップ認証情報は暗号化されています。この PC の単体版 CodeBuddy CLI に同じアカウントでログインし、再試行してください。",
     "loginMiniMax": "このアカウントで MiniMax Code にログインしてください。API キーでは受け取れません。",
     "loginTrae": "このホストの TRAE 中国版デスクトップアプリにログインしてください。",
     "statusUnsupported": "非対応",

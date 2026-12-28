@@ -874,6 +874,7 @@
     "running": "Registro en curso. Consulta los resultados en un momento.",
     "awaitingConfirmation": "Solicitud enviada, pendiente de confirmación",
     "busy": "Servicio ocupado",
+    "loginWorkBuddy": "El inicio de sesión de WorkBuddy está cifrado. Inicia sesión con la misma cuenta en la CLI independiente de CodeBuddy en este equipo y vuelve a intentarlo.",
     "loginMiniMax": "Inicia sesión en MiniMax Code con esta cuenta. Una clave API no permite reclamar puntos.",
     "loginTrae": "Inicia sesión en la aplicación de escritorio TRAE CN de este host.",
     "statusUnsupported": "No compatible",

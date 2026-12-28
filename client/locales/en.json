@@ -874,6 +874,7 @@
     "running": "Check-in is running. Check the results shortly.",
     "awaitingConfirmation": "Submitted, awaiting confirmation",
     "busy": "Service busy",
+    "loginWorkBuddy": "WorkBuddy protects its desktop login. Sign in to the standalone CodeBuddy CLI on this PC with the same account, then retry.",
     "loginMiniMax": "Sign in to MiniMax Code for this account. An API key cannot claim rewards.",
     "loginTrae": "Sign in to the TRAE CN desktop app on this host.",
     "statusUnsupported": "Check-in unsupported",

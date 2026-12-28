@@ -874,6 +874,7 @@
     "running": "체크인 중입니다. 잠시 후 결과를 확인하세요.",
     "awaitingConfirmation": "제출됨, 확인 대기 중",
     "busy": "서비스 혼잡",
+    "loginWorkBuddy": "WorkBuddy 데스크톱 로그인이 암호화되어 있습니다. 이 PC에서 독립 실행형 CodeBuddy CLI에 같은 계정으로 로그인한 후 다시 시도하세요.",
     "loginMiniMax": "이 계정으로 MiniMax Code에 로그인하세요. API 키로는 받을 수 없습니다.",
     "loginTrae": "이 호스트의 TRAE 중국판 데스크톱 앱에 로그인하세요.",
     "statusUnsupported": "출석 미지원",

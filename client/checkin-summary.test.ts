@@ -20,6 +20,58 @@ function makeState(overrides: Partial<CheckinStateOutput> = {}): CheckinStateOut
 }
 
 describe("buildFleetCheckinOverview", () => {
+  test("standalone Windows receipts remain actionable alongside an unrelated catalog entry", () => {
+    const todayKey = "2026-12-14";
+    const base = {
+      dayKey: todayKey,
+      checkedAt: "2026-12-14T03:00:00Z",
+      status: "pending" as const,
+    };
+    const overview = buildFleetCheckinOverview({
+      todayKey,
+      pluginHostId: "low",
+      hosts: [{ serverId: "low", label: "Low", status: "online" }],
+      fleetCatalog: [
+        {
+          serverId: "low",
+          hostLabel: "Low",
+          hostStatus: "online",
+          relayUnconfiguredCount: 0,
+          agents: [
+            { providerId: "qoder", providerKind: "qoder", label: "Qoder" },
+            { providerId: "codebuddy-code", providerKind: "codebuddy", label: "Codebuddy Code" },
+          ],
+        },
+      ],
+      state: makeState({
+        records: {
+          "codebuddy-code": {
+            ...base,
+            providerKind: "codebuddy",
+            providerId: "codebuddy-code",
+            status: "unsupported",
+            message: "No CodeBuddy / WorkBuddy OAuth session found.",
+          },
+          "desktop-workbuddy": {
+            ...base,
+            providerKind: "codebuddy",
+            providerId: "desktop-workbuddy",
+          },
+          "cli-minimax-code": { ...base, providerKind: "minimax", providerId: "cli-minimax-code" },
+          removed: { ...base, providerKind: "qoder", providerId: "removed" },
+        },
+      }),
+    });
+    expect(overview.accounts).toHaveLength(3);
+    expect(overview.accounts.find((a) => a.label === "MiniMax Code")?.claimTarget).toEqual({
+      serverId: "low",
+      providerId: "cli-minimax-code",
+    });
+    expect(overview.accounts.find((a) => a.label === "WorkBuddy")?.claimTarget).toEqual({
+      serverId: "low",
+      providerId: "desktop-workbuddy",
+    });
+  });
   test("deduplicates same agent and same account across multiple hosts and keeps real claimed status", () => {
     const hosts: FleetHostEntryLike[] = [
       { serverId: "srv_mac", label: "Mac", status: "online" },

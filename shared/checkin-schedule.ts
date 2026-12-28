@@ -1,5 +1,13 @@
 import type { AccountCheckinRecord, FleetAccountCheckinEntry } from "./contracts";
 
+export const windowsLogins = new Map<
+  string,
+  { preset: "workbuddy" | "minimax-code"; label: string }
+>([
+  ["desktop-workbuddy", { preset: "workbuddy", label: "WorkBuddy" }],
+  ["cli-minimax-code", { preset: "minimax-code", label: "MiniMax Code" }],
+]);
+
 const RETRY_COOLDOWN_MS = 60 * 60 * 1000;
 
 export function isUnverifiedCheckin(record: AccountCheckinRecord): boolean {

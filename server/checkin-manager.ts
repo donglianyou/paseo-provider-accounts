@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { withCheckinLock } from "./remote-checkin.mjs";
-import { prioritizeManualDesktop, runScheduledRemoteCheckin } from "../shared/remote-checkin";
+import { hasNativeCheckinLogin, nativeLoginPaused, withCheckinLock } from "./remote-checkin.mjs";
+import {
+  prioritizeManualDesktop,
+  runScheduledRemoteCheckin,
+  windowsLoginCandidates,
+} from "../shared/remote-checkin";
 import { stageRuntimeBundle } from "../shared/remote-exec";
 import { buildRuntimeBundle } from "./runtime-bundle";
 import {
@@ -280,6 +284,20 @@ async function readReplicaSource(home: string): Promise<string | undefined> {
   const owner = (await readInstallation(home))?.distribution;
   if (owner?.kind !== "replica") return undefined;
   return z.string().min(1).parse(owner.sourceServerId);
+}
+
+function includeWindowsLogins(
+  listed: ListAccountsOutput,
+  providers: Record<string, RawProviderConfig>,
+  deps: CheckinProviderDeps | undefined,
+  disabled: readonly string[],
+): CheckinExecutionContext["account"][] {
+  if ((deps?.platform ?? listed.platform) !== "win32") return listed.accounts;
+  const candidates = windowsLoginCandidates(providers, listed.accounts);
+  return [
+    ...listed.accounts,
+    ...candidates.filter((account) => !nativeLoginPaused(account, disabled)),
+  ];
 }
 
 export class CheckinManager {
@@ -673,7 +691,14 @@ export class CheckinManager {
         }
       }
 
-      const targets = listed.accounts.filter((acc) => {
+      const deps = this.deps.providerDeps;
+      const accounts = includeWindowsLogins(
+        listed,
+        rawProviders,
+        deps,
+        opts.force || inspectOnly ? [] : this.state.disabledAccountIds,
+      );
+      const targets = accounts.filter((acc) => {
         if (opts.provider) return acc.id === opts.provider && acc.enabled;
         if (manualFleet && opts.skipDesktop && acc.id === "desktop-trae-cn") return false;
         if (!acc.enabled) return false;
@@ -715,7 +740,9 @@ export class CheckinManager {
       for (let i = 0; i < targets.length; i++) {
         if (this.disposed) break;
         const account = targets[i]!;
-        if (opts.scheduled && i > 0 && staggerMax > 0) {
+        if ("nativeLogin" in account && !(await hasNativeCheckinLogin(account, deps, rawProviders)))
+          continue;
+        if (opts.scheduled && results.length > 0 && staggerMax > 0) {
           const delayMs = Math.floor(randomFn() * staggerMax);
           if (delayMs > 0) await sleepFn(delayMs);
         }

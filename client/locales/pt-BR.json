@@ -874,6 +874,7 @@
     "running": "Check-in em andamento. Consulte os resultados em instantes.",
     "awaitingConfirmation": "Enviado, aguardando confirmação",
     "busy": "Serviço ocupado",
+    "loginWorkBuddy": "O login do WorkBuddy está criptografado. Entre com a mesma conta na CLI independente do CodeBuddy neste computador e tente novamente.",
     "loginMiniMax": "Entre no MiniMax Code com esta conta. Uma chave de API não permite resgatar pontos.",
     "loginTrae": "Entre no aplicativo TRAE CN para desktop neste host.",
     "statusUnsupported": "Não suportado",

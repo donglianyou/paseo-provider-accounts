@@ -874,6 +874,7 @@
     "running": "Pointage en cours. Consultez les résultats dans un instant.",
     "awaitingConfirmation": "Demande envoyée, confirmation en attente",
     "busy": "Service saturé",
+    "loginWorkBuddy": "La session de bureau WorkBuddy est chiffrée. Connectez-vous avec le même compte dans la CLI autonome CodeBuddy sur ce PC, puis réessayez.",
     "loginMiniMax": "Connectez-vous à MiniMax Code avec ce compte. Une clé API ne suffit pas pour obtenir les points.",
     "loginTrae": "Connectez-vous à TRAE CN sur le bureau de cet hôte.",
     "statusUnsupported": "Non pris en charge",

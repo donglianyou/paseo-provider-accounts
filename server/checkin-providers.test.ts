@@ -78,6 +78,67 @@ function okJson(body: unknown, status = 200): CheckinHttpResponse {
   return { status, body, rawText: JSON.stringify(body), isChallenge: false };
 }
 
+test("encrypted WorkBuddy uses only the matching CLI login or today's matching receipt", async () => {
+  const home = await makeTempDir("wb-local-");
+  const profile = path.join(home, ".workbuddy", "auth");
+  const auth = path.join(home, "AppData", "Local", "CodeBuddyExtension", "Data", "Public", "auth");
+  await mkdir(profile, { recursive: true });
+  await mkdir(auth, { recursive: true });
+  const session = (uid: string, accessToken: unknown) =>
+    JSON.stringify({
+      account: { uid, type: "personal" },
+      auth: { domain: "www.workbuddy.cn", accessToken },
+    });
+  await writeFile(
+    path.join(profile, "workbuddy-desktop.info"),
+    session("current", { $wbEncrypted: true }),
+  );
+  await writeFile(path.join(auth, "workbuddy-desktop.info"), session("stale", "old"));
+  const cli = path.join(auth, "Tencent-Cloud.coding-copilot.info");
+  await writeFile(cli, session("other", "wrong"));
+  const account = makeAccount({ id: "desktop-workbuddy" });
+  const dayKey = "2026-12-06";
+  const httpRequest = vi.fn(async ({ headers }: { headers?: Record<string, string> }) => {
+    expect(headers?.Authorization).toBe("Bearer matching");
+    return okJson({ code: 0, data: { today_checked_in: true } });
+  });
+  const deps = { homedir: () => home, platform: "win32" as const, env: {}, httpRequest };
+  const local = (completedByDedupKey?: Map<string, AccountCheckinRecord>) =>
+    executeAccountCheckin({
+      account,
+      config: {},
+      timezone: "Asia/Shanghai",
+      dayKey,
+      deps,
+      completedByDedupKey,
+    });
+  const remote = async () => (await runRemoteCheckin({ accounts: [account], dayKey }, deps))[0];
+  for (const run of [local, remote]) {
+    expect(await run()).toMatchObject({ status: "auth_expired", dedupKey: "codebuddy:current" });
+  }
+  const prior: AccountCheckinRecord = {
+    providerId: "codebuddy-code",
+    providerKind: "codebuddy",
+    dayKey,
+    checkedAt: dayKey + "T03:00:00Z",
+    status: "claimed",
+    rewardAmount: 60,
+  };
+  expect(await local(new Map([["codebuddy:current", prior]]))).toMatchObject({
+    status: "already_checked_in",
+    rewardAmount: 60,
+  });
+  expect(httpRequest).not.toHaveBeenCalled();
+  await writeFile(cli, session("current", "matching"));
+  for (const run of [local, remote]) {
+    expect(await run()).toMatchObject({
+      status: "already_checked_in",
+      dedupKey: "codebuddy:current",
+    });
+  }
+  expect(httpRequest).toHaveBeenCalledTimes(4);
+});
+
 describe("getAccountCheckinCapability", () => {
   test("recognizes other-custom provider IDs matching supported domestic check-in providers", () => {
     expect(

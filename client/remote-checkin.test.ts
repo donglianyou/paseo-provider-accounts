@@ -55,6 +55,7 @@ import {
   discoverFleetCheckinCatalog,
   mergeHostCheckinRecords,
   runFleetCheckin,
+  readRemoteCheckinAccounts,
   runScheduledRemoteCheckin,
   runRemoteHostCheckinViaPaseoClient,
 } from "./remote-checkin";
@@ -104,6 +105,12 @@ function makeAccount(overrides: Partial<ManagedAccount>): ManagedAccount {
   };
 }
 
+function onlyWindowsLogins(accounts?: { nativeLogin?: boolean; id: string }[]) {
+  if (!accounts?.length || !accounts.every((account) => account.nativeLogin)) return false;
+  expect(accounts.map((account) => account.id)).toEqual(["desktop-workbuddy", "cli-minimax-code"]);
+  return true;
+}
+
 describe("remote check-in client & standalone runner", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -123,6 +130,95 @@ describe("remote check-in client & standalone runner", () => {
       const dir = tempDirs.pop()!;
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
+  });
+
+  test("Windows without providers discovers real desktop and CLI logins only on the target", async () => {
+    const { runRemoteCheckinOnHost } = await import("../server/remote-checkin.mjs");
+    const home = await makeTempDir("native-windows-");
+    const plugin = {
+      path: "C:/plugin-distribution/replicas/provider-accounts/v1",
+      distribution: { kind: "replica", sourceServerId: "source" },
+    };
+    const config = { plugins: { "provider-accounts": plugin }, providers: {} };
+    await writeFile(path.join(home, "config.json"), JSON.stringify(config));
+    mockClient.config.get.mockResolvedValue({ config });
+    const accounts = await readRemoteCheckinAccounts("low", "source");
+    expect(accounts.map((a) => a.id)).toEqual(["desktop-workbuddy", "cli-minimax-code"]);
+    const dayKey = "2026-12-12";
+    const now = () => new Date(dayKey + "T04:00:00Z");
+    const payload = { scheduledBy: "source", dayKey, accounts };
+    const submissions: string[] = [];
+    const deps = {
+      homedir: () => home,
+      env: {},
+      platform: "win32" as const,
+      now,
+      httpRequest: vi.fn(async ({ url }: { url: string }) => {
+        let body: unknown = {
+          code: 0,
+          data: { active: true, today_checked_in: submissions.includes("wb"), daily_credit: 100 },
+        };
+        if (url.includes("daily-checkin")) {
+          submissions.push("wb");
+          body = { code: 0, data: { credit: 100 } };
+        }
+        if (url.includes("/signin/claim")) {
+          submissions.push("mm");
+          body = { data: { claim_result: 1, points: 200 } };
+        }
+        if (url.includes("/user/info")) body = { data: { userInfo: { realUserID: "mm" } } };
+        if (url.includes("/signin/status"))
+          body = {
+            data: {
+              days: [{ is_today: true, status: submissions.includes("mm") ? 3 : 2, points: 200 }],
+            },
+          };
+        return { status: 200, body, rawText: "", isChallenge: false };
+      }),
+    };
+    expect(await runRemoteCheckinOnHost(home, payload, deps)).toEqual([]);
+    const desktop = path.join(home, ".workbuddy", "auth");
+    const cli = path.join(home, ".minimax");
+    await mkdir(desktop, { recursive: true });
+    await mkdir(cli);
+    await writeFile(
+      path.join(desktop, "workbuddy-desktop.info"),
+      JSON.stringify({
+        account: { uid: "wb", type: "personal" },
+        auth: { domain: "www.workbuddy.cn", accessToken: "desktop-secret" },
+      }),
+    );
+    await writeFile(path.join(cli, "auth.json"), JSON.stringify({ accessToken: "cli-secret" }));
+    const state = path.join(home, "plugin-data", "provider-accounts", "checkin-state.json");
+    await writeFile(state, JSON.stringify({ disabledAccountIds: ["cli-minimax-code"] }));
+    expect(await runRemoteCheckinOnHost(home, { ...payload, scheduledBy: "other" }, deps)).toEqual(
+      [],
+    );
+    expect(await runRemoteCheckinOnHost(home, payload, deps)).toMatchObject([
+      { providerId: "desktop-workbuddy", status: "claimed" },
+    ]);
+    expect(submissions).toEqual(["wb"]);
+    const results = await runRemoteCheckinOnHost(home, { accounts, dayKey }, deps);
+    expect(results.map((r) => r.status)).toEqual(["already_checked_in", "claimed"]);
+    expect(submissions).toEqual(["wb", "mm"]);
+    await runRemoteCheckinOnHost(home, { accounts, dayKey }, deps);
+    expect(submissions).toEqual(["wb", "mm"]);
+    expect(results.map((r) => r.dedupKey)).toEqual(["codebuddy:wb", "minimax:cn:mm"]);
+    expect(JSON.stringify(results)).not.toContain("secret");
+    expect(
+      await readFile(path.join(path.dirname(state), "checkin-remote.json"), "utf8"),
+    ).not.toContain("secret");
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        ...config,
+        providers: {
+          workbuddy: { enabled: false },
+          "minimax-code": { enabled: false },
+        },
+      },
+    });
+    expect(await readRemoteCheckinAccounts("low")).toEqual([]);
+    expect(mockClient.config.patch).not.toHaveBeenCalled();
   });
 
   test("shows a local preview while status is pending and retains it on a failed detail RPC", async () => {
@@ -419,8 +515,38 @@ describe("remote check-in client & standalone runner", () => {
     if (process.platform === "win32") {
       // A cached 1.4.13 runner has probes but rejects Windows session 0. The
       // installed plugin must win, even without a terminal on this host.
-      await writeFile(path.join(runtime, "remote-checkin.mjs"),
-        "export const supportsTraeColdStart = true; export function prepareTraeProbe() { return {}; } export function runRemoteCheckinOnHost() { return []; }");
+      await writeFile(
+        path.join(runtime, "remote-checkin.mjs"),
+        "export const supportsTraeColdStart = true; export function prepareTraeProbe() { return {}; } export function runRemoteCheckinOnHost() { return []; }",
+      );
+      // No provider accounts, no workspace and a stale staged runner. Use
+      // the installed plugin and a same-day receipt without sending a token.
+      const profile = path.join(home, ".workbuddy", "auth");
+      await mkdir(profile, { recursive: true });
+      await writeFile(
+        path.join(profile, "workbuddy-desktop.info"),
+        JSON.stringify({
+          auth: { domain: "www.workbuddy.cn", accessToken: { $wbEncrypted: true } },
+          account: { uid: "signed-in" },
+        }),
+      );
+      mockClient.config.get.mockResolvedValue({
+        config: {
+          providers: {},
+          plugins: { "provider-accounts": { path: process.cwd() } },
+        },
+      });
+      const native = await runRemoteHostCheckinViaPaseoClient({
+        ...opts,
+        mode: "claim",
+        accounts: await readRemoteCheckinAccounts("win"),
+        completedByDedupKey: {
+          "codebuddy:signed-in": { dayKey: rec.dayKey, status: "claimed", rewardAmount: 70 },
+        },
+      });
+      expect(native).toMatchObject([
+        { providerId: "desktop-workbuddy", status: "already_checked_in", rewardAmount: 70 },
+      ]);
       const installed = path.join(home, "current");
       await mkdir(path.join(installed, "server"), { recursive: true });
       await writeFile(path.join(home, "config.json"), JSON.stringify({
@@ -855,18 +981,23 @@ describe("remote check-in client & standalone runner", () => {
       plugins: { "provider-accounts": { enabled: true, path: "D:\\Paseo\\plugin" } },
     };
     let response: { provider: string; error: string } | null = null;
-    const patch = vi.fn(async (input: {
-      providers?: Record<string, { env: Record<string, string> }>;
-    }) => {
-      for (const [provider, value] of Object.entries(input.providers ?? {})) {
-        const env = value.env;
-        const payload = JSON.parse(Buffer.from(env.PASEO_CK_DATA!, "base64").toString("utf8"));
-        actions.push(payload.prepareOnly ? "start" : payload.desktopPhase ?? "sweep");
-        const result = payload.prepareOnly ? { prepared: true, waitingForTrae: true } : [rec];
-        response = { provider, error: env.PASEO_CK_B + utf8ToBase64(JSON.stringify(result)) + env.PASEO_CK_E };
-      }
-      return { config: {} };
-    });
+    const patch = vi.fn(
+      async (input: { providers?: Record<string, { env: Record<string, string> }> }) => {
+        for (const [provider, value] of Object.entries(input.providers ?? {})) {
+          const env = value.env;
+          const payload = JSON.parse(Buffer.from(env.PASEO_CK_DATA!, "base64").toString("utf8"));
+          actions.push(payload.prepareOnly ? "start" : (payload.desktopPhase ?? "sweep"));
+          let result: unknown = [rec];
+          if (payload.prepareOnly) result = { prepared: true, waitingForTrae: true };
+          else if (onlyWindowsLogins(payload.accounts)) result = [];
+          response = {
+            provider,
+            error: env.PASEO_CK_B + utf8ToBase64(JSON.stringify(result)) + env.PASEO_CK_E,
+          };
+        }
+        return { config: {} };
+      },
+    );
     const target = {
       ...mockClient,
       config: { get: vi.fn(async () => ({ config })), patch },
@@ -911,7 +1042,17 @@ describe("remote check-in client & standalone runner", () => {
       allowLocal();
     }
     const fleet = await pending;
-    expect(actions).toEqual(["start", "wait", "receipt-low", "local", "saved-high", "saved-low", "saved-slow", "saved-offline"]);
+    expect(actions).toEqual([
+      "start",
+      "wait",
+      "receipt-low",
+      "local",
+      "saved-high",
+      "sweep",
+      "saved-low",
+      "saved-slow",
+      "saved-offline",
+    ]);
     expect(ensureRuntime).not.toHaveBeenCalledWith("low");
     expect(fleet.allResults).toEqual([rec]);
     expect(fleet.hosts.find((h) => h.serverId === "low")).toMatchObject({ records: [rec], desktopAttempt: rec });
@@ -950,6 +1091,8 @@ describe("remote check-in client & standalone runner", () => {
             if (serverId === "low") await entered;
             events.push(serverId + "-prepared");
             result = { prepared: true, waitingForTrae: true, loginGroup: group };
+          } else if (onlyWindowsLogins(payload.accounts)) {
+            result = [];
           } else {
             const key = "trae-cn:" + group;
             const seen = !!payload.completedByDedupKey?.[key];

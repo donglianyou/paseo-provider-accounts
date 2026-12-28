@@ -530,7 +530,58 @@ function getCodeBuddyDesktopAuthDir(homeDir, platform, procEnv) {
   return path.join(base, "CodeBuddyExtension", "Data", "Public", "auth");
 }
 
-async function resolveCodeBuddySession(ctx, env) {
+// The active profile takes precedence over older extension files. A protected
+// session can identify the account, but only the same user's OAuth login can
+// authorize a request. Never use a different CLI login after an account switch.
+async function desktopBuddySession(homeDir, authDir, isWorkBuddy) {
+  const cli = await readJsonFile(path.join(authDir, "Tencent-Cloud.coding-copilot.info"));
+  if (!isWorkBuddy && hasPlainCodeBuddyToken(cli)) return cli;
+  const legacy = await readJsonFile(path.join(authDir, "workbuddy-desktop.info"));
+  if (!isWorkBuddy) return hasPlainCodeBuddyToken(legacy) ? legacy : null;
+
+  const profile = await readJsonFile(
+    path.join(homeDir, ".workbuddy", "auth", "workbuddy-desktop.info"),
+  );
+  const active = profile ?? legacy;
+  if (hasPlainCodeBuddyToken(active)) return active;
+  if (!active) return hasPlainCodeBuddyToken(cli) ? cli : null;
+  const uid = workBuddyUid(active);
+  if (uid) {
+    for (const session of [cli, legacy]) {
+      if (hasPlainCodeBuddyToken(session) && uid === asString(session.account?.uid)) return session;
+    }
+  }
+  return active.auth?.accessToken?.$wbEncrypted ? active : null;
+}
+
+function workBuddyUid(session) {
+  const account = asRow(session.account);
+  if (!CODEBUDDY_ACCEPTED_DOMAINS.has(asString(session.auth?.domain))) return;
+  if (
+    account.enterpriseId ||
+    account.enterprise_id ||
+    (account.type && account.type !== "personal")
+  )
+    return;
+  return asString(account.uid);
+}
+
+export function encryptedWorkBuddyReceipt(ctx, session) {
+  if (!session.auth?.accessToken?.$wbEncrypted) return null;
+  const uid = workBuddyUid(session);
+  const dedupKey = uid && "codebuddy:" + uid;
+  const shared = dedupKey && reuseDedupRecord(ctx, "codebuddy", dedupKey);
+  return (
+    shared ||
+    makeRecord(ctx, "codebuddy", "auth_expired", {
+      dedupKey,
+      message:
+        "WorkBuddy desktop login is encrypted. Sign in to the standalone CodeBuddy CLI with the same account.",
+    })
+  );
+}
+
+export async function resolveCodeBuddySession(ctx, env) {
   const homeDir = ctx.deps?.homedir ? ctx.deps.homedir() : os.homedir();
   const platform = ctx.deps?.platform ?? process.platform;
   const procEnv = ctx.deps?.env ?? process.env;
@@ -563,15 +614,39 @@ async function resolveCodeBuddySession(ctx, env) {
 
   if (!env.CODEBUDDY_AUTH_SNAPSHOT_PATH && dir === defaultDir) {
     const authDir = getCodeBuddyDesktopAuthDir(homeDir, platform, procEnv);
-    const filenames = isWorkBuddy
-      ? ["workbuddy-desktop.info", "Tencent-Cloud.coding-copilot.info"]
-      : ["Tencent-Cloud.coding-copilot.info", "workbuddy-desktop.info"];
-    for (const filename of filenames) {
-      const candidate = await readJsonFile(path.join(authDir, filename));
-      if (hasPlainCodeBuddyToken(candidate)) return candidate;
-    }
+    return desktopBuddySession(homeDir, authDir, isWorkBuddy);
   }
   return null;
+}
+
+export function nativeLoginPaused(account, disabledIds) {
+  return (
+    disabledIds.includes(account.id) ||
+    disabledIds.includes(account.domesticPreset) ||
+    (account.id === "desktop-workbuddy" && disabledIds.includes("codebuddy-code"))
+  );
+}
+
+export async function hasNativeCheckinLogin(account, deps, providers = {}) {
+  if (Object.hasOwn(providers, account.id) || Object.hasOwn(providers, account.domesticPreset))
+    return false;
+  if (
+    Object.values(providers).some(
+      (provider) => provider?.env?.PASEO_ACP_PRESET === account.domesticPreset,
+    )
+  )
+    return false;
+  if (account.id === "desktop-workbuddy" && providers["codebuddy-code"]?.enabled === false)
+    return false;
+  if ((deps?.platform ?? process.platform) !== "win32") return false;
+  const ctx = { account, deps };
+  if (account.id === "desktop-workbuddy" && account.domesticPreset === "workbuddy") {
+    return Boolean(await resolveCodeBuddySession(ctx, {}));
+  }
+  if (account.id === "cli-minimax-code" && account.domesticPreset === "minimax-code") {
+    return Boolean((await resolveMiniMaxCredentials(ctx, {})).creds);
+  }
+  return false;
 }
 
 async function fetchCodeBuddyCreditsBalance(ctx, accessToken, route) {
@@ -648,6 +723,8 @@ async function executeCodeBuddy(ctx, env) {
   const selectedAccount = asRow(session.account);
   const user = asRow(session.user);
   const accessToken = asString(auth.accessToken);
+  const protectedReceipt = encryptedWorkBuddyReceipt(ctx, session);
+  if (protectedReceipt) return protectedReceipt;
   if (!accessToken) {
     return makeRecord(ctx, "codebuddy", "unsupported", {
       message: "CodeBuddy / WorkBuddy OAuth access token is missing.",
@@ -3278,6 +3355,7 @@ export async function runRemoteCheckin(payload, deps) {
 
   const results = [];
   for (const account of targets) {
+    if (account.nativeLogin && !(await hasNativeCheckinLogin(account, deps, providers))) continue;
     const providerCfg = asRow(providers[account.id]);
     const env = asStringRecord(providerCfg.env);
     const ctx = {
@@ -3383,7 +3461,10 @@ async function withHostLock(home, name, timeoutMs, run) {
 function scheduledTargets(config, state, payload, now) {
   const inst = config.plugins?.["provider-accounts"];
   if (config.pluginsEnabled === false || inst?.enabled === false) return [];
-  if (!inst) return payload.accounts;
+  const allowed = (account) =>
+    !account.nativeLogin ||
+    (state.enabled !== false && !nativeLoginPaused(account, state.disabledAccountIds ?? []));
+  if (!inst) return payload.accounts.filter(allowed);
   const owner = inst.distribution;
   if (owner?.kind !== "replica" || owner.sourceServerId !== payload.scheduledBy) return [];
   if (state.enabled === false) return [];
@@ -3396,7 +3477,9 @@ function scheduledTargets(config, state, payload, now) {
   }).format(now);
   if (time < (state.scheduleTime || "10:05") || formatDayKey(now, timezone) !== payload.dayKey)
     return [];
-  return payload.accounts.filter((account) => !state.disabledAccountIds?.includes(account.id));
+  return payload.accounts.filter(
+    (account) => !state.disabledAccountIds?.includes(account.id) && allowed(account),
+  );
 }
 
 function isLegacyMiniMaxReceipt(record) {

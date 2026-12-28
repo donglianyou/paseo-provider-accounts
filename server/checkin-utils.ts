@@ -10,6 +10,7 @@ import type {
   CheckinStatus,
   ManagedAccount,
 } from "../shared/contracts";
+import type { MinimalCheckinAccount } from "../shared/remote-checkin";
 import type { RawProviderConfig } from "./accounts";
 import {
   checkinHttpRequest,
@@ -30,7 +31,7 @@ export interface CheckinProviderDeps {
 }
 
 export interface CheckinExecutionContext {
-  account: ManagedAccount;
+  account: ManagedAccount | MinimalCheckinAccount;
   config: RawProviderConfig;
   dayKey: string;
   timezone: string;
@@ -196,7 +197,7 @@ export function resolveHttpRequest(
   return deps?.httpRequest ?? checkinHttpRequest;
 }
 
-export function accountHttpRoute(account: ManagedAccount): AccountQuotaRoute {
+export function accountHttpRoute(account: CheckinExecutionContext["account"]): AccountQuotaRoute {
   return {
     proxyUrl: account.proxyUrl,
     proxySource: account.proxySource,
