@@ -931,3 +931,56 @@ test("desktop progress never treats a verified install or an earlier claim as th
   state.fleetLastRunAt = "2026-12-27T12:00:00.000Z";
   expect(desktopAttempt(state, "low", undefined, false)).toBeUndefined();
 });
+
+test("a shared Windows WorkBuddy receipt stays visible and counts once per Tencent account", () => {
+  const dayKey = "2026-12-30";
+  const checkedAt = dayKey + "T00:45:58Z";
+  const hosts = ["high", "low"].map((serverId) => ({
+    serverId,
+    label: serverId,
+    status: "online",
+  }));
+  const fleetHosts: NonNullable<CheckinStateOutput["fleetHosts"]> = {};
+  for (const { serverId } of hosts) {
+    const shared = {
+      checkedAt,
+      dayKey,
+      providerKind: "codebuddy" as const,
+      dedupKey: "codebuddy:" + serverId,
+      rewardAmount: 100,
+      balanceBefore: serverId === "low" ? 3400 : 1310.81,
+      balanceAfter: serverId === "low" ? 3500 : 1410.81,
+    };
+    fleetHosts[serverId] = {
+      serverId,
+      hostLabel: serverId,
+      dayKey,
+      checkedAt,
+      status: "ok",
+      records: [
+        { ...shared, providerId: "codebuddy-code", label: "Codebuddy Code", status: "claimed" },
+        {
+          ...shared,
+          providerId: "desktop-workbuddy",
+          label: "WorkBuddy",
+          status: "already_checked_in",
+        },
+      ],
+    };
+  }
+  const overview = buildFleetCheckinOverview({
+    hosts,
+    todayKey: dayKey,
+    pluginHostId: "source",
+    state: makeState({ todayKey: dayKey, fleetHosts }),
+    fleetCatalog: [],
+  });
+  expect(overview.doneAgents).toBe(2);
+  expect(overview.claimedTotals.get("credits")).toBe(200);
+  expect(overview.accounts.find((row) => row.primaryHostServerId === "low")).toMatchObject({
+    label: "WorkBuddy",
+    aliasLabels: ["Codebuddy Code"],
+    hostLabels: ["low"],
+    record: { status: "claimed", rewardAmount: 100, balanceBefore: 3400, balanceAfter: 3500 },
+  });
+});

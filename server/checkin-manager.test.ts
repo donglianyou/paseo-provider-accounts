@@ -162,6 +162,20 @@ describe("CheckinManager", () => {
         (await manager.runCheckin(paseo, { force: true })).results.map((r) => r.status),
       ).toEqual(["already_checked_in", "already_checked_in"]);
       expect(calls).toEqual(["wb", "mm"]);
+      await writeFile(
+        path.join(wb, "workbuddy-desktop.info"),
+        JSON.stringify({
+          account: { uid: "desktop-user", type: "" },
+          auth: { accessToken: { $wbEncrypted: true }, domain: "www.workbuddy.cn" },
+        }),
+      );
+      const refreshed = await manager.runCheckin(paseo, { mode: "inspect" });
+      expect(refreshed.results.map((rec) => rec.status)).toEqual([
+        "already_checked_in",
+        "already_checked_in",
+      ]);
+      expect(refreshed.state.records["desktop-workbuddy"]?.rewardAmount).toBe(50);
+      expect(calls).toEqual(["wb", "mm"]);
       expect(await manager.runScheduledTick()).toEqual([]);
     } finally {
       await manager.dispose();

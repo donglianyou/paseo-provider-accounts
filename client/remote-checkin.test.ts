@@ -1154,97 +1154,106 @@ describe("remote check-in client & standalone runner", () => {
     expect(result.hosts.map(host => host.records.length)).toEqual([1, 1]);
   });
 
-  test("a desktop-ready Windows host upgrades its 1.4.17 runner before a MiniMax fleet claim", async () => {
-    const home = await makeTempDir("minimax-upgrade-");
-    const runtime = path.join(home, "plugin-data", "provider-accounts", "runtime");
-    await mkdir(runtime, { recursive: true });
-    const runner = path.join(runtime, "remote-checkin.mjs");
-    const providers = {
-      "desktop-trae-cn": {
-        enabled: true,
-        extends: "acp",
-        command: ["node.exe"],
-        env: { PASEO_ACP_PRESET: "custom-acp" },
-      },
-    };
-    const config = {
-      providers,
-      plugins: { "provider-accounts": { enabled: true, path: "C:\\plugin" } },
-    };
-    await writeFile(
-      path.join(home, "config.json"),
-      JSON.stringify({ ...config, agents: { providers } }),
-    );
-    await writeFile(
-      runner,
-      [
-        "export const supportsTraeDesktopWait = true, supportsTraeDesktopSession = true;",
-        "export function prepareTraeProbe() { return { waitingForTrae: false }; }",
-        "export function hasNativeCheckinLogin() {}",
-        "export function miniMaxClaimWindow() {}",
-        "export function runRemoteCheckinOnHost(_, payload) {",
-        " if (payload.accounts.some(a => a.id === 'cli-minimax-code')) throw Error('legacy MiniMax');",
-        " return [{ providerId: 'desktop-trae-cn', status: 'claimed', dayKey: payload.dayKey,",
-        "   checkedAt: new Date().toISOString(), rewardAmount: 50 }];",
-        "}",
-      ].join("\n"),
-    );
-    mockClient.config.get.mockResolvedValue({ config });
-    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
-    let entry: { provider: string; error: string } | null = null;
-    mockClient.config.patch.mockImplementation(
-      async (change: {
-        providers?: Record<string, { command: string[]; env: Record<string, string> }>;
-      }) => {
-        for (const [provider, item] of Object.entries(change.providers ?? {})) {
-          const args = item.command.slice(1);
-          args[args.length - 1] =
-            "Object.defineProperty(process,'platform',{value:'win32'});" + args.at(-1);
-          const result = spawnSync(process.execPath, args, {
-            env: { ...item.env, HOME: home, USERPROFILE: home, PASEO_HOME: home },
-            encoding: "utf8",
-            timeout: 5000,
-          });
-          entry = { provider, error: result.stderr };
-        }
-      },
-    );
-    mockClient.providers.snapshot.mockImplementation(async () => ({
-      entries: entry ? [entry] : [],
-    }));
-    const stage = vi.fn(async () => {
+  test.each([
+    ["cli-minimax-code", "1.4.22"],
+    ["desktop-workbuddy", "1.4.22"],
+    ["cli-minimax-code", "1.4.15"],
+    ["desktop-workbuddy", "1.4.15"],
+  ])(
+    "a desktop-ready Windows host upgrades before a %s fleet claim with runner %s",
+    async (id, version) => {
+      const home = await makeTempDir("checkin-upgrade-");
+      await mkdir(path.join(home, id === "desktop-workbuddy" ? ".workbuddy" : ".minimax"));
+      const runtime = path.join(home, "plugin-data", "provider-accounts", "runtime");
+      await mkdir(runtime, { recursive: true });
+      const runner = path.join(runtime, "remote-checkin.mjs");
+      const providers = {
+        ...(id === "desktop-workbuddy"
+          ? { "minimax-code": { enabled: false } }
+          : { workbuddy: { enabled: false } }),
+        "desktop-trae-cn": {
+          enabled: true,
+          extends: "acp",
+          command: ["node.exe"],
+          env: { PASEO_ACP_PRESET: "custom-acp" },
+        },
+      };
+      const config = {
+        providers,
+        plugins: { "provider-accounts": { enabled: true, path: "C:\\plugin" } },
+      };
+      await writeFile(
+        path.join(home, "config.json"),
+        JSON.stringify({ ...config, agents: { providers } }),
+      );
       await writeFile(
         runner,
         [
-          "export const supportsMiniMaxManualRetry = true;",
-          "export function hasNativeCheckinLogin() {}",
+          "export const supportsTraeDesktopWait = true, supportsTraeDesktopSession = true;",
+          "export function prepareTraeProbe() { return { waitingForTrae: false }; }",
+          version === "1.4.22" ? "export function hasNativeCheckinLogin() {}" : "",
+          version === "1.4.22" ? "export const supportsMiniMaxManualRetry = true;" : "",
           "export function runRemoteCheckinOnHost(_, payload) {",
-          " if (payload.manualFleet || payload.scheduledBy || payload.mode !== 'claim') throw Error('wrong mode');",
-          " return [{ providerId: 'cli-minimax-code', status: 'claimed', dayKey: payload.dayKey,",
-          "   checkedAt: new Date().toISOString(), rewardAmount: 400 }];",
+          " if (payload.accounts.some(a => a.nativeLogin)) throw Error('legacy runner');",
+          " return [{ providerId: 'desktop-trae-cn', status: 'claimed', dayKey: payload.dayKey,",
+          "   checkedAt: new Date().toISOString(), rewardAmount: 50 }];",
           "}",
         ].join("\n"),
       );
-    });
-    const result = await runFleetCheckin({
-      hosts: [{ serverId: "low", label: "Low", status: "online" }],
-      pluginHostId: "source",
-      pluginHostLabel: "Source",
-      activeHostId: "source",
-      activeHostAccounts: [],
-      currentState: null,
-      mode: "claim",
-      listLocalAccounts: vi.fn(),
-      runLocalCheckin: vi.fn(),
-      ensureRuntime: stage,
-    });
-    expect(result.hosts[0]?.status, result.hosts[0]?.error).toBe("ok");
-    expect(stage).toHaveBeenCalledExactlyOnceWith("low");
-    expect(result.allResults.map((r) => r.providerId)).toEqual([
-      "desktop-trae-cn",
-      "cli-minimax-code",
-    ]);
-  });
+      mockClient.config.get.mockResolvedValue({ config });
+      mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+      let entry: { provider: string; error: string } | null = null;
+      mockClient.config.patch.mockImplementation(
+        async (change: {
+          providers?: Record<string, { command: string[]; env: Record<string, string> }>;
+        }) => {
+          for (const [provider, item] of Object.entries(change.providers ?? {})) {
+            const args = item.command.slice(1);
+            args[args.length - 1] =
+              "Object.defineProperty(process,'platform',{value:'win32'});" + args.at(-1);
+            const result = spawnSync(process.execPath, args, {
+              env: { ...item.env, HOME: home, USERPROFILE: home, PASEO_HOME: home },
+              encoding: "utf8",
+              timeout: 5000,
+            });
+            entry = { provider, error: result.stderr };
+          }
+        },
+      );
+      mockClient.providers.snapshot.mockImplementation(async () => ({
+        entries: entry ? [entry] : [],
+      }));
+      const stage = vi.fn(async () => {
+        await writeFile(
+          runner,
+          [
+            "export const supportsWindowsCheckinReceipts = true;",
+            "export function hasNativeCheckinLogin() {}",
+            "export function runRemoteCheckinOnHost(_, payload) {",
+            " if (payload.manualFleet || payload.scheduledBy || payload.mode !== 'claim') throw Error('wrong mode');",
+            " return [{ providerId: payload.accounts.find(a => a.nativeLogin).id, status: 'claimed', dayKey: payload.dayKey,",
+            "   checkedAt: new Date().toISOString(), rewardAmount: 400 }];",
+            "}",
+          ].join("\n"),
+        );
+      });
+      const result = await runFleetCheckin({
+        hosts: [{ serverId: "low", label: "Low", status: "online" }],
+        pluginHostId: "source",
+        pluginHostLabel: "Source",
+        activeHostId: "source",
+        activeHostAccounts: [],
+        currentState: null,
+        mode: "claim",
+        listLocalAccounts: vi.fn(),
+        runLocalCheckin: vi.fn(),
+        ensureRuntime: stage,
+      });
+      expect(result.hosts[0]?.status, result.hosts[0]?.error).toBe("ok");
+      expect(stage).toHaveBeenCalledExactlyOnceWith("low");
+      expect(result.allResults.map((r) => r.providerId)).toEqual(["desktop-trae-cn", id]);
+    },
+  );
 
   test("manual startup ignores offline and disabled desktop hosts", async () => {
     const provider = { enabled: false, extends: "acp", command: ["node.exe"] };
@@ -2694,4 +2703,102 @@ test("desktop extension setup only targets online hosts with the desktop provide
     ...host, agents: [{ ...host.agents[0]!, providerId: "trae-cli" }],
   }])).toEqual([host]);
   expect(desktopTargets([host, host])).toEqual([host]);
+});
+
+test("Windows keeps same-day MiniMax and WorkBuddy receipts through refresh and restart", async () => {
+  const { runRemoteCheckinOnHost } = await import("../server/remote-checkin.mjs");
+  const home = await makeTempDir("windows-receipts-");
+  const profile = path.join(home, ".workbuddy", "auth");
+  await mkdir(profile, { recursive: true });
+  await mkdir(path.join(home, ".minimax"));
+  await writeFile(path.join(home, "config.json"), "{}");
+  await writeFile(
+    path.join(home, ".minimax", "auth.json"),
+    JSON.stringify({ accessToken: "test" }),
+  );
+  const desktop = path.join(profile, "workbuddy-desktop.info");
+  const login = (uid: string, accessToken: unknown) =>
+    writeFile(
+      desktop,
+      JSON.stringify({
+        account: { uid, type: "" },
+        auth: { domain: "www.workbuddy.cn", accessToken },
+      }),
+    );
+  await login("same", "test");
+  let user = "same";
+  const submitted: string[] = [];
+  const run = (mode: "inspect" | "claim", dayKey = "2026-12-30") =>
+    runRemoteCheckinOnHost(
+      home,
+      {
+        mode,
+        dayKey,
+        accounts: [
+          {
+            id: "cli-minimax-code",
+            kind: "domestic-acp",
+            domesticPreset: "minimax-code",
+            nativeLogin: true,
+          },
+          {
+            id: "desktop-workbuddy",
+            kind: "domestic-acp",
+            domesticPreset: "workbuddy",
+            nativeLogin: true,
+          },
+        ],
+      },
+      {
+        platform: "win32",
+        env: {},
+        homedir: () => home,
+        httpRequest: async ({ url }) => {
+          const ok = (data: object) => ({
+            status: 200,
+            body: { code: 0, data },
+            rawText: "",
+            isChallenge: false,
+          });
+          const today = { day_no: 1, is_today: true, status: 3, points: 400 };
+          if (url.includes("/user/info")) return ok({ userInfo: { realUserID: user } });
+          if (url.includes("/signin/status")) return ok({ days: [{ ...today, status: 2 }] });
+          if (url.includes("/signin/claim")) {
+            submitted.push("mm");
+            return ok({
+              claim_result: 1,
+              claim_id: "receipt",
+              day_no: 1,
+              points: 400,
+              expire_at_ms: 1801155435113,
+              panel: { scene: 2, days: [today] },
+            });
+          }
+          if (url.includes("daily-checkin")) {
+            submitted.push("wb");
+            return ok({ credit: 100 });
+          }
+          return ok({ active: true, today_checked_in: false });
+        },
+      },
+    );
+  expect(await run("claim")).toMatchObject([
+    { status: "claimed", verified: true, rewardAmount: 400 },
+    { status: "claimed", rewardAmount: 100 },
+  ]);
+  await login("same", { $wbEncrypted: true });
+  for (const mode of ["inspect", "claim"] as const) {
+    expect(await run(mode)).toMatchObject([
+      { status: "already_checked_in", rewardAmount: 400 },
+      { status: "already_checked_in", rewardAmount: 100 },
+    ]);
+  }
+  expect((await run("inspect", "2026-12-31")).map((r) => r.status)).toEqual([
+    "pending",
+    "auth_expired",
+  ]);
+  user = "other";
+  await login("other", { $wbEncrypted: true });
+  expect((await run("inspect")).map((r) => r.status)).toEqual(["pending", "auth_expired"]);
+  expect(submitted).toEqual(["mm", "wb"]);
 });

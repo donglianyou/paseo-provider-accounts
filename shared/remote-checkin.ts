@@ -331,7 +331,9 @@ const oncePerClick = (mod, run) => payload.setupId && typeof mod.withDesktopSetu
 let runner;
 let previous;
 const waitForDesktop = payload.prepareOnly || payload.desktopProbe?.prepared;
-const miniMax = payload.accounts?.find(a => a.domesticPreset === 'minimax-code' || a.id === 'minimax-code');
+const receiptAccounts = payload.accounts?.filter(a =>
+  a.domesticPreset === 'minimax-code' || a.domesticPreset === 'workbuddy' ||
+  /^(minimax-code|workbuddy)(-|$)/.test(a.id)) ?? [];
 for (const file of files) {
   if (!fs.existsSync(file)) continue;
   const mod = await import(pathToFileURL(file).href).catch(() => null);
@@ -341,8 +343,8 @@ for (const file of files) {
     if (typeof mod.runRemoteCheckinOnHost === 'function') previous ??= mod;
     continue;
   }
-  // Prefer a runner with manual recovery over a cached copy from 1.4.17 or earlier.
-  if (miniMax && !mod.supportsMiniMaxManualRetry && typeof mod.runRemoteCheckinOnHost === 'function') {
+  // Older runners discard the confirmed panel and retry a completed claim.
+  if (receiptAccounts.length && !mod.supportsWindowsCheckinReceipts && typeof mod.runRemoteCheckinOnHost === 'function') {
     if (!desktop || mod.supportsTraeDesktopWait) previous ??= mod;
     continue;
   }
@@ -370,10 +372,18 @@ for (const file of files) {
   // A running bridge can still handle a direct claim during a rolling upgrade.
   if (!runner || mod.supportsTraeColdStart) runner = mod;
 }
-// A desktop setup can succeed on a 1.4.17 runner. Request a current copy
+// A desktop setup can succeed on an older runner. Request a current copy
 // before executing any account, so a retry cannot replay a submitted claim.
-if (!runner && miniMax && payload.mode === 'claim' && (!miniMax.nativeLogin || previous?.hasNativeCheckinLogin))
-  return { needsRuntime: true };
+if (!runner && receiptAccounts.length && payload.mode === 'claim') {
+  // Every Windows host receives discovery probes, including TRAE-only
+  // machines. Pre-discovery runners can skip probes with no local profile.
+  const profilePresent = a => a.domesticPreset === 'minimax-code'
+    ? fs.existsSync(join(homedir(), '.minimax'))
+    : fs.existsSync(join(homedir(), '.workbuddy')) ||
+      fs.existsSync(join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'CodeBuddyExtension', 'Data', 'Public', 'auth'));
+  if (previous?.hasNativeCheckinLogin || receiptAccounts.some(a => !a.nativeLogin || profilePresent(a)))
+    return { needsRuntime: true };
+}
 // A startup request is read-only with respect to credits, even for an older
 // runner, a stale account catalog, or an incorrect client platform hint.
 if (!runner && previous && (!payload.prepareOnly || payload.allowPrevious)) runner = previous;
@@ -890,10 +900,7 @@ async function runWithCurrentCheckinRuntime(
     result = await invoke();
   }
   if (missing.safeParse(result).success) {
-    throw (
-      stageError ??
-      new Error("Update Provider Accounts on the target host to retry MiniMax check-in.")
-    );
+    throw stageError ?? new Error("Update Provider Accounts on the target host to retry check-in.");
   }
   return RemoteCheckinResultArraySchema.parse(result);
 }

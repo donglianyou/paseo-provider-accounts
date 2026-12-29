@@ -25,7 +25,9 @@ check-in panel to see each detected account and its individual action.
 The plugin reads the login on that PC and saves only the check-in result.
 
 Sign in to MiniMax Code with OAuth. API keys cannot claim rewards.
-The plugin counts the reward only after MiniMax confirms today’s check-in.
+MiniMax can return a confirmed claim before the status page updates. The
+plugin checks the receipt against today's entry in the returned panel.
+When that receipt is incomplete, it queries the status again.
 If confirmation fails, the panel shows the reason and when you can retry.
 After five minutes, a scheduled run can retry once. You can still use **Retry**
 or **Check in all hosts** after that, including for unconfirmed attempts saved
@@ -33,9 +35,13 @@ by 1.4.17. Each retry checks that the reward is still available. Unconfirmed
 submissions are spaced at least five minutes apart. Refreshing the panel
 only checks the status.
 
+WorkBuddy and CodeBuddy Code share one daily reward when both use the same
+Tencent account. The check-in panel lists both names on one row.
+
 If WorkBuddy protects the desktop login and there is no matching receipt for
 today, sign in once to the standalone CodeBuddy CLI on the same PC with
 the same personal account. The plugin checks the user ID before using it.
+An isolated WorkBuddy profile uses its own login files.
 An explicitly configured account takes precedence over automatic discovery.
 
 ## TRAE CN desktop check-in

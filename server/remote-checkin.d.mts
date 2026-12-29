@@ -36,6 +36,8 @@ export function runMiniMaxSignIn(
 ): Promise<AccountCheckinRecord>;
 
 export const supportsMiniMaxManualRetry: true;
+export const supportsWindowsCheckinReceipts: true;
+export function canUseCheckinReceipt(record: AccountCheckinRecord, mode: CheckinMode): boolean;
 
 export function miniMaxClaimWindow(
   ctx: import("./checkin-utils").CheckinExecutionContext,

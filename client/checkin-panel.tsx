@@ -394,7 +394,7 @@ function AgentCheckinRow({
     !displayLabel.toLowerCase().includes(accountRow.accountHint!.toLowerCase());
   const hostTag =
     showHosts && accountRow.hostLabels.length > 0 ? accountRow.hostLabels.join(" / ") : null;
-  const detailText = [visual.detail, hostTag].filter(Boolean).join(" · ") || null;
+  const hint = [hostTag, showHint ? accountRow.accountHint : null].filter(Boolean).join(" · ");
 
   return (
     <View
@@ -411,17 +411,17 @@ function AgentCheckinRow({
         >
           {displayLabel}
         </Text>
-        {showHint ? (
+        {hint ? (
           <Text
             accessibilityLanguage={locale}
             style={[panelStyles.agentHint, { color: theme.colors.foregroundMuted }]}
           >
-            {accountRow.accountHint}
+            {hint}
           </Text>
         ) : null}
         <StatusPill label={visual.label} tone={visual.tone} theme={theme} />
       </View>
-      {detailText ? (
+      {visual.detail ? (
         <Text
           accessibilityLanguage={locale}
           numberOfLines={accountRow.providerKind === "minimax" && target ? undefined : 2}
@@ -437,7 +437,7 @@ function AgentCheckinRow({
             },
           ]}
         >
-          {detailText}
+          {visual.detail}
         </Text>
       ) : null}
       {target ? (

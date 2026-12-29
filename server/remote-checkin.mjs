@@ -530,28 +530,57 @@ function getCodeBuddyDesktopAuthDir(homeDir, platform, procEnv) {
   return path.join(base, "CodeBuddyExtension", "Data", "Public", "auth");
 }
 
+// Current WorkBuddy CN desktop profiles can leave type empty even on
+// individual accounts. Keep this exception local to desktop login files.
+function desktopWorkBuddyLogin(session) {
+  if (
+    session?.account?.type === "" &&
+    session.auth?.domain === "www.workbuddy.cn" &&
+    workBuddyUid(session)
+  ) {
+    return { ...session, account: { ...session.account, type: "personal" } };
+  }
+  return session;
+}
+
+function usableBuddyToken(session, now) {
+  const expires = parseTimestampMs(session?.auth?.expiresAt);
+  return hasPlainCodeBuddyToken(session) && (expires === undefined || expires > now);
+}
+
 // The active profile takes precedence over older extension files. A protected
 // session can identify the account, but only the same user's OAuth login can
 // authorize a request. Never use a different CLI login after an account switch.
-async function desktopBuddySession(homeDir, authDir, isWorkBuddy) {
-  const cli = await readJsonFile(path.join(authDir, "Tencent-Cloud.coding-copilot.info"));
-  if (!isWorkBuddy && hasPlainCodeBuddyToken(cli)) return cli;
-  const legacy = await readJsonFile(path.join(authDir, "workbuddy-desktop.info"));
-  if (!isWorkBuddy) return hasPlainCodeBuddyToken(legacy) ? legacy : null;
-
-  const profile = await readJsonFile(
-    path.join(homeDir, ".workbuddy", "auth", "workbuddy-desktop.info"),
-  );
-  const active = profile ?? legacy;
-  if (hasPlainCodeBuddyToken(active)) return active;
+function selectWorkBuddySession(active, cli, legacy, now) {
   if (!active) return hasPlainCodeBuddyToken(cli) ? cli : null;
+  if (usableBuddyToken(active, now)) return active;
   const uid = workBuddyUid(active);
   if (uid) {
     for (const session of [cli, legacy]) {
-      if (hasPlainCodeBuddyToken(session) && uid === asString(session.account?.uid)) return session;
+      if (
+        usableBuddyToken(session, now) &&
+        session.account?.type === "personal" &&
+        uid === workBuddyUid(session)
+      ) {
+        return session;
+      }
     }
   }
-  return active.auth?.accessToken?.$wbEncrypted ? active : null;
+  return hasPlainCodeBuddyToken(active) || active.auth?.accessToken?.$wbEncrypted ? active : null;
+}
+
+async function desktopBuddySession(dir, authDir, isWorkBuddy, now) {
+  const cli = await readJsonFile(path.join(authDir, "Tencent-Cloud.coding-copilot.info"));
+  if (!isWorkBuddy && hasPlainCodeBuddyToken(cli)) return cli;
+  const legacy = desktopWorkBuddyLogin(
+    await readJsonFile(path.join(authDir, "workbuddy-desktop.info")),
+  );
+  if (!isWorkBuddy) return hasPlainCodeBuddyToken(legacy) ? legacy : null;
+
+  const profile = desktopWorkBuddyLogin(
+    await readJsonFile(path.join(dir, "auth", "workbuddy-desktop.info")),
+  );
+  return selectWorkBuddySession(profile ?? legacy, cli, legacy, now);
 }
 
 function workBuddyUid(session) {
@@ -560,6 +589,8 @@ function workBuddyUid(session) {
   if (
     account.enterpriseId ||
     account.enterprise_id ||
+    account.isCurrentOneIdEnterprise ||
+    (account.accountType && account.accountType !== "personal") ||
     (account.type && account.type !== "personal")
   )
     return;
@@ -583,9 +614,6 @@ export function encryptedWorkBuddyReceipt(ctx, session) {
 
 export async function resolveCodeBuddySession(ctx, env) {
   const homeDir = ctx.deps?.homedir ? ctx.deps.homedir() : os.homedir();
-  const platform = ctx.deps?.platform ?? process.platform;
-  const procEnv = ctx.deps?.env ?? process.env;
-
   const idLower = String(ctx.account.id || "").toLowerCase();
   const isWorkBuddy =
     ctx.account.domesticPreset === "workbuddy" ||
@@ -612,11 +640,26 @@ export async function resolveCodeBuddySession(ctx, env) {
     if (hasPlainCodeBuddyToken(portable)) return portable;
   }
 
-  if (!env.CODEBUDDY_AUTH_SNAPSHOT_PATH && dir === defaultDir) {
-    const authDir = getCodeBuddyDesktopAuthDir(homeDir, platform, procEnv);
-    return desktopBuddySession(homeDir, authDir, isWorkBuddy);
-  }
-  return null;
+  if (env.CODEBUDDY_AUTH_SNAPSHOT_PATH) return null;
+  if (dir !== defaultDir) return isWorkBuddy ? isolatedWorkBuddySession(dir) : null;
+  return defaultBuddySession(homeDir, dir, isWorkBuddy, ctx.deps);
+}
+
+async function isolatedWorkBuddySession(dir) {
+  // Isolated accounts must never inherit the default desktop or CLI user.
+  const profile = await readJsonFile(path.join(dir, "auth", "workbuddy-desktop.info"));
+  return hasPlainCodeBuddyToken(profile) || profile?.auth?.accessToken?.$wbEncrypted
+    ? desktopWorkBuddyLogin(profile)
+    : null;
+}
+
+function defaultBuddySession(homeDir, dir, isWorkBuddy, deps) {
+  const authDir = getCodeBuddyDesktopAuthDir(
+    homeDir,
+    deps?.platform ?? process.platform,
+    deps?.env ?? process.env,
+  );
+  return desktopBuddySession(dir, authDir, isWorkBuddy, deps?.now?.().getTime() ?? Date.now());
 }
 
 export function nativeLoginPaused(account, disabledIds) {
@@ -1352,6 +1395,7 @@ function preserveMiniMaxConfirmation(ctx, record) {
 }
 
 export const supportsMiniMaxManualRetry = true;
+export const supportsWindowsCheckinReceipts = true;
 
 // Also used by the local manager. Only call after identifying today's claimable day.
 export function miniMaxClaimWindow(ctx, key) {
@@ -1441,7 +1485,7 @@ export async function runMiniMaxSignIn(ctx, dedupKey, accountInfo, signIn, readB
     });
   }
 
-  const claim = await submitMiniMaxClaim(signIn, ctx.deps);
+  const claim = await submitMiniMaxClaim(signIn, ctx.deps, today.day);
   if (claim.error) {
     if (claim.uncertain || (claim.error === "error" && prior?.awaitingConfirmation)) {
       return awaiting(claim.message);
@@ -1460,13 +1504,31 @@ export async function runMiniMaxSignIn(ctx, dedupKey, accountInfo, signIn, readB
   });
 }
 
-async function submitMiniMaxClaim(signIn, deps) {
+// MiniMax can return a confirmed panel in the claim response while the
+// separate status endpoint still serves the pre-claim day. Match all three
+// day numbers so that a different day or an old panel cannot verify a claim.
+function confirmedClaimDay(data, today) {
+  const days = data.panel?.days;
+  const dayNo = asNumber(today.day_no);
+  if (!Array.isArray(days) || !Number.isInteger(dayNo) || dayNo < 1 || dayNo > 7) return;
+  if (!asString(data.claim_id) || !Number.isFinite(data.expire_at_ms)) return;
+  if (!Number.isFinite(data.points) || data.points < 0) return;
+  if (asNumber(data.day_no) !== dayNo) return;
+  const current = days.filter((day) => day?.is_today === true);
+  if (current.length !== 1) return;
+  const day = current[0];
+  if (asNumber(day.day_no) === dayNo && asNumber(day.status) === 3) return day;
+}
+
+async function submitMiniMaxClaim(signIn, deps, today) {
   const claim = await miniMaxRequest(signIn, "claim");
   if (claim.error && !claim.uncertain) return claim;
   const result = asNumber(claim.data?.claim_result);
   if (result !== undefined && result !== 1 && result !== 2) {
     return { error: "error", message: claim.message };
   }
+  const panelDay = result !== undefined && confirmedClaimDay(claim.data, today);
+  if (panelDay) return { day: panelDay, submitted: result === 1 ? claim.data : undefined };
   const confirmed = await confirmMiniMaxDay(signIn, deps);
   if (confirmed.status !== 3) {
     const status =
@@ -3582,6 +3644,18 @@ function preferConfirmation(previous, next) {
   return next.checkedAt > (previous.checkedAt ?? "");
 }
 
+// The status read may lag a MiniMax receipt. A protected WorkBuddy
+// profile can still prove the UID even when it cannot query the API.
+// Both runners resolve the current identity before consulting this map.
+export function canUseCheckinReceipt(record, mode) {
+  if (mode !== "inspect") return true;
+  return (
+    record.providerKind === "codebuddy" ||
+    (record.providerKind === "minimax" &&
+      (record.verified || record.status === "already_checked_in"))
+  );
+}
+
 function addReceipt(seed, record, mode, scheduledAt) {
   if (!record.dedupKey) return;
   if (isLegacyMiniMaxReceipt(record) || record.awaitingConfirmation) {
@@ -3599,7 +3673,7 @@ function addReceipt(seed, record, mode, scheduledAt) {
     }
     return;
   }
-  if (mode === "inspect") return;
+  if (!canUseCheckinReceipt(record, mode)) return;
   if (
     scheduledAt !== undefined &&
     record.providerKind === "trae-cn" &&

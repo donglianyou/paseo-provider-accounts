@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { hasNativeCheckinLogin, nativeLoginPaused, withCheckinLock } from "./remote-checkin.mjs";
+import {
+  hasNativeCheckinLogin,
+  nativeLoginPaused,
+  canUseCheckinReceipt,
+  withCheckinLock,
+} from "./remote-checkin.mjs";
 import {
   miniMaxConfirmation,
   prioritizeManualDesktop,
@@ -678,7 +683,7 @@ export class CheckinManager {
             }
             continue;
           }
-          if (inspectOnly || isUnverifiedCheckin(rec)) continue;
+          if (!canUseCheckinReceipt(rec, opts.mode) || isUnverifiedCheckin(rec)) continue;
           if (
             opts.scheduled &&
             rec.providerKind === "trae-cn" &&

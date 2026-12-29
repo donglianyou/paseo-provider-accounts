@@ -1698,3 +1698,161 @@ test("a waiting probe connects locally without reopening the IDE and never claim
     server.close();
   }
 });
+
+test.each(["local", "remote"])(
+  "MiniMax %s accepts only a matching, confirmed claim panel when GET still shows available",
+  async (runner) => {
+    const home = await makeTempDir("minimax-panel-");
+    await mkdir(path.join(home, ".minimax"));
+    await writeFile(
+      path.join(home, ".minimax", "auth.json"),
+      JSON.stringify({ accessToken: "fixture" }),
+    );
+    const account = makeAccount({ id: "minimax-code", domesticPreset: "minimax-code" });
+    const dayKey = "2026-12-30";
+    const today = { is_today: true, day_no: 4, status: 3, points: 1000, bonus_points: 0 };
+    let days: object[] = [today];
+    let claimId = "private-receipt";
+    let claimResult = 1;
+    let claims = 0;
+    const deps = {
+      homedir: () => home,
+      platform: "win32" as const,
+      httpRequest: async ({ url }: { url: string }) => {
+        if (url.includes("/user/info")) return okJson({ data: { userInfo: { realUserID: "42" } } });
+        if (url.includes("get_user_extra_info"))
+          return okJson({ workspaces: [{ workspace_type: 0, opcredit_balance: 0 }] });
+        if (url.includes("/signin/status"))
+          return okJson({ data: { scene: 2, days: [{ ...today, status: 2 }] } });
+        if (url.includes("/signin/claim")) {
+          claims++;
+          return okJson({
+            data: {
+              claim_id: claimId,
+              claim_result: claimResult,
+              day_no: 4,
+              points: 1000,
+              expire_at_ms: 1801155435113,
+              panel: { scene: 2, days },
+            },
+          });
+        }
+        return okJson({}, 404);
+      },
+    };
+    const run = async () =>
+      runner === "local"
+        ? executeAccountCheckin({ account, config: {}, dayKey, timezone: "Asia/Shanghai", deps })
+        : (await runRemoteCheckin({ accounts: [account], dayKey }, deps))[0];
+    const result = await run();
+    expect(result).toMatchObject({
+      status: "claimed",
+      verified: true,
+      rewardAmount: 1000,
+      streakDays: 4,
+      balanceBefore: 0,
+      balanceAfter: 0,
+    });
+    expect(JSON.stringify(result)).not.toContain("private-receipt");
+    expect(claims).toBe(1);
+    claimResult = 2;
+    expect(await run()).toMatchObject({ status: "already_checked_in", rewardAmount: 1000 });
+    claimResult = 1;
+    claimId = "";
+    expect(await run()).toMatchObject({ status: "error", awaitingConfirmation: true });
+    claimId = "private-receipt";
+    for (days of [
+      [{ ...today, day_no: 3 }],
+      [{ ...today, is_today: false }],
+      [today, today],
+      [{ ...today, status: 2 }],
+    ]) {
+      expect(await run()).toMatchObject({ status: "error", awaitingConfirmation: true });
+    }
+  },
+);
+
+test.each(["local", "remote"])(
+  "WorkBuddy %s uses the active Windows profile and only a matching personal login",
+  async (runner) => {
+    const home = await makeTempDir("wb-profile-");
+    const profile = path.join(home, ".workbuddy", "auth");
+    const auth = path.join(
+      home,
+      "AppData",
+      "Local",
+      "CodeBuddyExtension",
+      "Data",
+      "Public",
+      "auth",
+    );
+    await mkdir(profile, { recursive: true });
+    await mkdir(auth, { recursive: true });
+    const login = (uid: string, token: unknown, type = "") =>
+      JSON.stringify({
+        account: { uid, type },
+        auth: { domain: "www.workbuddy.cn", accessToken: token },
+      });
+    const desktop = path.join(profile, "workbuddy-desktop.info");
+    const cli = path.join(auth, "Tencent-Cloud.coding-copilot.info");
+    const account = makeAccount({ id: "desktop-workbuddy" });
+    const dayKey = "2026-12-30";
+    const claims: string[] = [];
+    const deps = {
+      homedir: () => home,
+      platform: "win32" as const,
+      env: {},
+      httpRequest: async ({ url, headers }: Pick<CheckinHttpRequest, "url" | "headers">) => {
+        if (url.includes("daily-checkin")) {
+          claims.push(headers?.Authorization ?? "");
+          return okJson({ code: 0, data: { credit: 100 } });
+        }
+        return okJson({ code: 0, data: { active: true, today_checked_in: false } });
+      },
+    };
+    const run = async (env: Record<string, string> = {}) =>
+      runner === "local"
+        ? executeAccountCheckin({
+            account,
+            config: { env },
+            dayKey,
+            timezone: "Asia/Shanghai",
+            deps,
+          })
+        : (
+            await runRemoteCheckin(
+              { accounts: [account], providers: { [account.id]: { env } }, dayKey },
+              deps,
+            )
+          )[0];
+    await writeFile(desktop, login("current", "desktop"));
+    await writeFile(cli, login("other", "wrong", "personal"));
+    expect(await run()).toMatchObject({ status: "claimed", dedupKey: "codebuddy:current" });
+    expect(claims).toEqual(["Bearer desktop"]);
+    await writeFile(desktop, login("current", { $wbEncrypted: true }));
+    await writeFile(cli, login("current", "enterprise", "enterprise"));
+    expect(await run()).toMatchObject({ status: "auth_expired" });
+    await writeFile(cli, login("current", "matching", "personal"));
+    expect(await run()).toMatchObject({ status: "claimed", dedupKey: "codebuddy:current" });
+    await writeFile(
+      desktop,
+      JSON.stringify({
+        account: { uid: "current", type: "" },
+        auth: { domain: "www.workbuddy.cn", accessToken: "expired", expiresAt: 1700000000 },
+      }),
+    );
+    expect(await run()).toMatchObject({ status: "claimed", dedupKey: "codebuddy:current" });
+    const isolated = path.join(home, "isolated");
+    await mkdir(path.join(isolated, "auth"), { recursive: true });
+    const env = { CODEBUDDY_CONFIG_DIR: isolated };
+    expect(await run(env)).toMatchObject({ status: "unsupported" });
+    await writeFile(
+      path.join(isolated, "auth", "workbuddy-desktop.info"),
+      login("separate", "own", "personal"),
+    );
+    expect(await run(env)).toMatchObject({ status: "claimed", dedupKey: "codebuddy:separate" });
+    await writeFile(desktop, login("current", "company", "enterprise"));
+    expect(await run()).toMatchObject({ status: "unsupported" });
+    expect(claims).toEqual(["Bearer desktop", "Bearer matching", "Bearer matching", "Bearer own"]);
+  },
+);

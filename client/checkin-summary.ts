@@ -342,6 +342,19 @@ function mergeGroupRecords(items: readonly RawHostAgentItem[]): {
   return { record: merged, winner: bestItem };
 }
 
+// CodeBuddy often submits first. Keep the desktop name stable when both
+// Windows logins have today's receipt for the same Tencent account.
+function checkinLabel(items: readonly RawHostAgentItem[], winner: RawHostAgentItem) {
+  if (winner.providerId !== "codebuddy-code" || !winner.todayDedupKey) return winner.label;
+  const desktop = items.find(
+    (item) =>
+      item.providerId === "desktop-workbuddy" &&
+      item.serverId === winner.serverId &&
+      item.todayDedupKey === winner.todayDedupKey,
+  );
+  return desktop?.label ?? winner.label;
+}
+
 function unavailableTrae(record: FleetAccountCheckinEntry | null): boolean {
   return record?.providerKind === "trae-cn" &&
     !["claimed", "already_checked_in", "pending"].includes(record.status);
@@ -573,7 +586,7 @@ export function buildFleetCheckinOverview(opts: {
     if (unavailableTrae(record)) continue;
     const target = selectClaimTarget(group, record, onlineIds);
 
-    const primaryLabel = winner.label;
+    const primaryLabel = checkinLabel(group.items, winner);
     const seenLabels = new Set<string>([primaryLabel.trim().toLowerCase()]);
     const aliasLabels: string[] = [];
     for (const item of group.items) {
