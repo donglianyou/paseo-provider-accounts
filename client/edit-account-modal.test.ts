@@ -668,33 +668,97 @@ describe("EditAccountModal save state and selection stability", () => {
     });
   }
 
-  async function windowsDeployment(connected: boolean, origin?: string) {
+  async function windowsDeployment(connected: boolean, origin?: string, targetReady = () => true) {
     const props = codexDeployProps();
     const add = vi.fn();
     const pairingInfo = vi.fn();
     const peers = connected
-      ? [{ serverId: "srv_idc", enabled: true, status: "online", targetDescription: "tcp://source" }]
+      ? [
+          {
+            serverId: "srv_idc",
+            enabled: true,
+            status: "online",
+            targetDescription: "tcp://source",
+          },
+        ]
       : [];
-    vi.mocked(getPaseoClient).mockImplementation((serverId) => ({
-      config: { get: async () => ({
-        config: { relay: { enabled: false }, hostnames: ["source.example"], app: { baseUrl: origin } },
-      }) },
-      hosts: {
-        list: async () => ({ self: { serverId }, hosts: serverId === "srv_idc" ? [] : peers }),
-        add,
-        pairingInfo,
-      },
-    } as unknown as ReturnType<typeof getPaseoClient>));
+    vi.mocked(getPaseoClient).mockImplementation(
+      (serverId) =>
+        ({
+          config: {
+            get: async () => ({
+              config: {
+                relay: { enabled: false },
+                hostnames: ["source.example"],
+                app: { baseUrl: origin },
+                pluginsEnabled: serverId !== "srv_win" || targetReady(),
+                plugins:
+                  serverId !== "srv_win" || targetReady()
+                    ? { "provider-accounts": { path: "/installed" } }
+                    : {},
+              },
+            }),
+          },
+          hosts: {
+            list: async () => ({ self: { serverId }, hosts: serverId === "srv_idc" ? [] : peers }),
+            add,
+            pairingInfo,
+          },
+        }) as unknown as ReturnType<typeof getPaseoClient>,
+    );
     const tree = renderModal(props);
     const [mac] = findAll(tree, (el) => el.type === Pressable && collectText(el) === "Mac Mini");
     (mac!.props.onPress as () => void)();
     const checking = renderModal(props);
-    const [pending] = findAll(checking, (el) => el.type === ActionButton && el.props.variant === "primary");
+    const [pending] = findAll(
+      checking,
+      (el) => el.type === ActionButton && el.props.variant === "primary",
+    );
     expect(pending!.props.disabled).toBe(true);
     (pending!.props.onPress as () => void)();
     await new Promise((resolve) => setTimeout(resolve, 0));
     return { props, modal: renderModal(props), add, pairingInfo };
   }
+
+  it("shows the plugin source before asking for a password and rechecks the selected host", async () => {
+    let ready = false;
+    const { props, modal, add, pairingInfo } = await windowsDeployment(
+      false,
+      "https://source.example",
+      () => ready,
+    );
+    const primary = (tree: typeof modal) =>
+      findAll(tree, (el) => el.type === ActionButton && el.props.variant === "primary")[0]!;
+    expect(collectText(modal)).toContain(lookupZh("diagnostics.codexTargetPluginMissing"));
+    expect(collectText(modal)).toContain(
+      "https://github.com/donglianyou/paseo-provider-accounts.git",
+    );
+    expect(
+      findAll(
+        modal,
+        (el) =>
+          el.type === TextInput && el.props.placeholder === lookupZh("editor.codexPairPassword"),
+      ),
+    ).toHaveLength(0);
+    expect(primary(modal).props.disabled).toBe(true);
+    (primary(modal).props.onPress as () => void)();
+    expect(props.onSubmit).not.toHaveBeenCalled();
+    ready = true;
+    const [recheck] = findAll(
+      modal,
+      (el) => el.type === ActionButton && el.props.label === lookupZh("editor.codexPluginRecheck"),
+    );
+    (recheck!.props.onPress as () => void)();
+    renderModal(props);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const retry = renderModal(props);
+    expect(collectText(retry)).not.toContain(lookupZh("diagnostics.codexTargetPluginMissing"));
+    expect(primary(retry).props.disabled).toBe(false);
+    expect(primary(retry).props.label).toBe(lookupZh("editor.codexPairSubmit", { count: 1 }));
+    expect(add).not.toHaveBeenCalled();
+    expect(pairingInfo).not.toHaveBeenCalled();
+    expect(props.onSubmit).not.toHaveBeenCalled();
+  });
 
   it("offers pairing before the first deployment to an independent Windows host", async () => {
     const { props, modal, add, pairingInfo } = await windowsDeployment(false);

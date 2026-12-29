@@ -1,6 +1,9 @@
 import { translateDiagnostic } from "./diagnostics";
 import {
+  CODEX_PLUGIN_SOURCE,
   CodexPairingRequired,
+  checkCodexBridgePlugins,
+  type CodexPluginIssue,
   checkCodexPairing,
   suggestCodexSourceOrigin,
   type CodexPairing,
@@ -535,6 +538,8 @@ export function EditAccountModal({
   const [syncAntigravityAuth, setSyncAntigravityAuth] = useState(true);
   const [codexCapacityFallback, setCodexCapacityFallback] = useState(true);
   const [checkingRoute, setCheckingRoute] = useState(false);
+  const [pluginIssues, setPluginIssues] = useState<CodexPluginIssue[]>([]);
+  const [pluginCheck, setPluginCheck] = useState(0);
   const suggestedOrigin = useRef("");
   const pairingPrompt = useRef<string[] | null>(null);
   const [codexPairing, setCodexPairing] = useState<CodexPairing | undefined>(undefined);
@@ -1170,22 +1175,28 @@ export function EditAccountModal({
   routeHosts.current = onlineHosts;
   // Pairing grants host access. A different selection requires fresh consent.
   useEffect(() => {
-    const prompt = open && supportsCrossHostCodexSourceDeploy && pairingPrompt.current === targetServerIds;
+    const prompt =
+      open && supportsCrossHostCodexSourceDeploy && pairingPrompt.current === targetServerIds;
     pairingPrompt.current = null;
     suggestedOrigin.current = "";
     setCodexPairing(prompt ? { link: "", password: "" } : undefined);
     const check = open && deployMode && supportsCrossHostCodexSourceDeploy && !prompt;
     setCheckingRoute(Boolean(check));
+    setPluginIssues([]);
     if (!check) return;
 
     let cancelled = false;
     const onlineIds = routeHosts.current.map((host) => host.serverId);
     async function checkRoutes() {
       // Deployment rechecks the directories and reports any persistent failure.
-      const missing = await checkCodexPairing(activeHostId, targetServerIds, onlineIds).catch(() => false);
+      const [missing, issues] = await Promise.all([
+        checkCodexPairing(activeHostId, targetServerIds, onlineIds).catch(() => false),
+        checkCodexBridgePlugins(activeHostId, targetServerIds),
+      ]);
       if (cancelled) return;
       const link = missing ? await suggestCodexSourceOrigin(activeHostId) : "";
       if (cancelled) return;
+      setPluginIssues(issues);
       suggestedOrigin.current = link;
       if (missing) setCodexPairing({ link, password: "" });
       setCheckingRoute(false);
@@ -1194,7 +1205,23 @@ export function EditAccountModal({
     return () => {
       cancelled = true;
     };
-  }, [open, deployMode, activeHostId, editing?.id, targetServerIds, supportsCrossHostCodexSourceDeploy]);
+  }, [
+    open,
+    deployMode,
+    activeHostId,
+    editing?.id,
+    targetServerIds,
+    supportsCrossHostCodexSourceDeploy,
+    pluginCheck,
+  ]);
+  // Keep the SSH option and the ready members of a mixed selection usable.
+  const blocked = (id: string) =>
+    pluginIssues.some((issue) => issue.id === id && issue.problem !== "unknown");
+  const cannotPair =
+    Boolean(codexPairing) &&
+    supportsCrossHostCodexSourceDeploy &&
+    (blocked(activeHostId) ||
+      effectiveTargetIds.filter((id) => id !== activeHostId).every(blocked));
   const supportsBuiltinRelayCrossHostToggle =
     pushesToOtherHosts &&
     isEditingBuiltin &&
@@ -1252,7 +1279,7 @@ export function EditAccountModal({
   }
 
   const handleSave = async () => {
-    if (isSaving || checkingRoute) return;
+    if (isSaving || checkingRoute || cannotPair) return;
     setError(null);
     if (effectiveTargetIds.length === 0 || effectiveTargetIds.length !== targetServerIds.length) {
       setError(t("editor.selectAtLeastOneOnlineTargetHost"));
@@ -1488,6 +1515,7 @@ export function EditAccountModal({
     copy: { flex: 1, gap: 2 },
     title: { color: theme.colors.foreground, fontSize: 12, fontWeight: "500" as const },
     hint: [modalStyles.fieldHint, { color: theme.colors.foregroundMuted }],
+    warning: [modalStyles.fieldHint, { color: theme.colors.statusWarning }],
     track: { false: theme.colors.border, true: theme.colors.accent },
   }), [theme.colors]);
 
@@ -1495,6 +1523,42 @@ export function EditAccountModal({
     if (!supportsCrossHostCodexSourceDeploy || !codexPairing) return primaryLabel;
     const count = effectiveTargetIds.filter((id) => id !== activeHostId).length;
     return t("editor.codexPairSubmit", { count });
+  }
+
+  const recheckCodexPlugins = useCallback(() => {
+    if (isSaving || checkingRoute) return;
+    setError(null);
+    setPluginCheck((previous) => previous + 1);
+  }, [isSaving, checkingRoute]);
+
+  function renderCodexPluginIssues() {
+    if (!pluginIssues.length) return null;
+    return (
+      <View style={modalStyles.field}>
+        {pluginIssues.map(({ id, message }) => (
+          <Text key={id} style={switchStyles.warning}>
+            {hosts.find((entry) => entry.serverId === id)?.label || id} ·{" "}
+            {translateDiagnostic(t, message)}
+          </Text>
+        ))}
+        {pluginIssues.some((issue) => issue.problem === "missing") ? (
+          <View style={modalStyles.field}>
+            <Text style={switchStyles.hint}>{t("editor.codexPluginInstall")}</Text>
+            <Text selectable style={switchStyles.title}>
+              {CODEX_PLUGIN_SOURCE}
+            </Text>
+          </View>
+        ) : null}
+        <ActionButton
+          label={t("editor.codexPluginRecheck")}
+          variant="outline"
+          size="md"
+          theme={theme}
+          disabled={isSaving || checkingRoute}
+          onPress={recheckCodexPlugins}
+        />
+      </View>
+    );
   }
 
   function renderPairingFields() {
@@ -3258,7 +3322,8 @@ export function EditAccountModal({
                     (enabled) => setCodexPairing(enabled ? { link: suggestedOrigin.current, password: "" } : undefined),
                     checkingRoute,
                   )}
-                  {renderPairingFields()}
+                  {renderCodexPluginIssues()}
+                  {cannotPair ? null : renderPairingFields()}
                 </View>
               ) : null}
 
@@ -3645,7 +3710,7 @@ export function EditAccountModal({
               variant="primary"
               size="md"
               loading={isSaving || checkingRoute}
-              disabled={isSaving || checkingRoute}
+              disabled={isSaving || checkingRoute || cannotPair}
               theme={theme}
               onPress={() => void handleSave()}
             />

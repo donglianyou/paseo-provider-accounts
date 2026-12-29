@@ -7,6 +7,7 @@ import {
   shouldUseTlsForDefaultHostedRelay,
 } from "@getpaseo/protocol/daemon-endpoints";
 import type { HostDirectory, HostSummary } from "@getpaseo/protocol/hosts";
+import en from "./locales/en.json";
 import { utf8ToBase64 } from "../shared/encoding";
 import {
   delay,
@@ -36,6 +37,51 @@ export class CodexPairingRequired extends Error {
     super("No Codex bridge is available. Confirm pairing below or connect the hosts directly.");
   }
 }
+
+export const CODEX_PLUGIN_SOURCE = "https://github.com/donglianyou/paseo-provider-accounts.git";
+
+const pluginErrors = {
+  source: {
+    missing: en.diagnostics.codexSourcePluginMissing,
+    disabled: en.diagnostics.codexSourcePluginDisabled,
+    unknown: en.diagnostics.codexSourcePluginUnknown,
+  },
+  target: {
+    missing: en.diagnostics.codexTargetPluginMissing,
+    disabled: en.diagnostics.codexTargetPluginDisabled,
+    unknown: en.diagnostics.codexTargetPluginUnknown,
+  },
+};
+
+type PluginProblem = keyof typeof pluginErrors.target;
+
+async function checkCodexPlugin(serverId: string): Promise<PluginProblem | null> {
+  try {
+    const { config } = await bounded(
+      withFreshPaseoClient(serverId, (client) => client.config.get(), { delaysMs: [350, 700] }),
+      5_000,
+    );
+    if (!config.plugins?.["provider-accounts"]?.path?.trim()) return "missing";
+    return hasEnabledLocalPlugin(config) ? null : "disabled";
+  } catch {
+    return "unknown";
+  }
+}
+
+export async function checkCodexBridgePlugins(sourceId: string, targetIds: readonly string[]) {
+  // Both endpoints serve plugin RPCs even when a third host coordinates the bridge.
+  const checks = await Promise.all(
+    [...new Set([sourceId, ...targetIds])].map(async (id) => {
+      const problem = await checkCodexPlugin(id);
+      if (!problem) return null;
+      const role = id === sourceId ? "source" : "target";
+      return { id, problem, message: pluginErrors[role][problem] };
+    }),
+  );
+  return checks.filter((issue) => issue !== null);
+}
+
+export type CodexPluginIssue = Awaited<ReturnType<typeof checkCodexBridgePlugins>>[number];
 
 export interface CodexPairing {
   link: string;
@@ -313,10 +359,13 @@ export async function prepareCodexPaseoLink(
   pairing?: CodexPairing,
 ): ReturnType<PreparePaseoLink> {
   const coordinators = await findCoordinators(input, hosts, Boolean(pairing));
-  if (coordinators.length) return setupExistingRoute(input, coordinators);
-  if (!pairing) return null;
+  if (!coordinators.length && !pairing) return null;
 
-  return pairAndSetup(input, hosts, pairing);
+  // Recheck on submit before requesting an offer or saving a host password.
+  const [issue] = await checkCodexBridgePlugins(input.sourceId, [input.targetId]);
+  if (issue) throw new Error(issue.message);
+  if (coordinators.length) return setupExistingRoute(input, coordinators);
+  return pairing ? pairAndSetup(input, hosts, pairing) : null;
 }
 
 async function pairAndSetup(

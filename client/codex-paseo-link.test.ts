@@ -3,7 +3,13 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { CODEX_BRIDGE_ERROR, checkCodexPairing, prepareCodexPaseoLink, suggestCodexSourceOrigin } from "./codex-paseo-link";
+import {
+  CODEX_BRIDGE_ERROR,
+  checkCodexPairing,
+  checkCodexBridgePlugins,
+  prepareCodexPaseoLink,
+  suggestCodexSourceOrigin,
+} from "./codex-paseo-link";
 
 const { getClient } = vi.hoisted(() => ({ getClient: vi.fn() }));
 vi.mock("@getpaseo/plugin/client", () => ({ getPaseoClient: getClient }));
@@ -35,9 +41,16 @@ interface Patch {
 
 function fixture(serverId: string, peers = [] as ReturnType<typeof peer>[]) {
   const list = vi.fn(async () => ({ self: { serverId, label: serverId }, hosts: peers }));
-  const get = vi.fn(async () => ({
-    config: { plugins: { "provider-accounts": { path: "/fixture" } } },
-  }));
+  const get = vi.fn(
+    async (): Promise<{
+      config: {
+        pluginsEnabled?: boolean;
+        plugins: Record<string, { path: string; enabled?: boolean }>;
+      };
+    }> => ({
+      config: { plugins: { "provider-accounts": { path: "/fixture" } } },
+    }),
+  );
   const patch = vi.fn(async (_patch: Patch) => {});
   const snapshot = vi.fn(async () => {
     const [provider, probe] = Object.entries(patch.mock.calls[0][0].providers!)[0];
@@ -242,6 +255,89 @@ test("does not pass untrusted directory failures or passwords into diagnostics",
     ),
   );
   expect(clients.target.hosts.add).not.toHaveBeenCalled();
+});
+
+test("a fresh host needs the plugin before it can receive pairing details", async () => {
+  const target = clients.target;
+  target.config.get.mockResolvedValue({ config: { pluginsEnabled: false, plugins: {} } });
+  await expect(
+    checkCodexBridgePlugins(input.sourceId, [input.targetId, input.targetId]),
+  ).resolves.toEqual([
+    { id: "target", problem: "missing", message: expect.stringContaining("target host") },
+  ]);
+  expect(target.config.get).toHaveBeenCalledOnce();
+  for (const link of ["", "https://source.example", pairing.link]) {
+    await expect(
+      prepareCodexPaseoLink(input, hosts, { link, password: pairing.password }),
+    ).rejects.toThrow(/Install Provider Accounts on the target/);
+  }
+  expect(clients.source.hosts.pairingInfo).not.toHaveBeenCalled();
+  expect(target.hosts.add).not.toHaveBeenCalled();
+  expect(target.hosts.remove).not.toHaveBeenCalled();
+  expect(target.config.patch).not.toHaveBeenCalled();
+  expect(target.providers.snapshot).not.toHaveBeenCalled();
+
+  target.config.get.mockResolvedValue({
+    config: { plugins: { "provider-accounts": { path: "/installed" } } },
+  });
+  target.hosts.add.mockResolvedValue(peer("source", { registrationId: "confirmed" }));
+  await expect(prepareCodexPaseoLink(input, hosts, pairing)).resolves.toEqual({
+    coordinatorId: "target",
+    label: "Target",
+  });
+  expect(target.hosts.add).toHaveBeenCalledOnce();
+});
+
+test.each(["target", "source"])(
+  "a disabled %s prevents a shared bridge without changing settings",
+  async (id) => {
+    clients.mac = fixture("mac", [peer("source"), peer("target")]);
+    for (const globalOff of [true, false]) {
+      clients[id].config.get.mockResolvedValue({
+        config: {
+          pluginsEnabled: !globalOff,
+          plugins: { "provider-accounts": { path: "/installed", enabled: globalOff } },
+        },
+      });
+      await expect(prepareCodexPaseoLink(input, hosts, pairing)).rejects.toThrow(
+        new RegExp("On the " + id + " host, enable plugins"),
+      );
+    }
+    for (const host of Object.values(clients)) {
+      expect(host.config.patch).not.toHaveBeenCalled();
+      expect(host.hosts.add).not.toHaveBeenCalled();
+      expect(host.hosts.remove).not.toHaveBeenCalled();
+    }
+  },
+);
+
+test("preflight errors stay private and do not trigger a new pairing", async () => {
+  clients.target.config.get.mockRejectedValue(new Error(pairing.password));
+  await expect(prepareCodexPaseoLink(input, hosts, pairing)).rejects.toEqual(
+    new Error(
+      "Could not verify Provider Accounts on the target host. Check the connection and permissions.",
+    ),
+  );
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+});
+
+test("does not require a target plugin for the independent legacy SSH path", async () => {
+  clients.target.config.get.mockResolvedValue({ config: { pluginsEnabled: false, plugins: {} } });
+  await expect(prepareCodexPaseoLink(input, hosts)).resolves.toBeNull();
+  expect(clients.target.config.get).not.toHaveBeenCalled();
+});
+
+test("a missing target plugin leaves a ready sibling deployable", async () => {
+  clients.target.config.get.mockResolvedValue({ config: { plugins: {} } });
+  clients.mac.hosts.add.mockResolvedValue(peer("source", { registrationId: "confirmed" }));
+  const results = await Promise.allSettled(
+    ["target", "mac"].map((targetId) =>
+      prepareCodexPaseoLink({ ...input, targetId }, hosts, pairing),
+    ),
+  );
+  expect(results.map((item) => item.status)).toEqual(["rejected", "fulfilled"]);
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+  expect(clients.mac.hosts.add).toHaveBeenCalledOnce();
 });
 
 test("does not register another connection when the target is already connected", async () => {
@@ -494,15 +590,13 @@ test("bounds failed attempts and preserves a pre-existing connection", async () 
   expect(target.hosts.remove).not.toHaveBeenCalled();
 });
 
-test("uses another verified route if the preferred coordinator has no running plugin", async () => {
-  clients.target = fixture("target", [peer("source")]);
-  clients.source = fixture("source", [peer("target")]);
-  clients.target.config.get.mockResolvedValue({
-    config: { plugins: { "provider-accounts": { path: "" } } },
-  });
-  await expect(prepareCodexPaseoLink(input, hosts, pairing)).resolves.toMatchObject({
-    coordinatorId: "source",
-  });
+test("uses another verified coordinator if a shared route lacks the plugin", async () => {
+  clients.mac = fixture("mac", [peer("source"), peer("target")]);
+  clients.mac.config.get.mockResolvedValue({ config: { plugins: {} } });
+  clients.other = fixture("other", [peer("source"), peer("target")]);
+  await expect(
+    prepareCodexPaseoLink(input, [...hosts, online("other")], pairing),
+  ).resolves.toMatchObject({ coordinatorId: "other" });
   expect(clients.target.hosts.add).not.toHaveBeenCalled();
 });
 
@@ -590,7 +684,9 @@ test.each([{ permissions: ["daemon.read"] }, { status: "error" }, { serverId: "w
 test("rolls back a new pairing after bridge failure and keeps secrets out of diagnostics", async () => {
   const { hosts: directory, config } = clients.target;
   directory.add.mockResolvedValue(peer("source", { registrationId: "new" }));
-  config.get.mockRejectedValue(new Error("private"));
+  config.get
+    .mockResolvedValueOnce({ config: { plugins: { "provider-accounts": { path: "/fixture" } } } })
+    .mockRejectedValue(new Error("private"));
   const uri = "relay://relay.example:443/source?key=fixture&password=private&security=protected";
   const link = "#connect=" + encodeURIComponent(uri);
   await expect(prepareCodexPaseoLink(input, hosts, { link, password: "" })).rejects.toMatchObject({
