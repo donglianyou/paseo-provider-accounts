@@ -668,7 +668,7 @@ describe("EditAccountModal save state and selection stability", () => {
     });
   }
 
-  async function windowsDeployment(connected: boolean) {
+  async function windowsDeployment(connected: boolean, origin?: string) {
     const props = codexDeployProps();
     const add = vi.fn();
     const pairingInfo = vi.fn();
@@ -676,6 +676,9 @@ describe("EditAccountModal save state and selection stability", () => {
       ? [{ serverId: "srv_idc", enabled: true, status: "online", targetDescription: "tcp://source" }]
       : [];
     vi.mocked(getPaseoClient).mockImplementation((serverId) => ({
+      config: { get: async () => ({
+        config: { relay: { enabled: false }, hostnames: ["source.example"], app: { baseUrl: origin } },
+      }) },
       hosts: {
         list: async () => ({ self: { serverId }, hosts: serverId === "srv_idc" ? [] : peers }),
         add,
@@ -705,6 +708,46 @@ describe("EditAccountModal save state and selection stability", () => {
     expect(props.onSubmit).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       targetServerIds: ["srv_win"], codexPairing: { link: "", password: "" },
     }));
+  });
+
+  it("shows the configured HTTPS destination before confirmation and submits the reviewed address", async () => {
+    const origin = "https://source.example:8443";
+    const { props, modal, add } = await windowsDeployment(false, origin);
+    const [link] = findAll(modal, (el) => el.type === TextInput && el.props.value === origin);
+    expect(link!.props.secureTextEntry).toBe(false);
+    expect(add).not.toHaveBeenCalled();
+    const [button] = findAll(modal, (el) => el.type === ActionButton && el.props.variant === "primary");
+    (button!.props.onPress as () => void)();
+    expect(vi.mocked(props.onSubmit).mock.calls[0]?.[1].codexPairing).toEqual({ link: origin, password: "" });
+  });
+
+  it("clears the password when changing the proposed destination or toggling pairing", async () => {
+    const origin = "https://source.example";
+    const { props, modal } = await windowsDeployment(false, origin);
+    let tree = modal;
+    const field = (key: string) => findAll(tree, (el) =>
+      el.type === TextInput && el.props.placeholder === lookupZh(key),
+    )[0]!;
+    const enter = (key: string, text: string) => {
+      (field(key).props.onChangeText as (value: string) => void)(text);
+      tree = renderModal(props);
+    };
+    const toggle = (enabled: boolean) => {
+      const [control] = findAll(tree, (el) =>
+        el.type === Switch && el.props.accessibilityLabel === lookupZh("editor.codexPair"),
+      );
+      (control!.props.onValueChange as (value: boolean) => void)(enabled);
+      tree = renderModal(props);
+    };
+    enter("editor.codexPairPassword", "test-password");
+    enter("editor.codexPairLink", "https://manual.example/#offer=private");
+    expect(field("editor.codexPairPassword").props.value).toBe("");
+    expect(field("editor.codexPairLink").props.secureTextEntry).toBe(true);
+    enter("editor.codexPairPassword", "test-password");
+    toggle(false);
+    toggle(true);
+    expect(field("editor.codexPairLink").props.value).toBe(origin);
+    expect(field("editor.codexPairPassword").props.value).toBe("");
   });
 
   it("asks for confirmation without a deployment error if a previously available route disappears", async () => {

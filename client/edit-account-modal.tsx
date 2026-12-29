@@ -1,5 +1,10 @@
 import { translateDiagnostic } from "./diagnostics";
-import { CodexPairingRequired, checkCodexPairing, type CodexPairing } from "./codex-paseo-link";
+import {
+  CodexPairingRequired,
+  checkCodexPairing,
+  suggestCodexSourceOrigin,
+  type CodexPairing,
+} from "./codex-paseo-link";
 import { messages, type Translate } from "./messages";
 import { useTranslation } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -530,6 +535,7 @@ export function EditAccountModal({
   const [syncAntigravityAuth, setSyncAntigravityAuth] = useState(true);
   const [codexCapacityFallback, setCodexCapacityFallback] = useState(true);
   const [checkingRoute, setCheckingRoute] = useState(false);
+  const suggestedOrigin = useRef("");
   const pairingPrompt = useRef<string[] | null>(null);
   const [codexPairing, setCodexPairing] = useState<CodexPairing | undefined>(undefined);
   const changePairingLink = useCallback((link: string) => {
@@ -1166,6 +1172,7 @@ export function EditAccountModal({
   useEffect(() => {
     const prompt = open && supportsCrossHostCodexSourceDeploy && pairingPrompt.current === targetServerIds;
     pairingPrompt.current = null;
+    suggestedOrigin.current = "";
     setCodexPairing(prompt ? { link: "", password: "" } : undefined);
     const check = open && deployMode && supportsCrossHostCodexSourceDeploy && !prompt;
     setCheckingRoute(Boolean(check));
@@ -1177,7 +1184,10 @@ export function EditAccountModal({
       // Deployment rechecks the directories and reports any persistent failure.
       const missing = await checkCodexPairing(activeHostId, targetServerIds, onlineIds).catch(() => false);
       if (cancelled) return;
-      if (missing) setCodexPairing({ link: "", password: "" });
+      const link = missing ? await suggestCodexSourceOrigin(activeHostId) : "";
+      if (cancelled) return;
+      suggestedOrigin.current = link;
+      if (missing) setCodexPairing({ link, password: "" });
       setCheckingRoute(false);
     }
     void checkRoutes();
@@ -1499,7 +1509,7 @@ export function EditAccountModal({
           placeholderTextColor={theme.colors.foregroundMuted}
           autoCapitalize="none"
           autoCorrect={false}
-          secureTextEntry
+          secureTextEntry={!codexPairing.link || codexPairing.link !== suggestedOrigin.current}
           style={inputStyle}
           editable={!isSaving}
         />
@@ -3245,7 +3255,7 @@ export function EditAccountModal({
                     t("editor.codexPair"),
                     t("editor.codexPairHint", { targetHostLabel }),
                     Boolean(codexPairing),
-                    (enabled) => setCodexPairing(enabled ? { link: "", password: "" } : undefined),
+                    (enabled) => setCodexPairing(enabled ? { link: suggestedOrigin.current, password: "" } : undefined),
                     checkingRoute,
                   )}
                   {renderPairingFields()}

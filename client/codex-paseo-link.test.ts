@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { CODEX_BRIDGE_ERROR, checkCodexPairing, prepareCodexPaseoLink } from "./codex-paseo-link";
+import { CODEX_BRIDGE_ERROR, checkCodexPairing, prepareCodexPaseoLink, suggestCodexSourceOrigin } from "./codex-paseo-link";
 
 const { getClient } = vi.hoisted(() => ({ getClient: vi.fn() }));
 vi.mock("@getpaseo/plugin/client", () => ({ getPaseoClient: getClient }));
@@ -114,6 +114,65 @@ test.each(["target", "source"])("never pairs if %s cannot be verified", async (i
   clients[id] = fixture("wrong");
   await expect(prepareCodexPaseoLink(input, hosts, pairing)).rejects.toThrow(CODEX_BRIDGE_ERROR);
   expect(clients.target.hosts.add).not.toHaveBeenCalled();
+});
+
+function configuredSource(baseUrl: string, hostnames: string[] | boolean, enabled = false) {
+  const config = {
+    plugins: { "provider-accounts": { path: "/fixture" } },
+    app: { baseUrl }, hostnames, relay: { enabled },
+  };
+  clients.source.config.get.mockResolvedValue({ config });
+}
+
+test("offers a reviewable self-hosted origin on the published SDK and pairs after confirmation", async () => {
+  Reflect.deleteProperty(clients.source.hosts, "pairingInfo");
+  configuredSource("https://Source.example:8443/", ["source.example"]);
+  const link = await suggestCodexSourceOrigin("source");
+  expect(link).toBe("https://source.example:8443");
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+  clients.target.hosts.add.mockResolvedValue(peer("source", { registrationId: "new" }));
+  await prepareCodexPaseoLink(input, hosts, { link, password: pairing.password });
+  expect(clients.target.hosts.add).toHaveBeenCalledWith({
+    connection: "tcp://source.example:8443?ssl=true&password=private%26value",
+  });
+});
+
+test("keeps an enabled relay preferred where the source session supports offers", async () => {
+  configuredSource("https://source.example", ["source.example"], true);
+  expect(await suggestCodexSourceOrigin("source")).toBe("");
+  configuredSource("https://source.example", ["source.example"]);
+  expect(await suggestCodexSourceOrigin("source")).toBe("https://source.example");
+  expect(clients.source.hosts.pairingInfo).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["https://app.paseo.sh", ["app.paseo.sh"]],
+  ["https://source.example", true],
+  ["https://source.example", ["*.example"]],
+  ["https://source.example", ["other.example"]],
+  ["http://source.example", ["source.example"]],
+  ["https://user:secret@source.example", ["source.example"]],
+  ["https://source.example/path", ["source.example"]],
+  ["https://source.example?token=secret", ["source.example"]],
+  ["https://source.example/#offer=secret", ["source.example"]],
+  ["https://127.0.0.1", ["127.0.0.1"]],
+] as const)("does not suggest unsafe app URLs (%#)", async (baseUrl, names) => {
+  configuredSource(baseUrl, names === true ? true : [...names]);
+  expect(await suggestCodexSourceOrigin("source")).toBe("");
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["", "Enter the source host's Paseo password to pair."],
+  ["invalid-test", "The source rejected authentication. Check its Paseo password and HTTPS address."],
+])("reports authentication failure after removing only the failed registration (%#)", async (password, message) => {
+  const target = clients.target.hosts;
+  target.add.mockResolvedValue(peer("source", {
+    registrationId: "new", status: "error", error: { code: "authentication_failed" },
+  }));
+  await expect(prepareCodexPaseoLink(input, hosts, { link: "https://source.example", password }))
+    .rejects.toThrow(message);
+  expect(target.remove).toHaveBeenCalledExactlyOnceWith("new");
 });
 
 function sourceReply(reply: object) {

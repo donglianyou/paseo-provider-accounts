@@ -40,6 +40,49 @@ export interface CodexPairing {
   password: string;
 }
 
+// The published 0.22.4 SDK predates pairingInfo on the app's host directory.
+function sourceDirectory(source: ReturnType<typeof getPaseoClient>) {
+  const directory: typeof source.hosts & {
+    pairingInfo?: () => Promise<{
+      serverId: string;
+      link: string | null;
+      passwordRequired: boolean;
+    }>;
+  } = source.hosts;
+  return directory;
+}
+
+// Suggest a destination for the user to review, never a silent password
+// fallback. An app URL alone can point to a separate web frontend.
+export async function suggestCodexSourceOrigin(sourceId: string): Promise<string> {
+  try {
+    const client = getPaseoClient(sourceId);
+    const { config } = await bounded(client.config.get(), 4_000);
+    if (config.relay?.enabled && sourceDirectory(client).pairingInfo) return "";
+    const base = config.app?.baseUrl?.trim();
+    if (!base || !/^https:\/\/[a-z0-9.-]+(?::[0-9]+)?\/?$/i.test(base)) return "";
+    const url = new URL(base);
+    const host = url.hostname.toLowerCase();
+    if (
+      !host.includes(".") ||
+      host.endsWith(".") ||
+      host === "app.paseo.sh" ||
+      host.endsWith(".localhost") ||
+      /^[0-9.]+$/.test(host) ||
+      url.port === "0" ||
+      !Array.isArray(config.hostnames) ||
+      !config.hostnames.some((name) => name.toLowerCase() === host)
+    ) return "";
+    return url.origin;
+  } catch {
+    // A read failure must leave manual input available without leaking raw configuration.
+    return "";
+  }
+}
+
+const passwordRequired = "Enter the source host's Paseo password to pair.";
+const authenticationFailed = "The source rejected authentication. Check its Paseo password and HTTPS address.";
+
 function sourceConnection(sourceId: string, pairing: CodexPairing): string {
   try {
     const link = pairing.link.trim();
@@ -238,7 +281,7 @@ export async function prepareCodexPaseoLink(
     "Pairing failed. Check the saved connections on the target and remove the new entry if present.";
   const connection = existing ? null : await pairingConnection(sourceId, pairing);
   let created: string | undefined;
-  let ready = false;
+  let status: "unavailable" | "rejected" | "ready" = "unavailable";
   try {
     let row: HostSummary | undefined = existing;
     if (connection) {
@@ -248,8 +291,8 @@ export async function prepareCodexPaseoLink(
       created = row.registrationId;
     }
     if (!row) throw new Error(CODEX_BRIDGE_ERROR);
-    await waitForSource(row, sourceId, read);
-    ready = true;
+    status = await waitForSource(row, sourceId, read);
+    if (status !== "ready") throw new Error(CODEX_BRIDGE_ERROR);
     return await setup(input, target);
   } catch {
     if (created) {
@@ -261,7 +304,10 @@ export async function prepareCodexPaseoLink(
     } else if (!existing) {
       throw new Error(cleanupError);
     }
-    if (ready) throw new Error(CODEX_BRIDGE_ERROR);
+    if (status === "ready") throw new Error(CODEX_BRIDGE_ERROR);
+    if (created && status === "rejected") {
+      throw new Error(pairing.password ? authenticationFailed : passwordRequired);
+    }
     throw new Error(
       existing
         ? "The target already has a connection to the source. Check its status and management permissions on the target."
@@ -274,7 +320,7 @@ async function waitForSource(
   initial: HostSummary,
   sourceId: string,
   read: () => Promise<HostDirectory>,
-) {
+): Promise<"unavailable" | "rejected" | "ready"> {
   let row: HostSummary | undefined = initial;
   const registrationId = row.registrationId;
   const deadline = Date.now() + 15_000;
@@ -286,22 +332,14 @@ async function waitForSource(
     await delay(400);
     row = (await read()).hosts.find((peer) => peer.registrationId === registrationId);
   }
-  if (row?.status !== "online" || !eligible(row, sourceId)) throw new Error(CODEX_BRIDGE_ERROR);
+  if (row?.error?.code === "authentication_failed") return "rejected";
+  return row?.status === "online" && eligible(row, sourceId) ? "ready" : "unavailable";
 }
 
 async function pairingConnection(sourceId: string, pairing: CodexPairing) {
   if (pairing.link.trim()) return sourceConnection(sourceId, pairing);
 
-  // The published 0.22.4 SDK predates the app's pairingInfo capability.
-  // Older apps still accept a manually supplied pairing link or HTTPS origin.
-  const source = getPaseoClient(sourceId);
-  const directory: typeof source.hosts & {
-    pairingInfo?: () => Promise<{
-      serverId: string;
-      link: string | null;
-      passwordRequired: boolean;
-    }>;
-  } = source.hosts;
+  const directory = sourceDirectory(getPaseoClient(sourceId));
   const offer = directory.pairingInfo
     ? await bounded(directory.pairingInfo(), 8_000).catch(() => null)
     : null;
@@ -313,7 +351,7 @@ async function pairingConnection(sourceId: string, pairing: CodexPairing) {
   if (offer.serverId !== sourceId) throw new Error(CODEX_BRIDGE_ERROR);
   const connection = sourceConnection(sourceId, { link: offer.link, password: pairing.password });
   if (offer.passwordRequired && !pairing.password) {
-    throw new Error("Enter the source host's Paseo password to pair.");
+    throw new Error(passwordRequired);
   }
   return connection;
 }
