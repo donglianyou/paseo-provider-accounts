@@ -90,7 +90,7 @@ import { ModelModal } from "./model-modal";
 import { discoverOnHost } from "./model-management";
 import { AccountCard } from "./account-card";
 import { CheckinPanel } from "./checkin-panel";
-import { deduplicateCheckinResults } from "./checkin-summary";
+import { confirmationNotice, deduplicateCheckinResults } from "./checkin-summary";
 import {
   DeploymentError,
   EditAccountModal,
@@ -2478,10 +2478,20 @@ export function AccountsManagerView({
         const failed = uniqueResults.filter(
           (r) => r.status === "error" || r.status === "auth_expired" || r.status === "blocked",
         ).length;
-        const desktopIssues = fleet.hosts.flatMap((item) => item.status !== "ok" ? [] :
-          item.records.filter((r) => r.providerId === "desktop-trae-cn" &&
-            r.status !== "claimed" && r.status !== "already_checked_in" && r.message)
-            .map((r) => item.hostLabel + " · " + r.message));
+        const issues = fleet.hosts.flatMap((item) =>
+          item.status !== "ok"
+            ? []
+            : item.records
+                .filter(
+                  (r) =>
+                    r.message &&
+                    ((r.providerId === "desktop-trae-cn" &&
+                      r.status !== "claimed" &&
+                      r.status !== "already_checked_in") ||
+                      (r.providerKind === "minimax" && r.status === "error")),
+                )
+                .map((r) => item.hostLabel + " · " + r.message),
+        );
         toast.show(
           [t("checkin.toastFleetSummary", {
             ok: okHosts,
@@ -2489,8 +2499,8 @@ export function AccountsManagerView({
             claimed,
             already,
             failed,
-          }), ...desktopIssues].join("\n"),
-          { variant: failed > 0 || desktopIssues.length > 0 || okHosts < fleet.hosts.length ? "warning" : "success" },
+          }), ...issues].join("\n"),
+          { variant: failed > 0 || issues.length > 0 || okHosts < fleet.hosts.length ? "warning" : "success" },
         );
       } catch (err) {
         toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
@@ -2585,7 +2595,10 @@ export function AccountsManagerView({
           return;
         }
         if (rec.awaitingConfirmation) {
-          toast.show(t("checkin.awaitingConfirmation"), { variant: "warning" });
+          const notice = confirmationNotice(rec, t, locale);
+          toast.show([notice.label, notice.detail].filter(Boolean).join("\n"), {
+            variant: "warning",
+          });
           return;
         }
         const detail = formatRecordDetail(rec);
@@ -2657,6 +2670,7 @@ export function AccountsManagerView({
       activeHost.serverId,
       ensureRemoteRuntime,
       saveFleetCheckin,
+      locale,
       formatRecordDetail,
       toast,
       t,

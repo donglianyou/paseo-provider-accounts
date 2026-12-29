@@ -875,6 +875,8 @@
     "awaitingConfirmation": "送信済み・確認待ち",
     "busy": "混雑中",
     "loginWorkBuddy": "WorkBuddy のデスクトップ認証情報は暗号化されています。この PC の単体版 CodeBuddy CLI に同じアカウントでログインし、再試行してください。",
+    "miniMaxRetry": "再試行時に本日の状況を確認し、受け取り可能な場合のみ申請します。",
+    "miniMaxRetryAfter": "{{time}} 以降に手動で再試行できます。",
     "loginMiniMax": "このアカウントで MiniMax Code にログインしてください。API キーでは受け取れません。",
     "loginTrae": "このホストの TRAE 中国版デスクトップアプリにログインしてください。",
     "statusUnsupported": "非対応",

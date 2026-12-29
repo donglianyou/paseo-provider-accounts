@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { hasNativeCheckinLogin, nativeLoginPaused, withCheckinLock } from "./remote-checkin.mjs";
 import {
+  miniMaxConfirmation,
   prioritizeManualDesktop,
   runScheduledRemoteCheckin,
   windowsLoginCandidates,
@@ -633,7 +634,8 @@ export class CheckinManager {
   ): Promise<AccountCheckinRecord[]> {
     const inspectOnly = opts.mode === "inspect";
     // A scheduled sweep may be in flight, but it cannot provision an IDE.
-    const manualFleet = !opts.scheduled && !opts.provider && opts.force && !inspectOnly;
+    const manualClaim = !opts.scheduled && opts.force && !inspectOnly;
+    const manualFleet = manualClaim && !opts.provider;
     const sweepKey = manualFleet ? "manualFleet" : opts.mode;
     if (!opts.provider) {
       const existingSweep = this.activeSweeps.get(sweepKey);
@@ -670,6 +672,7 @@ export class CheckinManager {
               completedByDedupKey.set(rec.dedupKey, {
                 ...rec,
                 status: "error",
+                ...miniMaxConfirmation(rec),
                 awaitingConfirmation: true,
               });
             }
@@ -758,6 +761,7 @@ export class CheckinManager {
             timezone: tz,
             mode: opts.mode,
             manualFleet,
+            manualClaim,
             completedByDedupKey,
             deps: this.deps.providerDeps ?? (this.deps.now ? { now: this.deps.now } : undefined),
           });

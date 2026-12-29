@@ -35,7 +35,10 @@ export function needsConfirmation(record: AccountCheckinRecord): boolean {
 
 export function preferConfirmation(
   previous:
-    | (Pick<AccountCheckinRecord, "awaitingConfirmation" | "miniMaxRetryAt"> & {
+    | (Pick<
+        AccountCheckinRecord,
+        "awaitingConfirmation" | "miniMaxRetryAt" | "miniMaxManualRetryAt"
+      > & {
         checkedAt?: string;
       })
     | undefined,
@@ -43,8 +46,14 @@ export function preferConfirmation(
 ): boolean {
   if (!previous) return true;
   if (next.providerKind !== "minimax" || !previous.awaitingConfirmation) return false;
-  if (previous.miniMaxRetryAt === null) return false;
-  return next.miniMaxRetryAt === null || next.checkedAt > (previous.checkedAt ?? "");
+  if (previous.miniMaxRetryAt === null && next.miniMaxRetryAt !== null) return false;
+  if (next.miniMaxRetryAt === null && previous.miniMaxRetryAt !== null) return true;
+  if (next.miniMaxRetryAt === undefined && previous.miniMaxRetryAt !== undefined) return false;
+  if (next.miniMaxRetryAt !== undefined && previous.miniMaxRetryAt === undefined) return true;
+  if (next.miniMaxManualRetryAt !== previous.miniMaxManualRetryAt) {
+    return (next.miniMaxManualRetryAt ?? "") > (previous.miniMaxManualRetryAt ?? "");
+  }
+  return next.checkedAt > (previous.checkedAt ?? "");
 }
 
 export function isTraeBusy(message: string | undefined): boolean {
@@ -100,21 +109,34 @@ function skipFailedCheckin(record: AccountCheckinRecord, age: number, scheduled:
   );
 }
 
+// A failed refresh must not erase a submission or reset the retry deadline.
+function mergeUnconfirmedCheckin(
+  previous: FleetAccountCheckinEntry,
+  next: FleetAccountCheckinEntry,
+): FleetAccountCheckinEntry {
+  if (previous.providerKind === "minimax" && previous.awaitingConfirmation) {
+    if (next.awaitingConfirmation && !preferConfirmation(previous, next)) return previous;
+    if (next.miniMaxRetryAt === undefined) {
+      return {
+        ...next,
+        awaitingConfirmation: true,
+        miniMaxRetryAt: previous.miniMaxRetryAt,
+        miniMaxManualRetryAt: previous.miniMaxManualRetryAt,
+        miniMaxClaimMessage: previous.miniMaxClaimMessage ?? previous.message,
+      };
+    }
+  }
+  return { ...next, awaitingConfirmation: true };
+}
+
 export function mergeCheckinRecord(
   previous: FleetAccountCheckinEntry | undefined,
   next: FleetAccountCheckinEntry,
   todayKey: string,
 ): FleetAccountCheckinEntry {
   if (!previous || previous.dayKey !== todayKey || previous.dedupKey !== next.dedupKey) return next;
-  // A failed refresh cannot prove that an earlier submission was rejected.
   if (needsConfirmation(previous) && next.status === "error") {
-    if (
-      previous.providerKind === "minimax" &&
-      (previous.miniMaxRetryAt === null || next.miniMaxRetryAt === undefined)
-    ) {
-      return { ...next, awaitingConfirmation: true, miniMaxRetryAt: previous.miniMaxRetryAt };
-    }
-    return { ...next, awaitingConfirmation: true };
+    return mergeUnconfirmedCheckin(previous, next);
   }
   if (previous.status !== "claimed" || isUnverifiedCheckin(previous)) return next;
   if (next.status === "error" || next.status === "pending") return previous;

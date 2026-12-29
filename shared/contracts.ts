@@ -1588,8 +1588,11 @@ export const AccountCheckinRecordSchema = z.object({
   dedupKey: z.string().optional(),
   verified: z.boolean().optional(),
   awaitingConfirmation: z.boolean().optional(),
-  // Absent on legacy receipts. Null means the single retry has been submitted.
+  // Null exhausts automatic retries. Older receipts have no separate manual cooldown.
   miniMaxRetryAt: z.string().datetime().nullable().optional(),
+  miniMaxManualRetryAt: z.string().datetime().optional(),
+  // Keep the submission diagnostic separate if a later status read also fails.
+  miniMaxClaimMessage: z.string().max(200).optional(),
 });
 export type AccountCheckinRecord = z.infer<typeof AccountCheckinRecordSchema>;
 

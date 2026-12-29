@@ -875,6 +875,8 @@
     "awaitingConfirmation": "Demande envoyée, confirmation en attente",
     "busy": "Service saturé",
     "loginWorkBuddy": "La session de bureau WorkBuddy est chiffrée. Connectez-vous avec le même compte dans la CLI autonome CodeBuddy sur ce PC, puis réessayez.",
+    "miniMaxRetry": "Le nouvel essai vérifie que la récompense du jour est disponible avant de la demander.",
+    "miniMaxRetryAfter": "Vous pouvez réessayer manuellement après {{time}}.",
     "loginMiniMax": "Connectez-vous à MiniMax Code avec ce compte. Une clé API ne suffit pas pour obtenir les points.",
     "loginTrae": "Connectez-vous à TRAE CN sur le bureau de cet hôte.",
     "statusUnsupported": "Non pris en charge",

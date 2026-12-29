@@ -1042,6 +1042,164 @@ test.each(["local", "remote"])(
   },
 );
 
+test.each(["local", "remote"])(
+  "MiniMax %s requires today's confirmed status even after a balance increase or an already-claimed reply",
+  async (runner) => {
+    const home = await makeTempDir("minimax-confirm-");
+    await mkdir(path.join(home, ".minimax"));
+    await writeFile(
+      path.join(home, ".minimax", "auth.json"),
+      JSON.stringify({ accessToken: "fixture" }),
+    );
+    const account = makeAccount({ id: "minimax-code", domesticPreset: "minimax-code" });
+    const dayKey = "2026-12-29";
+    let submitted = 0;
+    let result = 1;
+    let reads = 0;
+    const deps = {
+      homedir: () => home,
+      platform: "win32" as const,
+      httpRequest: async ({ url }: { url: string }) => {
+        if (url.includes("/user/info")) return okJson({ data: { userInfo: { realUserID: "42" } } });
+        if (url.includes("get_user_extra_info"))
+          return okJson({ workspaces: [{ workspace_type: 0, opcredit_balance: submitted * 400 }] });
+        if (url.includes("/signin/claim")) {
+          submitted++;
+          return okJson({ data: { claim_result: result, points: 400 } });
+        }
+        if (url.includes("/signin/status")) {
+          reads++;
+          return okJson({
+            data: {
+              days: [
+                { is_today: false, status: 3, points: 400 },
+                { is_today: true, status: 2, points: 400 },
+              ],
+            },
+          });
+        }
+        return okJson({}, 404);
+      },
+    };
+    for (result of [1, 2]) {
+      const record =
+        runner === "local"
+          ? await executeAccountCheckin({
+              account,
+              config: {},
+              dayKey,
+              timezone: "Asia/Shanghai",
+              deps,
+            })
+          : (await runRemoteCheckin({ accounts: [{ ...account }], dayKey }, deps))[0];
+      expect(record).toMatchObject({ status: "error", awaitingConfirmation: true });
+      expect(record?.message).toContain("claim_result " + result);
+      expect(record?.message).toContain("status 2");
+      expect(record?.rewardAmount).toBeUndefined();
+      expect(record?.verified).toBeUndefined();
+      expect(reads).toBe(submitted * 2);
+    }
+    expect(submitted).toBe(2);
+  },
+);
+
+test("MiniMax only submits a manual retry for an identified account with one claimable day", async () => {
+  const home = await makeTempDir("minimax-status-");
+  await mkdir(path.join(home, ".minimax"));
+  await writeFile(
+    path.join(home, ".minimax", "auth.json"),
+    JSON.stringify({ accessToken: "fixture" }),
+  );
+  const dayKey = "2026-12-29";
+  const key = "minimax:cn:42";
+  const claimable = { is_today: true, status: 2 };
+  const signed = { is_today: true, status: 3 };
+  let submitted = 0;
+  const cases = [
+    { response: okJson({ data: { days: [signed] } }), expected: "already_checked_in" },
+    { response: okJson({ data: { days: [signed, claimable] } }), expected: "error" },
+    { response: okJson({ data: { days: [{ is_today: false, status: 2 }] } }), expected: "error" },
+    { response: okJson({ data: { days: [claimable] } }, 503), expected: "error" },
+    {
+      response: okJson({ base_resp: { status_code: 1004 }, data: { days: [claimable] } }),
+      expected: "auth_expired",
+    },
+    {
+      response: { ...okJson({ data: { days: [claimable] } }), isChallenge: true },
+      expected: "blocked",
+    },
+    { response: okJson({ data: { days: [claimable] } }), missingId: true, expected: "error" },
+  ];
+  for (const { response, missingId, expected } of cases) {
+    const [result] = await runRemoteCheckin(
+      {
+        dayKey,
+        providerId: "minimax-code",
+        mode: "claim",
+        accounts: [{ id: "minimax-code", kind: "other-custom" }],
+        completedByDedupKey: {
+          [key]: { status: "error", dayKey, awaitingConfirmation: true, miniMaxRetryAt: null },
+        },
+      },
+      {
+        homedir: () => home,
+        platform: "win32",
+        httpRequest: async ({ url }) => {
+          if (url.includes("/user/info") && !missingId)
+            return okJson({ data: { userInfo: { realUserID: "42" } } });
+          if (url.includes("/signin/status")) return response;
+          if (url.includes("/signin/claim")) submitted++;
+          return okJson({});
+        },
+      },
+    );
+    expect(result?.status).toBe(expected);
+    expect(submitted).toBe(0);
+  }
+});
+
+test("MiniMax keeps provider error codes and safe details without leaking login data", async () => {
+  const home = await makeTempDir("minimax-error-");
+  await mkdir(path.join(home, ".minimax"));
+  await writeFile(
+    path.join(home, ".minimax", "auth.json"),
+    JSON.stringify({ accessToken: "fixture" }),
+  );
+  const record = await executeAccountCheckin({
+    account: makeAccount({ id: "minimax-code", domesticPreset: "minimax-code" }),
+    config: {},
+    dayKey: "2026-12-29",
+    timezone: "Asia/Shanghai",
+    deps: {
+      platform: "win32",
+      homedir: () => home,
+      httpRequest: async ({ url }) => {
+        if (url.includes("/user/info")) return okJson({ data: { userInfo: { realUserID: "42" } } });
+        if (url.includes("/signin/status"))
+          return okJson({ data: { days: [{ is_today: true, status: 2 }] } });
+        if (url.includes("/signin/claim"))
+          return okJson(
+            {
+              base_resp: {
+                status_code: 4321,
+                status_msg:
+                  "Try later. Authorization: Bearer secret-value token=secret2 https://example.org/?key=secret3",
+              },
+              accessToken: "secret4",
+            },
+            503,
+          );
+        return okJson({});
+      },
+    },
+  });
+  expect(record.status).toBe("error");
+  expect(record.message).toContain("HTTP 503");
+  expect(record.message).toContain("4321");
+  expect(record.message).toContain("Try later");
+  expect(JSON.stringify(record)).not.toMatch(/secret|example\.org/);
+});
+
 test("TRAE reconciles a lost claim response once without resubmitting", async () => {
   const home = await makeTempDir("checkin-trae-");
   const storage = path.join(home, "storage.json");

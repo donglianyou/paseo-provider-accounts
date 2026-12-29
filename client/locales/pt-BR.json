@@ -875,6 +875,8 @@
     "awaitingConfirmation": "Enviado, aguardando confirmação",
     "busy": "Serviço ocupado",
     "loginWorkBuddy": "O login do WorkBuddy está criptografado. Entre com a mesma conta na CLI independente do CodeBuddy neste computador e tente novamente.",
+    "miniMaxRetry": "Uma nova tentativa só solicita a recompensa de hoje se ela ainda estiver disponível.",
+    "miniMaxRetryAfter": "Você pode tentar de novo manualmente após {{time}}.",
     "loginMiniMax": "Entre no MiniMax Code com esta conta. Uma chave de API não permite resgatar pontos.",
     "loginTrae": "Entre no aplicativo TRAE CN para desktop neste host.",
     "statusUnsupported": "Não suportado",

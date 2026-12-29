@@ -2,13 +2,12 @@ import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
-import { confirmMiniMaxDay, miniMaxClaimWindow, miniMaxDayReward } from "./remote-checkin.mjs";
+import { runMiniMaxSignIn } from "./remote-checkin.mjs";
 import { parseSimpleYaml } from "./simple-yaml";
 import type { AccountCheckinRecord } from "../shared/contracts";
 import { asStringRecord } from "./accounts";
 import {
   accountHttpRoute,
-  asNonNegativeInt,
   asNumber,
   asRow,
   asString,
@@ -16,7 +15,6 @@ import {
   expandHomeWithBase,
   makeRecord,
   parseTimestampMs,
-  readBalanceAfterClaim,
   readJsonFile,
   resolveHomeDir,
   resolveHttpRequest,
@@ -24,7 +22,6 @@ import {
   resolvePlatform,
   reuseDedupRecord,
   roundBalance,
-  sanitizeMessage,
   sha256Short,
   type CheckinExecutionContext,
   type Row,
@@ -393,7 +390,6 @@ export async function executeMiniMaxCheckin(
   const httpRequest = resolveHttpRequest(ctx.deps);
   const route = accountHttpRoute(ctx.account);
   const headers = { Authorization: `Bearer ${creds.accessToken}` };
-  const inspectOnly = ctx.mode === "inspect";
 
   try {
     // 1) Check status and capture pre-claim credits balance + stable realUserId
@@ -428,220 +424,13 @@ export async function executeMiniMaxCheckin(
         route,
       });
     };
-    const readStatus = () => signIn("status");
-    const statusRes = await readStatus();
-    const balanceBefore = accountInfo.balance;
-    const balanceSameFields =
-      balanceBefore !== undefined
-        ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" }
-        : {};
-
-    if (statusRes.isChallenge) {
-      return makeRecord(ctx, "minimax", "blocked", {
-        dedupKey,
-        ...balanceSameFields,
-        message: "MiniMax check-in blocked by anti-bot challenge.",
-      });
-    }
-
-    const statusHasJson =
-      statusRes.body !== null && typeof statusRes.body === "object" && !Array.isArray(statusRes.body);
-    const statusBody = asRow(statusRes.body);
-    const statusBaseResp = asRow(statusBody.base_resp);
-    const statusRespCode = asNumber(statusBaseResp.status_code);
-    const statusMsg =
-      asString(statusBaseResp.status_msg) ||
-      asString(statusBody.message) ||
-      asString(statusRes.rawText);
-
-    if (statusRes.status === 401 || statusRes.status === 403 || statusRespCode === 1004) {
-      return makeRecord(ctx, "minimax", "auth_expired", {
-        dedupKey,
-        message: "MiniMax OAuth session expired. Please sign in again.",
-      });
-    }
-    if (
-      !statusHasJson ||
-      statusRes.status < 200 ||
-      statusRes.status >= 300 ||
-      (statusRespCode !== undefined && statusRespCode !== 0)
-    ) {
-      return makeRecord(ctx, "minimax", "error", {
-        dedupKey,
-        ...balanceSameFields,
-        message:
-          sanitizeMessage(statusMsg) ??
-          `MiniMax status check failed (HTTP ${statusRes.status}${statusRespCode !== undefined ? `, code ${statusRespCode}` : ""}).`,
-      });
-    }
-
-    const statusData = asRow(statusBody.data);
-    const days = Array.isArray(statusData.days) ? statusData.days.map(asRow) : [];
-
-    const alreadyDay = days.find((d) => d.is_today === true && asNumber(d.status) === 3);
-    if (alreadyDay) {
-      return makeRecord(ctx, "minimax", "already_checked_in", {
-        dedupKey,
-        ...balanceSameFields,
-        ...miniMaxDayReward(alreadyDay),
-        message: "Already checked in today.",
-      });
-    }
-    const claimableDay = days.find((d) => d.is_today === true && asNumber(d.status) === 2);
-    if (!claimableDay) {
-      if (ctx.completedByDedupKey?.get(dedupKey)?.awaitingConfirmation) {
-        return makeRecord(ctx, "minimax", "error", {
-          dedupKey,
-          message: "MiniMax did not return today's check-in status.",
-        });
-      }
-      return makeRecord(ctx, "minimax", "no_campaign", {
-        dedupKey,
-        ...balanceSameFields,
-        message: "No claimable MiniMax check-in campaign today.",
-      });
-    }
-
-    const claimWindow = miniMaxClaimWindow(ctx, dedupKey);
-    const awaiting = () => ({
-      ...makeRecord(ctx, "minimax", "error", {
-        dedupKey,
-        ...balanceSameFields,
-        message: "MiniMax has not confirmed today's reward. Check the status again later.",
-      }),
-      awaitingConfirmation: true,
-      miniMaxRetryAt: claimWindow.miniMaxRetryAt,
-    });
-    if (claimWindow.wait) return awaiting();
-
-    if (inspectOnly) {
-      return makeRecord(ctx, "minimax", "pending", {
-        dedupKey,
-        ...balanceSameFields,
-        ...miniMaxDayReward(claimableDay),
-        message: "Ready to claim today's check-in.",
-      });
-    }
-
-    // 2) Claim today's check-in
-    if (!accountInfo.userId) {
-      return makeRecord(ctx, "minimax", "error", {
-        dedupKey,
-        message: "Could not verify the MiniMax account. Please sign in again.",
-      });
-    }
-    const claimError = (message: string) => {
-      const error = makeRecord(ctx, "minimax", "error", {
-        dedupKey,
-        ...balanceSameFields,
-        message,
-      });
-      return claimWindow.miniMaxRetryAt === null
-        ? { ...error, awaitingConfirmation: true, miniMaxRetryAt: null }
-        : error;
-    };
-    const claimRes = await signIn("claim").catch(() => null);
-    if (!claimRes || (!claimRes.isChallenge && claimRes.status >= 500)) {
-      const confirmed = await confirmMiniMaxDay(readStatus, ctx.deps);
-      if (!confirmed) return awaiting();
-      return makeRecord(ctx, "minimax", "already_checked_in", {
-        dedupKey,
-        ...confirmed,
-        message: "Already checked in today.",
-      });
-    }
-    if (claimRes.isChallenge) {
-      return makeRecord(ctx, "minimax", "blocked", {
-        dedupKey,
-        ...balanceSameFields,
-        message: "MiniMax check-in blocked by anti-bot challenge.",
-      });
-    }
-
-    const claimHasJson =
-      claimRes.body !== null && typeof claimRes.body === "object" && !Array.isArray(claimRes.body);
-    const claimBody = asRow(claimRes.body);
-    const claimBaseResp = asRow(claimBody.base_resp);
-    const claimRespCode = asNumber(claimBaseResp.status_code);
-    const claimMsg =
-      asString(claimBaseResp.status_msg) ||
-      asString(claimBody.message) ||
-      asString(claimRes.rawText);
-
-    if (claimRes.status === 401 || claimRes.status === 403 || claimRespCode === 1004) {
-      return makeRecord(ctx, "minimax", "auth_expired", {
-        dedupKey,
-        message: "MiniMax OAuth session expired. Please sign in again.",
-      });
-    }
-    if (
-      !claimHasJson ||
-      claimRes.status < 200 ||
-      claimRes.status >= 300 ||
-      (claimRespCode !== undefined && claimRespCode !== 0)
-    ) {
-      return claimError(
-        sanitizeMessage(claimMsg) ??
-          `MiniMax check-in failed (HTTP ${claimRes.status}${claimRespCode !== undefined ? `, code ${claimRespCode}` : ""}).`,
-      );
-    }
-
-    const claimData = asRow(claimBody.data);
-    const claimResult = asNumber(claimData.claim_result);
-    const claimPoints = asNumber(claimData.points ?? claimableDay.points);
-    const claimBonus = asNumber(claimData.bonus_points);
-    const rewardAmount =
-      claimPoints !== undefined || claimBonus !== undefined
-        ? (claimPoints ?? 0) + (claimBonus ?? 0)
-        : undefined;
-    const streakDays = asNonNegativeInt(claimData.day_no ?? claimableDay.day_no);
-
-    if (claimResult === 2) {
-      return makeRecord(ctx, "minimax", "already_checked_in", {
-        dedupKey,
-        ...balanceSameFields,
-        ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
-        ...(streakDays !== undefined ? { streakDays } : {}),
-        message: "Already checked in today.",
-      });
-    }
-    if (claimResult !== undefined && claimResult !== 1) {
-      return claimError(
-        sanitizeMessage(claimMsg) ??
-          `MiniMax check-in returned unexpected result (${claimResult}).`,
-      );
-    }
-
-    const balanceAfter = await readBalanceAfterClaim(
-      async () => (await fetchMiniMaxAccountInfo(ctx, creds)).balance,
-      balanceBefore,
-      ctx.deps,
-    );
-    // A successful HTTP response can still leave today's reward unclaimed.
-    if (
-      claimResult !== 1 ||
-      balanceBefore === undefined ||
-      balanceAfter === undefined ||
-      balanceAfter <= balanceBefore
-    ) {
-      if (!(await confirmMiniMaxDay(readStatus, ctx.deps))) return awaiting();
-    }
-    const derivedReward =
-      rewardAmount ??
-      (balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore
-        ? roundBalance(balanceAfter - balanceBefore, 2)
-        : undefined);
-
-    return makeRecord(ctx, "minimax", "claimed", {
-      verified: true,
+    return await runMiniMaxSignIn(
+      ctx,
       dedupKey,
-      ...(balanceBefore !== undefined ? { balanceBefore } : {}),
-      ...(balanceAfter !== undefined ? { balanceAfter } : {}),
-      ...(balanceBefore !== undefined || balanceAfter !== undefined ? { balanceUnit: "credits" } : {}),
-      ...(derivedReward !== undefined ? { rewardAmount: derivedReward, rewardUnit: "credits" } : {}),
-      ...(streakDays !== undefined ? { streakDays } : {}),
-      message: "Daily check-in claimed.",
-    });
+      accountInfo,
+      signIn,
+      async () => (await fetchMiniMaxAccountInfo(ctx, creds)).balance,
+    );
   } catch (err) {
     return makeRecord(ctx, "minimax", "error", {
       dedupKey,

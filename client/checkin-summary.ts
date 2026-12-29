@@ -69,13 +69,42 @@ export function desktopAttempt(
   return live && (!state || live.dayKey === state.todayKey) ? progress : undefined;
 }
 
+function miniMaxRetryDetail(record: FleetAccountCheckinEntry, t: Translate, locale?: string) {
+  const deadline = record.miniMaxRetryAt ?? record.miniMaxManualRetryAt;
+  const retryAt = deadline ? Date.parse(deadline) : 0;
+  const hint =
+    retryAt > Date.now()
+      ? t("checkin.miniMaxRetryAfter", {
+          time: new Date(retryAt).toLocaleTimeString(locale, {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          }),
+        })
+      : t("checkin.miniMaxRetry");
+  // Old unverified receipts can still say "Daily check-in claimed."
+  const reason = record.status === "error" ? record.message?.trim() : undefined;
+  return [reason, hint].filter(Boolean).join(" · ");
+}
+
+export function confirmationNotice(
+  record: FleetAccountCheckinEntry,
+  t: Translate,
+  locale?: string,
+) {
+  return {
+    label: t("checkin.awaitingConfirmation"),
+    tone: "warning" as const,
+    detail: record.providerKind === "minimax" ? miniMaxRetryDetail(record, t, locale) : null,
+  };
+}
+
 export function checkinNotice(
   record: FleetAccountCheckinEntry,
   t: Translate,
+  locale?: string,
 ): { label: string; detail: string | null; tone: "warning" } | null {
-  if (needsConfirmation(record)) {
-    return { label: t("checkin.awaitingConfirmation"), tone: "warning", detail: null };
-  }
+  if (needsConfirmation(record)) return confirmationNotice(record, t, locale);
   if (record.providerKind === "trae-cn" && isTraeBusy(record.message)) {
     return { label: t("checkin.busy"), tone: "warning", detail: record.message ?? null };
   }
@@ -201,13 +230,16 @@ function selectClaimTarget(
 ): RawHostAgentItem | undefined {
   const online = group.items.filter((item) => onlineIds.has(item.serverId));
   if (!record) return online.length === 1 ? online[0] : undefined;
-  const retryable = (entry: FleetAccountCheckinEntry) =>
-    !needsConfirmation(entry) &&
-    (entry.status === "pending" ||
+  const retryable = (entry: FleetAccountCheckinEntry) => {
+    if (needsConfirmation(entry)) return entry.providerKind === "minimax";
+    return (
+      entry.status === "pending" ||
       entry.status === "error" ||
       (entry.providerKind === "trae-cn" &&
         entry.status === "blocked" &&
-        isTraeBusy(entry.message)));
+        isTraeBusy(entry.message))
+    );
+  };
   if (record.status === "auth_expired" && !needsConfirmation(record)) {
     // Allow an immediate retry after the user signs back in on this host.
     return online.find((item) => item.record?.status === "auth_expired");

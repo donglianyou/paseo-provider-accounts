@@ -259,7 +259,7 @@ function resolveAgentVisual(
   if (!record) {
     return { label: t("checkin.statusNotCheckedToday"), tone: "muted", detail: null };
   }
-  const notice = checkinNotice(record, t);
+  const notice = checkinNotice(record, t, locale);
   if (notice) return notice;
   const reward =
     record.rewardAmount !== undefined
@@ -424,7 +424,7 @@ function AgentCheckinRow({
       {detailText ? (
         <Text
           accessibilityLanguage={locale}
-          numberOfLines={2}
+          numberOfLines={accountRow.providerKind === "minimax" && target ? undefined : 2}
           style={[
             panelStyles.agentDetail,
             {

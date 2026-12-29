@@ -37,6 +37,7 @@ export interface CheckinExecutionContext {
   timezone: string;
   mode?: CheckinMode;
   manualFleet?: boolean;
+  manualClaim?: boolean;
   completedByDedupKey?: ReadonlyMap<string, AccountCheckinRecord>;
   deps?: CheckinProviderDeps;
 }

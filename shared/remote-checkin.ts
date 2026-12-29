@@ -48,6 +48,7 @@ export interface CheckinDedupSeedEntry {
   status: AccountCheckinRecord["status"];
   awaitingConfirmation?: boolean;
   miniMaxRetryAt?: string | null;
+  miniMaxManualRetryAt?: string;
   checkedAt?: string;
   dayKey: string;
   rewardAmount?: number;
@@ -330,6 +331,7 @@ const oncePerClick = (mod, run) => payload.setupId && typeof mod.withDesktopSetu
 let runner;
 let previous;
 const waitForDesktop = payload.prepareOnly || payload.desktopProbe?.prepared;
+const miniMax = payload.accounts?.find(a => a.domesticPreset === 'minimax-code' || a.id === 'minimax-code');
 for (const file of files) {
   if (!fs.existsSync(file)) continue;
   const mod = await import(pathToFileURL(file).href).catch(() => null);
@@ -339,9 +341,8 @@ for (const file of files) {
     if (typeof mod.runRemoteCheckinOnHost === 'function') previous ??= mod;
     continue;
   }
-  // A staged 1.4.16 runner can discover MiniMax but cannot retry an unconfirmed claim.
-  if (payload.accounts?.some(a => a.domesticPreset === 'minimax-code' || a.id === 'minimax-code') &&
-      !mod.miniMaxClaimWindow && typeof mod.runRemoteCheckinOnHost === 'function') {
+  // Prefer a runner with manual recovery over a cached copy from 1.4.17 or earlier.
+  if (miniMax && !mod.supportsMiniMaxManualRetry && typeof mod.runRemoteCheckinOnHost === 'function') {
     if (!desktop || mod.supportsTraeDesktopWait) previous ??= mod;
     continue;
   }
@@ -369,6 +370,10 @@ for (const file of files) {
   // A running bridge can still handle a direct claim during a rolling upgrade.
   if (!runner || mod.supportsTraeColdStart) runner = mod;
 }
+// A desktop setup can succeed on a 1.4.17 runner. Request a current copy
+// before executing any account, so a retry cannot replay a submitted claim.
+if (!runner && miniMax && payload.mode === 'claim' && (!miniMax.nativeLogin || previous?.hasNativeCheckinLogin))
+  return { needsRuntime: true };
 // A startup request is read-only with respect to credits, even for an older
 // runner, a stale account catalog, or an incorrect client platform hint.
 if (!runner && previous && (!payload.prepareOnly || payload.allowPrevious)) runner = previous;
@@ -702,6 +707,16 @@ export function mergeHostCheckinRecords(
   return [...byId.values()];
 }
 
+export function miniMaxConfirmation(rec: AccountCheckinRecord) {
+  if (rec.providerKind !== "minimax") return {};
+  return {
+    checkedAt: rec.checkedAt,
+    miniMaxRetryAt: rec.miniMaxRetryAt,
+    miniMaxManualRetryAt: rec.miniMaxManualRetryAt,
+    message: rec.status === "error" ? (rec.miniMaxClaimMessage ?? rec.message) : undefined,
+  };
+}
+
 function addSeed(
   seed: Record<string, CheckinDedupSeedEntry>,
   rec: AccountCheckinRecord,
@@ -718,9 +733,7 @@ function addSeed(
         dayKey,
         awaitingConfirmation: true,
         hostLabel,
-        ...(rec.providerKind === "minimax"
-          ? { checkedAt: rec.checkedAt, miniMaxRetryAt: rec.miniMaxRetryAt }
-          : {}),
+        ...miniMaxConfirmation(rec),
       };
     }
     return;
@@ -811,6 +824,7 @@ export async function runRemoteHostCheckinViaPaseoClient(
     completedByDedupKey?: Record<string, CheckinDedupSeedEntry>;
     desktopProbe?: DesktopPreparation;
     desktopRequestId?: string;
+    deferRuntime?: boolean;
     ensureRuntime?: () => Promise<void>;
   },
 ): Promise<FleetAccountCheckinEntry[]> {
@@ -823,15 +837,7 @@ export async function runRemoteHostCheckinViaPaseoClient(
   const manualFleet = manualDesktopSweep(opts, mode, targets);
   const desktopProbe = manualFleet ? opts.desktopProbe : undefined;
   prioritizeManualDesktop(targets, manualFleet);
-  let stageError: unknown = null;
-  if (opts.ensureRuntime && !opts.replicaOf && !desktopProbe) {
-    try {
-      await opts.ensureRuntime();
-    } catch (err) {
-      // Do not abort before checking if the target already has plugin/runtime remote-checkin.mjs.
-      stageError = err;
-    }
-  }
+  const stage = opts.replicaOf || desktopProbe ? undefined : opts.ensureRuntime;
 
   const client = getPaseoClient(opts.serverId);
   const defaultTimeout = opts.providerId ? 35_000 : 65_000;
@@ -856,7 +862,39 @@ export async function runRemoteHostCheckinViaPaseoClient(
       : {}),
   };
 
-  const result = await sendRemoteCheckin(client, payload, manualFleet ? 300_000 : defaultTimeout, stageError);
+  return runWithCurrentCheckinRuntime(
+    (error) => sendRemoteCheckin(client, payload, manualFleet ? 300_000 : defaultTimeout, error),
+    stage,
+    opts.deferRuntime,
+  );
+}
+
+async function runWithCurrentCheckinRuntime(
+  invoke: (stageError?: unknown) => Promise<unknown>,
+  stage?: () => Promise<void>,
+  deferRuntime?: boolean,
+) {
+  // A staging failure is non-fatal if the installed copy is current.
+  let stageError: unknown;
+  if (stage && !deferRuntime) {
+    try {
+      await stage();
+    } catch (err) {
+      stageError = err;
+    }
+  }
+  const missing = z.object({ needsRuntime: z.literal(true) });
+  let result = await invoke(stageError);
+  if (missing.safeParse(result).success && deferRuntime && stage) {
+    await stage();
+    result = await invoke();
+  }
+  if (missing.safeParse(result).success) {
+    throw (
+      stageError ??
+      new Error("Update Provider Accounts on the target host to retry MiniMax check-in.")
+    );
+  }
   return RemoteCheckinResultArraySchema.parse(result);
 }
 
@@ -1221,7 +1259,8 @@ async function runRemoteFleetAccounts(
       dayKey,
       timezone,
       completedByDedupKey: dedupSeed,
-      ensureRuntime: desktop && desktop.status !== "error" ? undefined : () => opts.ensureRuntime(hostItem.serverId),
+      deferRuntime: desktop && desktop.status !== "error",
+      ensureRuntime: () => opts.ensureRuntime(hostItem.serverId),
     });
   };
   try {

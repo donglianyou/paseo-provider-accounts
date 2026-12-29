@@ -25,9 +25,13 @@ check-in panel to see each detected account and its individual action.
 The plugin reads the login on that PC and saves only the check-in result.
 
 Sign in to MiniMax Code with OAuth. API keys cannot claim rewards.
-If a submission remains unconfirmed, the plugin checks today's status again.
-After five minutes, a scheduled or manual run can retry once if MiniMax still
-shows the reward as available. Refreshing the panel never submits a claim.
+The plugin counts the reward only after MiniMax confirms today’s check-in.
+If confirmation fails, the panel shows the reason and when you can retry.
+After five minutes, a scheduled run can retry once. You can still use **Retry**
+or **Check in all hosts** after that, including for unconfirmed attempts saved
+by 1.4.17. Each retry checks that the reward is still available. Unconfirmed
+submissions are spaced at least five minutes apart. Refreshing the panel
+only checks the status.
 
 If WorkBuddy protects the desktop login and there is no matching receipt for
 today, sign in once to the standalone CodeBuddy CLI on the same PC with

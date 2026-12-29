@@ -27,19 +27,20 @@ export interface RemoteCheckinDeps {
   desktopExec?: DesktopExec;
 }
 
-export function miniMaxDayReward(
-  day: Record<string, unknown>,
-): Pick<AccountCheckinRecord, "rewardAmount" | "rewardUnit" | "streakDays">;
+export function runMiniMaxSignIn(
+  ctx: import("./checkin-utils").CheckinExecutionContext,
+  dedupKey: string,
+  accountInfo: { balance?: number; userId?: string },
+  signIn: (action: "claim" | "status") => Promise<RemoteCheckinHttpResponse>,
+  readBalance: () => Promise<number | undefined>,
+): Promise<AccountCheckinRecord>;
 
-export function confirmMiniMaxDay(
-  readStatus: () => Promise<RemoteCheckinHttpResponse>,
-  deps?: import("./checkin-utils").CheckinProviderDeps,
-): Promise<ReturnType<typeof miniMaxDayReward> | null>;
+export const supportsMiniMaxManualRetry: true;
 
 export function miniMaxClaimWindow(
   ctx: import("./checkin-utils").CheckinExecutionContext,
   key: string,
-): { wait: boolean; miniMaxRetryAt: string | null };
+): { wait: boolean; miniMaxRetryAt: string | null; miniMaxManualRetryAt?: string };
 
 export function nativeLoginPaused(
   account: import("../shared/remote-checkin").MinimalCheckinAccount,

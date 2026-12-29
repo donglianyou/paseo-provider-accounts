@@ -120,7 +120,11 @@ describe("CheckinManager", () => {
               ],
             });
           if (url.includes("/signin/status"))
-            return json({ data: { days: [{ is_today: true, status: 2, points: 100 }] } });
+            return json({
+              data: {
+                days: [{ is_today: true, status: calls.includes("mm") ? 3 : 2, points: 100 }],
+              },
+            });
           if (url.includes("/signin/claim")) {
             calls.push("mm");
             return json({ data: { claim_result: 1, points: 100 } });
@@ -217,6 +221,83 @@ describe("CheckinManager", () => {
         expect(result).toMatchObject([{ status: "claimed", verified: true, rewardAmount: 400 }]);
         expect(await manual()).toMatchObject([{ status: "already_checked_in" }]);
         expect(submissions).toBe(2);
+      } finally {
+        await manager.dispose();
+      }
+    },
+  );
+
+  test.each(["fleet", "account"])(
+    "Windows MiniMax restores a 1.4.17 receipt and confirms a manual %s retry only once",
+    async (mode) => {
+      const home = await makeTempHome();
+      const now = () => new Date("2026-12-29T09:30:00Z");
+      const id = "cli-minimax-code";
+      const dir = path.join(home, "plugin-data", "provider-accounts");
+      await mkdir(dir, { recursive: true });
+      await mkdir(path.join(home, ".minimax"));
+      await writeFile(
+        path.join(home, ".minimax", "auth.json"),
+        JSON.stringify({ accessToken: "fixture" }),
+      );
+      const saved = {
+        providerId: id,
+        providerKind: "minimax",
+        dayKey: "2026-12-29",
+        checkedAt: "2026-12-29T08:00:00.000Z",
+        status: "error",
+        awaitingConfirmation: true,
+        miniMaxRetryAt: null,
+        dedupKey: "minimax:cn:42",
+      };
+      await writeFile(path.join(dir, "checkin-remote.json"), JSON.stringify({ [id]: saved }));
+      const paseo = makeFakePaseo();
+      const calls: string[] = [];
+      const manager = new CheckinManager({
+        paseoHome: () => home,
+        now,
+        listAccounts: async () => makeListed([]),
+        providerDeps: {
+          homedir: () => home,
+          platform: "win32",
+          env: {},
+          now,
+          httpRequest: async ({ url }) => {
+            let body: unknown = {};
+            if (url.includes("/user/info")) body = { data: { userInfo: { realUserID: "42" } } };
+            if (url.includes("/signin/claim")) {
+              calls.push("claim");
+              body = { data: { claim_result: 1, points: 400 } };
+            }
+            if (url.includes("/signin/status")) {
+              calls.push("status");
+              body = {
+                data: {
+                  days: [{ is_today: true, status: calls.includes("claim") ? 3 : 2, points: 400 }],
+                },
+              };
+            }
+            return { status: 200, body, rawText: "", isChallenge: false };
+          },
+        },
+      });
+      const run = () =>
+        manager.runCheckin(paseo, {
+          force: true,
+          mode: "claim",
+          ...(mode === "account" ? { provider: id } : {}),
+        });
+      try {
+        await manager.runScheduledTick();
+        await manager.runCheckin(paseo, { mode: "inspect", force: true });
+        expect(calls).toEqual(["status", "status"]);
+        const [first, second] = await Promise.all([run(), run()]);
+        expect(first.results).toMatchObject([
+          { status: "claimed", verified: true, rewardAmount: 400 },
+        ]);
+        expect(second.state.records[id]?.status).toBe("claimed");
+        expect(calls).toEqual(["status", "status", "status", "claim", "status"]);
+        expect((await manager.getState()).records[id]?.awaitingConfirmation).toBeUndefined();
       } finally {
         await manager.dispose();
       }

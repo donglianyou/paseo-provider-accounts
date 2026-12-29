@@ -1,6 +1,12 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
+import type { Translate } from "./messages";
 import type { CheckinStateOutput, FleetAccountCheckinEntry } from "../shared/contracts";
-import { buildFleetCheckinOverview, deduplicateCheckinResults, desktopAttempt } from "./checkin-summary";
+import {
+  buildFleetCheckinOverview,
+  checkinNotice,
+  deduplicateCheckinResults,
+  desktopAttempt,
+} from "./checkin-summary";
 import type { FleetCheckinHostCatalog, FleetHostEntryLike } from "./remote-checkin";
 
 function makeState(overrides: Partial<CheckinStateOutput> = {}): CheckinStateOutput {
@@ -20,6 +26,55 @@ function makeState(overrides: Partial<CheckinStateOutput> = {}): CheckinStateOut
 }
 
 describe("buildFleetCheckinOverview", () => {
+  test("an unconfirmed Windows MiniMax login shows the reason and can retry on its online host", () => {
+    const dayKey = "2026-12-14";
+    const record: FleetAccountCheckinEntry = {
+      providerId: "cli-minimax-code",
+      providerKind: "minimax",
+      dedupKey: "minimax:cn:42",
+      status: "error",
+      dayKey,
+      checkedAt: dayKey + "T09:23:31Z",
+      awaitingConfirmation: true,
+      miniMaxRetryAt: null,
+      message: "MiniMax claim HTTP 503 · try later",
+    };
+    const overview = (status: string) =>
+      buildFleetCheckinOverview({
+        todayKey: dayKey,
+        pluginHostId: "source",
+        hosts: [{ serverId: "low", label: "Low", status }],
+        fleetCatalog: [],
+        state: makeState({
+          fleetHosts: {
+            low: {
+              serverId: "low",
+              hostLabel: "Low",
+              dayKey,
+              checkedAt: record.checkedAt,
+              status: "ok",
+              records: [record],
+            },
+          },
+        }),
+      });
+    const online = overview("online");
+    expect(online.doneAgents).toBe(0);
+    expect(online.accounts[0]?.claimTarget).toEqual({
+      serverId: "low",
+      providerId: "cli-minimax-code",
+    });
+    expect(overview("offline").accounts[0]?.claimTarget).toBeUndefined();
+    const t = vi.fn<Translate>().mockReturnValue("retry");
+    expect(checkinNotice(record, t)?.detail).toContain("HTTP 503");
+    expect(t).toHaveBeenCalledWith("checkin.miniMaxRetry");
+    record.miniMaxManualRetryAt = "2099-12-14T09:28:31Z";
+    expect(checkinNotice(record, t)?.detail).toContain("try later");
+    expect(t).toHaveBeenCalledWith("checkin.miniMaxRetryAfter", { time: expect.any(String) });
+    record.providerKind = "trae-cn";
+    expect(checkinNotice(record, t)?.detail).toBeNull();
+  });
+
   test("standalone Windows receipts remain actionable alongside an unrelated catalog entry", () => {
     const todayKey = "2026-12-14";
     const base = {

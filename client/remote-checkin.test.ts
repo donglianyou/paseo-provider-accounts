@@ -556,6 +556,14 @@ describe("remote check-in client & standalone runner", () => {
         "export function hasNativeCheckinLogin() { return true; } export function runRemoteCheckinOnHost() { return []; }",
       );
       expect(await native()).toMatchObject(expected);
+      // 1.4.17 exposes the original retry window but stops forever after it.
+      const old = [
+        "export function hasNativeCheckinLogin() { return true; }",
+        "export function miniMaxClaimWindow() {}",
+        "export function runRemoteCheckinOnHost() { return []; }",
+      ].join("\n");
+      await writeFile(path.join(runtime, "remote-checkin.mjs"), old);
+      expect(await native()).toMatchObject(expected);
       const installed = path.join(home, "current");
       await mkdir(path.join(installed, "server"), { recursive: true });
       await writeFile(path.join(home, "config.json"), JSON.stringify({
@@ -1144,6 +1152,98 @@ describe("remote check-in client & standalone runner", () => {
     if (shared) expect(events).toContain("low-inspect");
     expect(result.allResults).toHaveLength(2);
     expect(result.hosts.map(host => host.records.length)).toEqual([1, 1]);
+  });
+
+  test("a desktop-ready Windows host upgrades its 1.4.17 runner before a MiniMax fleet claim", async () => {
+    const home = await makeTempDir("minimax-upgrade-");
+    const runtime = path.join(home, "plugin-data", "provider-accounts", "runtime");
+    await mkdir(runtime, { recursive: true });
+    const runner = path.join(runtime, "remote-checkin.mjs");
+    const providers = {
+      "desktop-trae-cn": {
+        enabled: true,
+        extends: "acp",
+        command: ["node.exe"],
+        env: { PASEO_ACP_PRESET: "custom-acp" },
+      },
+    };
+    const config = {
+      providers,
+      plugins: { "provider-accounts": { enabled: true, path: "C:\\plugin" } },
+    };
+    await writeFile(
+      path.join(home, "config.json"),
+      JSON.stringify({ ...config, agents: { providers } }),
+    );
+    await writeFile(
+      runner,
+      [
+        "export const supportsTraeDesktopWait = true, supportsTraeDesktopSession = true;",
+        "export function prepareTraeProbe() { return { waitingForTrae: false }; }",
+        "export function hasNativeCheckinLogin() {}",
+        "export function miniMaxClaimWindow() {}",
+        "export function runRemoteCheckinOnHost(_, payload) {",
+        " if (payload.accounts.some(a => a.id === 'cli-minimax-code')) throw Error('legacy MiniMax');",
+        " return [{ providerId: 'desktop-trae-cn', status: 'claimed', dayKey: payload.dayKey,",
+        "   checkedAt: new Date().toISOString(), rewardAmount: 50 }];",
+        "}",
+      ].join("\n"),
+    );
+    mockClient.config.get.mockResolvedValue({ config });
+    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+    let entry: { provider: string; error: string } | null = null;
+    mockClient.config.patch.mockImplementation(
+      async (change: {
+        providers?: Record<string, { command: string[]; env: Record<string, string> }>;
+      }) => {
+        for (const [provider, item] of Object.entries(change.providers ?? {})) {
+          const args = item.command.slice(1);
+          args[args.length - 1] =
+            "Object.defineProperty(process,'platform',{value:'win32'});" + args.at(-1);
+          const result = spawnSync(process.execPath, args, {
+            env: { ...item.env, HOME: home, USERPROFILE: home, PASEO_HOME: home },
+            encoding: "utf8",
+            timeout: 5000,
+          });
+          entry = { provider, error: result.stderr };
+        }
+      },
+    );
+    mockClient.providers.snapshot.mockImplementation(async () => ({
+      entries: entry ? [entry] : [],
+    }));
+    const stage = vi.fn(async () => {
+      await writeFile(
+        runner,
+        [
+          "export const supportsMiniMaxManualRetry = true;",
+          "export function hasNativeCheckinLogin() {}",
+          "export function runRemoteCheckinOnHost(_, payload) {",
+          " if (payload.manualFleet || payload.scheduledBy || payload.mode !== 'claim') throw Error('wrong mode');",
+          " return [{ providerId: 'cli-minimax-code', status: 'claimed', dayKey: payload.dayKey,",
+          "   checkedAt: new Date().toISOString(), rewardAmount: 400 }];",
+          "}",
+        ].join("\n"),
+      );
+    });
+    const result = await runFleetCheckin({
+      hosts: [{ serverId: "low", label: "Low", status: "online" }],
+      pluginHostId: "source",
+      pluginHostLabel: "Source",
+      activeHostId: "source",
+      activeHostAccounts: [],
+      currentState: null,
+      mode: "claim",
+      listLocalAccounts: vi.fn(),
+      runLocalCheckin: vi.fn(),
+      ensureRuntime: stage,
+    });
+    expect(result.hosts[0]?.status, result.hosts[0]?.error).toBe("ok");
+    expect(stage).toHaveBeenCalledExactlyOnceWith("low");
+    expect(result.allResults.map((r) => r.providerId)).toEqual([
+      "desktop-trae-cn",
+      "cli-minimax-code",
+    ]);
   });
 
   test("manual startup ignores offline and disabled desktop hosts", async () => {
@@ -2297,6 +2397,69 @@ test("TRAE inspection reuses a single status for aliases, then claims once per u
   expect([reads, claims]).toEqual([4, 3]);
 });
 
+test("MiniMax preserves the latest manual cooldown and diagnostic across stale hosts", () => {
+  const dayKey = "2026-12-29";
+  const dedupKey = "minimax:cn:42";
+  const submitted: FleetAccountCheckinEntry = {
+    providerId: "cli-minimax-code",
+    providerKind: "minimax",
+    status: "error",
+    dayKey,
+    dedupKey,
+    checkedAt: dayKey + "T06:10:00.000Z",
+    awaitingConfirmation: true,
+    miniMaxRetryAt: null,
+    miniMaxManualRetryAt: dayKey + "T06:15:00.000Z",
+    message: "MiniMax claim HTTP 503 · temporarily unavailable",
+  };
+  const stale = {
+    ...submitted,
+    checkedAt: dayKey + "T06:11:00.000Z",
+    miniMaxManualRetryAt: undefined,
+    message: "MiniMax has not confirmed today's reward. Check the status again later.",
+  };
+  const merged = mergeHostCheckinRecords([submitted], [stale], dayKey, "inspect");
+  expect(merged[0]?.miniMaxManualRetryAt).toBe(submitted.miniMaxManualRetryAt);
+  expect(merged[0]?.message).toBe(submitted.message);
+  const oldClaim = {
+    ...stale,
+    status: "claimed" as const,
+    balanceBefore: 0,
+    balanceAfter: 0,
+    awaitingConfirmation: undefined,
+    miniMaxRetryAt: undefined,
+    checkedAt: dayKey + "T06:00:00.000Z",
+  };
+  const recovered = mergeHostCheckinRecords([oldClaim], [submitted], dayKey, "claim");
+  expect(recovered[0]?.miniMaxRetryAt).toBeNull();
+  expect(recovered[0]?.miniMaxManualRetryAt).toBe(submitted.miniMaxManualRetryAt);
+  const state: CheckinStateOutput = {
+    enabled: true,
+    scheduleTime: "10:05",
+    timezone: "Asia/Shanghai",
+    todayKey: dayKey,
+    lastSweepAt: null,
+    nextRunAt: null,
+    disabledAccountIds: [],
+    records: { mm: stale },
+    fleetHosts: {
+      low: {
+        serverId: "low",
+        hostLabel: "Low",
+        status: "ok",
+        checkedAt: submitted.checkedAt,
+        dayKey,
+        records: [submitted],
+      },
+    },
+  };
+  const seed = buildDedupSeedFromState(state, "source", "Source");
+  expect(seed[dedupKey]).toMatchObject({
+    miniMaxManualRetryAt: submitted.miniMaxManualRetryAt,
+    message: submitted.message,
+  });
+});
+
 test("a stale MiniMax panel after submission is rechecked without another claim", async () => {
   const { runRemoteCheckinOnHost } = await import("../server/remote-checkin.mjs");
   const home = await makeTempDir("checkin-confirm-");
@@ -2339,7 +2502,7 @@ test("a stale MiniMax panel after submission is rechecked without another claim"
 });
 
 test.each(["lost", "rejected"])(
-  "a legacy MiniMax receipt allows one retry on Windows with a stale fleet snapshot (%s)",
+  "a legacy MiniMax receipt allows one automatic retry and a manual recovery on Windows (%s)",
   async (outcome) => {
     const { runRemoteCheckinOnHost } = await import("../server/remote-checkin.mjs");
     const home = await makeTempDir("minimax-retry-");
@@ -2414,16 +2577,36 @@ test.each(["lost", "rejected"])(
     await runRemoteCheckinOnHost(home, { ...payload, mode: "inspect" }, deps);
     expect(claims).toBe(0);
     const retry = await runRemoteCheckinOnHost(home, { ...payload, scheduledBy: "source" }, deps);
-    expect(retry).toMatchObject([{ status: "error", awaitingConfirmation: true }]);
+    const reason = outcome === "lost" ? "connection lost" : "try later";
+    expect(retry).toMatchObject([
+      {
+        status: "error",
+        awaitingConfirmation: true,
+        miniMaxRetryAt: null,
+        miniMaxManualRetryAt: "2026-12-29T03:10:00.000Z",
+        message: expect.stringContaining(reason),
+      },
+    ]);
     expect(claims).toBe(1);
     time += 60 * 60_000;
     status = 0;
     expect(await run()).toMatchObject([{ awaitingConfirmation: true, miniMaxRetryAt: null }]);
     status = 2;
-    await run();
+    await runRemoteCheckinOnHost(home, { ...payload, scheduledBy: "source" }, deps);
+    const [inspection] = await runRemoteCheckinOnHost(home, { ...payload, mode: "inspect" }, deps);
+    expect(inspection?.message).toContain(reason);
+    expect(claims).toBe(1);
+    const click = () =>
+      runRemoteCheckinOnHost(home, { ...payload, mode: "claim", manualFleet: true }, deps);
+    const [[attempt]] = await Promise.all([click(), click()]);
+    expect(attempt?.miniMaxManualRetryAt).toBe("2026-12-29T04:10:00.000Z");
+    expect(claims).toBe(2);
+    time += 4 * 60_000;
+    expect((await click())[0]?.miniMaxManualRetryAt).toBe(attempt?.miniMaxManualRetryAt);
+    expect(claims).toBe(2);
     status = 3;
     expect(await run()).toMatchObject([{ status: "already_checked_in", rewardAmount: 400 }]);
-    expect(claims).toBe(1);
+    expect(claims).toBe(2);
   },
 );
 
