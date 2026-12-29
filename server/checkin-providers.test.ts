@@ -989,6 +989,59 @@ test("MiniMax confirms today's status when the balance does not move and ignores
   expect(claims).toBe(1);
 });
 
+test.each(["local", "remote"])(
+  "MiniMax %s confirms a delayed reward after a lost response",
+  async (runner) => {
+    const home = await makeTempDir("minimax-late-");
+    await mkdir(path.join(home, ".minimax"));
+    await writeFile(
+      path.join(home, ".minimax", "auth.json"),
+      JSON.stringify({ accessToken: "fixture" }),
+    );
+    const account = makeAccount({ id: "minimax-code", domesticPreset: "minimax-code" });
+    let submitted = 0;
+    let settled = false;
+    const deps = {
+      homedir: () => home,
+      platform: "win32" as const,
+      sleep: async () => {
+        settled = true;
+      },
+      httpRequest: async ({ url }: { url: string }) => {
+        if (url.includes("/user/info")) return okJson({ data: { userInfo: { realUserID: "42" } } });
+        if (url.includes("/signin/claim")) {
+          submitted++;
+          throw Error("connection lost");
+        }
+        if (url.includes("/signin/status"))
+          return okJson({
+            data: {
+              days: [{ is_today: true, status: settled ? 3 : 2, points: 400, bonus_points: 100 }],
+            },
+          });
+        return okJson({});
+      },
+    };
+    const dayKey = "2026-12-29";
+    const result =
+      runner === "local"
+        ? await executeAccountCheckin({
+            account,
+            config: {},
+            dayKey,
+            timezone: "Asia/Shanghai",
+            deps,
+          })
+        : (await runRemoteCheckin({ accounts: [{ ...account }], dayKey }, deps))[0];
+    expect(result).toMatchObject({
+      status: "already_checked_in",
+      dedupKey: "minimax:cn:42",
+      rewardAmount: 500,
+    });
+    expect(submitted).toBe(1);
+  },
+);
+
 test("TRAE reconciles a lost claim response once without resubmitting", async () => {
   const home = await makeTempDir("checkin-trae-");
   const storage = path.join(home, "storage.json");

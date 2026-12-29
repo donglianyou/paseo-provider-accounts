@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
+import { confirmMiniMaxDay, miniMaxClaimWindow, miniMaxDayReward } from "./remote-checkin.mjs";
 import { parseSimpleYaml } from "./simple-yaml";
 import type { AccountCheckinRecord } from "../shared/contracts";
 import { asStringRecord } from "./accounts";
@@ -477,22 +478,21 @@ export async function executeMiniMaxCheckin(
     const statusData = asRow(statusBody.data);
     const days = Array.isArray(statusData.days) ? statusData.days.map(asRow) : [];
 
+    const alreadyDay = days.find((d) => d.is_today === true && asNumber(d.status) === 3);
+    if (alreadyDay) {
+      return makeRecord(ctx, "minimax", "already_checked_in", {
+        dedupKey,
+        ...balanceSameFields,
+        ...miniMaxDayReward(alreadyDay),
+        message: "Already checked in today.",
+      });
+    }
     const claimableDay = days.find((d) => d.is_today === true && asNumber(d.status) === 2);
-
     if (!claimableDay) {
-      const alreadyDay = days.find((d) => d.is_today === true && asNumber(d.status) === 3);
-      if (alreadyDay) {
-        const points = asNumber(alreadyDay.points);
-        const bonus = asNumber(alreadyDay.bonus_points);
-        const total =
-          points !== undefined || bonus !== undefined ? (points ?? 0) + (bonus ?? 0) : undefined;
-        const streakDays = asNonNegativeInt(alreadyDay.day_no);
-        return makeRecord(ctx, "minimax", "already_checked_in", {
+      if (ctx.completedByDedupKey?.get(dedupKey)?.awaitingConfirmation) {
+        return makeRecord(ctx, "minimax", "error", {
           dedupKey,
-          ...balanceSameFields,
-          ...(total !== undefined ? { rewardAmount: total, rewardUnit: "credits" } : {}),
-          ...(streakDays !== undefined ? { streakDays } : {}),
-          message: "Already checked in today.",
+          message: "MiniMax did not return today's check-in status.",
         });
       }
       return makeRecord(ctx, "minimax", "no_campaign", {
@@ -502,8 +502,7 @@ export async function executeMiniMaxCheckin(
       });
     }
 
-    // A positive claim response followed by a stale panel must never cause
-    // another submission. Keep querying until the provider confirms the day.
+    const claimWindow = miniMaxClaimWindow(ctx, dedupKey);
     const awaiting = () => ({
       ...makeRecord(ctx, "minimax", "error", {
         dedupKey,
@@ -511,20 +510,15 @@ export async function executeMiniMaxCheckin(
         message: "MiniMax has not confirmed today's reward. Check the status again later.",
       }),
       awaitingConfirmation: true,
+      miniMaxRetryAt: claimWindow.miniMaxRetryAt,
     });
-    if (ctx.completedByDedupKey?.get(dedupKey)?.awaitingConfirmation) return awaiting();
+    if (claimWindow.wait) return awaiting();
 
     if (inspectOnly) {
-      const points = asNumber(claimableDay.points);
-      const bonus = asNumber(claimableDay.bonus_points);
-      const expectedReward =
-        points !== undefined || bonus !== undefined ? (points ?? 0) + (bonus ?? 0) : undefined;
-      const streakDays = asNonNegativeInt(claimableDay.day_no);
       return makeRecord(ctx, "minimax", "pending", {
         dedupKey,
         ...balanceSameFields,
-        ...(expectedReward !== undefined ? { rewardAmount: expectedReward, rewardUnit: "credits" } : {}),
-        ...(streakDays !== undefined ? { streakDays } : {}),
+        ...miniMaxDayReward(claimableDay),
         message: "Ready to claim today's check-in.",
       });
     }
@@ -536,8 +530,26 @@ export async function executeMiniMaxCheckin(
         message: "Could not verify the MiniMax account. Please sign in again.",
       });
     }
+    const claimError = (message: string) => {
+      const error = makeRecord(ctx, "minimax", "error", {
+        dedupKey,
+        ...balanceSameFields,
+        message,
+      });
+      return claimWindow.miniMaxRetryAt === null
+        ? { ...error, awaitingConfirmation: true, miniMaxRetryAt: null }
+        : error;
+    };
     const claimRes = await signIn("claim").catch(() => null);
-    if (!claimRes) return awaiting();
+    if (!claimRes || (!claimRes.isChallenge && claimRes.status >= 500)) {
+      const confirmed = await confirmMiniMaxDay(readStatus, ctx.deps);
+      if (!confirmed) return awaiting();
+      return makeRecord(ctx, "minimax", "already_checked_in", {
+        dedupKey,
+        ...confirmed,
+        message: "Already checked in today.",
+      });
+    }
     if (claimRes.isChallenge) {
       return makeRecord(ctx, "minimax", "blocked", {
         dedupKey,
@@ -568,13 +580,10 @@ export async function executeMiniMaxCheckin(
       claimRes.status >= 300 ||
       (claimRespCode !== undefined && claimRespCode !== 0)
     ) {
-      return makeRecord(ctx, "minimax", "error", {
-        dedupKey,
-        ...balanceSameFields,
-        message:
-          sanitizeMessage(claimMsg) ??
+      return claimError(
+        sanitizeMessage(claimMsg) ??
           `MiniMax check-in failed (HTTP ${claimRes.status}${claimRespCode !== undefined ? `, code ${claimRespCode}` : ""}).`,
-      });
+      );
     }
 
     const claimData = asRow(claimBody.data);
@@ -597,12 +606,10 @@ export async function executeMiniMaxCheckin(
       });
     }
     if (claimResult !== undefined && claimResult !== 1) {
-      return makeRecord(ctx, "minimax", "error", {
-        dedupKey,
-        ...balanceSameFields,
-        message:
-          sanitizeMessage(claimMsg) ?? `MiniMax check-in returned unexpected result (${claimResult}).`,
-      });
+      return claimError(
+        sanitizeMessage(claimMsg) ??
+          `MiniMax check-in returned unexpected result (${claimResult}).`,
+      );
     }
 
     const balanceAfter = await readBalanceAfterClaim(
@@ -617,19 +624,7 @@ export async function executeMiniMaxCheckin(
       balanceAfter === undefined ||
       balanceAfter <= balanceBefore
     ) {
-      const check = await readStatus().catch(() => null);
-      if (!check) return awaiting();
-      const body = asRow(check.body);
-      const code = asRow(body.base_resp).status_code;
-      const updated = asRow(body.data).days;
-      const confirmed =
-        !check.isChallenge &&
-        check.status >= 200 &&
-        check.status < 300 &&
-        (code === undefined || asNumber(code) === 0) &&
-        Array.isArray(updated) &&
-        updated.map(asRow).some((day) => day.is_today === true && asNumber(day.status) === 3);
-      if (!confirmed) return awaiting();
+      if (!(await confirmMiniMaxDay(readStatus, ctx.deps))) return awaiting();
     }
     const derivedReward =
       rewardAmount ??

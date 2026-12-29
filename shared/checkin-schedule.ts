@@ -33,8 +33,35 @@ export function needsConfirmation(record: AccountCheckinRecord): boolean {
   );
 }
 
+export function preferConfirmation(
+  previous:
+    | (Pick<AccountCheckinRecord, "awaitingConfirmation" | "miniMaxRetryAt"> & {
+        checkedAt?: string;
+      })
+    | undefined,
+  next: AccountCheckinRecord,
+): boolean {
+  if (!previous) return true;
+  if (next.providerKind !== "minimax" || !previous.awaitingConfirmation) return false;
+  if (previous.miniMaxRetryAt === null) return false;
+  return next.miniMaxRetryAt === null || next.checkedAt > (previous.checkedAt ?? "");
+}
+
 export function isTraeBusy(message: string | undefined): boolean {
   return /^(?:当前)?参与用户(?:太多|过多)[，,\s]*请稍后再试[。！!]?$/u.test(message?.trim() ?? "");
+}
+
+function skipMiniMaxRetry(record: AccountCheckinRecord, nowMs: number, scheduled: boolean) {
+  if (
+    record.providerKind !== "minimax" ||
+    !record.awaitingConfirmation ||
+    record.miniMaxRetryAt === null
+  )
+    return undefined;
+  const retryAt = record.miniMaxRetryAt
+    ? Date.parse(record.miniMaxRetryAt)
+    : Date.parse(record.checkedAt) + 5 * 60_000;
+  return scheduled && nowMs < retryAt;
 }
 
 export function shouldSkipCheckin(
@@ -45,12 +72,18 @@ export function shouldSkipCheckin(
 ): boolean {
   if (!record || record.dayKey !== todayKey || record.status === "pending") return false;
   if (isUnverifiedCheckin(record)) return false;
+  const skipRetry = skipMiniMaxRetry(record, nowMs, scheduled);
+  if (skipRetry !== undefined) return skipRetry;
   const age = nowMs - Date.parse(record.checkedAt);
   if (record.status === "claimed" || record.status === "already_checked_in") {
     // A provider slot can switch logins. Periodically resolve its identity again.
     // The executor still reuses today's receipt for the same account.
     return !scheduled || !record.dedupKey || (age >= 0 && age < RETRY_COOLDOWN_MS);
   }
+  return skipFailedCheckin(record, age, scheduled);
+}
+
+function skipFailedCheckin(record: AccountCheckinRecord, age: number, scheduled: boolean): boolean {
   // Older versions saved transient TRAE congestion as a device restriction.
   if (
     record.status === "blocked" &&
@@ -75,6 +108,12 @@ export function mergeCheckinRecord(
   if (!previous || previous.dayKey !== todayKey || previous.dedupKey !== next.dedupKey) return next;
   // A failed refresh cannot prove that an earlier submission was rejected.
   if (needsConfirmation(previous) && next.status === "error") {
+    if (
+      previous.providerKind === "minimax" &&
+      (previous.miniMaxRetryAt === null || next.miniMaxRetryAt === undefined)
+    ) {
+      return { ...next, awaitingConfirmation: true, miniMaxRetryAt: previous.miniMaxRetryAt };
+    }
     return { ...next, awaitingConfirmation: true };
   }
   if (previous.status !== "claimed" || isUnverifiedCheckin(previous)) return next;

@@ -12,6 +12,7 @@ import {
   isTraeBusy,
   mergeCheckinRecord,
   needsConfirmation,
+  preferConfirmation,
   isUnverifiedCheckin,
   shouldSkipCheckin,
 } from "../shared/checkin-schedule";
@@ -665,7 +666,7 @@ export class CheckinManager {
         for (const rec of records) {
           if (rec.dayKey !== todayKey || !rec.dedupKey) continue;
           if (needsConfirmation(rec)) {
-            if (!completedByDedupKey.has(rec.dedupKey)) {
+            if (preferConfirmation(completedByDedupKey.get(rec.dedupKey), rec)) {
               completedByDedupKey.set(rec.dedupKey, {
                 ...rec,
                 status: "error",

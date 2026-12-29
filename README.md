@@ -18,14 +18,18 @@ Open **Accounts** from the Paseo sidebar or **Provider accounts and relays** fro
 
 ## WorkBuddy and MiniMax Code on Windows
 
-Provider Accounts 1.4.16 checks the Windows user's default WorkBuddy and
+Provider Accounts checks the Windows user's default WorkBuddy and
 MiniMax Code logins during scheduled runs, **Check in all hosts** and status
 refreshes. You can use these logins without adding a provider. Refresh the
 check-in panel to see each detected account and its individual action.
 The plugin reads the login on that PC and saves only the check-in result.
 
-Sign in to MiniMax Code with OAuth. API keys cannot claim rewards. If
-WorkBuddy protects the desktop login and there is no matching receipt for
+Sign in to MiniMax Code with OAuth. API keys cannot claim rewards.
+If a submission remains unconfirmed, the plugin checks today's status again.
+After five minutes, a scheduled or manual run can retry once if MiniMax still
+shows the reward as available. Refreshing the panel never submits a claim.
+
+If WorkBuddy protects the desktop login and there is no matching receipt for
 today, sign in once to the standalone CodeBuddy CLI on the same PC with
 the same personal account. The plugin checks the user ID before using it.
 An explicitly configured account takes precedence over automatic discovery.

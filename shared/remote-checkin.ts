@@ -2,6 +2,7 @@ import {
   isTraeBusy,
   mergeCheckinRecord,
   needsConfirmation,
+  preferConfirmation,
   isUnverifiedCheckin,
   shouldSkipCheckin,
   windowsLogins,
@@ -46,6 +47,7 @@ import {
 export interface CheckinDedupSeedEntry {
   status: AccountCheckinRecord["status"];
   awaitingConfirmation?: boolean;
+  miniMaxRetryAt?: string | null;
   checkedAt?: string;
   dayKey: string;
   rewardAmount?: number;
@@ -335,6 +337,12 @@ for (const file of files) {
   if (payload.accounts?.some(a => a.nativeLogin) && !mod.hasNativeCheckinLogin) {
     if (desktop && !mod.supportsTraeDesktopSession) continue;
     if (typeof mod.runRemoteCheckinOnHost === 'function') previous ??= mod;
+    continue;
+  }
+  // A staged 1.4.16 runner can discover MiniMax but cannot retry an unconfirmed claim.
+  if (payload.accounts?.some(a => a.domesticPreset === 'minimax-code' || a.id === 'minimax-code') &&
+      !mod.miniMaxClaimWindow && typeof mod.runRemoteCheckinOnHost === 'function') {
+    if (!desktop || mod.supportsTraeDesktopWait) previous ??= mod;
     continue;
   }
   // A 1.4.14 installation can launch the window, but cannot poll the
@@ -704,7 +712,17 @@ function addSeed(
   if (rec.dayKey !== dayKey || !rec.dedupKey) return;
   const key = rec.dedupKey;
   if (needsConfirmation(rec)) {
-    seed[key] ??= { status: "error", dayKey, awaitingConfirmation: true, hostLabel };
+    if (preferConfirmation(seed[key], rec)) {
+      seed[key] = {
+        status: "error",
+        dayKey,
+        awaitingConfirmation: true,
+        hostLabel,
+        ...(rec.providerKind === "minimax"
+          ? { checkedAt: rec.checkedAt, miniMaxRetryAt: rec.miniMaxRetryAt }
+          : {}),
+      };
+    }
     return;
   }
   if (isUnverifiedCheckin(rec)) return;

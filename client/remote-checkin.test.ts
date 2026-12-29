@@ -536,17 +536,26 @@ describe("remote check-in client & standalone runner", () => {
           plugins: { "provider-accounts": { path: process.cwd() } },
         },
       });
-      const native = await runRemoteHostCheckinViaPaseoClient({
-        ...opts,
-        mode: "claim",
-        accounts: await readRemoteCheckinAccounts("win"),
-        completedByDedupKey: {
-          "codebuddy:signed-in": { dayKey: rec.dayKey, status: "claimed", rewardAmount: 70 },
-        },
-      });
-      expect(native).toMatchObject([
+      const accounts = await readRemoteCheckinAccounts("win");
+      const native = () =>
+        runRemoteHostCheckinViaPaseoClient({
+          ...opts,
+          mode: "claim",
+          accounts,
+          completedByDedupKey: {
+            "codebuddy:signed-in": { dayKey: rec.dayKey, status: "claimed", rewardAmount: 70 },
+          },
+        });
+      const expected = [
         { providerId: "desktop-workbuddy", status: "already_checked_in", rewardAmount: 70 },
-      ]);
+      ];
+      expect(await native()).toMatchObject(expected);
+      // Simulate a 1.4.16 runner that recognizes native logins but has no recovery logic.
+      await writeFile(
+        path.join(runtime, "remote-checkin.mjs"),
+        "export function hasNativeCheckinLogin() { return true; } export function runRemoteCheckinOnHost() { return []; }",
+      );
+      expect(await native()).toMatchObject(expected);
       const installed = path.join(home, "current");
       await mkdir(path.join(installed, "server"), { recursive: true });
       await writeFile(path.join(home, "config.json"), JSON.stringify({
@@ -2328,6 +2337,95 @@ test("a stale MiniMax panel after submission is rechecked without another claim"
   expect((await run())[0]).toMatchObject({ status: "already_checked_in", rewardAmount: 400 });
   expect(claims).toBe(1);
 });
+
+test.each(["lost", "rejected"])(
+  "a legacy MiniMax receipt allows one retry on Windows with a stale fleet snapshot (%s)",
+  async (outcome) => {
+    const { runRemoteCheckinOnHost } = await import("../server/remote-checkin.mjs");
+    const home = await makeTempDir("minimax-retry-");
+    const dir = path.join(home, "plugin-data", "provider-accounts");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(home, "config.json"), "{}");
+    await mkdir(path.join(home, ".minimax"));
+    await writeFile(
+      path.join(home, ".minimax", "auth.json"),
+      JSON.stringify({ accessToken: "fixture" }),
+    );
+    const dayKey = "2026-12-29";
+    const id = "cli-minimax-code";
+    const legacy = {
+      providerId: id,
+      dayKey,
+      providerKind: "minimax",
+      dedupKey: "minimax:cn:42",
+      checkedAt: "2026-12-29T03:00:00.000Z",
+      status: "error",
+      awaitingConfirmation: true,
+    } as const;
+    await writeFile(
+      path.join(dir, "checkin-state.json"),
+      JSON.stringify({ records: { [id]: legacy } }),
+    );
+    const seed = buildDedupSeedFromState(
+      {
+        todayKey: dayKey,
+        enabled: true,
+        scheduleTime: "10:05",
+        timezone: "Asia/Shanghai",
+        lastSweepAt: null,
+        nextRunAt: null,
+        disabledAccountIds: [],
+        records: { [id]: legacy },
+      },
+      "source",
+      "Source",
+    );
+    const payload = {
+      dayKey,
+      accounts: [{ id, domesticPreset: "minimax-code", kind: "domestic-acp", nativeLogin: true }],
+      completedByDedupKey: { [legacy.dedupKey]: { ...seed[legacy.dedupKey] } },
+    };
+    let time = Date.parse(legacy.checkedAt);
+    let claims = 0;
+    let status = 2;
+    const deps = {
+      platform: "win32" as const,
+      homedir: () => home,
+      now: () => new Date(time),
+      httpRequest: async ({ url }: { url: string }) => {
+        let body: unknown = {};
+        if (url.includes("/user/info")) body = { data: { userInfo: { realUserID: "42" } } };
+        if (url.includes("/signin/status")) {
+          if (status === 0) throw Error("cannot refresh status");
+          body = { data: { days: [{ is_today: true, status, points: 400 }] } };
+        }
+        if (url.includes("/signin/claim")) {
+          claims++;
+          if (outcome === "lost") throw new Error("connection lost");
+          body = { base_resp: { status_code: 1, status_msg: "try later" } };
+        }
+        return { status: 200, body, rawText: "", isChallenge: false };
+      },
+    };
+    const run = () => runRemoteCheckinOnHost(home, payload, deps);
+    time += 4 * 60_000;
+    await run();
+    time += 60_000;
+    await runRemoteCheckinOnHost(home, { ...payload, mode: "inspect" }, deps);
+    expect(claims).toBe(0);
+    const retry = await runRemoteCheckinOnHost(home, { ...payload, scheduledBy: "source" }, deps);
+    expect(retry).toMatchObject([{ status: "error", awaitingConfirmation: true }]);
+    expect(claims).toBe(1);
+    time += 60 * 60_000;
+    status = 0;
+    expect(await run()).toMatchObject([{ awaitingConfirmation: true, miniMaxRetryAt: null }]);
+    status = 2;
+    await run();
+    status = 3;
+    expect(await run()).toMatchObject([{ status: "already_checked_in", rewardAmount: 400 }]);
+    expect(claims).toBe(1);
+  },
+);
 
 test("a delayed scheduler respects TRAE congestion observed by the local daemon", async () => {
   const { runRemoteCheckinOnHost } = await import("../server/remote-checkin.mjs");

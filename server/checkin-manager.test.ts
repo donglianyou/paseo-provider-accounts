@@ -164,6 +164,65 @@ describe("CheckinManager", () => {
     }
   });
 
+  test.each(["scheduled", "manual"])(
+    "Windows MiniMax recovers an unconfirmed claim via %s check-in",
+    async (mode) => {
+      const home = await makeTempHome();
+      const cli = path.join(home, ".minimax");
+      await mkdir(cli);
+      await writeFile(path.join(cli, "auth.json"), JSON.stringify({ accessToken: "fixture" }));
+      let time = Date.parse("2026-12-29T03:00:00Z");
+      const now = () => new Date(time);
+      const paseo = makeFakePaseo();
+      let submissions = 0;
+      const manager = new CheckinManager({
+        paseoHome: () => home,
+        now,
+        staggerMaxMs: 0,
+        listAccounts: async () => makeListed([]),
+        providerDeps: {
+          homedir: () => home,
+          platform: "win32",
+          env: {},
+          now,
+          httpRequest: async ({ url }) => {
+            let body: unknown = {};
+            if (url.includes("/user/info")) body = { data: { userInfo: { realUserID: "low" } } };
+            if (url.includes("get_user_extra_info"))
+              body = { workspaces: [{ workspace_type: 0, opcredit_balance: 0 }] };
+            if (url.includes("/signin/status"))
+              body = {
+                data: {
+                  days: [{ is_today: true, status: submissions === 2 ? 3 : 2, points: 400 }],
+                },
+              };
+            if (url.includes("/signin/claim")) {
+              submissions++;
+              body = { data: { claim_result: 1, points: 400 } };
+            }
+            return { status: 200, body, rawText: "", isChallenge: false };
+          },
+        },
+      });
+      const manual = async () =>
+        (await manager.runCheckin(paseo, { provider: "cli-minimax-code", force: true })).results;
+      try {
+        expect(await manual()).toMatchObject([{ status: "error", awaitingConfirmation: true }]);
+        time += 4 * 60_000;
+        await manager.runCheckin(paseo, { mode: "inspect" });
+        await manual();
+        expect(submissions).toBe(1);
+        time += 60_000;
+        const result = mode === "scheduled" ? await manager.runScheduledTick() : await manual();
+        expect(result).toMatchObject([{ status: "claimed", verified: true, rewardAmount: 400 }]);
+        expect(await manual()).toMatchObject([{ status: "already_checked_in" }]);
+        expect(submissions).toBe(2);
+      } finally {
+        await manager.dispose();
+      }
+    },
+  );
+
   test("computes timezone dayKey and nextRunAt before/after schedule time", () => {
     // 2026-12-06 09:30 Asia/Shanghai == 2026-12-06T01:30:00Z
     const morning = new Date("2026-12-06T01:30:00.000Z");
