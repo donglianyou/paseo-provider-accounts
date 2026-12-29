@@ -241,6 +241,82 @@ describe("CheckinManager", () => {
     },
   );
 
+  test("a manual MiniMax check ignores both 1.4.23 success forms and persists status proof", async () => {
+    const home = await makeTempHome();
+    const now = () => new Date("2026-12-30T01:00:10Z");
+    const id = "cli-minimax-code";
+    const dir = path.join(home, "plugin-data", "provider-accounts");
+    await mkdir(dir, { recursive: true });
+    await mkdir(path.join(home, ".minimax"));
+    await writeFile(
+      path.join(home, ".minimax", "auth.json"),
+      JSON.stringify({ accessToken: "fixture" }),
+    );
+    const old = {
+      providerId: id,
+      providerKind: "minimax",
+      dedupKey: "minimax:cn:42",
+      dayKey: "2026-12-30",
+      checkedAt: "2026-12-30T01:00:00Z",
+      status: "claimed",
+      verified: true,
+      rewardAmount: 1000,
+    };
+    const alias = {
+      ...old,
+      providerId: "minimax-code",
+      status: "already_checked_in",
+      verified: undefined,
+    };
+    await writeFile(
+      path.join(dir, "checkin-remote.json"),
+      JSON.stringify({ [id]: old, [alias.providerId]: alias }),
+    );
+    const events: string[] = [];
+    const manager = new CheckinManager({
+      paseoHome: () => home,
+      now,
+      listAccounts: async () => makeListed([]),
+      providerDeps: {
+        homedir: () => home,
+        platform: "win32",
+        env: { SystemRoot: "C:\\Windows" },
+        now,
+        desktopExec: async () => {
+          events.push("desktop");
+          return { stdout: "9" };
+        },
+        httpRequest: async ({ url }) => {
+          let data: object = {};
+          if (url.includes("/user/info")) data = { userInfo: { realUserID: "42" } };
+          if (url.includes("/signin/claim")) events.push("post");
+          if (url.includes("/signin/status")) {
+            events.push("status");
+            const status = events.includes("desktop") ? 3 : 2;
+            data = { days: [{ is_today: true, status, day_no: 4, points: 1000 }] };
+          }
+          return { status: 200, body: { data }, rawText: "", isChallenge: false };
+        },
+      },
+    });
+    try {
+      const paseo = makeFakePaseo();
+      const first = await manager.runCheckin(paseo, { mode: "claim", force: true });
+      expect(first.results).toMatchObject([{ status: "claimed", miniMaxStatusConfirmed: true }]);
+      const second = await manager.runCheckin(paseo, { mode: "claim", force: true });
+      expect(second.results).toMatchObject([
+        { status: "already_checked_in", miniMaxStatusConfirmed: true },
+      ]);
+      expect(second.state.records[id]).toMatchObject({
+        status: "claimed",
+        miniMaxStatusConfirmed: true,
+      });
+      expect(events).toEqual(["status", "desktop", "status"]);
+    } finally {
+      await manager.dispose();
+    }
+  });
+
   test.each(["fleet", "account"])(
     "Windows MiniMax restores a 1.4.17 receipt and confirms a manual %s retry only once",
     async (mode) => {

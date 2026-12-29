@@ -11,12 +11,12 @@ export const windowsLogins = new Map<
 const RETRY_COOLDOWN_MS = 60 * 60 * 1000;
 
 export function isUnverifiedCheckin(record: AccountCheckinRecord): boolean {
-  // Earlier MiniMax builds treated an empty success envelope as points received.
-  if (record.providerKind === "minimax" && record.status === "claimed") {
+  // The v1.4.23 claim panel and its copied aliases could report success
+  // while the independent status endpoint still showed today's reward as available.
+  if (record.providerKind === "minimax") {
     return (
-      !record.verified &&
-      record.balanceBefore !== undefined &&
-      record.balanceBefore === record.balanceAfter
+      !record.miniMaxStatusConfirmed &&
+      (record.status === "claimed" || record.status === "already_checked_in")
     );
   }
   return (
@@ -30,6 +30,18 @@ export function needsConfirmation(record: AccountCheckinRecord): boolean {
   return (
     record.awaitingConfirmation === true ||
     (record.providerKind === "minimax" && isUnverifiedCheckin(record))
+  );
+}
+
+// Preserve the older unacknowledged POST cooldown. A v1.4.23 panel or
+// a copied success must not suppress a fresh check or block a manual claim.
+export function hasPendingSubmission(record: AccountCheckinRecord): boolean {
+  return (
+    record.awaitingConfirmation === true ||
+    (record.providerKind === "minimax" &&
+      record.status === "claimed" &&
+      !record.verified &&
+      !record.miniMaxStatusConfirmed)
   );
 }
 
@@ -135,7 +147,7 @@ export function mergeCheckinRecord(
   todayKey: string,
 ): FleetAccountCheckinEntry {
   if (!previous || previous.dayKey !== todayKey || previous.dedupKey !== next.dedupKey) return next;
-  if (needsConfirmation(previous) && next.status === "error") {
+  if (hasPendingSubmission(previous) && next.status === "error") {
     return mergeUnconfirmedCheckin(previous, next);
   }
   if (previous.status !== "claimed" || isUnverifiedCheckin(previous)) return next;

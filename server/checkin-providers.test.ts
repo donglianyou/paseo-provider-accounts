@@ -1700,7 +1700,138 @@ test("a waiting probe connects locally without reopening the IDE and never claim
 });
 
 test.each(["local", "remote"])(
-  "MiniMax %s accepts only a matching, confirmed claim panel when GET still shows available",
+  "MiniMax %s verifies a manual Windows desktop claim without a second submission",
+  async (runner) => {
+    const home = await makeTempDir("minimax-desktop-");
+    await mkdir(path.join(home, ".minimax"));
+    await writeFile(
+      path.join(home, ".minimax", "auth.json"),
+      JSON.stringify({ accessToken: "private-oauth-token" }),
+    );
+    const account = makeAccount({ id: "minimax-code", domesticPreset: "minimax-code" });
+    const dayKey = "2026-12-30";
+    const uid = "123456789012345678";
+    const events: string[] = [];
+    let exit = 9;
+    let status = 2;
+    let day = 4;
+    let challenge = false;
+    let attempted = false;
+    let script = "";
+    const deps = {
+      homedir: () => home,
+      env: { SystemRoot: "C:\\Windows" },
+      platform: "win32" as const,
+      desktopExec: async (_exe: string, args: string[]) => {
+        events.push("desktop");
+        script = args.at(-1)!;
+        attempted = true;
+        if (exit === -1) throw new Error("timeout with private-oauth-token");
+        return { stdout: exit + "\r\n" };
+      },
+      httpRequest: async ({ url }: { url: string }) => {
+        if (url.includes("/user/info")) return okJson({ data: { userInfo: { realUserID: uid } } });
+        if (url.includes("get_user_extra_info")) return okJson({});
+        if (url.includes("/signin/status")) {
+          events.push("status");
+          const today = {
+            is_today: true,
+            day_no: attempted ? day : 4,
+            status: attempted ? status : 2,
+            points: 1000,
+          };
+          return { ...okJson({ data: { days: [today] } }), isChallenge: challenge };
+        }
+        if (url.includes("/signin/claim")) {
+          events.push("post");
+          attempted = true;
+          return okJson({ data: { claim_result: 1, points: 1000 } });
+        }
+        return okJson({}, 404);
+      },
+    };
+    const run = async (mode: "claim" | "inspect" = "claim", scheduled = false) => {
+      events.length = 0;
+      attempted = false;
+      if (runner === "local") {
+        return executeAccountCheckin({
+          account,
+          config: {},
+          dayKey,
+          mode,
+          timezone: "Asia/Shanghai",
+          deps,
+          manualClaim: mode === "claim" && !scheduled,
+        });
+      }
+      return (
+        await runRemoteCheckin(
+          {
+            accounts: [account],
+            dayKey,
+            mode,
+            scheduledBy: scheduled ? "source" : undefined,
+          },
+          deps,
+        )
+      )[0]!;
+    };
+
+    expect((await run("inspect")).status).toBe("pending");
+    expect(events).toEqual(["status"]);
+    challenge = true;
+    expect((await run()).status).toBe("blocked");
+    expect(events).toEqual(["status"]);
+    challenge = false;
+    expect(await run()).toMatchObject({ status: "error", awaitingConfirmation: true });
+    expect(events).toEqual(["status", "desktop", "status"]);
+    expect(script).not.toContain(uid);
+    expect(script).not.toContain("private-oauth-token");
+    expect(script).toContain("$day = 4");
+
+    status = 3;
+    day = 5;
+    expect(await run()).toMatchObject({ status: "error", awaitingConfirmation: true });
+    expect(events).toEqual(["status", "desktop", "status"]);
+    day = 4;
+    expect(await run()).toMatchObject({
+      status: "claimed",
+      miniMaxStatusConfirmed: true,
+      verified: true,
+      rewardAmount: 1000,
+      streakDays: 4,
+    });
+    expect(events).toEqual(["status", "desktop", "status"]);
+    exit = 10;
+    expect(await run()).toMatchObject({
+      status: "already_checked_in",
+      miniMaxStatusConfirmed: true,
+    });
+    expect(events).toEqual(["status", "desktop", "status"]);
+
+    exit = -1;
+    status = 2;
+    const uncertain = await run();
+    expect(uncertain).toMatchObject({ status: "error", awaitingConfirmation: true });
+    expect(uncertain.message).not.toContain("private-oauth-token");
+    expect(events).toEqual(["status", "desktop", "status"]);
+    exit = 14;
+    const mismatch = await run();
+    expect(mismatch.status).toBe("error");
+    expect(mismatch.message).toContain("账号");
+    expect(events).toEqual(["status", "desktop", "post", "status"]);
+
+    exit = 11;
+    status = 3;
+    expect((await run()).status).toBe("claimed");
+    expect(events).toEqual(["status", "desktop", "post", "status"]);
+    expect((await run("claim", true)).status).toBe("claimed");
+    expect(events).toEqual(["status", "post", "status"]);
+  },
+);
+
+test.each(["local", "remote"])(
+  "MiniMax %s rejects even a matching claim panel when GET still shows available",
   async (runner) => {
     const home = await makeTempDir("minimax-panel-");
     await mkdir(path.join(home, ".minimax"));
@@ -1745,18 +1876,13 @@ test.each(["local", "remote"])(
         ? executeAccountCheckin({ account, config: {}, dayKey, timezone: "Asia/Shanghai", deps })
         : (await runRemoteCheckin({ accounts: [account], dayKey }, deps))[0];
     const result = await run();
-    expect(result).toMatchObject({
-      status: "claimed",
-      verified: true,
-      rewardAmount: 1000,
-      streakDays: 4,
-      balanceBefore: 0,
-      balanceAfter: 0,
-    });
+    expect(result).toMatchObject({ status: "error", awaitingConfirmation: true });
+    expect(result.verified).toBeUndefined();
+    expect(result.rewardAmount).toBeUndefined();
     expect(JSON.stringify(result)).not.toContain("private-receipt");
     expect(claims).toBe(1);
     claimResult = 2;
-    expect(await run()).toMatchObject({ status: "already_checked_in", rewardAmount: 1000 });
+    expect(await run()).toMatchObject({ status: "error", awaitingConfirmation: true });
     claimResult = 1;
     claimId = "";
     expect(await run()).toMatchObject({ status: "error", awaitingConfirmation: true });

@@ -75,6 +75,38 @@ describe("buildFleetCheckinOverview", () => {
     expect(checkinNotice(record, t)?.detail).toBeNull();
   });
 
+  test.each(["claimed", "already_checked_in"] as const)(
+    "a v1.4.23 MiniMax %s cannot credit the total or hide a current pending day",
+    (status) => {
+      const todayKey = "2026-12-14";
+      const old = {
+        providerId: "cli-minimax-code",
+        providerKind: "minimax" as const,
+        dayKey: todayKey,
+        dedupKey: "minimax:cn:42",
+        checkedAt: todayKey + "T01:00:00Z",
+        status,
+        verified: status === "claimed",
+        rewardAmount: 1000,
+      };
+      const result = buildFleetCheckinOverview({
+        todayKey,
+        pluginHostId: "pc",
+        hosts: [{ serverId: "pc", label: "PC", status: "online" }],
+        fleetCatalog: [],
+        state: makeState({ records: { [old.providerId]: old } }),
+      });
+      expect(result.doneAgents).toBe(0);
+      expect(result.claimedTotals.size).toBe(0);
+      expect(deduplicateCheckinResults([old])).toMatchObject([
+        { status: "error", awaitingConfirmation: true, rewardAmount: undefined },
+      ]);
+      expect(result.accounts[0]?.claimTarget?.providerId).toBe(old.providerId);
+      const pending = { ...old, status: "pending" as const, checkedAt: todayKey + "T01:02:00Z" };
+      expect(deduplicateCheckinResults([old, pending])).toEqual([pending]);
+    },
+  );
+
   test("standalone Windows receipts remain actionable alongside an unrelated catalog entry", () => {
     const todayKey = "2026-12-14";
     const base = {
@@ -173,6 +205,7 @@ describe("buildFleetCheckinOverview", () => {
         "minimax-code": {
           providerId: "minimax-code",
           providerKind: "minimax",
+          miniMaxStatusConfirmed: true,
           status: "claimed",
           checkedAt: "2026-12-14T02:05:00.000Z",
           dayKey: "2026-12-14",
@@ -182,7 +215,7 @@ describe("buildFleetCheckinOverview", () => {
           balanceAfter: 1400,
           balanceUnit: "credits",
           streakDays: 3,
-          dedupKey: "minimax:cn:346085681017077765",
+          dedupKey: "minimax:cn:123456789012345678",
         },
         qoder: {
           providerId: "qoder",
@@ -219,6 +252,7 @@ describe("buildFleetCheckinOverview", () => {
               providerId: "minimax-code",
               label: "MiniMax Code",
               providerKind: "minimax",
+              miniMaxStatusConfirmed: true,
               status: "already_checked_in",
               checkedAt: "2026-12-14T02:06:00.000Z",
               dayKey: "2026-12-14",
@@ -227,7 +261,7 @@ describe("buildFleetCheckinOverview", () => {
               balanceBefore: 1000,
               balanceAfter: 1400,
               balanceUnit: "credits",
-              dedupKey: "minimax:cn:346085681017077765",
+              dedupKey: "minimax:cn:123456789012345678",
               sharedWithHostLabel: "Mac",
             },
             {
@@ -267,6 +301,7 @@ describe("buildFleetCheckinOverview", () => {
               providerId: "minimax-code",
               label: "MiniMax Code",
               providerKind: "minimax",
+              miniMaxStatusConfirmed: true,
               status: "already_checked_in",
               checkedAt: "2026-12-14T02:07:00.000Z",
               dayKey: "2026-12-14",
@@ -275,7 +310,7 @@ describe("buildFleetCheckinOverview", () => {
               balanceBefore: 1000,
               balanceAfter: 1450,
               balanceUnit: "credits",
-              dedupKey: "minimax:cn:346085681017077765",
+              dedupKey: "minimax:cn:123456789012345678",
               sharedWithHostLabel: "Mac",
             },
             {
@@ -531,12 +566,13 @@ describe("buildFleetCheckinOverview", () => {
         "minimax-code": {
           providerId: "minimax-code",
           providerKind: "minimax",
+          miniMaxStatusConfirmed: true,
           status: "claimed",
           checkedAt: "2026-12-14T02:05:01.000Z",
           dayKey: "2026-12-14",
           rewardAmount: 400,
           rewardUnit: "credits",
-          dedupKey: "minimax:cn:346085681017077765",
+          dedupKey: "minimax:cn:123456789012345678",
         },
       },
       fleetHosts: {
@@ -594,6 +630,7 @@ describe("buildFleetCheckinOverview", () => {
       {
         providerId: "minimax-code",
         providerKind: "minimax",
+        miniMaxStatusConfirmed: true,
         status: "claimed",
         checkedAt: "2026-12-14T02:05:00.000Z",
         dayKey: "2026-12-14",
@@ -603,6 +640,7 @@ describe("buildFleetCheckinOverview", () => {
       {
         providerId: "minimax-code",
         providerKind: "minimax",
+        miniMaxStatusConfirmed: true,
         status: "already_checked_in",
         checkedAt: "2026-12-14T02:05:02.000Z",
         dayKey: "2026-12-14",

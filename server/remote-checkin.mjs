@@ -433,7 +433,7 @@ function getAccountCheckinCapability(account, env) {
   return { supported: false, kind: null };
 }
 
-function makeRecord(ctx, providerKind, status, fields) {
+function makeRecord(ctx, providerKind, status, fields = {}) {
   const now = ctx.deps?.now ? ctx.deps.now() : new Date();
   const record = {
     providerId: ctx.account.id,
@@ -443,25 +443,30 @@ function makeRecord(ctx, providerKind, status, fields) {
     checkedAt: now.toISOString(),
     dayKey: ctx.dayKey,
   };
-  if (fields?.rewardAmount !== undefined && Number.isFinite(fields.rewardAmount)) {
+  if (Number.isFinite(fields.rewardAmount)) {
     record.rewardAmount = fields.rewardAmount;
   }
-  if (fields?.rewardUnit) record.rewardUnit = fields.rewardUnit;
-  if (fields?.balanceBefore !== undefined && Number.isFinite(fields.balanceBefore)) {
+  if (fields.rewardUnit) record.rewardUnit = fields.rewardUnit;
+  if (Number.isFinite(fields.balanceBefore)) {
     record.balanceBefore = fields.balanceBefore;
   }
-  if (fields?.balanceAfter !== undefined && Number.isFinite(fields.balanceAfter)) {
+  if (Number.isFinite(fields.balanceAfter)) {
     record.balanceAfter = fields.balanceAfter;
   }
-  if (fields?.balanceUnit) record.balanceUnit = fields.balanceUnit;
-  if (fields?.streakDays !== undefined && Number.isInteger(fields.streakDays) && fields.streakDays >= 0) {
+  if (fields.balanceUnit) record.balanceUnit = fields.balanceUnit;
+  if (
+    fields.streakDays !== undefined &&
+    Number.isInteger(fields.streakDays) &&
+    fields.streakDays >= 0
+  ) {
     record.streakDays = fields.streakDays;
   }
-  if (fields?.verified) record.verified = true;
-  const msg = sanitizeMessage(fields?.message);
+  if (fields.verified) record.verified = true;
+  if (fields.miniMaxStatusConfirmed) record.miniMaxStatusConfirmed = true;
+  const msg = sanitizeMessage(fields.message);
   if (msg) record.message = msg;
-  if (fields?.dedupKey) record.dedupKey = fields.dedupKey;
-  if (fields?.sharedWithHostLabel) record.sharedWithHostLabel = fields.sharedWithHostLabel;
+  if (fields.dedupKey) record.dedupKey = fields.dedupKey;
+  if (fields.sharedWithHostLabel) record.sharedWithHostLabel = fields.sharedWithHostLabel;
   return record;
 }
 
@@ -470,6 +475,7 @@ function reuseDedupRecord(ctx, providerKind, dedupKey) {
   if (!existing) return null;
   if (existing.dayKey !== ctx.dayKey) return null;
   const done = existing.status === "claimed" || existing.status === "already_checked_in";
+  if (isLegacyMiniMaxReceipt(existing, providerKind)) return null;
   const busy = providerKind === "trae-cn" && isTraeBusy(existing.message);
   // Older hosts sent no_campaign without the original check time. Recheck it locally.
   if (existing.status === "no_campaign" && !existing.checkedAt) return null;
@@ -488,6 +494,7 @@ function reuseDedupRecord(ctx, providerKind, dedupKey) {
     balanceAfter: existing.balanceAfter,
     balanceUnit: existing.balanceUnit,
     streakDays: existing.streakDays,
+    miniMaxStatusConfirmed: existing.miniMaxStatusConfirmed,
     dedupKey,
     sharedWithHostLabel,
     message:
@@ -1396,6 +1403,7 @@ function preserveMiniMaxConfirmation(ctx, record) {
 
 export const supportsMiniMaxManualRetry = true;
 export const supportsWindowsCheckinReceipts = true;
+export const supportsMiniMaxStatusCheck = true;
 
 // Also used by the local manager. Only call after identifying today's claimable day.
 export function miniMaxClaimWindow(ctx, key) {
@@ -1446,6 +1454,7 @@ export async function runMiniMaxSignIn(ctx, dedupKey, accountInfo, signIn, readB
   if (today.status === 3) {
     return record("already_checked_in", {
       ...miniMaxDayReward(today.day),
+      miniMaxStatusConfirmed: true,
       message: "Already checked in today.",
     });
   }
@@ -1485,7 +1494,7 @@ export async function runMiniMaxSignIn(ctx, dedupKey, accountInfo, signIn, readB
     });
   }
 
-  const claim = await submitMiniMaxClaim(signIn, ctx.deps, today.day);
+  const claim = await submitMiniMaxClaim(signIn, ctx, dedupKey, accountInfo.userId, today.day);
   if (claim.error) {
     if (claim.uncertain || (claim.error === "error" && prior?.awaitingConfirmation)) {
       return awaiting(claim.message);
@@ -1494,54 +1503,314 @@ export async function runMiniMaxSignIn(ctx, dedupKey, accountInfo, signIn, readB
   }
   const reward = miniMaxDayReward(claim.day);
   if (!claim.submitted) {
-    return record("already_checked_in", { ...reward, message: "Already checked in today." });
+    return record("already_checked_in", {
+      ...reward,
+      miniMaxStatusConfirmed: true,
+      message: "Already checked in today.",
+    });
   }
   const balanceAfter = await readBalanceAfterClaim(readBalance, balanceBefore, ctx.deps);
   return record("claimed", {
     ...miniMaxRewardFields(reward, claim.submitted, balanceBefore, balanceAfter),
+    miniMaxStatusConfirmed: true,
     verified: true,
     message: "Daily check-in claimed.",
   });
 }
 
-// MiniMax can return a confirmed panel in the claim response while the
-// separate status endpoint still serves the pre-claim day. Match all three
-// day numbers so that a different day or an old panel cannot verify a claim.
-function confirmedClaimDay(data, today) {
-  const days = data.panel?.days;
-  const dayNo = asNumber(today.day_no);
-  if (!Array.isArray(days) || !Number.isInteger(dayNo) || dayNo < 1 || dayNo > 7) return;
-  if (!asString(data.claim_id) || !Number.isFinite(data.expire_at_ms)) return;
-  if (!Number.isFinite(data.points) || data.points < 0) return;
-  if (asNumber(data.day_no) !== dayNo) return;
-  const current = days.filter((day) => day?.is_today === true);
-  if (current.length !== 1) return;
-  const day = current[0];
-  if (asNumber(day.day_no) === dayNo && asNumber(day.status) === 3) return day;
+// The Windows client exposes today's action on hover. Invoke its accessible
+// button only for a matching user and day. Pass a UID digest, never credentials.
+// Session 0 uses a one-shot interactive launch, with no trigger or password.
+// Exit 9 means submitted, 10 already checked, 11–15 no action, otherwise
+// unknown. A zero process exit alone never confirms a successful invocation.
+const miniMaxPanel = String.raw`
+$ErrorActionPreference = 'Stop'
+$panel = {
+$expected = '__HASH__'
+$day = __DAY__
+$ErrorActionPreference = 'Stop'
+function Get-CodeWindow {
+  Get-Process 'MiniMax Code' -ErrorAction SilentlyContinue | Where-Object {
+    $_.SessionId -eq $session -and $_.MainWindowHandle -ne 0 -and
+      $_.MainModule.FileVersionInfo.ProductName -eq 'MiniMax Code'
+  }
+}
+function Start-CodeWindow {
+  foreach ($base in 'HKCU:\Software','HKLM:\Software','HKLM:\Software\WOW6432Node') {
+    $key = "$base\Microsoft\Windows\CurrentVersion\Uninstall"
+    foreach ($app in (Get-ChildItem -LiteralPath $key -ErrorAction SilentlyContinue)) {
+      if ($app.GetValue('DisplayName') -notmatch '^MiniMax Code(\s|$)' -or
+          $app.GetValue('Publisher') -ne 'MiniMax') { continue }
+      $icon = $app.GetValue('DisplayIcon') -replace ',\s*-?\d+$',''
+      $dir = $app.GetValue('InstallLocation')
+      if (!$dir -and $icon) { $dir = [IO.Path]::GetDirectoryName($icon.Trim('"')) }
+      if ($dir -notmatch '^[A-Za-z]:\\') { continue }
+      $exe = [IO.Path]::Combine($dir,'MiniMax Code.exe')
+      if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { continue }
+      $sig = Get-AuthenticodeSignature -LiteralPath $exe
+      if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName',$false) -ne '上海稀宇科技有限公司') { continue }
+      if ((Get-Item -LiteralPath $exe).VersionInfo.ProductName -ne 'MiniMax Code') { continue }
+      Start-Process -FilePath $exe -WindowStyle Hidden
+      return $true
+    }
+  }
+  return $false
 }
 
-async function submitMiniMaxClaim(signIn, deps, today) {
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CodeWindow {
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(int flags,bool inherit,int access);
+  [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr w);
+  [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr w,int cmd);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr w,int index);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr w);
+  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr w,int cmd);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr w,IntPtr after,int x,int y,int cx,int cy,int flags);
+  [DllImport("user32.dll")] static extern IntPtr FindWindowEx(IntPtr p,IntPtr after,string name,string text);
+  [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr w,uint id,ref Guid iid,[MarshalAs(UnmanagedType.Interface)]out object result);
+  public static void EnableAccessibility(IntPtr w) {
+    IntPtr view = FindWindowEx(w,IntPtr.Zero,"Chrome_RenderWidgetHostHWND",null);
+    if (view == IntPtr.Zero) return;
+    Guid iid = new Guid("618736e0-3c3d-11cf-810c-00aa00389b71");
+    object obj;
+    AccessibleObjectFromWindow(view,0xfffffffc,ref iid,out obj);
+  }
+}
+'@
+$inputDesktop = [CodeWindow]::OpenInputDesktop(0,$false,1)
+if (!$inputDesktop.ToInt64()) { return 12 }
+[void][CodeWindow]::CloseDesktop($inputDesktop)
+[void][CodeWindow]::SetProcessDPIAware()
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing,System.Windows.Forms,WindowsBase
+$session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+$windows = @(Get-CodeWindow)
+if (!$windows.Count) {
+  if (!(Start-CodeWindow)) { return 11 }
+  for ($i=0; $i -lt 30 -and !$windows.Count; $i++) {
+    Start-Sleep -Milliseconds 250
+    $windows = @(Get-CodeWindow)
+  }
+}
+if ($windows.Count -ne 1) { return 11 }
+$proc = $windows[0]
+$wnd = $proc.MainWindowHandle
+$previous = [CodeWindow]::GetWindow($wnd,3)
+$top = [CodeWindow]::GetWindowLong($wnd,-20) -band 8
+$minimized = [CodeWindow]::IsIconic($wnd)
+$scope = [Windows.Automation.TreeScope]::Descendants
+$all = [Windows.Automation.Condition]::TrueCondition
+$invoke = [Windows.Automation.InvokePattern]::Pattern
+function Get-CodeMenu {
+  $el.FindAll($scope,$all) | Where-Object { $_.Current.ClassName -match '\bmavis-user-dropdown(\s|$)' -and
+    $_.Current.ClassName -notmatch 'ant-slide-\w+-leave|ant-dropdown-hidden' }
+}
+function Test-CodeUser($menu) {
+  $uid = @($menu.FindAll($scope,$all) | Where-Object { $_.Current.Name -match '^[0-9]+$' })
+  if ($uid.Count -ne 1) { return $false }
+  $bytes = [Text.Encoding]::UTF8.GetBytes($uid[0].Current.Name)
+  $digest = [Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
+  return [Convert]::ToBase64String($digest) -ceq $expected
+}
+$opened = $false
+try {
+  if ($minimized) { [void][CodeWindow]::ShowWindowAsync($wnd,4) }
+  [void][CodeWindow]::SetWindowPos($wnd,[IntPtr](-1),0,0,0,0,19)
+  [CodeWindow]::EnableAccessibility($wnd)
+  $el = [Windows.Automation.AutomationElement]::FromHandle($wnd)
+  for ($i=0; $i -lt 15; $i++) {
+    Start-Sleep -Milliseconds 250
+    $box = $el.Current.BoundingRectangle
+    $profile = @($el.FindAll($scope,$all) | Where-Object {
+      $_.Current.ClassName -match '\bant-dropdown-trigger\b' -and
+      $_.Current.BoundingRectangle.Bottom -gt $box.Bottom-80 -and
+      $_.Current.BoundingRectangle.Left -lt $box.Left+90
+    })
+    if ($profile.Count -eq 1) { break }
+  }
+  if ($profile.Count -ne 1) { return 13 }
+  $menu = @(Get-CodeMenu)
+  if (!$menu.Count) {
+    $profile[0].GetCurrentPattern($invoke).Invoke()
+    $opened = $true
+    Start-Sleep -Milliseconds 600
+    $menu = @(Get-CodeMenu)
+  }
+  if ($menu.Count -ne 1) { return 13 }
+  if (!(Test-CodeUser $menu[0])) { return 14 }
+  $daily = @($menu[0].FindAll($scope,$all) | Where-Object {
+    $_.Current.ControlType -eq [Windows.Automation.ControlType]::MenuItem -and
+      $_.Current.Name -match '^(每日签到|daily check[ -]?in)$'
+  })
+  if ($daily.Count -ne 1) { return 13 }
+  $rect = $daily[0].Current.BoundingRectangle
+  $point = [Drawing.Point]::new($rect.X+$rect.Width/2,$rect.Y+$rect.Height/2)
+  $under = [Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($point.X,$point.Y))
+  if ($under.Current.ProcessId -ne $proc.Id) { return 12 }
+  $cursor = [Windows.Forms.Cursor]::Position
+  [Windows.Forms.Cursor]::Position = $point
+  for ($i=0; $i -lt 8; $i++) {
+    Start-Sleep -Milliseconds 350
+    $card = @($el.FindAll($scope,$all) | Where-Object { $_.Current.ClassName -match '\bsignin-card-container\b' })
+    if ($card.Count -eq 1) { break }
+  }
+  if ($card.Count -ne 1) { return 15 }
+  $items = $card[0].FindAll($scope,$all)
+  if ($items | Where-Object { $_.Current.Name -match '^(今日已签到|checked in today)$' }) { return 10 }
+  $today = @($items | Where-Object {
+    $_.Current.ClassName -match '\bsignin-day\b' -and
+    $_.Current.Name -match "^第\s*$day\s*天[，,]\s*今日可签到"
+  })
+  $btn = @($items | Where-Object {
+    $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
+    $_.Current.ClassName -match '\bsignin-claim-button\b' -and
+    $_.Current.Name -match '^签到得\s*[\d,]+' -and $_.Current.IsEnabled
+  })
+  if ($today.Count -ne 1 -or $btn.Count -ne 1) { return 15 }
+  if (!(Test-CodeUser $menu[0])) { return 14 }
+  $btn[0].GetCurrentPattern($invoke).Invoke()
+  Start-Sleep -Milliseconds 1500
+  return 9
+} finally {
+  if ($cursor -and [Windows.Forms.Cursor]::Position -eq $point) { [Windows.Forms.Cursor]::Position = $cursor }
+  if ($opened) {
+    try { if (@(Get-CodeMenu).Count -eq 1) { $profile[0].GetCurrentPattern($invoke).Invoke() } } catch {}
+  }
+  if (!$top) { [void][CodeWindow]::SetWindowPos($wnd,[IntPtr](-2),0,0,0,0,19) }
+  [void][CodeWindow]::SetWindowPos($wnd,$previous,0,0,0,0,19)
+  if ($minimized) { [void][CodeWindow]::ShowWindowAsync($wnd,7) }
+}
+}
+if ([Diagnostics.Process]::GetCurrentProcess().SessionId -gt 0) {
+  & $panel
+  return
+}
+
+# Background Paseo service. Only run in a single existing desktop of this user.
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$desktops = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Where-Object {
+  $_.SessionId -gt 0 -and (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid).Sid -eq $identity.User.Value
+} | Select-Object -ExpandProperty SessionId -Unique)
+if ($desktops.Count -ne 1) { return 12 }
+$service = New-Object -ComObject Schedule.Service
+$service.Connect()
+$folder = $service.GetFolder('\')
+$definition = $service.NewTask(0)
+$definition.Principal.RunLevel = 0
+$definition.Settings.DisallowStartIfOnBatteries = $false
+$definition.Settings.StopIfGoingOnBatteries = $false
+$definition.Settings.ExecutionTimeLimit = 'PT30S'
+$action = $definition.Actions.Create(0)
+$action.Path = Join-Path $PSHOME 'powershell.exe'
+$command = 'try { exit (& {' + $panel.ToString() + '}) } catch { exit 16 }'
+$action.Arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ' +
+  [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+$name = 'Paseo-MiniMax-' + [Guid]::NewGuid().ToString('N')
+try {
+  $task = $folder.RegisterTaskDefinition($name,$definition,2,$identity.Name,$null,3)
+} catch { return 12 }
+try {
+  $instance = $task.RunEx($null,4,[int]$desktops[0],$identity.Name)
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  do {
+    Start-Sleep -Milliseconds 200
+    $status = $folder.GetTask($name)
+    if ($status.State -notin 2,4 -and $status.LastTaskResult -ne 0x41303) {
+      return $status.LastTaskResult
+    }
+  } while ($timer.ElapsedMilliseconds -lt 23000)
+  return 16
+} finally {
+  $folder.DeleteTask($name,0)
+}
+`;
+
+const miniMaxDesktopReasons = {
+  11: "请启动 MiniMax Code 桌面版并保留一个主窗口。",
+  12: "请解锁此 Windows 用户的桌面后重试。",
+  13: "请登录 MiniMax Code 桌面版并展开侧边栏。",
+  14: "MiniMax Code 桌面账号与当前 CLI 登录不匹配，请核对账号。",
+  15: "MiniMax Code 桌面未显示当天的签到按钮，请检查每日签到面板。",
+};
+
+function miniMaxDesktopScript(ctx, key, userId, today) {
+  const deps = ctx.deps;
+  const day = asNumber(today.day_no);
+  if (
+    !ctx.manualClaim ||
+    (deps?.platform ?? process.platform) !== "win32" ||
+    key !== "minimax:cn:" + userId ||
+    !/^[0-9]+$/.test(userId) ||
+    !Number.isInteger(day) ||
+    day < 1 ||
+    day > 7 ||
+    (deps?.httpRequest && !deps.desktopExec)
+  )
+    return null;
+
+  const digest = createHash("sha256").update(userId).digest("base64");
+  return miniMaxPanel.replace("__HASH__", digest).replace("__DAY__", String(day));
+}
+
+async function tryMiniMaxDesktop(ctx, key, userId, today) {
+  const script = miniMaxDesktopScript(ctx, key, userId, today);
+  if (!script) return null;
+  const deps = ctx.deps;
+  const run = deps?.desktopExec ?? execFileAsync;
+  try {
+    const { stdout } = await run(
+      desktopPowerShell(deps?.env ?? process.env),
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+      { windowsHide: true, timeout: 27_000 },
+    );
+    const code = Number(stdout.trim());
+    if (code === 9) return { submitted: today, message: "MiniMax Code 桌面已提交签到" };
+    if (code === 10) return { message: "MiniMax Code 桌面显示今日已签到" };
+    // These exits happen before invoking the button. Only in this case is
+    // it safe to fall back to the OAuth request on CLI-only hosts.
+    if (miniMaxDesktopReasons[code]) return { fallback: miniMaxDesktopReasons[code] };
+  } catch {
+    // Never expose the command line. A timeout may happen after Invoke().
+  }
+  return { message: "未能确认 MiniMax Code 桌面操作，请查看每日签到面板" };
+}
+
+async function submitMiniMaxClaim(signIn, ctx, key, userId, today) {
+  const desktop = await tryMiniMaxDesktop(ctx, key, userId, today);
+  if (desktop && !desktop.fallback) {
+    return verifyMiniMaxClaim(signIn, ctx.deps, today, desktop);
+  }
   const claim = await miniMaxRequest(signIn, "claim");
   if (claim.error && !claim.uncertain) return claim;
   const result = asNumber(claim.data?.claim_result);
   if (result !== undefined && result !== 1 && result !== 2) {
     return { error: "error", message: claim.message };
   }
-  const panelDay = result !== undefined && confirmedClaimDay(claim.data, today);
-  if (panelDay) return { day: panelDay, submitted: result === 1 ? claim.data : undefined };
+  return verifyMiniMaxClaim(signIn, ctx.deps, today, {
+    submitted: result === 1 ? claim.data : undefined,
+    message: [desktop?.fallback, claim.message].filter(Boolean).join(" · "),
+  });
+}
+
+// A POST may include a claim ID, points and a fully checked panel even
+// when nothing was credited. Only an independent read can verify the day.
+async function verifyMiniMaxClaim(signIn, deps, today, claim) {
   const confirmed = await confirmMiniMaxDay(signIn, deps);
-  if (confirmed.status !== 3) {
-    const status =
-      confirmed.status === undefined
-        ? "Missing daily status."
-        : "Today's status " + confirmed.status;
-    return {
-      error: "error",
-      uncertain: true,
-      message: claim.message + " · " + (confirmed.message ?? status),
-    };
+  const expected = asNumber(today.day_no);
+  const sameDay = expected === undefined || expected === asNumber(confirmed.day?.day_no);
+  if (confirmed.status === 3 && sameDay) {
+    return { day: confirmed.day, submitted: claim.submitted };
   }
-  return { day: confirmed.day, submitted: result === 1 ? claim.data : undefined };
+  let status = "Missing daily status.";
+  if (confirmed.status !== undefined) status = "Today's status " + confirmed.status;
+  if (!sameDay && confirmed.day) status = "Unexpected check-in day.";
+  return {
+    error: "error",
+    uncertain: true,
+    message: claim.message + " · " + (confirmed.message ?? status),
+  };
 }
 
 function miniMaxRewardFields(reward, submitted, balanceBefore, balanceAfter) {
@@ -3462,6 +3731,16 @@ function manualDesktopSweep(payload, mode, account, providers) {
     Object.hasOwn(providers, account.id) && providers[account.id]?.enabled !== false;
 }
 
+function readCheckinSeed(seed) {
+  const completed = new Map();
+  for (const [key, value] of Object.entries(asRow(seed))) {
+    if (!value || typeof value !== "object") continue;
+    if (key.startsWith("minimax:") && isLegacyMiniMaxReceipt(value, "minimax")) continue;
+    completed.set(key, value);
+  }
+  return completed;
+}
+
 /**
  * Standalone entry point executed on remote hosts (via terminal runner or one-shot provider)
  * without requiring the plugin to be installed on the target host.
@@ -3476,14 +3755,7 @@ export async function runRemoteCheckin(payload, deps) {
   const rawAccounts = Array.isArray(payload?.accounts) ? payload.accounts : [];
   const targetProviderId = asString(payload?.providerId);
 
-  const completedByDedupKey = new Map();
-  if (payload?.completedByDedupKey && typeof payload.completedByDedupKey === "object") {
-    for (const [key, val] of Object.entries(payload.completedByDedupKey)) {
-      if (val && typeof val === "object") {
-        completedByDedupKey.set(key, val);
-      }
-    }
-  }
+  const completedByDedupKey = readCheckinSeed(payload?.completedByDedupKey);
 
   const targets = targetProviderId
     ? rawAccounts.filter((acc) => acc && acc.id === targetProviderId)
@@ -3619,13 +3891,13 @@ function scheduledTargets(config, state, payload, now) {
   );
 }
 
-function isLegacyMiniMaxReceipt(record) {
+// v1.4.23 could set verified from POST alone. Its aliases were saved as
+// already_checked_in, so both forms need a fresh independent status read.
+function isLegacyMiniMaxReceipt(record, kind = record.providerKind) {
   return (
-    record.providerKind === "minimax" &&
-    record.status === "claimed" &&
-    record.balanceBefore !== undefined &&
-    record.balanceBefore === record.balanceAfter &&
-    !record.verified
+    kind === "minimax" &&
+    !record.miniMaxStatusConfirmed &&
+    (record.status === "claimed" || record.status === "already_checked_in")
   );
 }
 
@@ -3644,21 +3916,27 @@ function preferConfirmation(previous, next) {
   return next.checkedAt > (previous.checkedAt ?? "");
 }
 
-// The status read may lag a MiniMax receipt. A protected WorkBuddy
-// profile can still prove the UID even when it cannot query the API.
-// Both runners resolve the current identity before consulting this map.
+// A protected WorkBuddy profile can still prove its UID. Both runners
+// resolve the current identity before consulting this map.
 export function canUseCheckinReceipt(record, mode) {
-  if (mode !== "inspect") return true;
+  if (isLegacyMiniMaxReceipt(record)) return false;
   return (
+    mode !== "inspect" ||
     record.providerKind === "codebuddy" ||
-    (record.providerKind === "minimax" &&
-      (record.verified || record.status === "already_checked_in"))
+    record.miniMaxStatusConfirmed === true
+  );
+}
+
+function hasPendingSubmission(record) {
+  return (
+    record.awaitingConfirmation ||
+    (isLegacyMiniMaxReceipt(record) && record.status === "claimed" && !record.verified)
   );
 }
 
 function addReceipt(seed, record, mode, scheduledAt) {
   if (!record.dedupKey) return;
-  if (isLegacyMiniMaxReceipt(record) || record.awaitingConfirmation) {
+  if (hasPendingSubmission(record)) {
     if (preferConfirmation(seed[record.dedupKey], record)) {
       seed[record.dedupKey] = {
         status: "error",

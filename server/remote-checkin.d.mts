@@ -70,6 +70,7 @@ export function runRemoteCheckin(
     mode?: CheckinMode;
     dayKey?: string;
     manualFleet?: boolean;
+    scheduledBy?: string;
     desktopRequestId?: string;
     timezone?: string;
     hostLabel?: string;
@@ -85,7 +86,7 @@ export function withDesktopSetup<T>(home: string, requestId: string, run: () => 
 export function withCheckinLock<T>(home: string, run: () => Promise<T>): Promise<T>;
 export function runRemoteCheckinOnHost(
   home: string,
-  payload: Parameters<typeof runRemoteCheckin>[0] & { scheduledBy?: string },
+  payload: Parameters<typeof runRemoteCheckin>[0],
   deps?: RemoteCheckinDeps,
 ): Promise<FleetAccountCheckinEntry[]>;
 
@@ -102,6 +103,7 @@ type DesktopExec = (exe: string, args: string[], opts: {
   env?: NodeJS.ProcessEnv; windowsHide: boolean; timeout: number;
 }) => Promise<{ stdout: string }>;
 
+export const supportsMiniMaxStatusCheck: true;
 export const supportsTraeColdStart: true;
 export const supportsTraeDesktopSession: true;
 export const supportsTraeDesktopWait: true;

@@ -1587,6 +1587,7 @@ export const AccountCheckinRecordSchema = z.object({
   message: z.string().optional(),
   dedupKey: z.string().optional(),
   verified: z.boolean().optional(),
+  miniMaxStatusConfirmed: z.boolean().optional(),
   awaitingConfirmation: z.boolean().optional(),
   // Null exhausts automatic retries. Older receipts have no separate manual cooldown.
   miniMaxRetryAt: z.string().datetime().nullable().optional(),

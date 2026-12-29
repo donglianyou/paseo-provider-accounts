@@ -1,7 +1,7 @@
 import {
   isTraeBusy,
   mergeCheckinRecord,
-  needsConfirmation,
+  hasPendingSubmission,
   preferConfirmation,
   isUnverifiedCheckin,
   shouldSkipCheckin,
@@ -47,6 +47,7 @@ import {
 export interface CheckinDedupSeedEntry {
   status: AccountCheckinRecord["status"];
   awaitingConfirmation?: boolean;
+  miniMaxStatusConfirmed?: boolean;
   miniMaxRetryAt?: string | null;
   miniMaxManualRetryAt?: string;
   checkedAt?: string;
@@ -333,7 +334,9 @@ let previous;
 const waitForDesktop = payload.prepareOnly || payload.desktopProbe?.prepared;
 const receiptAccounts = payload.accounts?.filter(a =>
   a.domesticPreset === 'minimax-code' || a.domesticPreset === 'workbuddy' ||
-  /^(minimax-code|workbuddy)(-|$)/.test(a.id)) ?? [];
+  /^(cli-minimax-code|minimax-code|workbuddy)(-|$)/.test(a.id)) ?? [];
+const needsMiniMax = receiptAccounts.some(a => a.domesticPreset === 'minimax-code' ||
+  /^(cli-)?minimax-code(-|$)/.test(a.id));
 for (const file of files) {
   if (!fs.existsSync(file)) continue;
   const mod = await import(pathToFileURL(file).href).catch(() => null);
@@ -343,8 +346,9 @@ for (const file of files) {
     if (typeof mod.runRemoteCheckinOnHost === 'function') previous ??= mod;
     continue;
   }
-  // Older runners discard the confirmed panel and retry a completed claim.
-  if (receiptAccounts.length && !mod.supportsWindowsCheckinReceipts && typeof mod.runRemoteCheckinOnHost === 'function') {
+  // A cached 1.4.23 runner can return success from an uncommitted claim panel.
+  if (receiptAccounts.length && (!mod.supportsWindowsCheckinReceipts ||
+      (needsMiniMax && !mod.supportsMiniMaxStatusCheck)) && typeof mod.runRemoteCheckinOnHost === 'function') {
     if (!desktop || mod.supportsTraeDesktopWait) previous ??= mod;
     continue;
   }
@@ -374,7 +378,7 @@ for (const file of files) {
 }
 // A desktop setup can succeed on an older runner. Request a current copy
 // before executing any account, so a retry cannot replay a submitted claim.
-if (!runner && receiptAccounts.length && payload.mode === 'claim') {
+if (!runner && receiptAccounts.length && (payload.mode === 'claim' || needsMiniMax)) {
   // Every Windows host receives discovery probes, including TRAE-only
   // machines. Pre-discovery runners can skip probes with no local profile.
   const profilePresent = a => a.domesticPreset === 'minimax-code'
@@ -736,7 +740,7 @@ function addSeed(
 ): void {
   if (rec.dayKey !== dayKey || !rec.dedupKey) return;
   const key = rec.dedupKey;
-  if (needsConfirmation(rec)) {
+  if (hasPendingSubmission(rec)) {
     if (preferConfirmation(seed[key], rec)) {
       seed[key] = {
         status: "error",
@@ -763,6 +767,7 @@ function addSeed(
     balanceAfter: rec.balanceAfter,
     balanceUnit: rec.balanceUnit,
     streakDays: rec.streakDays,
+    miniMaxStatusConfirmed: rec.miniMaxStatusConfirmed,
     message: busy ? rec.message : undefined,
     checkedAt: done ? undefined : rec.checkedAt,
     hostLabel,

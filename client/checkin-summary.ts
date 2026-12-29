@@ -1,5 +1,10 @@
 import type { Translate } from "./messages";
-import { isTraeBusy, needsConfirmation, windowsLogins } from "../shared/checkin-schedule";
+import {
+  isTraeBusy,
+  isUnverifiedCheckin,
+  needsConfirmation,
+  windowsLogins,
+} from "../shared/checkin-schedule";
 import type {
   CheckinProviderKind,
   CheckinStateOutput,
@@ -170,6 +175,8 @@ function isLegacyUnverifiedQoderAlready(rec: FleetAccountCheckinEntry): boolean 
 }
 
 function effectiveStatusPriority(rec: FleetAccountCheckinEntry): number {
+  // A v1.4.23 claim panel must not outrank a fresh status from another host.
+  if (rec.providerKind === "minimax" && isUnverifiedCheckin(rec)) return 0;
   if (needsConfirmation(rec)) return 6.5;
   if (isLegacyUnverifiedQoderAlready(rec)) {
     // Allow a freshly verified `no_campaign` / `pending` / `claimed` record from
@@ -260,6 +267,11 @@ function normalizeHintKey(
   return `${providerKind}:hint:${trimmed}`;
 }
 
+function canShareReward(a: CheckinStatus, b: CheckinStatus) {
+  const done = (status: CheckinStatus) => status === "claimed" || status === "already_checked_in";
+  return a === b || (done(a) && done(b));
+}
+
 function mergeGroupRecords(items: readonly RawHostAgentItem[]): {
   record: FleetAccountCheckinEntry | null;
   winner: RawHostAgentItem;
@@ -291,7 +303,7 @@ function mergeGroupRecords(items: readonly RawHostAgentItem[]): {
 
   for (const item of withRecord) {
     const rec = item.record;
-    if (rec === best) continue;
+    if (rec === best || (rec.providerKind === "minimax" && isUnverifiedCheckin(rec))) continue;
 
     // Fresher verified balance (e.g. later inspect on another host after an earlier claim)
     const recBal = rec.balanceAfter ?? rec.balanceBefore;
@@ -313,12 +325,7 @@ function mergeGroupRecords(items: readonly RawHostAgentItem[]): {
       if (!merged.balanceUnit && rec.balanceUnit) merged.balanceUnit = rec.balanceUnit;
     }
 
-    const compatibleRewardStatus =
-      merged.status === rec.status ||
-      ((merged.status === "claimed" || merged.status === "already_checked_in") &&
-        (rec.status === "claimed" || rec.status === "already_checked_in"));
-
-    if (compatibleRewardStatus) {
+    if (canShareReward(merged.status, rec.status)) {
       if (merged.rewardAmount === undefined && rec.rewardAmount !== undefined) {
         merged.rewardAmount = rec.rewardAmount;
         if (!merged.rewardUnit && rec.rewardUnit) merged.rewardUnit = rec.rewardUnit;
@@ -693,5 +700,19 @@ export function deduplicateCheckinResults(
     }
   }
 
-  return order.map((key) => byKey.get(key)!);
+  return order.map((key) => {
+    const rec = byKey.get(key)!;
+    if (rec.providerKind !== "minimax" || !isUnverifiedCheckin(rec)) return rec;
+    // Toast counts are based on status alone, including results from older peers.
+    return {
+      providerId: rec.providerId,
+      providerKind: rec.providerKind,
+      dedupKey: rec.dedupKey,
+      checkedAt: rec.checkedAt,
+      dayKey: rec.dayKey,
+      status: "error" as const,
+      awaitingConfirmation: true,
+      rewardAmount: undefined,
+    };
+  });
 }

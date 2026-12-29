@@ -1155,6 +1155,7 @@ describe("remote check-in client & standalone runner", () => {
   });
 
   test.each([
+    ["cli-minimax-code", "1.4.23"],
     ["cli-minimax-code", "1.4.22"],
     ["desktop-workbuddy", "1.4.22"],
     ["cli-minimax-code", "1.4.15"],
@@ -1191,8 +1192,9 @@ describe("remote check-in client & standalone runner", () => {
         [
           "export const supportsTraeDesktopWait = true, supportsTraeDesktopSession = true;",
           "export function prepareTraeProbe() { return { waitingForTrae: false }; }",
-          version === "1.4.22" ? "export function hasNativeCheckinLogin() {}" : "",
-          version === "1.4.22" ? "export const supportsMiniMaxManualRetry = true;" : "",
+          version !== "1.4.15" ? "export function hasNativeCheckinLogin() {}" : "",
+          version !== "1.4.15" ? "export const supportsMiniMaxManualRetry = true;" : "",
+          version === "1.4.23" ? "export const supportsWindowsCheckinReceipts = true;" : "",
           "export function runRemoteCheckinOnHost(_, payload) {",
           " if (payload.accounts.some(a => a.nativeLogin)) throw Error('legacy runner');",
           " return [{ providerId: 'desktop-trae-cn', status: 'claimed', dayKey: payload.dayKey,",
@@ -1227,7 +1229,7 @@ describe("remote check-in client & standalone runner", () => {
         await writeFile(
           runner,
           [
-            "export const supportsWindowsCheckinReceipts = true;",
+            "export const supportsWindowsCheckinReceipts = true, supportsMiniMaxStatusCheck = true;",
             "export function hasNativeCheckinLogin() {}",
             "export function runRemoteCheckinOnHost(_, payload) {",
             " if (payload.manualFleet || payload.scheduledBy || payload.mode !== 'claim') throw Error('wrong mode');",
@@ -2201,7 +2203,7 @@ describe("remote check-in client & standalone runner", () => {
         });
       }
       if (req.url.includes("/v1/api/user/info")) {
-        return ok({ data: { userInfo: { realUserID: "346085681017077765" } } });
+        return ok({ data: { userInfo: { realUserID: "123456789012345678" } } });
       }
       if (req.url.includes("/get_user_extra_info")) {
         return ok({ workspaces: [{ workspace_type: 0, opcredit_balance: 0 }] });
@@ -2231,8 +2233,9 @@ describe("remote check-in client & standalone runner", () => {
         },
         // Cross-host dedup seeded with canonical realUserID from Mac (different OAuth token!)
         completedByDedupKey: {
-          "minimax:cn:346085681017077765": {
+          "minimax:cn:123456789012345678": {
             status: "claimed",
+            miniMaxStatusConfirmed: true,
             dayKey: "2026-12-14",
             rewardAmount: 400,
             rewardUnit: "credits",
@@ -2261,7 +2264,7 @@ describe("remote check-in client & standalone runner", () => {
     expect(results[1]).toMatchObject({
       providerId: "minimax-code",
       status: "already_checked_in",
-      dedupKey: "minimax:cn:346085681017077765",
+      dedupKey: "minimax:cn:123456789012345678",
       sharedWithHostLabel: "Mac",
       rewardAmount: 400,
     });
@@ -2705,6 +2708,107 @@ test("desktop extension setup only targets online hosts with the desktop provide
   expect(desktopTargets([host, host])).toEqual([host]);
 });
 
+test.each(["claimed", "already_checked_in"] as const)(
+  "a 1.4.23 MiniMax %s is rechecked before the next manual host claim",
+  async (status) => {
+    const { runRemoteCheckinOnHost } = await import("../server/remote-checkin.mjs");
+    const home = await makeTempDir("minimax-old-panel-");
+    const dir = path.join(home, "plugin-data", "provider-accounts");
+    await mkdir(dir, { recursive: true });
+    await mkdir(path.join(home, ".minimax"));
+    await writeFile(path.join(home, "config.json"), "{}");
+    await writeFile(
+      path.join(home, ".minimax", "auth.json"),
+      JSON.stringify({ accessToken: "test" }),
+    );
+    const id = "cli-minimax-code";
+    const dayKey = "2026-12-30";
+    const key = "minimax:cn:42";
+    const old = {
+      providerId: id,
+      providerKind: "minimax" as const,
+      dedupKey: key,
+      dayKey,
+      status,
+      checkedAt: dayKey + "T01:00:00.000Z",
+      rewardAmount: 1000,
+      balanceBefore: 0,
+      balanceAfter: 0,
+      verified: status === "claimed",
+    };
+    const records = { [id]: old };
+    const state = {
+      todayKey: dayKey,
+      records,
+      enabled: true,
+      scheduleTime: "10:05",
+      timezone: "Asia/Shanghai",
+      lastSweepAt: null,
+      nextRunAt: null,
+      disabledAccountIds: [],
+    };
+    const file = path.join(dir, "checkin-remote.json");
+    await writeFile(file, JSON.stringify(records));
+    await writeFile(path.join(dir, "checkin-state.json"), JSON.stringify(state));
+    expect(buildDedupSeedFromState(state, "source", "Source")[key]).toBeUndefined();
+    let signed = false;
+    const events: string[] = [];
+    const run = (mode: "claim" | "inspect") =>
+      runRemoteCheckinOnHost(
+        home,
+        {
+          mode,
+          dayKey,
+          accounts: [{ id, domesticPreset: "minimax-code", kind: "domestic-acp" }],
+          completedByDedupKey: { [key]: old },
+        },
+        {
+          platform: "win32",
+          env: { SystemRoot: "C:\\Windows" },
+          homedir: () => home,
+          now: () => new Date(dayKey + "T01:00:10.000Z"),
+          desktopExec: async () => {
+            events.push("desktop");
+            signed = true;
+            return { stdout: "9" };
+          },
+          httpRequest: async ({ url }) => {
+            const ok = (data: object) => ({
+              status: 200,
+              body: { data },
+              rawText: "",
+              isChallenge: false,
+            });
+            if (url.includes("/user/info")) return ok({ userInfo: { realUserID: "42" } });
+            if (url.includes("/signin/status")) {
+              events.push("status");
+              return ok({
+                days: [{ is_today: true, status: signed ? 3 : 2, day_no: 4, points: 1000 }],
+              });
+            }
+            if (url.includes("/signin/claim")) events.push("post");
+            return ok({});
+          },
+        },
+      );
+    const pending = await run("inspect");
+    expect(mergeHostCheckinRecords([old], pending, dayKey, "inspect")[0]?.status).toBe("pending");
+    const [result] = await run("claim");
+    expect(result).toMatchObject({
+      status: "claimed",
+      miniMaxStatusConfirmed: true,
+      rewardAmount: 1000,
+    });
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    expect(saved[id].miniMaxStatusConfirmed).toBe(true);
+    const seed = buildDedupSeedFromState({ ...state, records: saved }, "source", "Source");
+    expect(seed[key]?.miniMaxStatusConfirmed).toBe(true);
+    const [alias] = await run("claim");
+    expect(alias).toMatchObject({ status: "already_checked_in", miniMaxStatusConfirmed: true });
+    expect(events).toEqual(["status", "status", "desktop", "status"]);
+  },
+);
+
 test("Windows keeps same-day MiniMax and WorkBuddy receipts through refresh and restart", async () => {
   const { runRemoteCheckinOnHost } = await import("../server/remote-checkin.mjs");
   const home = await makeTempDir("windows-receipts-");
@@ -2762,7 +2866,10 @@ test("Windows keeps same-day MiniMax and WorkBuddy receipts through refresh and 
           });
           const today = { day_no: 1, is_today: true, status: 3, points: 400 };
           if (url.includes("/user/info")) return ok({ userInfo: { realUserID: user } });
-          if (url.includes("/signin/status")) return ok({ days: [{ ...today, status: 2 }] });
+          if (url.includes("/signin/status")) {
+            const signed = submitted.includes("mm") && user === "same" && dayKey === "2026-12-30";
+            return ok({ days: [{ ...today, status: signed ? 3 : 2 }] });
+          }
           if (url.includes("/signin/claim")) {
             submitted.push("mm");
             return ok({
@@ -2783,7 +2890,7 @@ test("Windows keeps same-day MiniMax and WorkBuddy receipts through refresh and 
       },
     );
   expect(await run("claim")).toMatchObject([
-    { status: "claimed", verified: true, rewardAmount: 400 },
+    { status: "claimed", verified: true, miniMaxStatusConfirmed: true, rewardAmount: 400 },
     { status: "claimed", rewardAmount: 100 },
   ]);
   await login("same", { $wbEncrypted: true });

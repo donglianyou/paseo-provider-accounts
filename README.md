@@ -25,9 +25,17 @@ check-in panel to see each detected account and its individual action.
 The plugin reads the login on that PC and saves only the check-in result.
 
 Sign in to MiniMax Code with OAuth. API keys cannot claim rewards.
-MiniMax can return a confirmed claim before the status page updates. The
-plugin checks the receipt against today's entry in the returned panel.
-When that receipt is incomplete, it queries the status again.
+On Windows, a manual **Check in all hosts** or **Retry** can use the Chinese
+MiniMax Code desktop app. Keep the desktop unlocked, the sidebar expanded,
+and the app signed in to the same account as the CLI. The plugin can open
+the signed app, briefly bring its window to the front and move the pointer
+over **每日签到**. It checks the account and current day before invoking the
+button. Scheduled checks use OAuth without interacting with the desktop.
+
+Only a separate status query confirming today's check-in counts as success.
+The first check after upgrading rechecks older MiniMax receipts, including
+those marked successful by 1.4.23. A desktop timeout triggers a status
+check without another submission.
 If confirmation fails, the panel shows the reason and when you can retry.
 After five minutes, a scheduled run can retry once. You can still use **Retry**
 or **Check in all hosts** after that, including for unconfirmed attempts saved

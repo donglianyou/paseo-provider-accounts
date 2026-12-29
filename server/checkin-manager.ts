@@ -17,7 +17,7 @@ import { buildRuntimeBundle } from "./runtime-bundle";
 import {
   isTraeBusy,
   mergeCheckinRecord,
-  needsConfirmation,
+  hasPendingSubmission,
   preferConfirmation,
   isUnverifiedCheckin,
   shouldSkipCheckin,
@@ -672,7 +672,7 @@ export class CheckinManager {
         ];
         for (const rec of records) {
           if (rec.dayKey !== todayKey || !rec.dedupKey) continue;
-          if (needsConfirmation(rec)) {
+          if (hasPendingSubmission(rec)) {
             if (preferConfirmation(completedByDedupKey.get(rec.dedupKey), rec)) {
               completedByDedupKey.set(rec.dedupKey, {
                 ...rec,

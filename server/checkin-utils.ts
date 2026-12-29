@@ -28,6 +28,7 @@ export interface CheckinProviderDeps {
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
+  desktopExec?: import("./remote-checkin.mjs").RemoteCheckinDeps["desktopExec"];
 }
 
 export interface CheckinExecutionContext {
@@ -209,9 +210,9 @@ export function makeRecord(
   ctx: CheckinExecutionContext,
   providerKind: CheckinProviderKind | null,
   status: CheckinStatus,
-  fields?: Partial<
+  fields: Partial<
     Omit<AccountCheckinRecord, "providerId" | "providerKind" | "status" | "checkedAt" | "dayKey">
-  >,
+  > = {},
 ): AccountCheckinRecord {
   const record: AccountCheckinRecord = {
     providerId: ctx.account.id,
@@ -220,30 +221,35 @@ export function makeRecord(
     checkedAt: resolveNow(ctx.deps).toISOString(),
     dayKey: ctx.dayKey,
   };
-  if (fields?.rewardAmount !== undefined && Number.isFinite(fields.rewardAmount)) {
+  if (Number.isFinite(fields.rewardAmount)) {
     record.rewardAmount = fields.rewardAmount;
   }
-  if (fields?.rewardUnit) {
+  if (fields.rewardUnit) {
     record.rewardUnit = fields.rewardUnit;
   }
-  if (fields?.balanceBefore !== undefined && Number.isFinite(fields.balanceBefore)) {
+  if (Number.isFinite(fields.balanceBefore)) {
     record.balanceBefore = fields.balanceBefore;
   }
-  if (fields?.balanceAfter !== undefined && Number.isFinite(fields.balanceAfter)) {
+  if (Number.isFinite(fields.balanceAfter)) {
     record.balanceAfter = fields.balanceAfter;
   }
-  if (fields?.balanceUnit) {
+  if (fields.balanceUnit) {
     record.balanceUnit = fields.balanceUnit;
   }
-  if (fields?.streakDays !== undefined && Number.isInteger(fields.streakDays) && fields.streakDays >= 0) {
+  if (
+    fields.streakDays !== undefined &&
+    Number.isInteger(fields.streakDays) &&
+    fields.streakDays >= 0
+  ) {
     record.streakDays = fields.streakDays;
   }
-  if (fields?.verified) record.verified = true;
-  const msg = sanitizeMessage(fields?.message);
+  if (fields.verified) record.verified = true;
+  if (fields.miniMaxStatusConfirmed) record.miniMaxStatusConfirmed = true;
+  const msg = sanitizeMessage(fields.message);
   if (msg) {
     record.message = msg;
   }
-  if (fields?.dedupKey) {
+  if (fields.dedupKey) {
     record.dedupKey = fields.dedupKey;
   }
   return record;
@@ -258,6 +264,7 @@ export function reuseDedupRecord(
   if (!existing) return null;
   if (existing.dayKey !== ctx.dayKey) return null;
   const done = existing.status === "claimed" || existing.status === "already_checked_in";
+  if (done && providerKind === "minimax" && !existing.miniMaxStatusConfirmed) return null;
   const busy = providerKind === "trae-cn" && isTraeBusy(existing.message);
   if (
     !done &&
@@ -273,6 +280,7 @@ export function reuseDedupRecord(
     balanceAfter: existing.balanceAfter,
     balanceUnit: existing.balanceUnit,
     streakDays: existing.streakDays,
+    miniMaxStatusConfirmed: existing.miniMaxStatusConfirmed,
     dedupKey,
     message: existing.message,
   });
