@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { CODEX_BRIDGE_ERROR, prepareCodexPaseoLink } from "./codex-paseo-link";
+import { CODEX_BRIDGE_ERROR, checkCodexPairing, prepareCodexPaseoLink } from "./codex-paseo-link";
 
 const { getClient } = vi.hoisted(() => ({ getClient: vi.fn() }));
 vi.mock("@getpaseo/plugin/client", () => ({ getPaseoClient: getClient }));
@@ -79,6 +79,40 @@ test("does not request a pairing offer without confirmation", async () => {
   await expect(prepareCodexPaseoLink(input, hosts)).resolves.toBeNull();
   expect(clients.source.hosts.pairingInfo).not.toHaveBeenCalled();
   expect(clients.source.config.patch).not.toHaveBeenCalled();
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+});
+
+test("checks a mixed selection once per host and reuses direct and shared paths", async () => {
+  clients.mac = fixture("mac", [peer("source"), peer("target")]);
+  const ids = ["mac", "source", "target"];
+  await expect(checkCodexPairing("source", ["mac", "target"], ids)).resolves.toBe(false);
+  for (const client of Object.values(clients)) {
+    expect(client.hosts.list).toHaveBeenCalledOnce();
+    expect(client.hosts.add).not.toHaveBeenCalled();
+    expect(client.hosts.pairingInfo).not.toHaveBeenCalled();
+    expect(client.config.patch).not.toHaveBeenCalled();
+  }
+  clients.mac = fixture("mac", [peer("source")]);
+  await expect(checkCodexPairing("source", ["mac", "target"], ids)).resolves.toBe(true);
+  clients.target = fixture("target", [peer("source", { status: "offline" }), peer("source")]);
+  await expect(checkCodexPairing("source", ["mac", "target"], ids)).resolves.toBe(false);
+});
+
+test("a disconnected third host cannot block confirmed direct pairing", async () => {
+  clients.mac.hosts.list.mockRejectedValue(new Error("disconnected"));
+  await expect(checkCodexPairing("source", ["target"], ["mac"])).resolves.toBe(true);
+  await expect(prepareCodexPaseoLink(input, hosts)).rejects.toThrow(CODEX_BRIDGE_ERROR);
+  sourceReply({ link: pairing.link.slice(pairing.link.indexOf("#")) });
+  clients.target.hosts.add.mockResolvedValue(peer("source", { registrationId: "new" }));
+  await expect(prepareCodexPaseoLink(input, hosts, { link: "", password: "" }))
+    .resolves.toMatchObject({ coordinatorId: "target" });
+  expect(clients.target.hosts.add).toHaveBeenCalledOnce();
+  expect(clients.mac.hosts.add).not.toHaveBeenCalled();
+});
+
+test.each(["target", "source"])("never pairs if %s cannot be verified", async (id) => {
+  clients[id] = fixture("wrong");
+  await expect(prepareCodexPaseoLink(input, hosts, pairing)).rejects.toThrow(CODEX_BRIDGE_ERROR);
   expect(clients.target.hosts.add).not.toHaveBeenCalled();
 });
 

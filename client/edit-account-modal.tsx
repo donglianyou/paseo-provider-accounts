@@ -1,5 +1,5 @@
 import { translateDiagnostic } from "./diagnostics";
-import { CodexPairingRequired, type CodexPairing } from "./codex-paseo-link";
+import { CodexPairingRequired, checkCodexPairing, type CodexPairing } from "./codex-paseo-link";
 import { messages, type Translate } from "./messages";
 import { useTranslation } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -529,6 +529,7 @@ export function EditAccountModal({
   const [deployFixedTunnelUrl, setDeployFixedTunnelUrl] = useState("");
   const [syncAntigravityAuth, setSyncAntigravityAuth] = useState(true);
   const [codexCapacityFallback, setCodexCapacityFallback] = useState(true);
+  const [checkingRoute, setCheckingRoute] = useState(false);
   const pairingPrompt = useRef<string[] | null>(null);
   const [codexPairing, setCodexPairing] = useState<CodexPairing | undefined>(undefined);
   const changePairingLink = useCallback((link: string) => {
@@ -1158,12 +1159,32 @@ export function EditAccountModal({
     kind === "codex-official" &&
     !useLocalProxySource &&
     (isEdit || effectiveTargetIds.includes(activeHostId));
+  // A bystander going offline must not reset an explicit choice or a typed password.
+  const routeHosts = useRef(onlineHosts);
+  routeHosts.current = onlineHosts;
   // Pairing grants host access. A different selection requires fresh consent.
   useEffect(() => {
     const prompt = open && supportsCrossHostCodexSourceDeploy && pairingPrompt.current === targetServerIds;
     pairingPrompt.current = null;
     setCodexPairing(prompt ? { link: "", password: "" } : undefined);
-  }, [open, activeHostId, editing?.id, targetServerIds, supportsCrossHostCodexSourceDeploy]);
+    const check = open && deployMode && supportsCrossHostCodexSourceDeploy && !prompt;
+    setCheckingRoute(Boolean(check));
+    if (!check) return;
+
+    let cancelled = false;
+    const onlineIds = routeHosts.current.map((host) => host.serverId);
+    async function checkRoutes() {
+      // Deployment rechecks the directories and reports any persistent failure.
+      const missing = await checkCodexPairing(activeHostId, targetServerIds, onlineIds).catch(() => false);
+      if (cancelled) return;
+      if (missing) setCodexPairing({ link: "", password: "" });
+      setCheckingRoute(false);
+    }
+    void checkRoutes();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, deployMode, activeHostId, editing?.id, targetServerIds, supportsCrossHostCodexSourceDeploy]);
   const supportsBuiltinRelayCrossHostToggle =
     pushesToOtherHosts &&
     isEditingBuiltin &&
@@ -1221,7 +1242,7 @@ export function EditAccountModal({
   }
 
   const handleSave = async () => {
-    if (isSaving) return;
+    if (isSaving || checkingRoute) return;
     setError(null);
     if (effectiveTargetIds.length === 0 || effectiveTargetIds.length !== targetServerIds.length) {
       setError(t("editor.selectAtLeastOneOnlineTargetHost"));
@@ -1406,6 +1427,9 @@ export function EditAccountModal({
       });
     } catch (err) {
       handleDeploymentFailure(err);
+      // A route can disappear after the read-only check. The new button requires
+      // another explicit press, while real pairing and partial failures stay visible.
+      if (deployMode && supportsCrossHostCodexSourceDeploy && err instanceof CodexPairingRequired) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLocalSubmitting(false);
@@ -1500,6 +1524,7 @@ export function EditAccountModal({
     hint: string,
     value: boolean,
     onChange: (value: boolean) => void,
+    disabled = false,
   ) {
     return (
       <View style={modalStyles.switchRow}>
@@ -1513,7 +1538,7 @@ export function EditAccountModal({
           trackColor={switchStyles.track}
           thumbColor="#ffffff"
           onValueChange={onChange}
-          disabled={isSaving}
+          disabled={isSaving || disabled}
         />
       </View>
     );
@@ -3221,6 +3246,7 @@ export function EditAccountModal({
                     t("editor.codexPairHint", { targetHostLabel }),
                     Boolean(codexPairing),
                     (enabled) => setCodexPairing(enabled ? { link: "", password: "" } : undefined),
+                    checkingRoute,
                   )}
                   {renderPairingFields()}
                 </View>
@@ -3604,12 +3630,12 @@ export function EditAccountModal({
             />
             <ActionButton
               label={submitLabel()}
-              loadingLabel={t("editor.saving")}
+              loadingLabel={checkingRoute ? t("account.checking") : t("editor.saving")}
               icon="Check"
               variant="primary"
               size="md"
-              loading={isSaving}
-              disabled={isSaving}
+              loading={isSaving || checkingRoute}
+              disabled={isSaving || checkingRoute}
               theme={theme}
               onPress={() => void handleSave()}
             />

@@ -149,6 +149,7 @@ import {
 import { ModelModal } from "./model-modal";
 import { fetchAccountModels, saveAccountModels } from "./model-management";
 vi.mock("./model-management", () => ({ fetchAccountModels: vi.fn(), saveAccountModels: vi.fn() }));
+import { getPaseoClient } from "@getpaseo/plugin/client";
 import { CodexPairingRequired } from "./codex-paseo-link";
 import { ActionButton } from "./ui-kit";
 
@@ -251,6 +252,7 @@ function makeProps(overrides: Partial<EditAccountModalProps> = {}): EditAccountM
 
 afterEach(() => {
   resetHooks();
+  vi.mocked(getPaseoClient).mockReset();
   vi.clearAllMocks();
 });
 
@@ -626,8 +628,8 @@ describe("EditAccountModal save state and selection stability", () => {
     }));
   });
 
-  it("keeps the source out of deploy targets even if every other host disconnects", async () => {
-    const deployProps = makeProps({
+  function codexDeployProps() {
+    return makeProps({
       deployMode: true,
       editing: {
         id: "codex-official-2",
@@ -664,13 +666,74 @@ describe("EditAccountModal save state and selection stability", () => {
       activeHostId: "srv_idc",
       targetHostLabel: "IDC美国服务器",
     });
+  }
 
+  async function windowsDeployment(connected: boolean) {
+    const props = codexDeployProps();
+    const add = vi.fn();
+    const pairingInfo = vi.fn();
+    const peers = connected
+      ? [{ serverId: "srv_idc", enabled: true, status: "online", targetDescription: "tcp://source" }]
+      : [];
+    vi.mocked(getPaseoClient).mockImplementation((serverId) => ({
+      hosts: {
+        list: async () => ({ self: { serverId }, hosts: serverId === "srv_idc" ? [] : peers }),
+        add,
+        pairingInfo,
+      },
+    } as unknown as ReturnType<typeof getPaseoClient>));
+    const tree = renderModal(props);
+    const [mac] = findAll(tree, (el) => el.type === Pressable && collectText(el) === "Mac Mini");
+    (mac!.props.onPress as () => void)();
+    const checking = renderModal(props);
+    const [pending] = findAll(checking, (el) => el.type === ActionButton && el.props.variant === "primary");
+    expect(pending!.props.disabled).toBe(true);
+    (pending!.props.onPress as () => void)();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { props, modal: renderModal(props), add, pairingInfo };
+  }
+
+  it("offers pairing before the first deployment to an independent Windows host", async () => {
+    const { props, modal, add, pairingInfo } = await windowsDeployment(false);
+    const [button] = findAll(modal, (el) => el.type === ActionButton && el.props.variant === "primary");
+    expect(button!.props.label).toBe(lookupZh("editor.codexPairSubmit", { count: 1 }));
+    expect(collectText(modal)).not.toContain(lookupZh("diagnostics.codexBridgeUnavailable"));
+    expect(props.onSubmit).not.toHaveBeenCalled();
+    expect(add).not.toHaveBeenCalled();
+    expect(pairingInfo).not.toHaveBeenCalled();
+    (button!.props.onPress as () => void)();
+    expect(props.onSubmit).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      targetServerIds: ["srv_win"], codexPairing: { link: "", password: "" },
+    }));
+  });
+
+  it("asks for confirmation without a deployment error if a previously available route disappears", async () => {
+    const { props, modal } = await windowsDeployment(true);
+    const primary = (tree: typeof modal) =>
+      findAll(tree, (el) => el.type === ActionButton && el.props.variant === "primary")[0]!;
+    expect(primary(modal).props.label).toBe(lookupZh("editor.sendToSelectedHosts", { count: 1 }));
+    vi.mocked(props.onSubmit).mockRejectedValueOnce(new CodexPairingRequired());
+    (primary(modal).props.onPress as () => void)();
+    await Promise.resolve();
+    const retry = renderModal(props);
+    expect(primary(retry).props.label).toBe(lookupZh("editor.codexPairSubmit", { count: 1 }));
+    expect(collectText(retry)).not.toContain(lookupZh("diagnostics.codexBridgeUnavailable"));
+    expect(vi.mocked(props.onSubmit).mock.calls[0]?.[1].codexPairing).toBeUndefined();
+  });
+
+  it("keeps the source out of deploy targets even if every other host disconnects", async () => {
+    const deployProps = codexDeployProps();
     const onSubmit = vi
       .fn<EditAccountModalProps["onSubmit"]>()
       .mockRejectedValueOnce(new DeploymentError("windows-dev offline", ["srv_win"]))
       .mockResolvedValue(undefined);
     deployProps.onSubmit = onSubmit;
-    const tree = renderModal(deployProps);
+    const ready = async () => {
+      renderModal(deployProps);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      return renderModal(deployProps);
+    };
+    const tree = await ready();
     const text = collectText(tree);
     expect(text).toContain("下发到其他主机是让别的主机直接使用当前主机「IDC美国服务器」的登录信息");
     expect(text).toContain("Codex 免 VPN 跨主机下发（模型来源：IDC美国服务器）");
@@ -687,7 +750,7 @@ describe("EditAccountModal save state and selection stability", () => {
     };
     await send(tree);
     expect(onSubmit.mock.calls[0]?.[1].targetServerIds).toEqual(["srv_mac", "srv_win"]);
-    const retry = renderModal(deployProps);
+    const retry = await ready();
     expect(collectText(retry)).toContain("windows-dev offline");
     await send(retry);
     expect(onSubmit.mock.calls[1]?.[1].targetServerIds).toEqual(["srv_win"]);

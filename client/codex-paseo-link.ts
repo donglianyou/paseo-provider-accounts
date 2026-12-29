@@ -93,11 +93,51 @@ async function bounded<T>(operation: Promise<T>, ms: number): Promise<T> {
   }
 }
 
+async function readDirectory(id: string, optional: boolean) {
+  try {
+    const directory = await bounded(getPaseoClient(id).hosts.list(), 4_000);
+    if (directory.self.serverId !== id) throw new Error(CODEX_BRIDGE_ERROR);
+    return directory;
+  } catch {
+    if (optional) return null;
+    throw new Error(CODEX_BRIDGE_ERROR);
+  }
+}
+
+function routeStatus(directory: HostDirectory, sourceId: string, targetId: string) {
+  let connecting = false;
+  for (const id of [sourceId, targetId]) {
+    if (id === directory.self.serverId) continue;
+    const peers = directory.hosts.filter((peer) => eligible(peer, id));
+    if (peers.some((peer) => peer.status === "online")) continue;
+    if (!peers.some((peer) => peer.status === "connecting")) return null;
+    connecting = true;
+  }
+  return connecting ? "connecting" : "online";
+}
+
+// A hint for the confirmation button only. Never obtain an offer, probe SSH,
+// create a registration or install a provider while the user selects hosts.
+export async function checkCodexPairing(
+  sourceId: string,
+  targetIds: readonly string[],
+  onlineIds: readonly string[],
+): Promise<boolean> {
+  const ids = new Set([sourceId, ...targetIds, ...onlineIds]);
+  const directories = await Promise.all(
+    [...ids].map((id) => readDirectory(id, id !== sourceId && !targetIds.includes(id))),
+  );
+  return targetIds.some((targetId) =>
+    !directories.some((directory) => directory && routeStatus(directory, sourceId, targetId)),
+  );
+}
+
 // Only a complete, negative directory lookup permits the legacy SSH path.
 // A timeout or an unexpected host identity leaves the connection state unknown.
 async function findCoordinator(
   { sourceId, targetId }: CodexPaseoLinkInput,
   hosts: readonly PluginHostSummary[],
+  pairingConfirmed: boolean,
 ) {
   const ids = new Set([
     targetId,
@@ -105,18 +145,15 @@ async function findCoordinator(
     ...hosts.filter((h) => h.status === "online").map((h) => h.serverId),
   ]);
   const inspect = async (coordinatorId: string) => {
-    const { self, hosts: peers } = await bounded(getPaseoClient(coordinatorId).hosts.list(), 4_000);
-    if (self.serverId !== coordinatorId) throw new Error(CODEX_BRIDGE_ERROR);
-    const legs = [sourceId, targetId].filter((id) => id !== coordinatorId);
-    let connecting = false;
-    for (const id of legs) {
-      const peer = peers.find((entry) => eligible(entry, id));
-      if (peer?.status === "connecting") connecting = true;
-      else if (peer?.status !== "online") return null;
-    }
+    // Only a confirmed direct pairing can proceed with an unknown third-party route.
+    const optional = pairingConfirmed && coordinatorId !== sourceId && coordinatorId !== targetId;
+    const directory = await readDirectory(coordinatorId, optional);
+    if (!directory) return null;
+    const status = routeStatus(directory, sourceId, targetId);
+    if (!status) return null;
     const label =
-      hosts.find((h) => h.serverId === coordinatorId)?.label.trim() || self.label || coordinatorId;
-    return { coordinatorId, label, connecting };
+      hosts.find((h) => h.serverId === coordinatorId)?.label.trim() || directory.self.label || coordinatorId;
+    return { coordinatorId, label, connecting: status === "connecting" };
   };
   // During daemon startup the app can reconnect before the saved routes.
   // Retry only plausible paths, without delaying an already usable one.
@@ -178,7 +215,7 @@ export async function prepareCodexPaseoLink(
   hosts: readonly PluginHostSummary[],
   pairing?: CodexPairing,
 ): ReturnType<PreparePaseoLink> {
-  const coordinator = await findCoordinator(input, hosts);
+  const coordinator = await findCoordinator(input, hosts, Boolean(pairing));
   if (coordinator) return setup(input, coordinator);
   if (!pairing) return null;
 
