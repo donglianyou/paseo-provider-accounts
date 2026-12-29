@@ -12,8 +12,10 @@ import {
   delay,
   detectRemoteIsWindows,
   hasEnabledLocalPlugin,
+  isTransientHostError,
   randomNonce,
   runRemoteOneShotProviderJson,
+  withFreshPaseoClient,
 } from "./remote-exec";
 
 export const CODEX_BRIDGE_ERROR =
@@ -80,6 +82,7 @@ export async function suggestCodexSourceOrigin(sourceId: string): Promise<string
   }
 }
 
+const connectionWaitMs = 15_000;
 const passwordRequired = "Enter the source host's Paseo password to pair.";
 const authenticationFailed = "The source rejected authentication. Check its Paseo password and HTTPS address.";
 
@@ -136,15 +139,26 @@ async function bounded<T>(operation: Promise<T>, ms: number): Promise<T> {
   }
 }
 
-async function readDirectory(id: string, optional: boolean) {
+async function requiredDirectory(id: string) {
   try {
-    const directory = await bounded(getPaseoClient(id).hosts.list(), 4_000);
+    const directory = await bounded(
+      withFreshPaseoClient(id, (client) => client.hosts.list(), { delaysMs: [350, 700, 1_400] }),
+      4_000,
+    );
     if (directory.self.serverId !== id) throw new Error(CODEX_BRIDGE_ERROR);
     return directory;
   } catch {
-    if (optional) return null;
     throw new Error(CODEX_BRIDGE_ERROR);
   }
+}
+
+function readDirectory(id: string, optional: boolean) {
+  const directory = requiredDirectory(id);
+  return optional ? directory.catch(() => null) : directory;
+}
+
+function reconnecting(peer: HostSummary) {
+  return peer.status === "connecting" || (peer.status === "offline" && Boolean(peer.nextRetryAt));
 }
 
 function routeStatus(directory: HostDirectory, sourceId: string, targetId: string) {
@@ -153,7 +167,7 @@ function routeStatus(directory: HostDirectory, sourceId: string, targetId: strin
     if (id === directory.self.serverId) continue;
     const peers = directory.hosts.filter((peer) => eligible(peer, id));
     if (peers.some((peer) => peer.status === "online")) continue;
-    if (!peers.some((peer) => peer.status === "connecting")) return null;
+    if (!peers.some(reconnecting)) return null;
     connecting = true;
   }
   return connecting ? "connecting" : "online";
@@ -177,7 +191,7 @@ export async function checkCodexPairing(
 
 // Only a complete, negative directory lookup permits the legacy SSH path.
 // A timeout or an unexpected host identity leaves the connection state unknown.
-async function findCoordinator(
+async function findCoordinators(
   { sourceId, targetId }: CodexPaseoLinkInput,
   hosts: readonly PluginHostSummary[],
   pairingConfirmed: boolean,
@@ -195,30 +209,69 @@ async function findCoordinator(
     const status = routeStatus(directory, sourceId, targetId);
     if (!status) return null;
     const label =
-      hosts.find((h) => h.serverId === coordinatorId)?.label.trim() || directory.self.label || coordinatorId;
+      hosts.find((h) => h.serverId === coordinatorId)?.label.trim() ||
+      directory.self.label ||
+      coordinatorId;
     return { coordinatorId, label, connecting: status === "connecting" };
   };
   // During daemon startup the app can reconnect before the saved routes.
   // Retry only plausible paths, without delaying an already usable one.
   let candidates = [...ids];
   let failed = false;
-  for (const wait of [0, 500, 1_500]) {
-    if (wait) await delay(wait);
+  const deadline = Date.now() + connectionWaitMs;
+  let wait = 500;
+  while (candidates.length) {
     const results = await Promise.allSettled(candidates.map(inspect));
+    const online: Coordinator[] = [];
     candidates = [];
     for (const result of results) {
       if (result.status === "rejected") {
         failed = true;
       } else if (result.value) {
         const { coordinatorId, label, connecting } = result.value;
-        if (!connecting) return { coordinatorId, label };
-        candidates.push(coordinatorId);
+        if (connecting) candidates.push(coordinatorId);
+        else online.push({ coordinatorId, label });
       }
     }
-    if (!candidates.length) break;
+    if (online.length) return online;
+    const remaining = deadline - Date.now();
+    if (!candidates.length || remaining <= 0) break;
+    await delay(Math.min(wait, remaining));
+    wait = Math.min(wait * 2, 3_000);
   }
   if (failed) throw new Error(CODEX_BRIDGE_ERROR);
-  return null;
+  return [];
+}
+
+interface Coordinator {
+  coordinatorId: string;
+  label: string;
+}
+
+const setupErrors = {
+  probe:
+    "Could not run the bridge check. Verify Node.js and provider management access on the coordinator.",
+  coordinator:
+    "The coordinator could not start the Codex bridge. Check that Provider Accounts is running there.",
+  route:
+    "The connection between the hosts was interrupted. Check that both hosts are online and have management access.",
+  source:
+    "The source did not accept the Codex bridge. Check Provider Accounts and management permissions on the source.",
+  target:
+    "The target did not accept the Codex bridge. Check Provider Accounts and management permissions on the target.",
+  version:
+    "The source Codex version check failed. Check the selected account and Codex executable on the source.",
+} as const;
+
+type SetupStage = keyof typeof setupErrors;
+
+class BridgeSetupError extends Error {
+  constructor(
+    readonly stage: SetupStage,
+    readonly retryable = stage !== "version",
+  ) {
+    super(setupErrors[stage]);
+  }
 }
 
 // The one-shot ACP probe reads a framed result from stderr. Keep the command
@@ -228,25 +281,26 @@ import { readFileSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-const finish = ok => {
+const finish = (ok, stage) => {
   const nonce = process.env.PASEO_LINK_NONCE;
   const data = ok ? { ok: true } : { ok: false, error: '${CODEX_BRIDGE_ERROR}' };
+  if (!ok && ['coordinator','route','source','target','version'].includes(stage)) data.stage = stage;
   const frame = Buffer.from(JSON.stringify(data)).toString('base64');
   writeSync(2, 'PASEO_LINK_B:' + nonce + ':' + frame + ':PASEO_LINK_E:' + nonce);
   process.exit(1);
 };
-setTimeout(() => finish(false), 30000);
+setTimeout(() => finish(false, 'coordinator'), 30000);
 try {
   const home = process.env.PASEO_HOME || join(homedir(), '.paseo');
   const config = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'));
   const plugin = config.plugins?.['provider-accounts'];
-  if (config.pluginsEnabled === false || !plugin?.path || plugin.enabled === false) finish(false);
+  if (config.pluginsEnabled === false || !plugin?.path || plugin.enabled === false) finish(false, 'coordinator');
   const path = join(plugin.path, 'server', 'codex-paseo-setup.mjs');
   const { preparePaseoLink } = await import(pathToFileURL(path).href);
   const input = JSON.parse(Buffer.from(process.env.PASEO_LINK_IDS, 'base64').toString('utf8'));
   const result = await preparePaseoLink(input);
-  finish(result?.ok === true);
-} catch { finish(false); }
+  finish(result?.ok === true, result?.stage || 'coordinator');
+} catch { finish(false, 'coordinator'); }
 `
   .trim()
   .split("\n")
@@ -258,19 +312,23 @@ export async function prepareCodexPaseoLink(
   hosts: readonly PluginHostSummary[],
   pairing?: CodexPairing,
 ): ReturnType<PreparePaseoLink> {
-  const coordinator = await findCoordinator(input, hosts, Boolean(pairing));
-  if (coordinator) return setup(input, coordinator);
+  const coordinators = await findCoordinators(input, hosts, Boolean(pairing));
+  if (coordinators.length) return setupExistingRoute(input, coordinators);
   if (!pairing) return null;
 
+  return pairAndSetup(input, hosts, pairing);
+}
+
+async function pairAndSetup(
+  input: CodexPaseoLinkInput,
+  hosts: readonly PluginHostSummary[],
+  pairing: CodexPairing,
+) {
   // An app connection is not a daemon registration. Only the explicit pairing
   // action may persist a management connection, and only on the selected target.
   const { sourceId, targetId } = input;
-  const directory = getPaseoClient(targetId).hosts;
-  const read = async () => {
-    const result = await bounded(directory.list(), 4_000);
-    if (result.self.serverId !== targetId) throw new Error(CODEX_BRIDGE_ERROR);
-    return result;
-  };
+  const directory = () => getPaseoClient(targetId).hosts;
+  const read = () => requiredDirectory(targetId);
   const { self, hosts: peers } = await read();
   const target = {
     coordinatorId: targetId,
@@ -281,54 +339,55 @@ export async function prepareCodexPaseoLink(
     "Pairing failed. Check the saved connections on the target and remove the new entry if present.";
   const connection = existing ? null : await pairingConnection(sourceId, pairing);
   let created: string | undefined;
-  let status: "unavailable" | "rejected" | "ready" = "unavailable";
   try {
     let row: HostSummary | undefined = existing;
-    if (connection) {
-      // With no sourceKey, add always creates a fresh registration. Do not
-      // guess which one to remove if the acknowledgement is lost.
-      row = await bounded(directory.add({ connection }), 8_000);
-      created = row.registrationId;
+    let status: ConnectionStatus;
+    try {
+      if (connection) {
+        // Never guess which registration to remove if the acknowledgement is lost.
+        row = await bounded(directory().add({ connection }), 8_000);
+        created = row.registrationId;
+      }
+      if (!row) throw new Error(CODEX_BRIDGE_ERROR);
+      status = await waitForSource(row, sourceId, read);
+    } catch {
+      if (!created && !existing) throw new Error(cleanupError);
+      status = "unavailable";
     }
-    if (!row) throw new Error(CODEX_BRIDGE_ERROR);
-    status = await waitForSource(row, sourceId, read);
-    if (status !== "ready") throw new Error(CODEX_BRIDGE_ERROR);
-    return await setup(input, target);
-  } catch {
+    if (status === "rejected" && created) {
+      throw new Error(pairing.password ? authenticationFailed : passwordRequired);
+    }
+    if (!row || status !== "ready") {
+      throw new Error(
+        existing
+          ? "The target already has a connection to the source. Check its status and management permissions on the target."
+          : "Could not pair the hosts. Check the source password, relay, and management permissions.",
+      );
+    }
+    return await setupWithRetry(input, target, row.registrationId);
+  } catch (error) {
     if (created) {
       try {
-        await bounded(directory.remove(created), 5_000);
+        await bounded(directory().remove(created), 5_000);
       } catch {
         throw new Error(cleanupError);
       }
-    } else if (!existing) {
-      throw new Error(cleanupError);
     }
-    if (status === "ready") throw new Error(CODEX_BRIDGE_ERROR);
-    if (created && status === "rejected") {
-      throw new Error(pairing.password ? authenticationFailed : passwordRequired);
-    }
-    throw new Error(
-      existing
-        ? "The target already has a connection to the source. Check its status and management permissions on the target."
-        : "Could not pair the hosts. Check the source password, relay, and management permissions.",
-    );
+    throw error;
   }
 }
+
+type ConnectionStatus = "unavailable" | "rejected" | "ready";
 
 async function waitForSource(
   initial: HostSummary,
   sourceId: string,
   read: () => Promise<HostDirectory>,
-): Promise<"unavailable" | "rejected" | "ready"> {
+): Promise<ConnectionStatus> {
   let row: HostSummary | undefined = initial;
   const registrationId = row.registrationId;
-  const deadline = Date.now() + 15_000;
-  while (
-    row?.enabled &&
-    (row.status === "connecting" || (row.status === "offline" && row.nextRetryAt)) &&
-    Date.now() < deadline
-  ) {
+  const deadline = Date.now() + connectionWaitMs;
+  while (row?.enabled && reconnecting(row) && Date.now() < deadline) {
     await delay(400);
     row = (await read()).hosts.find((peer) => peer.registrationId === registrationId);
   }
@@ -356,21 +415,83 @@ async function pairingConnection(sourceId: string, pairing: CodexPairing) {
   return connection;
 }
 
+// Try only routes established by the directory lookup. No fallback may create
+// another registration or silently switch to SSH.
+async function setupExistingRoute(input: CodexPaseoLinkInput, routes: Coordinator[]) {
+  for (const route of routes) {
+    try {
+      return await setupWithRetry(input, route);
+    } catch (error) {
+      if (
+        !(error instanceof BridgeSetupError) ||
+        error.stage === "version" ||
+        route === routes.at(-1)
+      ) {
+        throw error;
+      }
+    }
+  }
+  throw new Error(CODEX_BRIDGE_ERROR);
+}
+
+async function routeRecovered(
+  input: CodexPaseoLinkInput,
+  coordinatorId: string,
+  registrationId?: string,
+) {
+  const read = () => requiredDirectory(coordinatorId);
+  const deadline = Date.now() + connectionWaitMs;
+  const directory = await read();
+  if (registrationId) {
+    const row = directory.hosts.find((peer) => peer.registrationId === registrationId);
+    return !!row && (await waitForSource(row, input.sourceId, read)) === "ready";
+  }
+  let status = routeStatus(directory, input.sourceId, input.targetId);
+  while (status === "connecting" && Date.now() < deadline) {
+    await delay(400);
+    status = routeStatus(await read(), input.sourceId, input.targetId);
+  }
+  return status === "online";
+}
+
+async function setupWithRetry(
+  input: CodexPaseoLinkInput,
+  coordinator: Coordinator,
+  registrationId?: string,
+) {
+  // Carry unconfirmed cleanup across reconnects so the next client removes
+  // this attempt's temporary provider before launching a second one.
+  const cleanupIds = new Set<string>();
+  try {
+    return await setup(input, coordinator, cleanupIds);
+  } catch (error) {
+    if (!(error instanceof BridgeSetupError) || !error.retryable) throw error;
+    // Setup is idempotent for one binding. Wait for the original registration
+    // to recover, never replay hosts.add or use a replacement registration.
+    await delay(800);
+    const recovered = await routeRecovered(input, coordinator.coordinatorId, registrationId).catch(
+      () => false,
+    );
+    if (!recovered) throw error;
+    return setup(input, coordinator, cleanupIds);
+  }
+}
+
 async function setup(
   { sourceId, targetId, providerId }: CodexPaseoLinkInput,
-  coordinator: { coordinatorId: string; label: string },
+  coordinator: Coordinator,
+  cleanupIds: Set<string>,
 ) {
   const { coordinatorId } = coordinator;
   const getClient = () => getPaseoClient(coordinatorId);
-  const cleanupIds = new Set<string>();
   try {
     const client = getClient();
     const { config } = await bounded(client.config.get(), 5_000);
-    if (!hasEnabledLocalPlugin(config)) throw new Error(CODEX_BRIDGE_ERROR);
+    if (!hasEnabledLocalPlugin(config)) throw new BridgeSetupError("coordinator", false);
     const isWindows = await bounded(detectRemoteIsWindows(client, config), 5_000);
     const nonce = randomNonce();
     const result = await bounded(
-      runRemoteOneShotProviderJson<{ ok: boolean }>(client, {
+      runRemoteOneShotProviderJson<{ ok: boolean; stage?: SetupStage }>(client, {
         idPrefix: "paseo-codex-link",
         script: SETUP_SCRIPT,
         env: {
@@ -387,11 +508,19 @@ async function setup(
       }),
       45_000,
     );
-    if (result?.ok !== true) throw new Error(CODEX_BRIDGE_ERROR);
+    if (result?.ok !== true) {
+      const stage =
+        typeof result?.stage === "string" && Object.hasOwn(setupErrors, result.stage)
+          ? result.stage
+          : "coordinator";
+      throw new BridgeSetupError(stage);
+    }
     return coordinator;
-  } catch {
+  } catch (error) {
     // The underlying SDK or probe may include raw process output.
-    throw new Error(CODEX_BRIDGE_ERROR);
+    if (error instanceof BridgeSetupError) throw error;
+    if (isTransientHostError(error)) throw new BridgeSetupError("route");
+    throw new BridgeSetupError("probe", false);
   } finally {
     if (cleanupIds.size) {
       try {

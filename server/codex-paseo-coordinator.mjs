@@ -6,7 +6,15 @@ const plugin = "provider-accounts";
 const options = { reconnect: { enabled: false }, connectTimeoutMs: 5500 };
 // Each peer is one hop from the elected host. Only the local connection
 // receives a local credential. Routed connections use the saved host grants.
-export async function connectCodexLink({ home, link, signal, onLost, onRemoved, restoring }) {
+export async function connectCodexLink({
+  home,
+  link,
+  signal,
+  onLost,
+  onRemoved,
+  restoring,
+  onStage,
+}) {
   const { address, legacyLocalCredential } = localPaseoConnection(home, link.coordinatorId);
   const clients = new Set();
   const releases = [];
@@ -48,6 +56,7 @@ export async function connectCodexLink({ home, link, signal, onLost, onRemoved, 
       clientId: randomUUID(),
       legacyLocalCredential,
     });
+    onStage?.("route");
     const { hosts } = await origin.listHosts();
     async function peer(id) {
       if (id === link.coordinatorId) return origin;
@@ -114,7 +123,10 @@ export async function connectCodexLink({ home, link, signal, onLost, onRemoved, 
           if (role === "source" && event.id === probe) {
             if (event.frame.type === "data") version = true;
             if (event.frame.type === "close") {
-              if (event.frame.error || !version) return close();
+              if (event.frame.error || !version) {
+                onStage?.("version");
+                return close();
+              }
               completeProbe();
             }
             return;
@@ -144,6 +156,7 @@ export async function connectCodexLink({ home, link, signal, onLost, onRemoved, 
       });
       await Promise.all([subscription.ready, active]);
     }
+    onStage?.("source");
     await subscribe("source", "target");
     await peers.source.client.invokePluginRpc(plugin, "accounts.codex.link.frame", {
       key: peers.source.key,
@@ -151,6 +164,7 @@ export async function connectCodexLink({ home, link, signal, onLost, onRemoved, 
       frame: { type: "open", mode: "version" },
     });
     await probed;
+    onStage?.("target");
     await subscribe("target", "source");
     if (closed) throw failure;
     const timer = setInterval(() => {

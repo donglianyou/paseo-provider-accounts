@@ -33,7 +33,9 @@ export async function preparePaseoLink({ sourceId, targetId, providerId, coordin
       line += chunk;
       if (line.length > 1024) break;
       if (line.includes("\n")) {
-        if (JSON.parse(line).ok === true) return { ok: true };
+        const reply = JSON.parse(line);
+        if (reply.ok === true) return { ok: true };
+        if (reply.ok === false) return { ok: false, stage: reply.stage };
         break;
       }
     }

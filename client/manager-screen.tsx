@@ -2088,11 +2088,14 @@ export function AccountsManagerView({
         .filter((msg): msg is string => msg !== null);
 
       if (deployMode && failed.length) {
+        const connected = fulfilled.flatMap(({ label, paseoVia }) =>
+          paseoVia ? [`✓ ${label} · ${t("manager.codexPaseoVia", { host: paseoVia })}`] : [],
+        );
         throw new DeploymentError(
           t("manager.hostsUpdatedFailed", {
             succeeded,
             count: failed.length,
-            value: [...failed, warnedSummary].filter(Boolean).join("\n") + viaMessage,
+            value: [...failed, warnedSummary, ...connected].filter(Boolean).join("\n"),
           }),
           targets.filter((_, index) => results[index].status === "rejected"),
           results.every((result) => result.status === "fulfilled" || result.reason instanceof CodexPairingRequired),

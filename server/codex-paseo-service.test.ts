@@ -78,6 +78,14 @@ function launch(changes = {}) {
   return { socket, done };
 }
 
+test("only reports the failed setup stage to the authenticated local coordinator", async () => {
+  const request = { type: "prepare", coordinatorId: "target", targetId: "other" };
+  const denied = await launch({ ...request, token: secret() }).done;
+  expect(denied).not.toContain("stage");
+  const result = await launch(request).done;
+  expect(JSON.parse(result)).toEqual({ ok: false, stage: "coordinator" });
+});
+
 test("binds each local session to the configured coordinator and a private subscription", async () => {
   if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600);
   const push = vi.fn(async (_event: { id: string }) => {});

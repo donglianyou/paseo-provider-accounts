@@ -8,6 +8,8 @@ import { CODEX_BRIDGE_ERROR, checkCodexPairing, prepareCodexPaseoLink, suggestCo
 const { getClient } = vi.hoisted(() => ({ getClient: vi.fn() }));
 vi.mock("@getpaseo/plugin/client", () => ({ getPaseoClient: getClient }));
 
+const probeError =
+  "Could not run the bridge check. Verify Node.js and provider management access on the coordinator.";
 const input = { sourceId: "source", targetId: "target", providerId: "codex-1" };
 const online = (serverId: string, label = serverId) => ({
   serverId,
@@ -253,6 +255,25 @@ test("does not register another connection when the target is already connected"
   expect(clients.target.hosts.add).not.toHaveBeenCalled();
 });
 
+test.each([
+  ["/home/paseo/plugins/accounts", "node"],
+  ["D:\\Paseo\\plugins\\accounts", "node.exe"],
+])(
+  "runs bridge setup with the local Node command on %s despite copied provider paths",
+  async (path, node) => {
+    const target = (clients.target = fixture("target", [peer("source")]));
+    const config = {
+      plugins: { "provider-accounts": { path } },
+      providers: { stale: { enabled: false, env: { CODEX_HOME: "D:\\users\\old\\.codex" } } },
+    };
+    target.config.get.mockResolvedValue({ config });
+    await prepareCodexPaseoLink(input, hosts);
+    const [probe] = Object.values(target.config.patch.mock.calls[0][0].providers!);
+    expect(probe.command[0]).toBe(node);
+    expect(target.workspaces.list).not.toHaveBeenCalled();
+  },
+);
+
 test("waits for a retrying new registration to come online", async () => {
   const target = clients.target.hosts;
   target.add.mockImplementation(async () => {
@@ -311,6 +332,213 @@ test("pairs independent hosts and waits for the target to confirm the source bef
   expect(clients.source.hosts.add).not.toHaveBeenCalled();
 });
 
+function probeReply(client: ReturnType<typeof fixture>, reply: object) {
+  const patch = client.config.patch.mock.calls.findLast(([entry]) => entry.providers)?.[0];
+  const [provider, probe] = Object.entries(patch!.providers!)[0];
+  const nonce = probe.env.PASEO_LINK_NONCE;
+  const body = Buffer.from(JSON.stringify(reply)).toString("base64");
+  return { entries: [{ provider, error: `PASEO_LINK_B:${nonce}:${body}:PASEO_LINK_E:${nonce}` }] };
+}
+
+test("recovers just the interrupted target of a simultaneous deployment without pairing twice", async () => {
+  vi.useFakeTimers();
+  for (const id of ["target", "mac"]) {
+    const client = clients[id];
+    const saved = peer("source", { registrationId: "saved-" + id });
+    client.hosts.add.mockImplementation(async () => {
+      client.hosts.list.mockResolvedValue({ self: online(id), hosts: [saved] });
+      return saved;
+    });
+    client.providers.snapshot.mockImplementation(async () => probeReply(client, { ok: true }));
+    if (id === "target")
+      client.providers.snapshot.mockImplementationOnce(async () => {
+        client.hosts.list.mockResolvedValueOnce({
+          self: online(id),
+          hosts: [
+            peer("source", {
+              registrationId: "saved-target",
+              status: "offline",
+              nextRetryAt: "soon",
+            }),
+          ],
+        });
+        return probeReply(client, { ok: false, stage: "route" });
+      });
+  }
+  const done = Promise.all(
+    ["target", "mac"].map((targetId) =>
+      prepareCodexPaseoLink({ ...input, targetId }, hosts, pairing),
+    ),
+  );
+  const checked = expect(done).resolves.toMatchObject([
+    { coordinatorId: "target" },
+    { coordinatorId: "mac" },
+  ]);
+  await vi.advanceTimersByTimeAsync(20_000);
+  await checked;
+  for (const id of ["target", "mac"]) {
+    expect(clients[id].hosts.add).toHaveBeenCalledOnce();
+    expect(clients[id].hosts.remove).not.toHaveBeenCalled();
+    expect(clients[id].providers.snapshot).toHaveBeenCalledTimes(id === "target" ? 2 : 1);
+  }
+});
+
+test("does not retry through a replaced registration after a disconnect", async () => {
+  vi.useFakeTimers();
+  const target = clients.target;
+  target.hosts.add.mockImplementation(async () => {
+    target.hosts.list.mockResolvedValue({
+      self: online("target"),
+      hosts: [peer("source", { registrationId: "replacement" })],
+    });
+    return peer("source", { registrationId: "original" });
+  });
+  target.providers.snapshot.mockImplementation(async () =>
+    probeReply(target, { ok: false, stage: "route" }),
+  );
+  const checked = expect(prepareCodexPaseoLink(input, hosts, pairing)).rejects.toThrow(
+    /interrupted/,
+  );
+  await vi.advanceTimersByTimeAsync(20_000);
+  await checked;
+  expect(target.hosts.add).toHaveBeenCalledOnce();
+  expect(target.providers.snapshot).toHaveBeenCalledOnce();
+  expect(target.hosts.remove).toHaveBeenCalledExactlyOnceWith("original");
+});
+
+test("allows a saved connection to recover during setup without registering a replacement", async () => {
+  vi.useFakeTimers();
+  const mac = (clients.mac = fixture("mac", [peer("source"), peer("target")]));
+  mac.providers.snapshot
+    .mockImplementationOnce(async () => {
+      mac.hosts.list.mockResolvedValueOnce({
+        self: online("mac"),
+        hosts: [peer("target"), peer("source", { status: "offline", nextRetryAt: "soon" })],
+      });
+      return probeReply(mac, { ok: false, stage: "source" });
+    })
+    .mockImplementation(async () => probeReply(mac, { ok: true }));
+  const checked = expect(prepareCodexPaseoLink(input, hosts, pairing)).resolves.toEqual({
+    coordinatorId: "mac",
+    label: "MacBook",
+  });
+  await vi.advanceTimersByTimeAsync(2_000);
+  await checked;
+  expect(mac.providers.snapshot).toHaveBeenCalledTimes(2);
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+});
+
+test("stops before a retry if management permission has been revoked", async () => {
+  vi.useFakeTimers();
+  const target = (clients.target = fixture("target", [peer("source")]));
+  target.providers.snapshot.mockImplementationOnce(async () => {
+    target.hosts.list.mockResolvedValue({
+      self: online("target"),
+      hosts: [peer("source", { permissions: ["daemon.read"] })],
+    });
+    return probeReply(target, { ok: false, stage: "route" });
+  });
+  const checked = expect(prepareCodexPaseoLink(input, hosts, pairing)).rejects.toThrow(
+    /interrupted/,
+  );
+  await vi.advanceTimersByTimeAsync(2_000);
+  await checked;
+  expect(target.providers.snapshot).toHaveBeenCalledOnce();
+  expect(target.hosts.add).not.toHaveBeenCalled();
+  expect(target.hosts.remove).not.toHaveBeenCalled();
+});
+
+test("cleans up a disconnected probe before retrying it with a fresh client", async () => {
+  vi.useFakeTimers();
+  const first = (clients.target = fixture("target", [peer("source")]));
+  const fresh = fixture("target", [peer("source")]);
+  first.providers.snapshot.mockImplementationOnce(async () => {
+    clients.target = fresh;
+    throw new Error("Paseo host is disconnected");
+  });
+  fresh.config.patch
+    .mockRejectedValueOnce(new Error("transport closed"))
+    .mockRejectedValueOnce(new Error("transport closed"));
+  fresh.hosts.list.mockRejectedValueOnce(new Error("Paseo host is disconnected"));
+  fresh.providers.snapshot.mockImplementation(async () => probeReply(fresh, { ok: true }));
+  const checked = expect(prepareCodexPaseoLink(input, hosts)).resolves.toMatchObject({
+    coordinatorId: "target",
+  });
+  await vi.advanceTimersByTimeAsync(2_000);
+  await checked;
+  const [probe] = Object.keys(first.config.patch.mock.calls[0][0].providers!);
+  expect(fresh.config.patch).toHaveBeenNthCalledWith(3, { removeProviders: [probe] });
+  expect(fresh.config.patch.mock.calls[3][0].providers).toBeDefined();
+  expect(fresh.hosts.list).toHaveBeenCalledTimes(2);
+  expect(fresh.providers.snapshot).toHaveBeenCalledOnce();
+  expect(fresh.hosts.add).not.toHaveBeenCalled();
+});
+
+test("bounds failed attempts and preserves a pre-existing connection", async () => {
+  vi.useFakeTimers();
+  const target = (clients.target = fixture("target", [peer("source")]));
+  target.providers.snapshot.mockImplementation(async () =>
+    probeReply(target, {
+      ok: false,
+      stage: "target",
+      error: "private details",
+    }),
+  );
+  const checked = expect(prepareCodexPaseoLink(input, hosts, pairing)).rejects.toThrow(
+    /target did not accept/,
+  );
+  await vi.advanceTimersByTimeAsync(20_000);
+  await checked;
+  expect(target.providers.snapshot).toHaveBeenCalledTimes(2);
+  expect(target.hosts.add).not.toHaveBeenCalled();
+  expect(target.hosts.remove).not.toHaveBeenCalled();
+});
+
+test("uses another verified route if the preferred coordinator has no running plugin", async () => {
+  clients.target = fixture("target", [peer("source")]);
+  clients.source = fixture("source", [peer("target")]);
+  clients.target.config.get.mockResolvedValue({
+    config: { plugins: { "provider-accounts": { path: "" } } },
+  });
+  await expect(prepareCodexPaseoLink(input, hosts, pairing)).resolves.toMatchObject({
+    coordinatorId: "source",
+  });
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+});
+
+test("keeps a rejected version probe distinct from transport errors and rolls back only its own registration", async () => {
+  const target = clients.target;
+  target.hosts.add.mockResolvedValue(peer("source", { registrationId: "created" }));
+  target.providers.snapshot.mockImplementation(async () =>
+    probeReply(target, {
+      ok: false,
+      stage: "version",
+      error: "private stderr",
+    }),
+  );
+  await expect(prepareCodexPaseoLink(input, hosts, pairing)).rejects.toThrow(
+    "The source Codex version check failed. Check the selected account and Codex executable on the source.",
+  );
+  expect(target.hosts.remove).toHaveBeenCalledExactlyOnceWith("created");
+  expect(target.providers.snapshot).toHaveBeenCalledOnce();
+});
+
+test("waits for a slow saved host link instead of falling back to SSH or pairing again", async () => {
+  vi.useFakeTimers();
+  const target = (clients.target = fixture("target", [peer("source")]));
+  const readyAt = Date.now() + 4_000;
+  target.hosts.list.mockImplementation(async () => ({
+    self: online("target"),
+    hosts: [peer("source", { status: Date.now() < readyAt ? "connecting" : "online" })],
+  }));
+  const checked = expect(prepareCodexPaseoLink(input, hosts)).resolves.toMatchObject({
+    coordinatorId: "target",
+  });
+  await vi.advanceTimersByTimeAsync(10_000);
+  await checked;
+  expect(target.hosts.add).not.toHaveBeenCalled();
+});
+
 test("recognizes a reconnecting shared host without asking the user to pair again", async () => {
   clients.mac = fixture("mac", [peer("source"), peer("target")]);
   clients.mac.hosts.list.mockResolvedValueOnce({
@@ -365,9 +593,10 @@ test("rolls back a new pairing after bridge failure and keeps secrets out of dia
   config.get.mockRejectedValue(new Error("private"));
   const uri = "relay://relay.example:443/source?key=fixture&password=private&security=protected";
   const link = "#connect=" + encodeURIComponent(uri);
-  await expect(prepareCodexPaseoLink(input, hosts, { link, password: "" })).rejects.toEqual(
-    new Error(CODEX_BRIDGE_ERROR),
-  );
+  await expect(prepareCodexPaseoLink(input, hosts, { link, password: "" })).rejects.toMatchObject({
+    message: probeError,
+    stage: "probe",
+  });
   const saved = new URL(directory.add.mock.calls[0][0].connection);
   expect(saved.searchParams.get("password")).toBe("private");
   expect(saved.searchParams.get("security")).toBe("protected");
@@ -435,14 +664,17 @@ test("rejects mismatched host identities and an unavailable coordinator plugin",
   clients.mac.config.get.mockResolvedValue({
     config: { plugins: { "provider-accounts": { path: "" } } },
   });
-  await expect(prepareCodexPaseoLink(input, hosts)).rejects.toThrow(CODEX_BRIDGE_ERROR);
+  await expect(prepareCodexPaseoLink(input, hosts)).rejects.toThrow(/coordinator could not start/);
   expect(clients.mac.config.patch).not.toHaveBeenCalled();
 });
 
 test("removes the exact temporary provider when the installation reply is lost", async () => {
   const mac = (clients.mac = fixture("mac", [peer("source"), peer("target")]));
   mac.config.patch.mockRejectedValueOnce(new Error("lost patch acknowledgement"));
-  await expect(prepareCodexPaseoLink(input, hosts)).rejects.toEqual(new Error(CODEX_BRIDGE_ERROR));
+  await expect(prepareCodexPaseoLink(input, hosts)).rejects.toMatchObject({
+    message: probeError,
+    stage: "probe",
+  });
   const tempId = Object.keys(mac.config.patch.mock.calls[0][0].providers!)[0];
   expect(mac.config.patch).toHaveBeenCalledTimes(2);
   expect(mac.config.patch).toHaveBeenLastCalledWith({ removeProviders: [tempId] });
@@ -453,9 +685,10 @@ test("cleans up a stalled installation at the setup deadline", async () => {
   vi.useFakeTimers();
   const mac = (clients.mac = fixture("mac", [peer("source"), peer("target")]));
   mac.config.patch.mockImplementationOnce(() => new Promise(() => {}));
-  const checked = expect(prepareCodexPaseoLink(input, hosts)).rejects.toEqual(
-    new Error(CODEX_BRIDGE_ERROR),
-  );
+  const checked = expect(prepareCodexPaseoLink(input, hosts)).rejects.toMatchObject({
+    message: probeError,
+    stage: "probe",
+  });
   await vi.advanceTimersByTimeAsync(45_000);
   await checked;
   const tempId = Object.keys(mac.config.patch.mock.calls[0][0].providers!)[0];
@@ -468,7 +701,10 @@ test("retries cleanup after a disconnect and suppresses unframed probe diagnosti
   mac.config.patch
     .mockResolvedValueOnce(undefined)
     .mockRejectedValueOnce(new Error("private data"));
-  await expect(prepareCodexPaseoLink(input, hosts)).rejects.toEqual(new Error(CODEX_BRIDGE_ERROR));
+  await expect(prepareCodexPaseoLink(input, hosts)).rejects.toMatchObject({
+    message: probeError,
+    stage: "probe",
+  });
   const tempId = Object.keys(mac.config.patch.mock.calls[0][0].providers!)[0];
   expect(mac.config.patch).toHaveBeenNthCalledWith(2, { removeProviders: [tempId] });
   expect(mac.config.patch).toHaveBeenNthCalledWith(3, { removeProviders: [tempId] });
@@ -506,7 +742,8 @@ test.each(["success", "missing", "throw", "negative"])(
       const mac = (clients.mac = fixture("mac", [peer("source"), peer("target")]));
       let stderr = "";
       mac.providers.snapshot.mockImplementation(async () => {
-        const [provider, probe] = Object.entries(mac.config.patch.mock.calls[0][0].providers!)[0];
+        const recent = mac.config.patch.mock.calls.at(-1)![0];
+        const [provider, probe] = Object.entries(recent.providers!)[0];
         const result = spawnSync(process.execPath, probe.command.slice(1), {
           cwd: home,
           env: { HOME: home, PASEO_HOME: home, ...probe.env },
@@ -520,14 +757,18 @@ test.each(["success", "missing", "throw", "negative"])(
       if (mode === "success") {
         await expect(pending).resolves.toEqual({ coordinatorId: "mac", label: "MacBook" });
       } else {
-        await expect(pending).rejects.toEqual(new Error(CODEX_BRIDGE_ERROR));
+        await expect(pending).rejects.toThrow(/coordinator could not start/);
       }
-      const [provider, probe] = Object.entries(mac.config.patch.mock.calls[0][0].providers!)[0];
+      const [provider, probe] = Object.entries(
+        mac.config.patch.mock.calls.at(-2)![0].providers!,
+      )[0];
       expect(probe.command[3]).not.toMatch(/["\r\n]/);
       expect(Object.keys(probe.env).sort()).toEqual(["PASEO_LINK_IDS", "PASEO_LINK_NONCE"]);
       const body = stderr.split(":")[2];
       expect(JSON.parse(Buffer.from(body, "base64").toString())).toEqual(
-        mode === "success" ? { ok: true } : { ok: false, error: CODEX_BRIDGE_ERROR },
+        mode === "success"
+          ? { ok: true }
+          : { ok: false, error: CODEX_BRIDGE_ERROR, stage: "coordinator" },
       );
       expect(stderr).not.toContain("private data");
       expect(mac.config.patch).toHaveBeenLastCalledWith({ removeProviders: [provider] });

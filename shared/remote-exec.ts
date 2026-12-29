@@ -217,10 +217,23 @@ export function isWindowsRemoteConfig(
   return false;
 }
 
+// Installed plugins run on this host, even when the provider commands and
+// environment paths were copied from another OS.
+function installedPluginIsWindows(config: RemoteConfigLike): boolean | undefined {
+  if (!hasEnabledLocalPlugin(config)) return undefined;
+  const path = config.plugins?.["provider-accounts"]?.path?.trim();
+  if (!path) return undefined;
+  if (/^(?:[a-z]:[\\/]|\\\\)/i.test(path)) return true;
+  if (path.startsWith("/")) return false;
+  return undefined;
+}
+
 export async function detectRemoteIsWindows(
   client: HostPaseoClient,
   config: RemoteConfigLike,
 ): Promise<boolean> {
+  const installed = installedPluginIsWindows(config);
+  if (installed !== undefined) return installed;
   const [workspaces, projectsRes] = await Promise.all([
     listRemoteWorkspaces(client),
     Promise.resolve()

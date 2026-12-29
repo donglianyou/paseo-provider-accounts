@@ -303,6 +303,20 @@ describe("single-host remote pluginless operations", () => {
       });
     });
 
+    test("keeps the Linux launcher when another account has a copied Windows command", async () => {
+      mockClient.config.get.mockResolvedValue({
+        config: {
+          plugins: { "provider-accounts": { path: "/home/paseo/plugins/provider-accounts" } },
+          providers: { stale: { enabled: false, command: ["node.exe"] } },
+        },
+      });
+      await saveCodexSourceViaPaseoClient("target", source, baseCodexAccount, input, {
+        preparePaseoLink: async () => link,
+        skipRefresh: true,
+      });
+      expect(patched()[suffixId].command[0]).toBe("node");
+    });
+
     test("uses the target's configured Codex executor for a separate Paseo account", async () => {
       const executable = "/opt/agents/paseo-codex";
       mockClient.config.get.mockResolvedValue({

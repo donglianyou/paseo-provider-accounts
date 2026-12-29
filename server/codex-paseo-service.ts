@@ -43,6 +43,12 @@ const sendFrame = defineRpc({
   output: z.object({ ok: z.boolean() }),
 });
 type Link = z.infer<typeof linkSchema>;
+type SetupStage = "coordinator" | "route" | "source" | "version" | "target";
+class SetupFailure extends Error {
+  constructor(readonly stage: SetupStage) {
+    super("Codex bridge setup failed");
+  }
+}
 type Frame = z.infer<typeof frame>;
 type Receiver = { receive(frame: Frame): Promise<void>; close(): Promise<void> };
 type Push = (event: { id: string; frame: Frame }) => Promise<void>;
@@ -157,6 +163,7 @@ export function startCodexLinks(
       void rm(fileFor(name), { force: true }).catch(() => {});
       return true;
     };
+    let stage: SetupStage = "coordinator";
     const ready = (async () => {
       const { connectCodexLink } = await runtime("codex-paseo-coordinator.mjs");
       await connectCodexLink({
@@ -164,11 +171,16 @@ export function startCodexLinks(
         link,
         signal: controller.signal,
         onLost: lost,
+        onStage: (next: SetupStage) => {
+          stage = next;
+        },
         onRemoved: removed,
         restoring: durable.has(name) && !preparing.has(name),
       });
       delay = 1000;
-    })();
+    })().catch(() => {
+      throw new SetupFailure(stage);
+    });
     const task = { ready, controller };
     active.set(name, task);
     void ready.catch(lost);
@@ -292,6 +304,17 @@ export function startCodexLinks(
     return { ok: true };
   });
 
+  async function replyToSetup(socket: Socket, link: Link) {
+    try {
+      await prepare(link);
+      socket.end('{"ok":true}\n');
+    } catch (error) {
+      // Never forward RPC errors or process output to the setup helper.
+      const stage = error instanceof SetupFailure ? error.stage : "coordinator";
+      socket.end(JSON.stringify({ ok: false, stage }) + "\n");
+    }
+  }
+
   async function accept(socket: Socket) {
     let channel: Channel | undefined;
     const id = randomUUID();
@@ -312,8 +335,7 @@ export function startCodexLinks(
             const link = linkSchema.parse(input);
             if (host !== link.coordinatorId || link.sourceId === link.targetId)
               throw new Error(unavailable);
-            await prepare(link);
-            socket.end('{"ok":true}\n');
+            await replyToSetup(socket, link);
             return;
           }
           if (host !== input.targetId || input.type != null) throw new Error(unavailable);
