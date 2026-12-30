@@ -24,6 +24,7 @@
     "quotaUnknown": "할당량 알 수 없음",
     "quotaResets": "초기화 {{time}}",
     "quotaUnsupported": "공급자가 이 계정의 할당량 조회를 지원하지 않습니다.",
+    "quotaCreditBalance": "크레딧 잔액 {{amount}}",
     "quotaBalance": "잔액 {{amount}} {{currency}}",
     "quotaWindowRemaining": "잔여 {{value}}",
     "quotaUsagePage": "사용량 페이지 열기",

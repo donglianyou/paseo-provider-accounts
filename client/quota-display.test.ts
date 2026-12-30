@@ -56,6 +56,22 @@ it("preserves currency, zero and fractions below a cent, and keeps credits disti
   ).toEqual(["98.77% quota remaining"]);
 });
 
+it("shows zero credits alongside the plan without a currency", () => {
+  expect(
+    quotaRows(
+      {
+        status: "available",
+        remainingPct: 80,
+        resetsAt: null,
+        creditBalance: 0,
+        windows: [{ label: "M3 · 5h", remainingPct: 80 }],
+      },
+      "en",
+      t,
+    ).map((row) => row.text),
+  ).toEqual(["Credit balance: 0", "M3 · 5h · 80% quota remaining"]);
+});
+
 it("allows HTTPS usage pages without embedded login information", () => {
   expect(safeUsageUrl("https://claude.ai/settings/usage")).toBe("https://claude.ai/settings/usage");
   for (const url of [

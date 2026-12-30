@@ -1753,6 +1753,15 @@ async function probeAntigravity(account, config, route) {
   }
 }
 
+function miniMaxCreditBalance(personal) {
+  const credits = asNum(
+    asRow(personal.op_credit_summary).total_remaining_amount ??
+      personal.opcredit_balance ??
+      personal.total_remains_credit,
+  );
+  return credits !== undefined && credits >= 0 ? credits : undefined;
+}
+
 async function probeMiniMax(account, config, route) {
   const env = asStringRecord(config.env);
   const configuredDir = env.MINIMAX_DATA_DIR || account.isolatedDir || null;
@@ -1936,12 +1945,13 @@ async function probeMiniMax(account, config, route) {
           if (typeof personal.op_group_id === "string" && personal.op_group_id.trim()) {
             opGroupId = personal.op_group_id.trim();
           }
-          creditBalance = asNum(asRow(personal.op_credit_summary).total_remaining_amount ?? personal.opcredit_balance);
+          creditBalance = miniMaxCreditBalance(personal);
         }
       }
     } catch {
       // Proceed to direct coding_plan/remains attempt.
     }
+    let plan = empty("unknown", usage);
     try {
       const res = await getQuotaJson(
         oauthQuota,
@@ -1950,23 +1960,15 @@ async function probeMiniMax(account, config, route) {
         opGroupId ? { "X-Group-Id": opGroupId } : {},
       );
       if (res.status === 401 || res.status === 403) return empty("unavailable", usage);
-      if (res.status === 200) {
-        const parsed = summarizeMiniMax(res.body, usage, true);
-        if (parsed.status !== "unsupported" && parsed.status !== "unknown") return parsed;
-      }
-      if (creditBalance !== undefined) {
-        return {
-          status: creditBalance > 0 ? "available" : "exhausted",
-          remainingPct: null,
-          resetsAt: null,
-          balances: [{ currency: oauth.region === "cn" ? "CNY" : "USD", amount: creditBalance }],
-          usageUrl: usage,
-        };
-      }
-      return res.status === 200 ? summarizeMiniMax(res.body, usage, true) : empty("unknown", usage);
+      if (res.status === 200) plan = summarizeMiniMax(res.body, usage, true);
     } catch {
-      return empty("unknown", usage);
+      // The personal workspace can still report credits when the plan endpoint is offline.
     }
+    if (creditBalance === undefined) return plan;
+    if (plan.status === "unknown" || plan.status === "unsupported") {
+      return { ...plan, status: creditBalance > 0 ? "available" : "exhausted", creditBalance };
+    }
+    return { ...plan, creditBalance };
   }
 
   const isRealStoredApiKey = Boolean(storedApiKey && !/^sk-x+$/i.test(storedApiKey.trim()));

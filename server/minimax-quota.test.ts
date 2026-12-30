@@ -2,7 +2,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { ManagedAccount } from "../shared/contracts";
+import { AccountQuotaResultSchema, type ManagedAccount } from "../shared/contracts";
+import { probeAccountQuota } from "./remote-quota-probe.mjs";
 import { readMiniMaxQuota } from "./minimax-quota";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -97,6 +98,101 @@ it("keeps remaining counts ambiguous unless the upstream supplies the direction 
     }),
   ).toMatchObject({ status: "unknown", remainingPct: null });
 });
+
+it.each(["local", "remote"])(
+  "%s MiniMax OAuth keeps personal credits separate from plan quota",
+  async (host) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "mcode-credits-"));
+    try {
+      const ns = path.join(dir, "auth", "prod", "cn", "mcode-public");
+      await mkdir(ns, { recursive: true });
+      await writeFile(
+        path.join(ns, "auth.json"),
+        JSON.stringify({
+          records: {
+            "com.minimax.mcode.oauth.prod.cn\0acct": { accessToken: "test", region: "cn" },
+          },
+        }),
+      );
+      const account = {
+        isolatedDir: dir,
+        id: "minimax-code",
+        kind: "domestic-acp",
+        domesticPreset: "minimax-code",
+      };
+      const query = async () =>
+        AccountQuotaResultSchema.parse(
+          host === "local"
+            ? await readMiniMaxQuota(card(null, dir), {})
+            : await probeAccountQuota({ providerId: account.id, account, config: {} }),
+        );
+      let fields: Record<string, unknown> = {
+        op_credit_summary: { total_remaining_amount: "125.5" },
+        opcredit_balance: 1,
+      };
+      let plan = () =>
+        Response.json({
+          model_remains: [
+            {
+              model_name: "M3",
+              current_interval_remaining_percent: 0,
+              current_weekly_remaining_percent: 70,
+            },
+          ],
+        });
+      vi.stubGlobal("fetch", async (url: string) => {
+        if (url.includes("/user/info"))
+          return Response.json({ data: { userInfo: { realUserID: "u" } } });
+        if (url.includes("/get_user_extra_info"))
+          return Response.json({
+            data: {
+              workspaces: [
+                { workspace_type: 1, opcredit_balance: 999 },
+                { workspace_type: 0, ...fields },
+              ],
+            },
+          });
+        return plan();
+      });
+      expect(await query()).toMatchObject({
+        status: "exhausted",
+        remainingPct: 0,
+        creditBalance: 125.5,
+        windows: [{ remainingPct: 0 }, { remainingPct: 70 }],
+      });
+      fields = { total_remains_credit: "0" };
+      plan = () => Response.json({ model_remains: [{ current_interval_remaining_percent: 80 }] });
+      expect(await query()).toMatchObject({
+        status: "available",
+        creditBalance: 0,
+        remainingPct: 80,
+      });
+      for (const value of ["invalid", -1, null]) {
+        fields = { opcredit_balance: value };
+        const planOnly = await query();
+        expect(planOnly.remainingPct).toBe(80);
+        expect(planOnly).not.toHaveProperty("creditBalance");
+      }
+      fields = { opcredit_balance: 12 };
+      plan = () => Response.json({ base_resp: { status_code: 2062 } });
+      const creditsOnly = await query();
+      expect(creditsOnly).toMatchObject({
+        status: "available",
+        creditBalance: 12,
+        remainingPct: null,
+      });
+      expect(creditsOnly.balances).toBeUndefined();
+      plan = () => {
+        throw new Error("plan offline");
+      };
+      expect(await query()).toMatchObject({ creditBalance: 12 });
+      plan = () => new Response(null, { status: 401 });
+      expect(await query()).not.toHaveProperty("creditBalance");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 it("resolves X-Group-Id for MiniMax OAuth logins and reports anonymous OAuth accounts as unavailable", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "mcode-oauth-quota-"));

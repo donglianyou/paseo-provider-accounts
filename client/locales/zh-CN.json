@@ -24,6 +24,7 @@
     "quotaUnknown": "额度未知",
     "quotaResets": "恢复时间 {{time}}",
     "quotaUnsupported": "提供方暂不支持查询此账号的额度",
+    "quotaCreditBalance": "当前积分余额 {{amount}}",
     "quotaBalance": "可用余额 {{amount}} {{currency}}",
     "quotaWindowRemaining": "剩余 {{value}}",
     "quotaUsagePage": "查看用量页面",

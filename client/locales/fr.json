@@ -24,6 +24,7 @@
     "quotaUnknown": "Quota inconnu",
     "quotaResets": "Réinitialisation {{time}}",
     "quotaUnsupported": "Le fournisseur ne permet pas de consulter le quota de ce compte.",
+    "quotaCreditBalance": "Solde de crédits : {{amount}}",
     "quotaBalance": "Solde restant : {{amount}} {{currency}}",
     "quotaWindowRemaining": "Quantité restante : {{value}}",
     "quotaUsagePage": "Ouvrir la page de consommation",

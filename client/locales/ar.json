@@ -24,6 +24,7 @@
     "quotaUnknown": "الحصة غير معروفة",
     "quotaResets": "تتجدد في {{time}}",
     "quotaUnsupported": "لا يتيح المزوّد الاستعلام عن حصّة هذا الحساب.",
+    "quotaCreditBalance": "رصيد النقاط: {{amount}}",
     "quotaBalance": "الرصيد المتبقي {{amount}} {{currency}}",
     "quotaWindowRemaining": "المتبقي {{value}}",
     "quotaUsagePage": "فتح صفحة الاستخدام",

@@ -24,6 +24,7 @@
     "quotaUnknown": "Quota unknown",
     "quotaResets": "Resets {{time}}",
     "quotaUnsupported": "The provider does not offer a quota lookup for this account.",
+    "quotaCreditBalance": "Credit balance: {{amount}}",
     "quotaBalance": "Remaining balance: {{amount}} {{currency}}",
     "quotaWindowRemaining": "{{value}} remaining",
     "quotaUsagePage": "Open usage page",

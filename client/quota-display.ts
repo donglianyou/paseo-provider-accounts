@@ -53,6 +53,11 @@ export function quotaRows(
   const rows: QuotaRow[] = (quota.balances ?? []).map(({ currency, amount }) => ({
     text: t("account.quotaBalance", { amount: number.format(amount), currency }),
   }));
+  if (quota.creditBalance !== undefined) {
+    rows.push({
+      text: t("account.quotaCreditBalance", { amount: number.format(quota.creditBalance) }),
+    });
+  }
   const windows = quota.windows ?? [];
   const summary = quota.remainingPct;
   const reset = formatReset(quota.resetsAt);

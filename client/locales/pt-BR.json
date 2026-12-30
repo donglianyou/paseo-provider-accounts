@@ -24,6 +24,7 @@
     "quotaUnknown": "Cota desconhecida",
     "quotaResets": "Renova em {{time}}",
     "quotaUnsupported": "O provedor não oferece consulta de cota para esta conta.",
+    "quotaCreditBalance": "Saldo de créditos: {{amount}}",
     "quotaBalance": "Saldo disponível: {{amount}} {{currency}}",
     "quotaWindowRemaining": "Restante: {{value}}",
     "quotaUsagePage": "Abrir página de uso",

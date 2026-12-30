@@ -24,6 +24,7 @@
     "quotaUnknown": "Квота неизвестна",
     "quotaResets": "Сброс {{time}}",
     "quotaUnsupported": "Провайдер не поддерживает проверку квоты этой учётной записи.",
+    "quotaCreditBalance": "Остаток кредитов: {{amount}}",
     "quotaBalance": "Остаток на счёте: {{amount}} {{currency}}",
     "quotaWindowRemaining": "Осталось {{value}}",
     "quotaUsagePage": "Открыть страницу использования",

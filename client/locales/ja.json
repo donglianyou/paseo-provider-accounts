@@ -24,6 +24,7 @@
     "quotaUnknown": "利用枠が不明です",
     "quotaResets": "リセット {{time}}",
     "quotaUnsupported": "このアカウントの残量照会にはプロバイダーが対応していません。",
+    "quotaCreditBalance": "クレジット残高 {{amount}}",
     "quotaBalance": "残高 {{amount}} {{currency}}",
     "quotaWindowRemaining": "残り {{value}}",
     "quotaUsagePage": "使用量ページを開く",

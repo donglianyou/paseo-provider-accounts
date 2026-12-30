@@ -24,6 +24,7 @@
     "quotaUnknown": "Cuota desconocida",
     "quotaResets": "Se restablece el {{time}}",
     "quotaUnsupported": "El proveedor no permite consultar la cuota de esta cuenta.",
+    "quotaCreditBalance": "Saldo de créditos: {{amount}}",
     "quotaBalance": "Saldo disponible: {{amount}} {{currency}}",
     "quotaWindowRemaining": "Quedan {{value}}",
     "quotaUsagePage": "Abrir página de uso",

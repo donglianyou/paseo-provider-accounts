@@ -7,7 +7,7 @@ import { parseSimpleYaml } from "./simple-yaml";
 import { z } from "zod";
 import type { AccountQuotaResult, ManagedAccount } from "../shared/contracts";
 import { asStringRecord, expandUserPath, type RawProviderConfig } from "./accounts";
-import { decodePortableLoginPayload } from "./checkin-utils";
+import { asNumber, decodePortableLoginPayload } from "./checkin-utils";
 import { syncMiniMaxAuthFromSource } from "./domestic-launcher.mjs";
 import { getQuotaJson } from "./quota-http";
 
@@ -431,18 +431,15 @@ async function resolveMiniMaxBillingContext(
         : undefined;
     const hasTokenPlan =
       typeof personal.has_token_plan === "boolean" ? personal.has_token_plan : undefined;
-    const creditRaw =
-      asRow(personal.op_credit_summary).total_remaining_amount ?? personal.opcredit_balance;
-    const creditNum =
-      typeof creditRaw === "number"
-        ? creditRaw
-        : typeof creditRaw === "string" && creditRaw.trim()
-          ? Number(creditRaw.trim())
-          : undefined;
+    const credits = asNumber(
+      asRow(personal.op_credit_summary).total_remaining_amount ??
+        personal.opcredit_balance ??
+        personal.total_remains_credit,
+    );
     return {
       opGroupId,
       hasTokenPlan,
-      ...(creditNum !== undefined && Number.isFinite(creditNum) ? { creditBalance: creditNum } : {}),
+      creditBalance: credits !== undefined && credits >= 0 ? credits : undefined,
     };
   } catch {
     return {};
@@ -536,42 +533,20 @@ export async function readMiniMaxQuota(
     const headers: Record<string, string> = billing.opGroupId
       ? { "X-Group-Id": billing.opGroupId }
       : {};
+    const { creditBalance } = billing;
+    let plan = empty("unknown", usage);
     try {
       const res = await getQuotaJson(oauthQuota, oauth.accessToken, account, headers);
       if (res.status === 401 || res.status === 403) return empty("unavailable", usage);
-      if (res.status === 200) {
-        const parsed = summarize(res.body, usage, { allowUsageCountAsRemaining: true });
-        if (parsed.status !== "unsupported" && parsed.status !== "unknown") {
-          return parsed;
-        }
-        if (billing.creditBalance !== undefined) {
-          return {
-            status: billing.creditBalance > 0 ? "available" : "exhausted",
-            remainingPct: null,
-            resetsAt: null,
-            balances: [
-              { currency: oauth.region === "cn" ? "CNY" : "USD", amount: billing.creditBalance },
-            ],
-            usageUrl: usage,
-          };
-        }
-        return parsed;
-      }
-      if (billing.creditBalance !== undefined) {
-        return {
-          status: billing.creditBalance > 0 ? "available" : "exhausted",
-          remainingPct: null,
-          resetsAt: null,
-          balances: [
-            { currency: oauth.region === "cn" ? "CNY" : "USD", amount: billing.creditBalance },
-          ],
-          usageUrl: usage,
-        };
-      }
-      return empty("unknown", usage);
+      if (res.status === 200) plan = summarize(res.body, usage, { allowUsageCountAsRemaining: true });
     } catch {
-      return empty("unknown", usage);
+      // The personal workspace can still report credits when the plan endpoint is offline.
     }
+    if (creditBalance === undefined) return plan;
+    if (plan.status === "unknown" || plan.status === "unsupported") {
+      return { ...plan, status: creditBalance > 0 ? "available" : "exhausted", creditBalance };
+    }
+    return { ...plan, creditBalance };
   }
 
   // If the local OAuth store explicitly reports signed-out (`anonymous`), report unavailable
