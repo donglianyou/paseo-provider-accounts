@@ -1,9 +1,11 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useRpc, useTranslation } from "@getpaseo/plugin/client";
+import { useHosts, useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { Modal, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState, useCallback, useRef, useMemo } from "react";
 import { StyleSheet, Switch, Text, View } from "react-native";
 import {
+  channels,
+  type Channel,
   gatewayRpc,
   gatewaySettings,
   type GatewayCommand,
@@ -45,13 +47,15 @@ function draft(settings: GatewaySettings) {
 }
 
 type Form = ReturnType<typeof draft>;
-type Tab = "settings" | "models" | "keys";
+type Tab = "guide" | "settings" | "models" | "keys";
 interface Model {
   id: string;
+  hostId?: string;
   kind: GatewayState["routes"][number]["kind"] | "offline";
 }
 
-function usePanel(theme: PluginTheme, busy: boolean) {
+function usePanel(theme: PluginTheme, busy: boolean, hostId: string) {
+  const hosts = useHosts().filter((host) => host.serverId !== hostId);
   const { t } = useTranslation(messages);
   const toast = useToast();
   const copy = useCallback(
@@ -69,6 +73,13 @@ function usePanel(theme: PluginTheme, busy: boolean) {
     const c = theme.colors;
     return StyleSheet.create({
       surface: { backgroundColor: c.surface1 },
+      example: {
+        ...styles.hint,
+        color: c.foreground,
+        backgroundColor: c.surface1,
+        borderRadius: 10,
+        padding: 12,
+      },
       card: { ...styles.card, backgroundColor: c.surface0, borderColor: c.border },
       highlight: { ...styles.card, backgroundColor: c.surface0, borderColor: c.statusWarning },
       title: { ...styles.title, color: c.foreground },
@@ -94,7 +105,7 @@ function usePanel(theme: PluginTheme, busy: boolean) {
     editable: !busy,
     placeholderTextColor: theme.colors.foregroundMuted,
   };
-  return { theme, busy, t, css, copy, input };
+  return { theme, busy, t, css, copy, input, hosts };
 }
 type Panel = ReturnType<typeof usePanel>;
 interface Controls {
@@ -135,7 +146,8 @@ function Connection({
   change,
   base,
   model,
-}: Controls & { base: string; model?: string }) {
+  proxy,
+}: Controls & { base: string; model?: string; proxy?: boolean }) {
   const { theme, busy, t, css, input, copy } = panel;
   const toggle = useCallback((enabled: boolean) => change({ enabled }), [change]);
   const origins = useCallback((value: string) => change({ origins: value }), [change]);
@@ -148,9 +160,9 @@ function Connection({
       stream: true,
     }).replaceAll("'", "'\\''");
     void copy(
-      "curl " +
-        base +
-        "/chat/completions -H \"Authorization: Bearer $GATEWAY_KEY\" -H 'Content-Type: application/json' -d '" +
+      "curl -N '" +
+        base.replaceAll("'", "'\\''") +
+        "/chat/completions' -H \"Authorization: Bearer $PASEO_GATEWAY_KEY\" -H 'Content-Type: application/json' -d '" +
         payload +
         "'",
       "curl",
@@ -167,7 +179,7 @@ function Connection({
           onValueChange={toggle}
         />
       </View>
-      <Text style={css.hint}>{t("gateway.scope")}</Text>
+      <Text style={css.hint}>{proxy ? t("gateway.proxy") : t("gateway.scope")}</Text>
       <View style={styles.row}>
         <ActionButton
           theme={theme}
@@ -204,7 +216,7 @@ function Connection({
 
 function ModelRow({
   panel,
-  model: { id, kind },
+  model: { id, kind, hostId },
   checked,
   toggle,
 }: {
@@ -228,10 +240,71 @@ function ModelRow({
         <Text selectable style={css.title}>
           {id}
         </Text>
-        <Text style={css.hint}>{labels[kind]}</Text>
+        <Text style={css.hint}>
+          {hostId
+            ? (panel.hosts.find((h) => h.serverId === hostId)?.label || hostId.slice(0, 12)) + " · "
+            : ""}
+          {labels[kind]}
+        </Text>
       </View>
       <ActionButton label={t("gateway.copy")} theme={theme} variant="ghost" onPress={copyId} />
       <Switch accessibilityLabel={id} disabled={busy} value={checked} onValueChange={select} />
+    </View>
+  );
+}
+
+function PeerPicker({
+  panel,
+  form,
+  change,
+  routes,
+}: Controls & { routes: GatewayState["routes"] }) {
+  const { css, t, hosts } = panel;
+  const selected = form.hosts ?? [];
+  const update = useCallback(
+    (id: string) => {
+      const current = form.hosts ?? [];
+      if (!current.includes(id)) {
+        change({ hosts: [...current, id] });
+        return;
+      }
+      const removed = new Set(
+        routes.filter((route) => route.hostId === id).map((route) => route.id),
+      );
+      change({
+        hosts: current.filter((host) => host !== id),
+        models: form.models.filter((model) => !removed.has(model)),
+      });
+    },
+    [form, change, routes],
+  );
+  const ids = [...new Set([...hosts.map((host) => host.serverId), ...selected])];
+  if (!ids.length) return null;
+  return (
+    <View style={css.card}>
+      <Text style={css.title}>{t("gateway.peers")}</Text>
+      <Text style={css.hint}>{t("gateway.peerHelp")}</Text>
+      <View style={styles.row}>
+        {ids.map((id) => {
+          const peer = hosts.find((h) => h.serverId === id);
+          const count = routes.filter((route) => route.hostId === id).length;
+          const label =
+            (peer?.label || id.slice(0, 12)) +
+            " · " +
+            (peer?.status === "online" ? count : t("gateway.offline"));
+          return (
+            <Choice
+              panel={panel}
+              key={id}
+              value={id}
+              label={label}
+              selected={selected.includes(id)}
+              pick={update}
+              icon="Monitor"
+            />
+          );
+        })}
+      </View>
     </View>
   );
 }
@@ -283,6 +356,183 @@ function Models({ panel, form, change, routes }: Controls & { routes: GatewaySta
 }
 
 type Send = (command: GatewayCommand) => Promise<boolean>;
+
+function channelName(panel: Panel, id: Channel) {
+  if (id === "desktop" || id === "extension") return panel.t(`gateway.${id}`);
+  return id.toUpperCase();
+}
+
+function Choice<T extends string | number>({
+  panel,
+  value,
+  label,
+  selected,
+  pick,
+  grid = false,
+  icon,
+}: {
+  panel: Panel;
+  value: T;
+  label: string;
+  selected: boolean;
+  pick: (value: T) => void;
+  grid?: boolean;
+  icon?: string;
+}) {
+  const select = useCallback(() => pick(value), [pick, value]);
+  return (
+    <ActionButton
+      theme={panel.theme}
+      label={label}
+      icon={icon}
+      grid={grid}
+      variant={selected ? "primary" : "outline"}
+      disabled={panel.busy}
+      onPress={select}
+    />
+  );
+}
+
+const channelIcons = {
+  api: "Globe",
+  mcp: "Wrench",
+  acp: "Code",
+  sdk: "Braces",
+  desktop: "Monitor",
+  extension: "Puzzle",
+};
+function ChannelChoices({
+  panel,
+  selected,
+  pick,
+  grid = false,
+}: {
+  panel: Panel;
+  selected: Channel[];
+  pick: (id: Channel) => void;
+  grid?: boolean;
+}) {
+  return (
+    <View style={styles.row}>
+      {channels.map((id) => (
+        <Choice
+          panel={panel}
+          key={id}
+          value={id}
+          icon={channelIcons[id]}
+          label={channelName(panel, id)}
+          selected={selected.includes(id)}
+          pick={pick}
+          grid={grid}
+        />
+      ))}
+    </View>
+  );
+}
+
+function Guide({
+  panel,
+  root,
+  channel,
+  select,
+  authorize,
+}: {
+  panel: Panel;
+  root: string;
+  channel: Channel;
+  select: (value: Channel) => void;
+  authorize: () => void;
+}) {
+  const { theme, css, t, copy } = panel;
+  const address = {
+    api: root + "/v1",
+    mcp: root + "/mcp",
+    acp: root,
+    sdk: root,
+    desktop: root,
+    extension: root,
+  }[channel];
+  const examples = {
+    api:
+      "curl -sS '" +
+      (root + "/v1/models").replaceAll("'", "'\\''") +
+      '\' -H "Authorization: Bearer $PASEO_GATEWAY_KEY"',
+    mcp: JSON.stringify(
+      { type: "http", url: root + "/mcp", headers: { Authorization: "Bearer <MCP_KEY>" } },
+      null,
+      2,
+    ),
+    acp: "node /path/to/connect/acp.mjs\nPASEO_GATEWAY_URL=" + root + "\nPASEO_GATEWAY_KEY=<KEY>",
+    sdk:
+      'import { createGateway } from "./connect/sdk.mjs";\nconst ai = createGateway({\n  url: "' +
+      root +
+      '",\n  key: process.env.PASEO_GATEWAY_KEY\n});\nconsole.log(await ai.models());',
+    desktop: "cd connect/desktop\nnpm ci\nnpm start",
+    extension: "connect/extension   ·   Ctrl / ⌘ + Shift + Y",
+  };
+  const example = examples[channel];
+  const selected = useMemo(() => [channel], [channel]);
+  const copyAddress = useCallback(() => void copy(address, "URL"), [address, copy]);
+  const copyExample = useCallback(
+    () => void copy(example, channel.toUpperCase()),
+    [example, channel, copy],
+  );
+  const source = useCallback(
+    () =>
+      void copy(
+        "https://github.com/donglianyou/paseo-provider-accounts/tree/main/connect",
+        "GitHub",
+      ),
+    [copy],
+  );
+  return (
+    <View style={css.card}>
+      <Text style={css.hint}>{t("gateway.setup")}</Text>
+      <ChannelChoices grid panel={panel} selected={selected} pick={select} />
+      <View style={css.line}>
+        <Text style={css.label}>{channelName(panel, channel)}</Text>
+        <ActionButton
+          theme={theme}
+          label={t("gateway.configure")}
+          variant="secondary"
+          icon="Key"
+          onPress={authorize}
+        />
+      </View>
+      <Text style={css.hint}>{t(`gateway.${channel}Help`)}</Text>
+      <View style={styles.row}>
+        <View style={styles.fill}>
+          <Text selectable style={css.title}>
+            {address}
+          </Text>
+        </View>
+        <ActionButton
+          icon="Copy"
+          label={t("gateway.copy")}
+          theme={theme}
+          variant="outline"
+          onPress={copyAddress}
+        />
+      </View>
+      <Text selectable style={css.example}>
+        {example}
+      </Text>
+      <View style={styles.row}>
+        <ActionButton
+          theme={theme}
+          variant="outline"
+          label={t("gateway.example")}
+          icon="Copy"
+          onPress={copyExample}
+        />
+        {channel !== "api" && channel !== "mcp" && (
+          <ActionButton theme={theme} variant="ghost" label={t("gateway.files")} onPress={source} />
+        )}
+      </View>
+    </View>
+  );
+}
+
 function KeyRow({
   panel,
   item,
@@ -294,19 +544,46 @@ function KeyRow({
 }) {
   const { css, t, theme, busy } = panel;
   const [confirm, setConfirm] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const expand = useCallback(() => setExpanded(true), []);
   const revoke = useCallback(() => {
     if (confirm) void send({ action: "revoke", id: item.id });
     setConfirm((value) => !value);
   }, [confirm, item.id, send]);
   const cancel = useCallback(() => setConfirm(false), []);
+  const expired = item.expiresAt !== undefined && item.expiresAt <= Date.now();
+  const expiry = item.expiresAt
+    ? t("gateway.expires") + " " + new Date(item.expiresAt).toLocaleDateString()
+    : t("gateway.forever");
   return (
     <View style={css.line}>
       <View style={styles.fill}>
         <Text style={css.title}>{item.name}</Text>
         <Text style={css.hint}>
-          {t("gateway.direct")}
-          {item.agents ? " + Agent" : ""} · {new Date(item.created).toLocaleDateString()}
+          {(item.channels ?? ["api"]).map((id) => channelName(panel, id)).join(" · ")}
+          {item.agents ? " + Agent" : ""}
         </Text>
+        <Text style={expired ? css.warning : css.hint}>
+          {expired ? t("gateway.expired") : expiry} · {t("gateway.requests")} {item.calls ?? 0}
+        </Text>
+        {item.lastUsed !== undefined && (
+          <Text style={css.hint}>
+            {t("gateway.lastUsed")} · {new Date(item.lastUsed).toLocaleString()}
+          </Text>
+        )}
+        <Text selectable style={css.hint}>
+          {item.models
+            ? (expanded ? item.models : item.models.slice(0, 3)).join(", ")
+            : t("gateway.allModels")}
+        </Text>
+        {!expanded && item.models && item.models.length > 3 && (
+          <ActionButton
+            theme={theme}
+            label={t("gateway.more") + " (" + (item.models.length - 3) + ")"}
+            variant="ghost"
+            onPress={expand}
+          />
+        )}
       </View>
       <ActionButton
         theme={theme}
@@ -321,46 +598,201 @@ function KeyRow({
     </View>
   );
 }
-function Keys({ panel, state, send }: { panel: Panel; state: GatewayState; send: Send }) {
+
+function GrantScope({
+  panel,
+  routes,
+  models,
+  setModels,
+  all,
+  setAll,
+}: {
+  panel: Panel;
+  routes: Model[];
+  models: string[];
+  setModels: (models: string[]) => void;
+  all: boolean;
+  setAll: (v: boolean) => void;
+}) {
+  const { css, t, theme, busy, input } = panel;
+  const [query, setQuery] = useState("");
+  const [limit, setLimit] = useState(5);
+  const toggle = useCallback(
+    (id: string, value: boolean) =>
+      setModels(value ? [...models, id] : models.filter((item) => item !== id)),
+    [models, setModels],
+  );
+  const more = useCallback(() => setLimit((old) => old + 15), []);
+  const visible = routes.filter((r) => r.id.toLowerCase().includes(query.trim().toLowerCase()));
+  return (
+    <>
+      <View style={css.line}>
+        <Text style={css.label}>{t("gateway.allModels")}</Text>
+        <Switch
+          accessibilityLabel={t("gateway.allModels")}
+          disabled={busy}
+          value={all}
+          onValueChange={setAll}
+        />
+      </View>
+      {!all && (
+        <>
+          <Text style={css.hint}>
+            {t("gateway.specific")} · {routes.filter((r) => models.includes(r.id)).length} /{" "}
+            {routes.length}
+          </Text>
+          {routes.length > 5 && (
+            <TextInput
+              {...input}
+              value={query}
+              placeholder={t("gateway.search")}
+              onChangeText={setQuery}
+            />
+          )}
+          {!visible.length && <Text style={css.warning}>{t("gateway.empty")}</Text>}
+          {visible.slice(0, limit).map((row) => (
+            <ModelRow
+              panel={panel}
+              key={row.id}
+              model={row}
+              checked={models.includes(row.id)}
+              toggle={toggle}
+            />
+          ))}
+          {visible.length > limit && (
+            <ActionButton theme={theme} label={t("gateway.more")} onPress={more} />
+          )}
+        </>
+      )}
+    </>
+  );
+}
+
+function Keys({
+  panel,
+  state,
+  send,
+  channel,
+}: {
+  panel: Panel;
+  state: GatewayState;
+  send: Send;
+  channel: Channel;
+}) {
   const { css, t, theme, busy, input } = panel;
   const [name, setName] = useState("");
   const [agents, setAgents] = useState(false);
+  const [scope, setScope] = useState<Channel[]>([channel]);
+  const [days, setDays] = useState(30);
+  const [models, setModels] = useState<string[]>([]);
+  const [all, setAll] = useState(false);
+  const changeChannel = useCallback(
+    (id: Channel) =>
+      setScope((old) => (old.includes(id) ? old.filter((c) => c !== id) : [...old, id])),
+    [],
+  );
+  const canRun = scope.some((c) => c !== "extension");
+  const routes = useMemo(() => {
+    const enabled = new Set(state.settings.models);
+    return state.routes.filter(
+      (route) => enabled.has(route.id) && (route.kind !== "agent" || (canRun && agents)),
+    );
+  }, [state, agents, canRun]);
+  const selected = useMemo(
+    () => routes.filter((r) => models.includes(r.id)).map((r) => r.id),
+    [models, routes],
+  );
   const issue = useCallback(async () => {
-    if (await send({ action: "issue", name, agents })) {
+    if (
+      await send({
+        action: "issue",
+        name,
+        agents: canRun && agents,
+        channels: scope,
+        days: days || undefined,
+        models: all ? undefined : selected,
+      })
+    ) {
       setAgents(false);
       setName("");
+      setModels([]);
+      setAll(false);
     }
-  }, [name, agents, send]);
+  }, [name, agents, canRun, scope, days, all, selected, send]);
+  const disabled =
+    busy ||
+    !scope.length ||
+    !name.trim() ||
+    !!state.secret ||
+    state.keys.length >= 64 ||
+    (!all && !selected.length);
   return (
-    <View style={css.card}>
-      <TextInput
-        {...input}
-        maxLength={48}
-        value={name}
-        onChangeText={setName}
-        placeholder={t("gateway.name")}
-      />
-      <View style={styles.row}>
-        <Text style={css.label}>{t("gateway.allow")}</Text>
-        <Switch
-          value={agents}
-          disabled={busy}
-          accessibilityLabel={t("gateway.allow")}
-          onValueChange={setAgents}
+    <>
+      {state.keys.length > 0 && (
+        <View style={css.card}>
+          <Text style={css.title}>
+            {t("gateway.keys")} · {state.keys.length}
+          </Text>
+          {state.keys.map((item) => (
+            <KeyRow key={item.id} item={item} panel={panel} send={send} />
+          ))}
+        </View>
+      )}
+      <View style={css.card}>
+        <Text style={css.title}>{t("gateway.issue")}</Text>
+        <TextInput
+          {...input}
+          accessibilityLabel={t("gateway.name")}
+          maxLength={48}
+          value={name}
+          onChangeText={setName}
+          placeholder={t("gateway.name")}
+        />
+        <Text style={css.hint}>{t("gateway.channels")}</Text>
+        <ChannelChoices panel={panel} selected={scope} pick={changeChannel} />
+        <Text style={css.hint}>{t("gateway.duration")}</Text>
+        <View style={styles.row}>
+          {[7, 30, 90, 0].map((n) => (
+            <Choice
+              panel={panel}
+              value={n}
+              key={n}
+              label={n ? t("gateway.days", { n }) : t("gateway.forever")}
+              selected={n === days}
+              pick={setDays}
+            />
+          ))}
+        </View>
+        {canRun && (
+          <View style={css.line}>
+            <Text style={css.label}>{t("gateway.allow")}</Text>
+            <Switch
+              value={agents}
+              disabled={busy}
+              accessibilityLabel={t("gateway.allow")}
+              onValueChange={setAgents}
+            />
+          </View>
+        )}
+        {canRun && agents && <Text style={css.warning}>{t("gateway.risk")}</Text>}
+        <GrantScope
+          panel={panel}
+          routes={routes}
+          models={models}
+          setModels={setModels}
+          all={all}
+          setAll={setAll}
+        />
+        <ActionButton
+          label={t("gateway.issue")}
+          theme={theme}
+          icon="Plus"
+          variant="primary"
+          disabled={disabled}
+          onPress={issue}
         />
       </View>
-      <Text style={agents ? css.warning : css.hint}>{t("gateway.risk")}</Text>
-      <ActionButton
-        label={t("gateway.issue")}
-        theme={theme}
-        icon="Plus"
-        disabled={busy || !name.trim() || !!state.secret || state.keys.length >= 64}
-        onPress={issue}
-      />
-      {state.keys.map((item) => (
-        <KeyRow key={item.id} item={item} panel={panel} send={send} />
-      ))}
-    </View>
+    </>
   );
 }
 
@@ -454,7 +886,9 @@ function Editor({
   invalid,
 }: Controls & { state: GatewayState; base: string; send: Send; invalid: () => void }) {
   const { css, t, busy, theme } = panel;
-  const [tab, setTab] = useState<Tab>("settings");
+  const [tab, setTab] = useState<Tab>("guide");
+  const [channel, setChannel] = useState<Channel>("api");
+  const guide = useCallback(() => setTab("guide"), []);
   const settings = useCallback(() => setTab("settings"), []);
   const keys = useCallback(() => setTab("keys"), []);
   const models = useCallback(() => setTab("models"), []);
@@ -473,12 +907,20 @@ function Editor({
     }
     void send({ action: "save", settings: parsed.data });
   }, [form, send, invalid]);
+  if (state.secret) return null;
   const dirty = JSON.stringify(form) !== JSON.stringify(draft(state.settings));
   const available = new Set(state.routes.map((route) => route.id));
   const model = state.settings.models.find((id) => available.has(id));
   return (
     <>
       <View style={styles.row}>
+        <ActionButton
+          label={t("gateway.guide")}
+          theme={theme}
+          disabled={busy}
+          variant={tab === "guide" ? "primary" : "outline"}
+          onPress={guide}
+        />
         <ActionButton
           label={t("gateway.settings")}
           theme={theme}
@@ -487,14 +929,14 @@ function Editor({
           onPress={settings}
         />
         <ActionButton
-          label={t("gateway.models") + " · " + form.models.length}
+          label={t("gateway.models")}
           theme={theme}
           disabled={busy}
           variant={tab === "models" ? "primary" : "outline"}
           onPress={models}
         />
         <ActionButton
-          label={t("gateway.keys") + " · " + state.keys.length}
+          label={t("gateway.keys")}
           theme={theme}
           disabled={busy}
           variant={tab === "keys" ? "primary" : "outline"}
@@ -514,13 +956,26 @@ function Editor({
           />
         </View>
       )}
+      {tab === "guide" && (
+        <Guide panel={panel} root={base} channel={channel} select={setChannel} authorize={keys} />
+      )}
       {tab === "settings" && (
-        <Connection panel={panel} form={form} change={change} base={base} model={model} />
+        <Connection
+          panel={panel}
+          form={form}
+          change={change}
+          base={base + "/v1"}
+          model={model}
+          proxy={state.proxyMode}
+        />
       )}
       {tab === "models" && (
-        <Models panel={panel} form={form} change={change} routes={state.routes} />
+        <>
+          <PeerPicker panel={panel} form={form} change={change} routes={state.routes} />
+          <Models panel={panel} form={form} change={change} routes={state.routes} />
+        </>
       )}
-      {tab === "keys" && <Keys panel={panel} state={state} send={send} />}
+      {tab === "keys" && <Keys panel={panel} state={state} send={send} channel={channel} />}
     </>
   );
 }
@@ -528,10 +983,12 @@ function Editor({
 export function GatewayModal({
   theme,
   host,
+  hostId,
   onClose,
 }: {
   theme: PluginTheme;
   host: string;
+  hostId: string;
   onClose: () => void;
 }) {
   const rpc = useRpc(gatewayRpc);
@@ -540,7 +997,7 @@ export function GatewayModal({
   const [form, setForm] = useState<Form>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const panel = usePanel(theme, busy);
+  const panel = usePanel(theme, busy, hostId);
   const { css, t } = panel;
   const change = useCallback(
     (patch: Partial<Form>) => setForm((old) => old && { ...old, ...patch }),
@@ -575,11 +1032,11 @@ export function GatewayModal({
     [rpc, t, toast],
   );
   const refresh = useCallback(() => void send({ action: "status" }), [send]);
-  const initial = useRef(refresh);
+  const initial = useRef(send);
   useEffect(() => {
-    initial.current();
+    void initial.current({ action: "status", cached: true });
   }, []);
-  const base = "http://127.0.0.1:" + state?.settings.port + "/v1";
+  const base = state?.publicUrl ?? "http://127.0.0.1:" + state?.settings.port;
   let issue = error;
   if (!issue && state?.problem)
     issue = state.problem === "port" ? t("gateway.busy") : t("gateway.failed");
@@ -587,7 +1044,9 @@ export function GatewayModal({
     <Modal open title={t("gateway.title")} onOpenChange={close}>
       <Modal.Content style={css.surface}>
         <View style={styles.stack}>
-          <Status panel={panel} host={host} base={base} state={state} refresh={refresh} />
+          {!state?.secret && (
+            <Status panel={panel} host={host} base={base} state={state} refresh={refresh} />
+          )}
           {issue ? (
             <Text accessibilityRole="alert" style={css.error}>
               {issue}
@@ -614,11 +1073,13 @@ export function GatewayModal({
 export function GatewayLauncher({
   theme,
   host,
+  hostId,
   local,
   disabled,
 }: {
   theme: PluginTheme;
   host: string;
+  hostId: string;
   local: boolean;
   disabled: boolean;
 }) {
@@ -642,7 +1103,7 @@ export function GatewayLauncher({
         theme={theme}
         onPress={open}
       />
-      {visible && <GatewayModal theme={theme} host={host} onClose={close} />}
+      {visible && <GatewayModal theme={theme} host={host} hostId={hostId} onClose={close} />}
     </>
   );
 }

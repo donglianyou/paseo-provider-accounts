@@ -85,7 +85,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { gatewayRpc } from "./shared/gateway";
 import { Gateway } from "./server/gateway";
-import { gatewayCatalog } from "./server/gateway-catalog";
+import { gatewayCatalog, peerCatalog } from "./server/gateway-catalog";
 
 export default function contribute(server: PluginServerContext) {
   const home = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
@@ -96,6 +96,11 @@ export default function contribute(server: PluginServerContext) {
       if (!gatewayPaseo) await requestCheckinContext(home);
       if (!gatewayPaseo) throw Error("Host unavailable");
       return gatewayCatalog(gatewayPaseo, models);
+    },
+    async (hosts) => {
+      if (!gatewayPaseo) await requestCheckinContext(home);
+      if (!gatewayPaseo) throw Error("Host unavailable");
+      return peerCatalog(gatewayPaseo, hosts);
     },
   );
   void gateway.start();

@@ -3,3 +3,14 @@ dist/
 .DS_Store
 *.log
 .tmp/
+
+# Local credentials and runtime state
+.env
+.env.*
+!.env.example
+.paseo/
+plugin-data/
+gateway.json
+*.pem
+*.key
+*.pfx

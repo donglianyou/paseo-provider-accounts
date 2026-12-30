@@ -1,0 +1,167 @@
+# Paseo 接入中心
+
+工作台负责账号、可用模型和访问授权。每个应用使用自己的密钥，调用时只会看到自己有权使用的模型。首次安装默认关闭服务，开放模型、接入主机和访问密钥均为空。
+
+| 用途 | 在「接入指南」选择 | 客户端填写 | 使用方式 |
+| --- | --- | --- | --- |
+| AI 对话软件 | API | 根地址 + `/v1` | 选择 OpenAI 兼容接口 |
+| AI 工具 | MCP | 根地址 + `/mcp` | Streamable HTTP |
+| IDE | ACP | 根地址 | Node.js 启动 [acp.mjs](acp.mjs) |
+| 自研网站 | SDK | 根地址 | 后端引入 [sdk.mjs](sdk.mjs) |
+| 桌面快捷问答 | 桌面端 | 根地址 | Ctrl / ⌘ + Shift + Space |
+| 浏览器选文 | 浏览器扩展 | 根地址 | Ctrl / ⌘ + Shift + Y |
+
+根地址在插件主机上默认为 `http://127.0.0.1:8787`。其他设备使用 [配置 HTTPS 后](#线上工作台) 的地址，例如 `https://workbench.example.com/ai`。手机或其他电脑上的 `127.0.0.1` 指向那台设备自己。
+
+## 三步开通
+
+1. 打开 **账号管理**，选择安装插件的工作台主机，确认账号已启用、已登录并配置了可用模型。进入 **接入中心 → 服务设置**，启用服务。
+2. 在 **模型管理** 里选中要提供的模型，点 **保存并应用**。优先选择直连 API，复制完整模型 ID。需要远端模型时先完成 [跨主机设置](#跨主机-agent)。
+3. 在 **接入指南** 选通道并复制地址。点 **前往授权**，给应用命名，选择有效期和模型，点 **创建密钥**。密钥只显示一次，请立即存入该应用的密钥管理器。先列出模型，再试发一条简短消息。
+
+**统一授权** 同时检查通道、有效期、全局模型列表和密钥模型列表。默认有效期 30 天。打开「包含将来开放的模型」会随全局列表扩展权限。Agent 还需要单独打开「允许调用 Agent」。旧版密钥保留本地 API 权限，使用新通道或远端 Agent 时请另发密钥。轮换时先试通新密钥，再撤销旧密钥。最多保存 64 个，包括已过期的密钥。
+
+## 线上工作台
+
+已有工作台域名时，建议在同一域名下使用独立的 `/ai/` 前缀。下面以网关端口 8787 为例。**升级插件不会自动修改线上反向代理。**
+
+### Docker Compose 与 Traefik
+
+[叠加配置](deploy/compose.gateway.yaml) 适用于服务名为 `paseo`、已启用 Traefik Docker 路由、入口名为 `https`、证书解析器为 `letsencrypt` 的工作台。在部署目录保留原有配置，将此文件复制到原 Compose 文件旁，在服务器本地的环境文件中增加域名，不带协议和路径。
+
+```dotenv
+PASEO_GATEWAY_HOST=workbench.example.com
+```
+
+在该目录先校验。安排好维护窗口后再应用，应用过程中工作台容器可能重建。后续部署也要带上两个文件。
+
+```sh
+docker compose -f compose.yaml -f compose.gateway.yaml config --quiet
+docker compose -f compose.yaml -f compose.gateway.yaml up -d --no-deps paseo
+```
+
+模板只匹配 HTTPS 下的 `/ai/` 路径，移除 `/ai` 后转到容器内 8787。包含代理限速与在途请求上限。保留现有工作台和 WebSocket 路由。仅在可信私有网络使用此模式，**不要发布 8787 到宿主机或公网**。更换端口时需同时修改模板中的服务端口。回退前先在接入中心关闭服务，再用原 Compose 配置重建工作台服务。
+
+### 其他反向代理
+
+- 代理与插件同机时，在工作台进程设置 `PASEO_ACCOUNTS_PUBLIC_URL=https://workbench.example.com/ai`，继续使用回环监听。
+- 仅当代理通过独立的私有容器网络连接时，同时设置 `PASEO_ACCOUNTS_PROXY=1`。只有配置有效 HTTPS 地址且显式启用代理模式才会监听 `0.0.0.0`。修改环境变量后需重启对应服务。
+- 将 `/ai/` 转至 `http://127.0.0.1:8787/` 或私有容器地址。去掉前缀，保留 Authorization、Origin 和流式响应，关闭缓存及响应缓冲。读取超时应覆盖网关请求超时。网关使用独立密钥，避免把请求重定向至工作台登录页面。代理日志中不要记录请求正文和认证头。
+
+启用后，匿名请求 `GET /ai/v1/models` 应返回 HTTP 401 和 JSON，加入有效 API 密钥后应返回 HTTP 200。返回工作台 HTML 时检查路由优先级和前缀。
+
+## API
+
+把通道选为 API，在客户端填写 Base URL、网关密钥和完整模型 ID。以下示例使用 POSIX Shell，先通过密钥管理器设置 `PASEO_GATEWAY_KEY`。将示例中的 `my-account/my-model` 替换为列表返回的 ID。
+
+```sh
+ROOT=https://workbench.example.com/ai
+curl -sS "$ROOT/v1/models" -H "Authorization: Bearer $PASEO_GATEWAY_KEY"
+curl -N "$ROOT/v1/chat/completions" \
+  -H "Authorization: Bearer $PASEO_GATEWAY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"my-account/my-model","messages":[{"role":"user","content":"你好"}],"stream":true}'
+```
+
+| 类型 | 支持的 POST 路径 | 适用范围 |
+| --- | --- | --- |
+| OpenAI 兼容直连 | `/v1/chat/completions`、`/v1/responses` | 原生转发，功能以实际服务为准 |
+| Claude 直连 | `/v1/messages`、`/v1/chat/completions` | 原生 Messages 或文本对话转换 |
+| Agent | 上述三条路径 | 文本对话与流式输出，每次新建后台会话 |
+
+直连需要可用的 API 密钥。自定义代理账号、仅 CLI 登录的账号可检查是否有对应的 Agent 路径。不会在直连失败后自动改用 Agent。Agent 请求请携带对话历史，不支持附件、客户端工具、持久化响应 ID 或精确用量统计。上游只提供 Responses 时，使用 API 通道直接请求该端点。其他配套客户端需要文本 Chat Completions 能力。
+
+## MCP
+
+在支持 Streamable HTTP 的工具中新增服务器，填入下列 URL 与请求头。按工具的密钥存储方式替换占位符。不要将含真实密钥的配置提交到项目。
+
+```json
+{
+  "mcpServers": {
+    "paseo-models": {
+      "type": "http",
+      "url": "https://workbench.example.com/ai/mcp",
+      "headers": { "Authorization": "Bearer <MCP_KEY>" }
+    }
+  }
+}
+```
+
+先调用 `list_models`，再调用 `ask_model`，参数示例为 `{"model":"my-account/my-model","prompt":"请用一句话解释缓存"}`。这是无状态工具接口，使用 POST，GET 返回 405 属于正常行为。可查阅 [MCP 传输规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)。它与 Paseo 自身的主机管理 MCP 分开。
+
+## ACP
+
+在支持 [ACP](https://agentclientprotocol.com/protocol/v1/session-setup) 的 IDE 里选择本地 stdio 进程，命令填 `node`，参数填 [acp.mjs](acp.mjs) 的绝对路径。使用 Node.js 22.12 或更高版本，保留整个 `connect` 目录。在 IDE 的环境变量或密钥配置中填入以下内容。
+
+| 变量 | 值 |
+| --- | --- |
+| `PASEO_GATEWAY_URL` | 网关根地址 |
+| `PASEO_GATEWAY_KEY` | ACP 专用密钥 |
+| `PASEO_GATEWAY_MODEL` | 可选的完整模型 ID，默认使用首个获授权模型 |
+
+支持文本对话、流式输出、切换模型、取消与关闭会话。每个会话仅在内存保留最近的对话，切换模型会清空历史。适配器不申请 IDE 读写文件或执行终端命令的权限。启用 Agent 时仍需信任目标主机的执行环境。
+
+## JavaScript 与 TypeScript SDK
+
+保留整个 `connect` 目录，在网站后端的 ES 模块中使用。SDK 自带 [类型声明](sdk.d.mts)，使用 Node.js 22.12 或更高版本，无需安装第三方包。
+
+```js
+import { createGateway } from "./connect/sdk.mjs";
+
+const ai = createGateway({
+  url: process.env.PASEO_GATEWAY_URL,
+  key: process.env.PASEO_GATEWAY_KEY,
+  timeout: 130000,
+});
+const [model] = await ai.models();
+if (!model) throw new Error("请检查模型授权");
+const messages = [{ role: "user", content: "你好" }];
+for await (const text of ai.stream(model, messages)) process.stdout.write(text);
+```
+
+普通请求使用 `await ai.chat(model, messages)`。三个方法都接受末尾选项 `{ signal }`，可将网站请求断开的信号传入。HTTP 错误可读取 `error.status`。密钥只留在后端，网站仍需为自己的用户鉴权和限流。
+
+## 桌面端
+
+从插件 Git 仓库下载完整源码，在本机安装 Node.js 与 npm，进入源码根目录执行以下命令。首次运行需要下载 Electron。
+
+```sh
+cd connect/desktop
+npm ci
+npm start
+```
+
+填入根地址和桌面端专用密钥，验证后选择模型。按 Ctrl / ⌘ + Shift + Space 唤起，Ctrl / ⌘ + Enter 发送，Esc 隐藏。快捷键被占用时从任务栏打开。可在生成中停止，切换模型或点「新对话」清空上下文。关闭窗口退出，密钥仅保存在本次进程内。
+
+## 浏览器扩展
+
+1. 打开 `chrome://extensions` 或 `edge://extensions`，启用开发者模式，选择「加载已解压的扩展程序」，定位到 [connect/extension](extension)。
+2. 打开扩展，点击复制它显示的 `chrome-extension://…` 来源，粘贴到网关 **服务设置 → 浏览器来源**，保存。多个来源用逗号分隔。
+3. 输入根地址和仅限浏览器扩展的密钥，允许访问所选网关。快捷键为 Ctrl / ⌘ + Shift + Y。可选择网页文字再打开扩展，点击读取选区，确认内容后手动发送。浏览器内部页面可手动粘贴。
+
+扩展仅可使用直连模型，凭据保存在浏览器会话存储中。「断开并清除」会移除会话密钥，并请求浏览器收回该网关的[可选访问权限](https://developer.chrome.com/docs/extensions/reference/api/permissions)。关闭弹窗会中断当前对话。重新安装后如扩展 ID 改变，需要更新允许来源。切勿把带有 Agent 权限的通用密钥交给浏览器。
+
+## 跨主机 Agent
+
+1. 在工作台连接可信的 Paseo 主机。在目标主机打开一个名为 `paseo-gateway` 的空目录作为专用工作区，确保只存在一个这样命名的活跃工作区。
+2. 打开工作台 **模型管理 → 接入其他主机**，选择目标主机并保存。确认只开放所需的 `agent/remote~…` 模型，再保存。远端凭据保留在目标主机。
+3. 单独创建允许 Agent 的受限密钥。工作区被移除或改名时调用会失败，不会自动改用普通项目目录。重建工作区后请重新核对模型 ID 和密钥范围。
+
+**只向可信调用者提供 Agent 权限。** 插件请求拒绝未授权工具，优先使用只读或规划模式，并在结束后归档会话。专用目录并非系统沙箱，服务商或 CLI 仍可能访问主机文件、调用工具或保留记录。请使用受限系统账号，避免把陌生网页和不可信用户输入直接交给 Agent。
+
+## 性能、安全与故障排查
+
+- 默认每个密钥每分钟 60 次，每台网关同时 4 个请求，超时 120 秒。先按上游并发配额调节。刷新面板可查看本次进程的调用次数、失败数、并发和最近耗时。
+- 热路径复用模型目录，本机缓存约 5 秒，远端缓存约 15 秒。远端并行探测，单轮最多等待约 4.5 秒。指定本机模型的请求不会等待远端目录。服务设置保存和手动刷新会重新读取目录。
+- 通道按请求路径鉴权，持有密钥即可使用它允许的通道。每个客户端使用独立短期密钥。带 Origin 的请求需要完整来源且无法使用 Agent。服务端只保存网关密钥摘要，撤销会中断相关请求。上游可能已产生费用。
+- 配置和摘要在 `$PASEO_HOME/plugin-data/provider-accounts/gateway.json`。不要上传该目录、登录文件、会话、日志和环境变量。不要把共享密钥写入前端、URL 或聊天记录。
+
+| 现象 | 处理 |
+| --- | --- |
+| 模型列表为空 | 核对账号、可选模型、全局模型和密钥范围。Agent 另需对应权限与可用主机 |
+| 401 / 403 | 检查密钥是否过期、通道是否匹配、Origin 是否与允许列表完全相同 |
+| 404 / 405 | 检查代理前缀、接口、HTTP 方法和模型 ID，避免重复 `/v1` |
+| 413 / 415 | 使用 JSON 请求体，最大 4 MiB，设置 `Content-Type: application/json` |
+| 429 | 减少并行调用，检查网关限流和上游配额，按 Retry-After 等待 |
+| 502 / 503 / 504 | 检查容器端口、代理超时、账号登录和上游状态。长请求不自动重放 |
+| 有回复但不能流式显示 | 关闭代理缓冲，检查上游是否支持 SSE 和所选接口 |

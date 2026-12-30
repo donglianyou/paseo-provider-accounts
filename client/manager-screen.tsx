@@ -2903,6 +2903,7 @@ export function AccountsManagerView({
               onPress={() => setSshRouteModalOpen(true)}
             />
             <GatewayLauncher
+              hostId={host.id}
               theme={theme}
               host={activeHost.label}
               local={isLocalPluginHost}

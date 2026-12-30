@@ -18,6 +18,7 @@ export type GatewayRoute =
   | {
       id: string;
       kind: "agent";
+      hostId?: string;
       run: (prompt: string, signal: AbortSignal, emit?: (text: string) => void) => Promise<string>;
     }
   | {
@@ -110,6 +111,27 @@ async function upstream(
     throw new GatewayError(502, "upstream_failed");
   }
   return response;
+}
+
+export async function completeText(route: GatewayRoute, prompt: string, signal: AbortSignal) {
+  if (route.kind === "agent") return route.run("user: " + prompt, signal);
+  const input = { messages: [{ role: "user", content: prompt }] };
+  const claude = route.kind === "anthropic";
+  const response = await upstream(
+    route,
+    claude ? "/messages" : "/chat/completions",
+    claude ? anthropicBody(input) : input,
+    signal,
+  );
+  const data = await response.json();
+  const content = claude
+    ? data.content
+        ?.filter((b: { type: string }) => b.type === "text")
+        .map((b: { text: string }) => b.text)
+        .join("")
+    : data.choices?.[0]?.message?.content;
+  if (typeof content !== "string" || !content) throw new GatewayError(502, "no_text");
+  return content;
 }
 
 function streamHeaders(res: ServerResponse) {

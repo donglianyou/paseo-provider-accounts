@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src https: http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'none'"
+    />
+    <title>Paseo · 模型助手</title>
+    <link rel="stylesheet" href="panel.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg viewBox="0 0 32 32" width="32" height="32" fill="none" aria-hidden="true">
+          <rect width="32" height="32" rx="10" fill="currentColor" />
+          <path
+            d="M10 23V10h8a5 5 0 0 1 0 10h-3m0-5h3"
+            stroke="white"
+            stroke-width="3"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          /></svg
+        >Paseo
+      </div>
+      <span id="state">未连接</span>
+      <button id="settings" class="plain" aria-label="连接设置" title="连接设置">
+        <svg
+          viewBox="0 0 24 24"
+          width="19"
+          height="19"
+          fill="none"
+          stroke="currentColor"
+          stroke-linecap="round"
+          stroke-width="1.8"
+        >
+          <path d="M3 7h6m5 0h7M3 17h10m5 0h3" />
+          <circle cx="11.5" cy="7" r="2.5" />
+          <circle cx="15.5" cy="17" r="2.5" />
+        </svg>
+      </button>
+    </header>
+    <main>
+      <section id="setup">
+        <h1>连接工作台</h1>
+        <p id="hint"></p>
+        <form id="auth" autocomplete="off">
+          <label
+            >网关地址<input
+              id="url"
+              type="url"
+              required
+              value="http://127.0.0.1:8787"
+              placeholder="https://example.com/ai"
+              spellcheck="false"
+          /></label>
+          <label
+            >访问密钥<input
+              id="key"
+              type="password"
+              autocomplete="off"
+              placeholder="粘贴此设备的专用密钥"
+              required
+          /></label>
+          <div id="extension" hidden>
+            <p>将以下来源加入网关的「浏览器来源」后保存。</p>
+            <button id="origin" type="button" title="复制扩展来源"></button>
+          </div>
+          <div class="row">
+            <button id="forget" type="button" hidden>断开并清除</button
+            ><button id="connect" type="submit" class="primary">验证并连接</button>
+          </div>
+        </form>
+        <p class="foot">密钥仅在本次会话中保留。使用远程网关时，请核对 HTTPS 地址。</p>
+      </section>
+      <section id="chat" hidden>
+        <div class="row">
+          <select id="model" aria-label="选择模型"></select
+          ><button id="refresh" title="刷新模型" aria-label="刷新模型">刷新</button>
+        </div>
+        <div class="composer">
+          <textarea
+            id="prompt"
+            rows="4"
+            maxlength="60000"
+            aria-label="提问"
+            placeholder="输入问题或粘贴文本…"
+          ></textarea>
+          <div class="row">
+            <button id="selection" hidden>填入选中文本</button><span class="kbd">Ctrl / ⌘ ↵</span
+            ><button id="send" class="primary">发送 ↗</button>
+          </div>
+        </div>
+        <div class="row">
+          <strong>回复</strong><button id="reset" class="plain">新对话</button
+          ><button id="copy" class="plain" disabled>复制</button>
+        </div>
+        <div id="answer" tabindex="0" role="region" aria-label="回复">发送后在这里查看回复。</div>
+      </section>
+      <p id="notice" role="status" hidden></p>
+    </main>
+    <footer><span id="shortcut"></span><span id="mode"></span></footer>
+    <script type="module" src="panel.mjs"></script>
+  </body>
+</html>

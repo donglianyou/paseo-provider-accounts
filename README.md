@@ -16,23 +16,41 @@ paseo plugin add github:donglianyou/paseo-provider-accounts
 
 Open **Accounts** from the Paseo sidebar or **Provider accounts and relays** from the Command Center. Select a host to inspect its providers and login status. Use **Add account** for an isolated account, or edit a built-in provider to change its endpoint or proxy.
 
+## Access hub
+
+[中文接入指南与部署示例](connect/README.md) · [Client source](connect/) · [Optional Traefik overlay](connect/deploy/compose.gateway.yaml)
+
+Select the plugin host in **Accounts** and open **Access hub**. Each instance starts disabled with no models, peers or keys enabled.
+
+1. In **Service**, enable the listener. In **Models**, select individual models. Apply your changes. If models are missing, check the login and the account's model selection, then refresh.
+2. In **Connect**, choose a client and copy the address. Choose **Create access** to open **Access**. Pick the channel, expiration and specific models. Copy the new key immediately into the client's secret store. Grant Agent access only to trusted clients.
+3. Verify model discovery from the client before sending a prompt. Use the complete model ID. Keys created before 1.6 remain limited to the local API. Replace them to use remote Agents or other channels.
+
+| Client | Entry relative to the gateway root | Setup |
+| --- | --- | --- |
+| AI application | `/v1` | OpenAI-compatible base URL or native Messages |
+| MCP tools | `/mcp` | Streamable HTTP with Bearer auth, `list_models` and `ask_model` |
+| ACP editor | `/acp/v1` | Launch `node connect/acp.mjs` over stdio with `PASEO_GATEWAY_URL` and `PASEO_GATEWAY_KEY` |
+| JavaScript or TypeScript backend | `/sdk/v1` | Import `createGateway` from [sdk.mjs](connect/sdk.mjs), use `models`, `chat` or `stream` |
+| Desktop | `/desktop/v1` | Run `npm ci` then `npm start` in `connect/desktop`. Use Ctrl/⌘ + Shift + Space |
+| Chrome or Edge | `/extension/v1` | Load `connect/extension` unpacked and allow its exact origin. Use Ctrl/⌘ + Shift + Y |
+
+The bundled clients take a **root URL** such as `http://127.0.0.1:8787` or `https://workbench.example.com/ai` and append their channel paths. Use Node.js 22.12+ for the companions. Keep the entire `connect` folder together. Each channel is a separate HTTP path guarded by a Bearer key. A channel does not verify device identity. The browser extension supports direct models only.
+
+To opt into remote Agents, connect a trusted Paseo host and open one empty folder named `paseo-gateway` as a dedicated workspace there. Select that host in **Models**, apply, then enable individual `agent/remote~…` IDs. Only ready providers in the remote host's catalog are eligible. The hub uses the existing Paseo connection and leaves credentials on the remote host.
+
 ## API gateway
 
-From **Accounts**, select the host running this plugin and open **API gateway**.
-The gateway starts disabled with an empty allowlist. Each host owns its listener and keys.
-
-1. Under **Models**, enable individual model IDs. Copy the full ID, including the account prefix. If a model is missing, check the login and **Manage models**, then refresh the gateway.
-2. Under **Access keys**, create a named key per client. Copy it immediately to the client's secret store. Leave **Allow Agent calls** off for API-only clients.
-3. Under **Connection**, enable the listener and apply settings. Copy the Base URL to an OpenAI-compatible client. The default is `http://127.0.0.1:8787/v1` on the plugin host.
+The default Base URL on the plugin host is `http://127.0.0.1:8787/v1`.
 
 Use the gateway key as a Bearer token or `x-api-key`. Do not give applications upstream credentials.
-Set `GATEWAY_KEY` in your shell before running these examples. Replace `my-account/my-model`
+Set `PASEO_GATEWAY_KEY` in your shell before running these examples. Replace `my-account/my-model`
 with an ID returned by the first request.
 
 ```sh
-curl http://127.0.0.1:8787/v1/models -H "Authorization: Bearer $GATEWAY_KEY"
+curl http://127.0.0.1:8787/v1/models -H "Authorization: Bearer $PASEO_GATEWAY_KEY"
 curl -N http://127.0.0.1:8787/v1/chat/completions \
-  -H "Authorization: Bearer $GATEWAY_KEY" -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $PASEO_GATEWAY_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"my-account/my-model","messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
 
@@ -50,16 +68,18 @@ sampling controls or exact token limits. Stream granularity depends on the provi
 usage is unavailable for Agent requests. Where Messages requires counts, zero means unknown.
 
 **Keep Agent keys private.** Treat them as host access. The plugin requests tool denial,
-uses an empty temporary directory and archives the session afterwards. Providers may still
+uses an empty temporary directory locally or the named workspace on a peer, and archives the session afterwards. Providers may still
 use host tools, read local files or retain conversations. Do not pass untrusted input to an
 Agent. Requests with an Origin header cannot use Agent routes. Origin checks alone cannot
 authenticate a caller.
 
-The listener binds only to IPv4 loopback. For other devices, use an authenticated HTTPS
-reverse proxy to the listener and disable response buffering for SSE. Set proxy timeouts
-above the gateway timeout. Keep the gateway key in the website backend. Browser access to
-direct models requires an exact allowed HTTPS origin (local HTTP development is supported).
-Never embed a shared key in frontend code.
+By default the listener binds to IPv4 loopback. To use a same-host HTTPS reverse proxy, set
+`PASEO_ACCOUNTS_PUBLIC_URL=https://workbench.example.com/ai` on the plugin host, strip
+`/ai` and forward to the listener. For a proxy on a private Docker network, additionally set
+`PASEO_ACCOUNTS_PROXY=1`. Both settings are required for the IPv4 wildcard listener.
+Keep port 8787 private, preserve Authorization, disable buffering for SSE and allow enough time for model responses.
+Keep shared keys on the website backend. For browser calls to direct models, allow the exact HTTPS
+origin, local development origin or Chrome extension origin.
 
 The gateway stores settings and key digests in
 `$PASEO_HOME/plugin-data/provider-accounts/gateway.json`, outside the plugin installation.

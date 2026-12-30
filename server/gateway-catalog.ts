@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { mkdtemp, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { modelProviderIds, modelUrls } from "../shared/model-catalog";
+import { asModels, modelProviderIds, modelUrls } from "../shared/model-catalog";
 import { asStringRecord, buildManagedAccount, readAccountProviders } from "./accounts";
 import { GatewayError, type GatewayRoute } from "./gateway-routes";
 
@@ -16,53 +17,14 @@ function agentRunner(
   return async (prompt, signal, emit) => {
     const cwd = await mkdtemp(join(tmpdir(), "paseo-chat-"));
     try {
-      if (signal.aborted) throw new GatewayError(503, "request_cancelled");
-      const agent = await paseo.agents.create({
-        config: {
-          provider,
-          modeId,
-          toolPolicy: { preapproved: [], unmatched: "deny" },
-          mcpServers: {},
-          systemPrompt:
-            "Answer the supplied conversation with text only. Do not use tools, run commands or access files.",
-        },
-        cwd,
-        background: true,
-        title: "API",
-        autoArchive: true,
-      });
-      let archived: Promise<unknown> | undefined;
-      const archive = () => {
-        archived ??= agent.archive().catch(() => undefined);
-      };
-      signal.addEventListener("abort", archive, { once: true });
-      let subscription: ReturnType<typeof agent.timeline.subscribe> | undefined;
-      try {
-        if (signal.aborted) throw new GatewayError(503, "request_cancelled");
-        if (emit) {
-          subscription = agent.timeline.subscribe(({ event }) => {
-            if (
-              !signal.aborted &&
-              event.type === "timeline" &&
-              event.item.type === "assistant_message"
-            )
-              emit(event.item.text);
-          });
-          await subscription.ready;
-        }
-        if (signal.aborted) throw new GatewayError(503, "request_cancelled");
-        const result = await agent.run(prompt, { timeoutMs: 600000 });
-        if (result.status === "permission")
-          throw new GatewayError(403, "agent_permission_required");
-        if (result.status !== "idle" || !result.lastMessage)
-          throw new GatewayError(502, "agent_failed");
-        return result.lastMessage;
-      } finally {
-        subscription?.();
-        signal.removeEventListener("abort", archive);
-        archive();
-        await archived;
-      }
+      return await runAgent(
+        (options) => paseo.agents.create({ ...options, cwd }),
+        provider,
+        modeId,
+        prompt,
+        signal,
+        emit,
+      );
     } finally {
       // Never recursively remove a directory an external agent has used.
       await rmdir(cwd).catch(() => undefined);
@@ -137,4 +99,152 @@ export async function gatewayCatalog(paseo: Paseo, models?: string[]): Promise<G
     }),
   );
   return groups.flat();
+}
+
+type Workspace = ReturnType<Paseo["workspaces"]["ref"]>;
+async function runAgent(
+  create: Workspace["agents"]["create"],
+  provider: string,
+  modeId: string | undefined,
+  prompt: string,
+  signal: AbortSignal,
+  emit?: (text: string) => void,
+) {
+  if (signal.aborted) throw new GatewayError(503, "request_cancelled");
+  const agent = await create({
+    config: {
+      provider,
+      modeId,
+      toolPolicy: { preapproved: [], unmatched: "deny" },
+      mcpServers: {},
+      systemPrompt:
+        "Answer the supplied conversation with text only. Do not use tools, run commands or access files.",
+    },
+    background: true,
+    title: "API",
+    autoArchive: true,
+  });
+  let archived: Promise<unknown> | undefined;
+  const archive = () => {
+    archived ??= agent.archive().catch(() => undefined);
+  };
+  signal.addEventListener("abort", archive, { once: true });
+  let subscription: ReturnType<typeof agent.timeline.subscribe> | undefined;
+  try {
+    if (signal.aborted) throw new GatewayError(503, "request_cancelled");
+    if (emit) {
+      subscription = agent.timeline.subscribe(({ event }) => {
+        if (!signal.aborted && event.type === "timeline" && event.item.type === "assistant_message")
+          emit(event.item.text);
+      });
+      await subscription.ready;
+    }
+    if (signal.aborted) throw new GatewayError(503, "request_cancelled");
+    const result = await agent.run(prompt, { timeoutMs: 600000 });
+    if (result.status === "permission") throw new GatewayError(403, "agent_permission_required");
+    if (result.status !== "idle" || !result.lastMessage)
+      throw new GatewayError(502, "agent_failed");
+    return result.lastMessage;
+  } finally {
+    subscription?.();
+    signal.removeEventListener("abort", archive);
+    archive();
+    await archived;
+  }
+}
+
+function dedicated(workspace: { workspaceDirectory?: string; archivingAt?: string | null } | null) {
+  return (
+    workspace &&
+    !workspace.archivingAt &&
+    workspace.workspaceDirectory?.split(/[\\/]/).findLast(Boolean) === "paseo-gateway"
+  );
+}
+
+async function inspectPeer(paseo: Paseo, serverId: string, discovery: AbortSignal) {
+  const peer = await paseo.hosts.client(serverId);
+  let closed: Promise<unknown> | undefined;
+  const close = () => {
+    closed ??= peer.dispose().catch(() => undefined);
+  };
+  discovery.addEventListener("abort", close, { once: true });
+  try {
+    if (discovery.aborted) return [];
+    const [list, snapshot] = await Promise.all([
+      peer.workspaces.list({ filter: { query: "paseo-gateway" } }),
+      peer.providers.snapshot(),
+    ]);
+    if (discovery.aborted) return [];
+    const [candidate, duplicate] = list.entries.filter(dedicated);
+    if (!candidate || duplicate) return [];
+    const workspaceId = candidate.id;
+    const tag = createHash("sha256")
+      .update(JSON.stringify([serverId, workspaceId]))
+      .digest("hex")
+      .slice(0, 16);
+    const routes: GatewayRoute[] = [];
+    const providers = new Set(modelProviderIds({}, snapshot.entries));
+    for (const entry of snapshot.entries) {
+      if (entry.enabled === false || entry.status !== "ready" || !providers.has(entry.provider))
+        continue;
+      for (const model of asModels(entry.models)) {
+        const provider = entry.provider + "/" + model.id;
+        const modes: Record<string, string> = { codex: "read-only", claude: "plan" };
+        routes.push({
+          id: "agent/remote~" + tag + "/" + provider,
+          kind: "agent",
+          hostId: serverId,
+          run: async (prompt, signal, emit) => {
+            const target = await paseo.hosts.client(serverId);
+            try {
+              const workspace = target.workspaces.ref(workspaceId);
+              if (!dedicated(await workspace.refresh()))
+                throw new GatewayError(503, "workspace_unavailable");
+              return await runAgent(
+                (options) => workspace.agents.create(options),
+                provider,
+                Object.hasOwn(modes, entry.provider) ? modes[entry.provider] : undefined,
+                prompt,
+                signal,
+                emit,
+              );
+            } finally {
+              await target.dispose().catch(() => undefined);
+            }
+          },
+        });
+      }
+    }
+    return routes;
+  } finally {
+    discovery.removeEventListener("abort", close);
+    close();
+    await closed;
+  }
+}
+
+export async function peerCatalog(paseo: Paseo, hosts: string[]) {
+  const results = await Promise.all(
+    [...new Set(hosts)].map(async (id) => {
+      const controller = new AbortController();
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        return await Promise.race([
+          inspectPeer(paseo, id, controller.signal),
+          new Promise<GatewayRoute[]>((resolve) => {
+            timer = setTimeout(() => {
+              controller.abort();
+              resolve([]);
+            }, 4500);
+            timer.unref();
+          }),
+        ]);
+      } catch {
+        return [];
+      } finally {
+        clearTimeout(timer);
+      }
+    }),
+  );
+  return results.flat();
 }

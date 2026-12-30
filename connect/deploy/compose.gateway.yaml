@@ -1,0 +1,18 @@
+# Merge with the online Paseo compose file. Keep 8787 off the host's public ports.
+services:
+  paseo:
+    environment:
+      PASEO_ACCOUNTS_PUBLIC_URL: "https://${PASEO_GATEWAY_HOST:?Set PASEO_GATEWAY_HOST}/ai"
+      PASEO_ACCOUNTS_PROXY: "1"
+    labels:
+      traefik.http.routers.paseo-access.rule: "Host(`${PASEO_GATEWAY_HOST:?Set PASEO_GATEWAY_HOST}`) && PathPrefix(`/ai/`)"
+      traefik.http.routers.paseo-access.entrypoints: https
+      traefik.http.routers.paseo-access.priority: "160"
+      traefik.http.routers.paseo-access.tls.certresolver: letsencrypt
+      traefik.http.routers.paseo-access.middlewares: paseo-access-rate,paseo-access-inflight,paseo-access-prefix
+      traefik.http.routers.paseo-access.service: paseo-access
+      traefik.http.middlewares.paseo-access-rate.ratelimit.average: "12"
+      traefik.http.middlewares.paseo-access-rate.ratelimit.burst: "24"
+      traefik.http.middlewares.paseo-access-inflight.inflightreq.amount: "64"
+      traefik.http.middlewares.paseo-access-prefix.stripprefix.prefixes: /ai
+      traefik.http.services.paseo-access.loadbalancer.server.port: "8787"
