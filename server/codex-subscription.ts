@@ -1,3 +1,4 @@
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { tryNormalizePlanExpiresAt } from "../shared/contracts";
@@ -21,8 +22,8 @@ export interface CodexSubscriptionFetchResult {
 }
 
 const CODEX_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)";
-const SUBSCRIPTIONS_URL = "https://chatgpt.com/backend-api/subscriptions";
-const ACCOUNTS_CHECK_URL = "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27";
+const SUBSCRIPTIONS_URL = vendorEndpoints.openai.subscriptions;
+const ACCOUNTS_CHECK_URL = vendorEndpoints.openai.accountCheck;
 
 function asRow(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)

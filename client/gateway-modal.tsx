@@ -8,10 +8,27 @@ import {
   type Channel,
   gatewayRpc,
   gatewaySettings,
+  withinLimits,
   type GatewayCommand,
   type GatewaySettings,
   type GatewayState,
 } from "../shared/gateway";
+import {
+  bounds,
+  defaultProfile,
+  clientDefaults,
+  channelAddress,
+  localAddress,
+  localGateway,
+  channelProfiles,
+  defaultTuning,
+  serviceFields,
+  tuningFields,
+  fieldRange,
+  type ServiceField,
+  type TuningField,
+  type AccessProfile,
+} from "../shared/access-config";
 import { messages } from "./messages";
 import { ActionButton, StatusPill } from "./ui-kit";
 
@@ -33,11 +50,19 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
 });
-const fields = { port: "1024–65535", concurrency: "1–32", timeout: "5–600", rpm: "1–3000" };
-type Field = keyof typeof fields;
+type Field = ServiceField | TuningField;
+function tuningDraft(settings: GatewaySettings["tuning"]) {
+  return Object.fromEntries(
+    tuningFields.map((field) => [field, String(settings?.[field] ?? defaultTuning[field])]),
+  ) as Record<TuningField, string>;
+}
+function isTuning(field: Field): field is TuningField {
+  return Object.hasOwn(defaultTuning, field);
+}
 function draft(settings: GatewaySettings) {
   return {
     ...settings,
+    tuning: tuningDraft(settings.tuning),
     port: String(settings.port),
     concurrency: String(settings.concurrency),
     timeout: String(settings.timeout),
@@ -54,7 +79,12 @@ interface Model {
   kind: GatewayState["routes"][number]["kind"] | "offline";
 }
 
-function usePanel(theme: PluginTheme, busy: boolean, hostId: string) {
+function usePanel(
+  theme: PluginTheme,
+  busy: boolean,
+  hostId: string,
+  profile: AccessProfile = defaultProfile,
+) {
   const hosts = useHosts().filter((host) => host.serverId !== hostId);
   const { t } = useTranslation(messages);
   const toast = useToast();
@@ -105,7 +135,7 @@ function usePanel(theme: PluginTheme, busy: boolean, hostId: string) {
     editable: !busy,
     placeholderTextColor: theme.colors.foregroundMuted,
   };
-  return { theme, busy, t, css, copy, input, hosts };
+  return { theme, busy, t, css, copy, input, hosts, profile };
 }
 type Panel = ReturnType<typeof usePanel>;
 interface Controls {
@@ -118,24 +148,77 @@ function NumericField({
   field,
   form,
   change,
-  panel: { css, input, t },
+  panel: { css, input, t, profile },
 }: Controls & { field: Field }) {
   const update = useCallback(
-    (value: string) => change({ [field]: value.replace(/\D/g, "") }),
-    [change, field],
+    (value: string) => {
+      const clean = value.replace(/\D/g, "");
+      change(isTuning(field) ? { tuning: { ...form.tuning, [field]: clean } } : { [field]: clean });
+    },
+    [field, change, form.tuning],
   );
+  const value = isTuning(field) ? form.tuning[field] : form[field];
+  const { min, max } = fieldRange(field, profile);
+  const pinned = field === "port" && profile.pinnedPort !== undefined;
+  const invalid = value === "" || Number(value) < min || Number(value) > max;
   return (
     <View style={css.field}>
-      <Text style={css.hint}>
-        {t(`gateway.${field}`)} · {fields[field]}
-      </Text>
+      <View style={styles.row}>
+        <Text style={invalid ? css.error : css.hint}>{t(`gateway.${field}`)}</Text>
+        {!pinned && (
+          <Text style={invalid ? css.error : css.hint}>
+            {min}–{max}
+          </Text>
+        )}
+      </View>
       <TextInput
         {...input}
+        editable={input.editable && !pinned}
         accessibilityLabel={t(`gateway.${field}`)}
-        value={form[field]}
+        value={value}
         keyboardType="number-pad"
         onChangeText={update}
       />
+    </View>
+  );
+}
+
+function Advanced({ panel, form, change }: Controls) {
+  const { profile, css, theme, busy, t } = panel;
+  const [expanded, setExpanded] = useState(false);
+  const toggle = useCallback(() => setExpanded((value) => !value), []);
+  const restore = useCallback(
+    () => change({ tuning: tuningDraft(profile.initialTuning) }),
+    [change, profile],
+  );
+  const { models, hosts, keys, origins } = profile.limits;
+  return (
+    <View style={css.card}>
+      <ActionButton
+        theme={theme}
+        label={t("gateway.advanced")}
+        variant="secondary"
+        icon={expanded ? "ChevronUp" : "ChevronDown"}
+        onPress={toggle}
+      />
+      <Text style={css.hint}>{t("gateway.capacity", { models, hosts, keys, origins })}</Text>
+      {expanded && (
+        <>
+          <View style={css.grid}>
+            {tuningFields.map((field) => (
+              <NumericField key={field} field={field} panel={panel} form={form} change={change} />
+            ))}
+          </View>
+          <Text style={css.hint}>{t("gateway.tuningHelp")}</Text>
+          <ActionButton
+            theme={theme}
+            label={t("gateway.restore")}
+            variant="outline"
+            disabled={busy}
+            onPress={restore}
+          />
+        </>
+      )}
     </View>
   );
 }
@@ -198,10 +281,13 @@ function Connection({
         />
       </View>
       <View style={css.grid}>
-        {(Object.keys(fields) as Field[]).map((field) => (
+        {serviceFields.map((field) => (
           <NumericField key={field} field={field} form={form} panel={panel} change={change} />
         ))}
       </View>
+      {panel.profile.pinnedPort !== undefined && (
+        <Text style={css.hint}>{t("gateway.pinned")}</Text>
+      )}
       <Text style={css.hint}>{t("gateway.origins")}</Text>
       <TextInput
         {...input}
@@ -218,11 +304,13 @@ function ModelRow({
   panel,
   model: { id, kind, hostId },
   checked,
+  locked = false,
   toggle,
 }: {
   panel: Panel;
   model: Model;
   checked: boolean;
+  locked?: boolean;
   toggle: (id: string, value: boolean) => void;
 }) {
   const { css, t, theme, busy, copy } = panel;
@@ -242,13 +330,19 @@ function ModelRow({
         </Text>
         <Text style={css.hint}>
           {hostId
-            ? (panel.hosts.find((h) => h.serverId === hostId)?.label || hostId.slice(0, 12)) + " · "
+            ? (panel.hosts.find((h) => h.serverId === hostId)?.label ||
+                hostId.slice(0, bounds.pages.hostPreview)) + " · "
             : ""}
           {labels[kind]}
         </Text>
       </View>
       <ActionButton label={t("gateway.copy")} theme={theme} variant="ghost" onPress={copyId} />
-      <Switch accessibilityLabel={id} disabled={busy} value={checked} onValueChange={select} />
+      <Switch
+        accessibilityLabel={id}
+        disabled={busy || locked}
+        value={checked}
+        onValueChange={select}
+      />
     </View>
   );
 }
@@ -282,14 +376,16 @@ function PeerPicker({
   if (!ids.length) return null;
   return (
     <View style={css.card}>
-      <Text style={css.title}>{t("gateway.peers")}</Text>
-      <Text style={css.hint}>{t("gateway.peerHelp")}</Text>
+      <Text style={css.title}>
+        {t("gateway.peers")} · {selected.length}/{panel.profile.limits.hosts}
+      </Text>
+      <Text style={css.hint}>{t("gateway.peerHelp", { workspace: panel.profile.workspace })}</Text>
       <View style={styles.row}>
         {ids.map((id) => {
           const peer = hosts.find((h) => h.serverId === id);
           const count = routes.filter((route) => route.hostId === id).length;
           const label =
-            (peer?.label || id.slice(0, 12)) +
+            (peer?.label || id.slice(0, bounds.pages.hostPreview)) +
             " · " +
             (peer?.status === "online" ? count : t("gateway.offline"));
           return (
@@ -299,6 +395,7 @@ function PeerPicker({
               value={id}
               label={label}
               selected={selected.includes(id)}
+              locked={!selected.includes(id) && selected.length >= panel.profile.limits.hosts}
               pick={update}
               icon="Monitor"
             />
@@ -312,12 +409,12 @@ function PeerPicker({
 function Models({ panel, form, change, routes }: Controls & { routes: GatewayState["routes"] }) {
   const { css, t, theme, input } = panel;
   const [query, setQuery] = useState("");
-  const [limit, setLimit] = useState(12);
+  const [limit, setLimit] = useState(bounds.pages.models.first);
   const filter = useCallback((value: string) => {
     setQuery(value);
-    setLimit(12);
+    setLimit(bounds.pages.models.first);
   }, []);
-  const more = useCallback(() => setLimit((value) => value + 20), []);
+  const more = useCallback(() => setLimit((value) => value + bounds.pages.models.more), []);
   const toggle = useCallback(
     (id: string, value: boolean) =>
       change({ models: value ? [...form.models, id] : form.models.filter((item) => item !== id) }),
@@ -332,6 +429,9 @@ function Models({ panel, form, change, routes }: Controls & { routes: GatewaySta
   const filtered = [...routes, ...offline].filter((row) => row.id.toLowerCase().includes(match));
   return (
     <View style={css.card}>
+      <Text style={css.title}>
+        {t("gateway.models")} · {enabled.size}/{panel.profile.limits.models}
+      </Text>
       <TextInput {...input} value={query} placeholder={t("gateway.search")} onChangeText={filter} />
       {filtered.length === 0 && <Text style={css.hint}>{t("gateway.empty")}</Text>}
       {filtered.slice(0, limit).map((row) => (
@@ -341,6 +441,7 @@ function Models({ panel, form, change, routes }: Controls & { routes: GatewaySta
           panel={panel}
           toggle={toggle}
           checked={enabled.has(row.id)}
+          locked={!enabled.has(row.id) && enabled.size >= panel.profile.limits.models}
         />
       ))}
       {filtered.length > limit && (
@@ -369,6 +470,7 @@ function Choice<T extends string | number>({
   selected,
   pick,
   grid = false,
+  locked = false,
   icon,
 }: {
   panel: Panel;
@@ -378,6 +480,7 @@ function Choice<T extends string | number>({
   pick: (value: T) => void;
   grid?: boolean;
   icon?: string;
+  locked?: boolean;
 }) {
   const select = useCallback(() => pick(value), [pick, value]);
   return (
@@ -387,20 +490,12 @@ function Choice<T extends string | number>({
       icon={icon}
       grid={grid}
       variant={selected ? "primary" : "outline"}
-      disabled={panel.busy}
+      disabled={panel.busy || locked}
       onPress={select}
     />
   );
 }
 
-const channelIcons = {
-  api: "Globe",
-  mcp: "Wrench",
-  acp: "Code",
-  sdk: "Braces",
-  desktop: "Monitor",
-  extension: "Puzzle",
-};
 function ChannelChoices({
   panel,
   selected,
@@ -419,7 +514,7 @@ function ChannelChoices({
           panel={panel}
           key={id}
           value={id}
-          icon={channelIcons[id]}
+          icon={channelProfiles[id].icon}
           label={channelName(panel, id)}
           selected={selected.includes(id)}
           pick={pick}
@@ -444,21 +539,18 @@ function Guide({
   authorize: () => void;
 }) {
   const { theme, css, t, copy } = panel;
-  const address = {
-    api: root + "/v1",
-    mcp: root + "/mcp",
-    acp: root,
-    sdk: root,
-    desktop: root,
-    extension: root,
-  }[channel];
+  const address = channelAddress(channel, root);
   const examples = {
     api:
       "curl -sS '" +
-      (root + "/v1/models").replaceAll("'", "'\\''") +
+      (channelAddress("api", root) + "/models").replaceAll("'", "'\\''") +
       '\' -H "Authorization: Bearer $PASEO_GATEWAY_KEY"',
     mcp: JSON.stringify(
-      { type: "http", url: root + "/mcp", headers: { Authorization: "Bearer <MCP_KEY>" } },
+      {
+        type: "http",
+        url: channelAddress("mcp", root),
+        headers: { Authorization: "Bearer <MCP_KEY>" },
+      },
       null,
       2,
     ),
@@ -468,7 +560,7 @@ function Guide({
       root +
       '",\n  key: process.env.PASEO_GATEWAY_KEY\n});\nconsole.log(await ai.models());',
     desktop: "cd connect/desktop\nnpm ci\nnpm start",
-    extension: "connect/extension   ·   Ctrl / ⌘ + Shift + Y",
+    extension: "connect/extension · " + clientDefaults.extensionKeys.default,
   };
   const example = examples[channel];
   const selected = useMemo(() => [channel], [channel]);
@@ -478,12 +570,8 @@ function Guide({
     [example, channel, copy],
   );
   const source = useCallback(
-    () =>
-      void copy(
-        "https://github.com/donglianyou/paseo-provider-accounts/tree/main/connect",
-        "GitHub",
-      ),
-    [copy],
+    () => void copy(panel.profile.clientSource, "URL"),
+    [copy, panel.profile.clientSource],
   );
   return (
     <View style={css.card}>
@@ -499,7 +587,11 @@ function Guide({
           onPress={authorize}
         />
       </View>
-      <Text style={css.hint}>{t(`gateway.${channel}Help`)}</Text>
+      <Text style={css.hint}>
+        {t(`gateway.${channel}Help`, {
+          hotkey: clientDefaults.hotkey.replace("CommandOrControl", "Ctrl/⌘"),
+        })}
+      </Text>
       <View style={styles.row}>
         <View style={styles.fill}>
           <Text selectable style={css.title}>
@@ -573,13 +665,13 @@ function KeyRow({
         )}
         <Text selectable style={css.hint}>
           {item.models
-            ? (expanded ? item.models : item.models.slice(0, 3)).join(", ")
+            ? (expanded ? item.models : item.models.slice(0, bounds.pages.keyPreview)).join(", ")
             : t("gateway.allModels")}
         </Text>
-        {!expanded && item.models && item.models.length > 3 && (
+        {!expanded && item.models && item.models.length > bounds.pages.keyPreview && (
           <ActionButton
             theme={theme}
-            label={t("gateway.more") + " (" + (item.models.length - 3) + ")"}
+            label={t("gateway.more") + " (" + (item.models.length - bounds.pages.keyPreview) + ")"}
             variant="ghost"
             onPress={expand}
           />
@@ -616,14 +708,16 @@ function GrantScope({
 }) {
   const { css, t, theme, busy, input } = panel;
   const [query, setQuery] = useState("");
-  const [limit, setLimit] = useState(5);
+  const [limit, setLimit] = useState(bounds.pages.grants.first);
   const toggle = useCallback(
     (id: string, value: boolean) =>
       setModels(value ? [...models, id] : models.filter((item) => item !== id)),
     [models, setModels],
   );
-  const more = useCallback(() => setLimit((old) => old + 15), []);
-  const visible = routes.filter((r) => r.id.toLowerCase().includes(query.trim().toLowerCase()));
+  const more = useCallback(() => setLimit((old) => old + bounds.pages.grants.more), []);
+  const selected = useMemo(() => new Set(models), [models]);
+  const search = query.trim().toLowerCase();
+  const visible = search ? routes.filter((r) => r.id.toLowerCase().includes(search)) : routes;
   return (
     <>
       <View style={css.line}>
@@ -638,10 +732,10 @@ function GrantScope({
       {!all && (
         <>
           <Text style={css.hint}>
-            {t("gateway.specific")} · {routes.filter((r) => models.includes(r.id)).length} /{" "}
+            {t("gateway.specific")} · {routes.filter((r) => selected.has(r.id)).length} /{" "}
             {routes.length}
           </Text>
-          {routes.length > 5 && (
+          {routes.length > bounds.pages.grants.first && (
             <TextInput
               {...input}
               value={query}
@@ -655,7 +749,7 @@ function GrantScope({
               panel={panel}
               key={row.id}
               model={row}
-              checked={models.includes(row.id)}
+              checked={selected.has(row.id)}
               toggle={toggle}
             />
           ))}
@@ -683,7 +777,7 @@ function Keys({
   const [name, setName] = useState("");
   const [agents, setAgents] = useState(false);
   const [scope, setScope] = useState<Channel[]>([channel]);
-  const [days, setDays] = useState(30);
+  const [days, setDays] = useState(panel.profile.defaultDays);
   const [models, setModels] = useState<string[]>([]);
   const [all, setAll] = useState(false);
   const changeChannel = useCallback(
@@ -691,17 +785,17 @@ function Keys({
       setScope((old) => (old.includes(id) ? old.filter((c) => c !== id) : [...old, id])),
     [],
   );
-  const canRun = scope.some((c) => c !== "extension");
+  const canRun = scope.some((c) => channelProfiles[c].agents);
   const routes = useMemo(() => {
     const enabled = new Set(state.settings.models);
     return state.routes.filter(
       (route) => enabled.has(route.id) && (route.kind !== "agent" || (canRun && agents)),
     );
   }, [state, agents, canRun]);
-  const selected = useMemo(
-    () => routes.filter((r) => models.includes(r.id)).map((r) => r.id),
-    [models, routes],
-  );
+  const selected = useMemo(() => {
+    const ids = new Set(models);
+    return routes.filter((r) => ids.has(r.id)).map((r) => r.id);
+  }, [models, routes]);
   const issue = useCallback(async () => {
     if (
       await send({
@@ -724,7 +818,8 @@ function Keys({
     !scope.length ||
     !name.trim() ||
     !!state.secret ||
-    state.keys.length >= 64 ||
+    !!state.configIssue ||
+    state.keys.length >= panel.profile.limits.keys ||
     (!all && !selected.length);
   return (
     <>
@@ -740,10 +835,13 @@ function Keys({
       )}
       <View style={css.card}>
         <Text style={css.title}>{t("gateway.issue")}</Text>
+        {state.keys.length >= panel.profile.limits.keys && (
+          <Text style={css.warning}>{t("gateway.keyLimit")}</Text>
+        )}
         <TextInput
           {...input}
           accessibilityLabel={t("gateway.name")}
-          maxLength={48}
+          maxLength={bounds.input.nameChars}
           value={name}
           onChangeText={setName}
           placeholder={t("gateway.name")}
@@ -752,7 +850,7 @@ function Keys({
         <ChannelChoices panel={panel} selected={scope} pick={changeChannel} />
         <Text style={css.hint}>{t("gateway.duration")}</Text>
         <View style={styles.row}>
-          {[7, 30, 90, 0].map((n) => (
+          {panel.profile.keyDays.map((n) => (
             <Choice
               panel={panel}
               value={n}
@@ -884,7 +982,12 @@ function Editor({
   base,
   send,
   invalid,
-}: Controls & { state: GatewayState; base: string; send: Send; invalid: () => void }) {
+}: Controls & {
+  state: GatewayState;
+  base: string;
+  send: Send;
+  invalid: (limits?: boolean) => void;
+}) {
   const { css, t, busy, theme } = panel;
   const [tab, setTab] = useState<Tab>("guide");
   const [channel, setChannel] = useState<Channel>("api");
@@ -895,6 +998,12 @@ function Editor({
   const save = useCallback(() => {
     const parsed = gatewaySettings.safeParse({
       ...form,
+      tuning: Object.fromEntries(
+        tuningFields.map((field) => [
+          field,
+          form.tuning[field] === "" ? null : Number(form.tuning[field]),
+        ]),
+      ),
       port: Number(form.port),
       rpm: Number(form.rpm),
       timeout: Number(form.timeout),
@@ -905,12 +1014,29 @@ function Editor({
       invalid();
       return;
     }
+    if (!withinLimits(parsed.data, panel.profile)) {
+      invalid(true);
+      return;
+    }
     void send({ action: "save", settings: parsed.data });
-  }, [form, send, invalid]);
+  }, [form, send, invalid, panel.profile]);
   if (state.secret) return null;
   const dirty = JSON.stringify(form) !== JSON.stringify(draft(state.settings));
   const available = new Set(state.routes.map((route) => route.id));
   const model = state.settings.models.find((id) => available.has(id));
+  const saveBar = (dirty || state.problem === "port") && (
+    <View style={styles.row}>
+      {dirty && <Text style={css.warning}>{t("gateway.pending")}</Text>}
+      <ActionButton
+        size="md"
+        variant="primary"
+        label={t("gateway.save")}
+        loading={busy}
+        theme={theme}
+        onPress={save}
+      />
+    </View>
+  );
   return (
     <>
       <View style={styles.row}>
@@ -943,31 +1069,23 @@ function Editor({
           onPress={keys}
         />
       </View>
-      {(dirty || state.problem === "port") && (
-        <View style={styles.row}>
-          {dirty && <Text style={css.warning}>{t("gateway.pending")}</Text>}
-          <ActionButton
-            size="md"
-            variant="primary"
-            label={t("gateway.save")}
-            loading={busy}
-            theme={theme}
-            onPress={save}
-          />
-        </View>
-      )}
+      {tab !== "settings" && saveBar}
       {tab === "guide" && (
         <Guide panel={panel} root={base} channel={channel} select={setChannel} authorize={keys} />
       )}
       {tab === "settings" && (
-        <Connection
-          panel={panel}
-          form={form}
-          change={change}
-          base={base + "/v1"}
-          model={model}
-          proxy={state.proxyMode}
-        />
+        <>
+          <Connection
+            panel={panel}
+            form={form}
+            change={change}
+            base={channelAddress("api", base)}
+            model={model}
+            proxy={state.proxyMode}
+          />
+          <Advanced panel={panel} form={form} change={change} />
+          {saveBar}
+        </>
       )}
       {tab === "models" && (
         <>
@@ -978,6 +1096,13 @@ function Editor({
       {tab === "keys" && <Keys panel={panel} state={state} send={send} channel={channel} />}
     </>
   );
+}
+
+function statusIssue(t: Panel["t"], state?: GatewayState) {
+  if (state?.configIssue === "file") return t("gateway.configFile");
+  if (state?.configIssue === "limits") return t("gateway.configLimits");
+  if (state?.problem === "port") return t("gateway.busy");
+  return state?.problem ? t("gateway.failed") : "";
 }
 
 export function GatewayModal({
@@ -997,13 +1122,16 @@ export function GatewayModal({
   const [form, setForm] = useState<Form>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const panel = usePanel(theme, busy, hostId);
+  const panel = usePanel(theme, busy, hostId, state?.profile);
   const { css, t } = panel;
-  const change = useCallback(
-    (patch: Partial<Form>) => setForm((old) => old && { ...old, ...patch }),
-    [],
+  const change = useCallback((patch: Partial<Form>) => {
+    setError("");
+    setForm((old) => old && { ...old, ...patch });
+  }, []);
+  const invalid = useCallback(
+    (limits?: boolean) => setError(t(limits ? "gateway.configLimits" : "gateway.invalid")),
+    [t],
   );
-  const invalid = useCallback(() => setError(t("gateway.invalid")), [t]);
   const hide = useCallback(() => setState((old) => old && { ...old, secret: undefined }), []);
   const close = useCallback(
     (open: boolean) => {
@@ -1036,10 +1164,8 @@ export function GatewayModal({
   useEffect(() => {
     void initial.current({ action: "status", cached: true });
   }, []);
-  const base = state?.publicUrl ?? "http://127.0.0.1:" + state?.settings.port;
-  let issue = error;
-  if (!issue && state?.problem)
-    issue = state.problem === "port" ? t("gateway.busy") : t("gateway.failed");
+  const base = state?.publicUrl ?? localAddress(state?.settings.port ?? localGateway.port);
+  const issue = error || statusIssue(t, state);
   return (
     <Modal open title={t("gateway.title")} onOpenChange={close}>
       <Modal.Content style={css.surface}>
@@ -1053,7 +1179,7 @@ export function GatewayModal({
             </Text>
           ) : null}
           {state?.secret && <Secret panel={panel} value={state.secret} hide={hide} />}
-          {form && state && (
+          {form && state && state.problem !== "storage" && (
             <Editor
               panel={panel}
               form={form}

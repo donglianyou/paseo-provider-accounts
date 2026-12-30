@@ -1,3 +1,4 @@
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -215,7 +216,7 @@ async function queryCodexWhamHttp(
       ...(accountId ? { "ChatGPT-Account-Id": accountId } : {}),
     };
     const res = await getQuotaJson(
-      "https://chatgpt.com/backend-api/wham/usage",
+      vendorEndpoints.openai.wham + "usage",
       token,
       route,
       headers,

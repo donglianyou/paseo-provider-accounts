@@ -8,6 +8,7 @@ import {
 } from "@getpaseo/protocol/daemon-endpoints";
 import type { HostDirectory, HostSummary } from "@getpaseo/protocol/hosts";
 import en from "./locales/en.json";
+import { pluginSource } from "../shared/project";
 import { utf8ToBase64 } from "../shared/encoding";
 import {
   delay,
@@ -38,7 +39,7 @@ export class CodexPairingRequired extends Error {
   }
 }
 
-export const CODEX_PLUGIN_SOURCE = "https://github.com/donglianyou/paseo-provider-accounts.git";
+export const CODEX_PLUGIN_SOURCE = pluginSource;
 
 const pluginErrors = {
   source: {

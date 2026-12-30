@@ -1,3 +1,4 @@
+import operations from "./operations.json";
 import type { AccountCheckinRecord, FleetAccountCheckinEntry } from "./contracts";
 
 export const windowsLogins = new Map<
@@ -8,7 +9,7 @@ export const windowsLogins = new Map<
   ["cli-minimax-code", { preset: "minimax-code", label: "MiniMax Code" }],
 ]);
 
-const RETRY_COOLDOWN_MS = 60 * 60 * 1000;
+const RETRY_COOLDOWN_MS = operations.checkin.retryMinutes * 60_000;
 
 export function isUnverifiedCheckin(record: AccountCheckinRecord): boolean {
   // The v1.4.23 claim panel and its copied aliases could report success
@@ -81,7 +82,7 @@ function skipMiniMaxRetry(record: AccountCheckinRecord, nowMs: number, scheduled
     return undefined;
   const retryAt = record.miniMaxRetryAt
     ? Date.parse(record.miniMaxRetryAt)
-    : Date.parse(record.checkedAt) + 5 * 60_000;
+    : Date.parse(record.checkedAt) + operations.checkin.confirmationMinutes * 60_000;
   return scheduled && nowMs < retryAt;
 }
 
@@ -112,7 +113,7 @@ function skipFailedCheckin(record: AccountCheckinRecord, age: number, scheduled:
   )
     return true;
   if (record.providerKind === "trae-cn" && isTraeBusy(record.message)) {
-    return scheduled && age >= 0 && age < 15 * 60_000;
+    return scheduled && age >= 0 && age < operations.checkin.manualMinutes * 60_000;
   }
   return (
     (scheduled || record.status === "no_campaign" || record.status === "unsupported") &&

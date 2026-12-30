@@ -1,3 +1,14 @@
+import launcher from "./launcher-config.json" with { type: "json" };
+
+const portablePackages = Object.fromEntries(
+  Object.entries(launcher.packages)
+    .filter(([, entry]) => entry.portable)
+    .map(([id, entry]) => {
+      const { name, version, portable } = entry;
+      return [id, [name, portable.version ?? version, portable.entry, portable.argument]];
+    }),
+);
+
 // This program runs under the destination daemon's Node, including hosts which
 // do not have this plugin installed. Keep its imports limited to Node builtins.
 export const portableLoginProgram = String.raw`
@@ -7,11 +18,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import {spawn, spawnSync} from "node:child_process";
 const id = process.argv[1];
-const packages = {
-  workbuddy: ["@tencent-ai/codebuddy-code", "2.185.0", "bin/codebuddy", "--acp"],
-  "minimax-code": ["@minimax-ai/code", "0.7.7", "cli.js", "acp"],
-  zcode: ["zcode-acp-server", "0.98.0", "dist/cli.js", "server"]
-};
+const packages = ${JSON.stringify(portablePackages)};
 if (!Object.hasOwn(packages, id)) throw Error("Unknown provider");
 const [pkg, version, bin, arg] = packages[id];
 const hash = value => crypto.createHash("sha256").update(value).digest("base64url");
@@ -39,7 +46,7 @@ prepare(tools, stage => {
   const siblingNpm = path.join(path.dirname(process.execPath), win ? "npm.cmd" : "npm");
   const npmBin = fs.existsSync(siblingNpm) ? siblingNpm : "npm";
   const run = spawnSync(win ? "cmd.exe" : npmBin, win ? ["/d","/c",npmBin,...args] : args,
-    {cwd:stage, windowsHide:true, stdio:["ignore",2,2], timeout:300000});
+    {cwd:stage, windowsHide:true, stdio:["ignore",2,2], timeout:${launcher.install.timeoutMs}});
   if (run.status !== 0) throw Error("Could not install "+pkg+"@"+version);
 });
 const dir = path.join(root, "account-"+hash(raw).slice(0,24));

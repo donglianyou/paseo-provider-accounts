@@ -1,3 +1,5 @@
+import operations from "../shared/operations.json";
+import { accountTimer } from "./operations";
 import { detachSyncedAntigravity } from "./antigravity-auth-sync";
 import { randomUUID } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
@@ -53,10 +55,11 @@ const INVALID_AUTH_CODE_PATTERN =
   /invalid_grant|malformed auth code|wasn't accepted|invalid code|expired/i;
 const NETWORK_PROXY_ERROR_PATTERN =
   /SSH\s*(?:exit\s+(?:tunnel|proxy)|\u51fa\u53e3\u96a7\u9053)|SOCKS5|502 Bad Gateway|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|fetch failed|timed out|proxy/i;
-const MAX_OUTPUT_CHARS = 4000;
-const JOB_TIMEOUT_MS = 5 * 60 * 1000;
-const FINISHED_RETENTION_MS = 10 * 60 * 1000;
-const SUBMIT_WAIT_MS = 2500;
+const MAX_OUTPUT_CHARS = operations.login.outputChars;
+const loginMinutes = accountTimer("loginMinutes");
+const JOB_TIMEOUT_MS = loginMinutes * 60_000;
+const FINISHED_RETENTION_MS = operations.login.retentionMinutes * 60_000;
+const SUBMIT_WAIT_MS = operations.login.submitWaitMs;
 
 export async function prepareLoginChildEnv(
   providerId: string,
@@ -197,7 +200,6 @@ export class LoginManager {
         }
       } else if (isQoderPreset(preset)) {
         const isCn = preset === "qoder-cn";
-        const defaultPkgPrefix = isCn ? "@qodercn-ai/qoderclicn" : "@qoder-ai/qodercli";
         const needsManagedLogin =
           path.basename(binary).toLowerCase() === "npx" ||
           (!binary.includes("/") && !binary.includes("\\")) ||
@@ -421,7 +423,7 @@ export class LoginManager {
       if (job.status !== "running") return;
       job.status = "failed";
       job.finishedAt = Date.now();
-      job.message = "Sign-in timed out after 5 minutes. Please try again.";
+      job.message = `Sign-in timed out after ${loginMinutes} minutes. Please try again.`;
       const running = job.child;
       job.child = null;
       if (running) void terminateProcess(running).catch(() => undefined);

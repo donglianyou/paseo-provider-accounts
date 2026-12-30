@@ -9,6 +9,7 @@ import {
   type ResetTarget,
   type ResetView,
 } from "../shared/contracts";
+import operations from "../shared/operations.json";
 import { remoteReset } from "../shared/remote-node";
 import { messages } from "./messages";
 import { ActionButton } from "./ui-kit";
@@ -28,6 +29,7 @@ export function ResetControls({ target, label, theme, ensureRuntime, refresh, di
   const local = useRpc(resetCardsRpc);
   const schedule = useRpc(resetScheduleRpc);
   const [view, setView] = useState<ResetView | null>(null);
+  const [minutes, setMinutes] = useState(operations.timers.resetMinutes.initial);
   const [auto, setAuto] = useState(false);
   const [confirm, setConfirm] = useState<"use" | "enable" | null>(null);
   const [error, setError] = useState("");
@@ -54,6 +56,7 @@ export function ResetControls({ target, label, theme, ensureRuntime, refresh, di
       if (!active) return;
       if (cards.status === "fulfilled") setView(cards.value);
       if (settings.status === "fulfilled") {
+        setMinutes(settings.value.intervalMinutes ?? operations.timers.resetMinutes.initial);
         setAuto(Boolean(settings.value.identity));
         if (
           settings.value.failed ||
@@ -134,7 +137,7 @@ export function ResetControls({ target, label, theme, ensureRuntime, refresh, di
       ) : null}
       {confirm ? (
         <Text style={confirmation}>
-          {t(confirm === "use" ? "account.resetConfirm" : "account.resetAutoConfirm", { label })}
+          {t(confirm === "use" ? "account.resetConfirm" : "account.resetAutoConfirm", { label, minutes })}
         </Text>
       ) : null}
       <View style={{ maxWidth: "100%", flexDirection: "row", flexWrap: "wrap", gap: 6 }}>

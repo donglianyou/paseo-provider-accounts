@@ -1,3 +1,4 @@
+import vendorEndpoints from "./runtime-config.generated.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -68,7 +69,7 @@ async function codexCredentials(env) {
 async function codexCards(env, route, auto) {
   const { id, token } = await codexCredentials(env);
   const headers = { "ChatGPT-Account-Id": id };
-  const base = "https://chatgpt.com/backend-api/wham/";
+  const base = vendorEndpoints.openai.wham;
   const url = base + "rate-limit-reset-credits";
   let exhausted = false;
   if (auto) {
@@ -138,7 +139,7 @@ async function claudeCards(env, route) {
     "anthropic-beta": "oauth-2025-04-20",
     "User-Agent": "claude-cli/2.1.332 (external, cli)",
   };
-  const base = "https://api.anthropic.com/api/";
+  const base = vendorEndpoints.anthropic.api + "/api/";
   const usage = await request(
     base + "oauth/usage?cedar_ember=1&skip_spend=1",
     token,

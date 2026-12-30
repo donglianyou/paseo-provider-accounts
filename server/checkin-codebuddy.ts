@@ -1,3 +1,4 @@
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { encryptedWorkBuddyReceipt, resolveCodeBuddySession } from "./remote-checkin.mjs";
 import type { AccountCheckinRecord } from "../shared/contracts";
 import { asStringRecord } from "./accounts";
@@ -19,15 +20,15 @@ import {
   type Row,
 } from "./checkin-utils";
 
-const CODEBUDDY_ORIGIN = "https://www.codebuddy.cn";
+const CODEBUDDY_ORIGIN = vendorEndpoints.codebuddy.origin;
 
 const ACCEPTED_DOMAINS = new Set([
-  "www.codebuddy.cn",
-  "https://www.codebuddy.cn",
-  "https://www.codebuddy.cn/",
-  "www.workbuddy.cn",
-  "https://www.workbuddy.cn",
-  "https://www.workbuddy.cn/",
+  new URL(vendorEndpoints.codebuddy.origin).hostname,
+  vendorEndpoints.codebuddy.origin,
+  vendorEndpoints.codebuddy.origin + "/",
+  new URL(vendorEndpoints.codebuddy.workbuddy).hostname,
+  vendorEndpoints.codebuddy.workbuddy,
+  vendorEndpoints.codebuddy.workbuddy + "/",
 ]);
 
 const RISK_BLOCK_PATTERN = /risk|device|turing|风控|设备|风险/i;

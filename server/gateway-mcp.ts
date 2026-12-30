@@ -1,15 +1,20 @@
 import { z } from "zod";
+import { bounds } from "../shared/access-config";
+import { pluginVersion } from "../shared/project";
 import { completeText, type GatewayRoute } from "./gateway-routes";
 
 export const versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const request = z.object({
   jsonrpc: z.literal("2.0"),
-  id: z.union([z.string().max(512), z.number().int()]).optional(),
+  id: z.union([z.string().max(bounds.input.rpcIdChars), z.number().int()]).optional(),
   method: z.string().min(1),
   params: z.record(z.string(), z.unknown()).optional(),
 });
 const ask = z
-  .object({ model: z.string().min(1).max(512), prompt: z.string().trim().min(1).max(256000) })
+  .object({
+    model: z.string().min(1).max(bounds.input.modelChars),
+    prompt: z.string().trim().min(1).max(bounds.input.promptChars),
+  })
   .strict();
 const tools = [
   {
@@ -24,7 +29,10 @@ const tools = [
       "Send a text prompt to an authorized model. Agent routes may use host tools. Use only trusted input.",
     inputSchema: {
       type: "object",
-      properties: { model: { type: "string" }, prompt: { type: "string", maxLength: 256000 } },
+      properties: {
+        model: { type: "string" },
+        prompt: { type: "string", maxLength: bounds.input.promptChars },
+      },
       required: ["model", "prompt"],
       additionalProperties: false,
     },
@@ -58,7 +66,7 @@ export async function mcpCall(
       return result({
         protocolVersion: versions.includes(version) ? version : versions[0],
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: "paseo-accounts", version: "1.6.0" },
+        serverInfo: { name: "paseo-accounts", version: pluginVersion },
       });
     }
     case "ping":

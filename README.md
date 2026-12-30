@@ -18,7 +18,7 @@ Open **Accounts** from the Paseo sidebar or **Provider accounts and relays** fro
 
 ## Access hub
 
-[中文接入指南与部署示例](connect/README.md) · [Client source](connect/) · [Optional Traefik overlay](connect/deploy/compose.gateway.yaml)
+[中文接入指南与部署示例](connect/README.md) · [配置与升级说明](connect/CONFIGURATION.md) · [Client source](connect/) · [Optional Traefik overlay](connect/deploy/compose.gateway.yaml)
 
 Select the plugin host in **Accounts** and open **Access hub**. Each instance starts disabled with no models, peers or keys enabled.
 
@@ -37,7 +37,17 @@ Select the plugin host in **Accounts** and open **Access hub**. Each instance st
 
 The bundled clients take a **root URL** such as `http://127.0.0.1:8787` or `https://workbench.example.com/ai` and append their channel paths. Use Node.js 22.12+ for the companions. Keep the entire `connect` folder together. Each channel is a separate HTTP path guarded by a Bearer key. A channel does not verify device identity. The browser extension supports direct models only.
 
-To opt into remote Agents, connect a trusted Paseo host and open one empty folder named `paseo-gateway` as a dedicated workspace there. Select that host in **Models**, apply, then enable individual `agent/remote~…` IDs. Only ready providers in the remote host's catalog are eligible. The hub uses the existing Paseo connection and leaves credentials on the remote host.
+To opt into remote Agents, connect a trusted Paseo host and open one empty folder as a dedicated workspace there. Use the name shown in the panel, which defaults to `paseo-gateway`. Select that host in **Models**, apply, then enable individual `agent/remote~…` IDs. Only ready providers in the remote host's catalog are eligible. The hub uses the existing Paseo connection and leaves credentials on the remote host.
+
+## Configuration and upgrades
+
+No configuration file is required. Adjust cache lifetimes, discovery deadlines and request size under **Service → Performance and capacity**. Apply changes to take effect. Cache lifetimes of zero disable reuse. The restore button uses the current host defaults.
+
+For deployment policy, put an [optional JSON file](connect/deploy/access-config.example.json) at `$PASEO_HOME/plugin-data/provider-accounts/access-config.json` or set `PASEO_ACCOUNTS_CONFIG` to its absolute path. Keep it outside the plugin checkout. Reload the plugin after edits. `PASEO_ACCOUNTS_PORT`, `PASEO_ACCOUNTS_PUBLIC_URL` and `PASEO_ACCOUNTS_PROXY` take precedence over the corresponding file fields. A deployment port overrides the saved port until removed. Invalid policy blocks the listener and preserves the saved state. Adjust existing settings if they exceed new host limits.
+
+**Upgrade note.** The gateway requires HTTPS for remote API-key upstreams. Plain HTTP works on loopback only. Update LAN endpoints before upgrading. Existing keys and service settings remain in place. Update the complete `connect` folder to use the new client options. Set `PASEO_GATEWAY_SHORTCUT=off` to disable the desktop shortcut. See the [configuration reference](connect/CONFIGURATION.md) for client, timer, adapter and proxy settings.
+
+For maintainers, edit the source configuration in `shared/` and the version in `package.json`. Run `npm run config:sync` to refresh the standalone files and `npm run typecheck` to verify them. The sync tool reads only repository configuration.
 
 ## API gateway
 
@@ -60,7 +70,7 @@ curl -N http://127.0.0.1:8787/v1/chat/completions \
 | Claude API key | `/messages`, `/chat/completions` | Native Messages or text chat converted to Messages. |
 | `agent/<provider>/<model>` | `/chat/completions`, `/responses`, `/messages` | Text conversation in a fresh background Paseo session. Requires a ready provider, selectable model and an Agent-enabled key. |
 
-Direct routes reuse supported Codex and Claude API-key accounts. Accounts with a configured
+Direct routes reuse supported Codex and Claude API-key accounts. Hosts may also opt in compatible custom accounts with matching endpoint and key variables. Accounts with a configured
 proxy use the Agent route to preserve their network settings. A direct route never falls
 back to an Agent. Send the conversation history on each Agent request. The adapter flattens
 text roles into a prompt. It does not implement client tool calls, files, saved response IDs,
@@ -77,7 +87,7 @@ By default the listener binds to IPv4 loopback. To use a same-host HTTPS reverse
 `PASEO_ACCOUNTS_PUBLIC_URL=https://workbench.example.com/ai` on the plugin host, strip
 `/ai` and forward to the listener. For a proxy on a private Docker network, additionally set
 `PASEO_ACCOUNTS_PROXY=1`. Both settings are required for the IPv4 wildcard listener.
-Keep port 8787 private, preserve Authorization, disable buffering for SSE and allow enough time for model responses.
+Keep the gateway port private, preserve Authorization, disable buffering for SSE and allow enough time for model responses.
 Keep shared keys on the website backend. For browser calls to direct models, allow the exact HTTPS
 origin, local development origin or Chrome extension origin.
 
@@ -91,7 +101,7 @@ request duration. The gateway does not log prompts or responses.
 | --- | --- |
 | 401 / 403 | Key, browser origin, Agent permission or a blocked tool request |
 | 404 | Endpoint and the exact model ID visible to this key |
-| 413 / 415 | JSON request body up to 4 MiB with `Content-Type: application/json` |
+| 413 / 415 | JSON request body within the configured limit (4 MiB by default) with `Content-Type: application/json` |
 | 429 | Per-key requests per minute, host concurrency or upstream quota |
 | 502 / 503 / 504 | Provider availability, login, client cancellation or timeout |
 

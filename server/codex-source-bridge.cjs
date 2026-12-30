@@ -1,3 +1,5 @@
+// Embedded for standalone node -e use. Updated by npm run config:sync.
+const vendorEndpoints = {"openai":{"subscriptions":"https://chatgpt.com/backend-api/subscriptions","accountCheck":"https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27"}};
 const { execFile, spawn } = require("node:child_process");
 const { existsSync, readFileSync } = require("node:fs");
 const { createConnection, createServer } = require("node:net");
@@ -323,8 +325,8 @@ async function readSourceSubscription(rawCodexHome, env) {
     };
     const proxy = env.HTTPS_PROXY || env.ALL_PROXY || env.https_proxy || env.all_proxy || "";
     const subUrl = accountId
-      ? `https://chatgpt.com/backend-api/subscriptions?account_id=${encodeURIComponent(accountId)}`
-      : "https://chatgpt.com/backend-api/subscriptions";
+      ? `${vendorEndpoints.openai.subscriptions}?account_id=${encodeURIComponent(accountId)}`
+      : vendorEndpoints.openai.subscriptions;
     const subRes = await fetchJsonForQuota(subUrl, headers, proxy);
     if (subRes.status >= 200 && subRes.status < 300 && subRes.body && typeof subRes.body === "object") {
       const b = subRes.body;
@@ -338,7 +340,7 @@ async function readSourceSubscription(rawCodexHome, env) {
       const planType = typeof b.plan_type === "string" && b.plan_type.trim() ? b.plan_type.trim() : null;
       if (planExpiresAt || !isActive) return { isActive, planType, planExpiresAt };
     }
-    const checkRes = await fetchJsonForQuota("https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27", headers, proxy);
+    const checkRes = await fetchJsonForQuota(vendorEndpoints.openai.accountCheck, headers, proxy);
     if (checkRes.status >= 200 && checkRes.status < 300 && checkRes.body && typeof checkRes.body === "object") {
       const accounts = checkRes.body.accounts && typeof checkRes.body.accounts === "object" ? checkRes.body.accounts : {};
       const entry = (accountId && accounts[accountId]) || accounts.default || Object.values(accounts)[0];

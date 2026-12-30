@@ -11,6 +11,7 @@ dist/
 .paseo/
 plugin-data/
 gateway.json
+access-config.json
 *.pem
 *.key
 *.pfx

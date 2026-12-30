@@ -1,3 +1,4 @@
+import operations from "../shared/operations.json";
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import {
   ACCOUNT_EMAIL_ENV,
@@ -56,7 +57,7 @@ interface RemoteLoginJob {
   cleanedUp: boolean;
 }
 
-const REMOTE_LOGIN_TIMEOUT_MS = 5 * 60_000;
+const REMOTE_LOGIN_TIMEOUT_MS = operations.timers.loginMinutes.initial * 60_000;
 const remoteLoginJobs = new Map<string, RemoteLoginJob>();
 
 function asStringRecord(raw: unknown): Record<string, string> {
@@ -293,7 +294,7 @@ export async function startRemoteLoginViaPaseoClient(
 
   try {
     term.write(`${bootstrap}\r`);
-    const readyDeadline = Date.now() + 12_000;
+    const readyDeadline = Date.now() + operations.login.remoteReadyMs;
     let ready = false;
     while (Date.now() < readyDeadline) {
       const cap = await term.capture({ start: 0, stripAnsi: true });
@@ -351,7 +352,7 @@ export async function startRemoteLoginViaPaseoClient(
     remoteLoginJobs.set(jobId, job);
 
     // Wait briefly so fast URL / device-code output appears immediately in the modal.
-    const quickDeadline = Date.now() + 1_200;
+    const quickDeadline = Date.now() + operations.login.quickProbeMs;
     while (Date.now() < quickDeadline) {
       await delay(250);
       const snap = await pollRemoteLogin(jobId);
@@ -624,7 +625,7 @@ export async function logoutAccountViaPaseoClient(
       binary,
       env,
     },
-    timeoutMs: 20_000,
+    timeoutMs: operations.login.remoteCommandMs,
   });
   const shouldCleanMiniMaxSource =
     meta.kind === "domestic-acp" &&

@@ -1,10 +1,10 @@
+import { accountTimer } from "./operations";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { execCommand, type PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
-  CODEX_MODEL_CHECK_INTERVAL_MS,
   enabledCodexProviders,
   isCodexModelId,
   readCodexSourceBinding,
@@ -21,7 +21,8 @@ import {
 } from "./accounts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
-const STARTUP_DELAY_MS = 15_000;
+const STARTUP_DELAY_MS = accountTimer("startupMs");
+const MODEL_INTERVAL_MS = accountTimer("modelMinutes") * 60_000;
 const CatalogSchema = z.object({
   ids: z.array(z.string()),
   added: z.array(z.string()),
@@ -96,8 +97,8 @@ export class CodexModelMonitor {
       const history = HistorySchema.parse(JSON.parse(await readFile(this.file, "utf8")));
       this.catalogs = new Map(Object.entries(history.catalogs));
       const elapsed = Date.now() - history.checkedAt;
-      if (elapsed >= 0 && elapsed < CODEX_MODEL_CHECK_INTERVAL_MS) {
-        delay = CODEX_MODEL_CHECK_INTERVAL_MS - elapsed;
+      if (elapsed >= 0 && elapsed < MODEL_INTERVAL_MS) {
+        delay = MODEL_INTERVAL_MS - elapsed;
       }
     } catch {
       // First run or unreadable history. Establish a baseline after daemon startup.
@@ -122,7 +123,7 @@ export class CodexModelMonitor {
     const checkedAt = Date.now();
     this.pending = this.scan(checkedAt).finally(() => {
       this.pending = undefined;
-      this.schedule(Math.max(0, checkedAt + CODEX_MODEL_CHECK_INTERVAL_MS - Date.now()));
+      this.schedule(Math.max(0, checkedAt + MODEL_INTERVAL_MS - Date.now()));
     });
     return this.pending;
   }

@@ -1,3 +1,4 @@
+import adapters from "./provider-adapters.json";
 import {
   PROVIDER_ID_REGEX,
   isManagedBuiltinId,
@@ -61,15 +62,7 @@ export function mergeCatalog(base: ModelEntry[], additions: ModelEntry[]): Model
 }
 
 export function modelEndpoint(env: Record<string, string>) {
-  const endpoints = [
-    ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"],
-    ["OPENAI_BASE_URL", "OPENAI_API_KEY"],
-    ["GEMINI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
-    ["DEEPSEEK_BASE_URL", "DEEPSEEK_API_KEY"],
-    ["KIMI_BASE_URL", "KIMI_API_KEY"],
-    ["CODEBUDDY_BASE_URL", "CODEBUDDY_API_KEY"],
-    ["BASE_URL", "API_KEY"],
-  ];
+  const endpoints = adapters.endpoints;
   for (const [urlKey, ...keys] of endpoints) {
     const baseUrl = env[urlKey]?.trim();
     if (baseUrl) return { baseUrl, urlKey, keys };

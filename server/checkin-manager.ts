@@ -47,12 +47,13 @@ import {
   type CheckinProviderDeps,
 } from "./checkin-providers";
 import { z } from "zod";
+import { accountTimer } from "./operations";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
-const DEFAULT_POLL_INTERVAL_MS = 5 * 60 * 1000;
-const DEFAULT_STARTUP_DELAY_MS = 15 * 1000;
-const DEFAULT_STAGGER_MAX_MS = 4 * 1000;
+const DEFAULT_POLL_INTERVAL_MS = accountTimer("checkinMinutes") * 60_000;
+const DEFAULT_STARTUP_DELAY_MS = accountTimer("startupMs");
+const DEFAULT_STAGGER_MAX_MS = accountTimer("staggerMs");
 
 const PersistedCheckinStateSchema = z.object({
   version: z.literal(1).default(1),
@@ -506,7 +507,7 @@ export class CheckinManager {
     if (getMinutesInTimezone(now, tz) < parseScheduleMinutes(this.state.scheduleTime).total)
       return null;
     if ((this.remoteReservations.get(serverId) ?? 0) > now.getTime()) return null;
-    this.remoteReservations.set(serverId, now.getTime() + DEFAULT_POLL_INTERVAL_MS);
+    this.remoteReservations.set(serverId, now.getTime() + (this.deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS));
     const replicaOf = await readReplicaSource(resolvePaseoHome(this.deps));
     return { ...this.buildStateOutput(), replicaOf };
   }

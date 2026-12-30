@@ -1,3 +1,4 @@
+import { accountTimer } from "./operations";
 import { createHash } from "node:crypto";
 import { readFile, readdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -11,9 +12,9 @@ import { z } from "zod";
 
 type Paseo = PluginHandlerContext["paseo"];
 const schedule = ResetTargetSchema.extend({ identity: z.string().regex(/^[a-f0-9]{64}$/) });
-const period = 5 * 60_000;
 
 export class ResetMonitor {
+  readonly intervalMinutes = accountTimer("resetMinutes");
   private readonly root = path.join(
     process.env.PASEO_HOME || homedir() + "/.paseo",
     "plugin-data",
@@ -29,7 +30,7 @@ export class ResetMonitor {
   start(paseo?: Paseo) {
     if (paseo) this.paseo = paseo;
     if (this.timer) return;
-    this.timer = setInterval(() => void this.tick(), period);
+    this.timer = setInterval(() => void this.tick(), this.intervalMinutes * 60_000);
     this.timer.unref();
   }
 

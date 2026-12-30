@@ -1,3 +1,4 @@
+import { quotaUnitsPerUsd } from "../shared/billing";
 import {
   RELAY_CHECKIN_PATH_ENV,
   RELAY_CHECKIN_TOKEN_ENV,
@@ -23,7 +24,7 @@ import {
   type Row,
 } from "./checkin-utils";
 
-const ONE_API_QUOTA_PER_USD = 500_000;
+const ONE_API_QUOTA_PER_USD = quotaUnitsPerUsd;
 
 const DEFAULT_RELAY_CHECKIN_PATHS = [
   "/api/user/checkin",

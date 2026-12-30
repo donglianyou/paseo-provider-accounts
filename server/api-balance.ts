@@ -1,3 +1,5 @@
+import { billingTarget, quotaUnitsPerUsd } from "../shared/billing";
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { z } from "zod";
 import { getQuotaJson, type AccountQuotaRoute } from "./quota-http";
 import {
@@ -47,10 +49,10 @@ function result(
   return { ...noValue, status: available ? "available" : "exhausted", balances };
 }
 
-function billingError(host: string, httpStatus: number): AccountQuotaResult["status"] {
+function billingError(kind: string, httpStatus: number): AccountQuotaResult["status"] {
   if (![401, 403].includes(httpStatus)) return "unknown";
   // OpenRouter reserves the account-level balance for management keys.
-  return host === "openrouter.ai" ? "unsupported" : "unavailable";
+  return kind === "openrouter" ? "unsupported" : "unavailable";
 }
 
 function parseGlmLimitWindows(body: unknown): NonNullable<AccountQuotaResult["windows"]> | null {
@@ -167,11 +169,11 @@ export async function readGlmOrZaiQuota(
   token: string,
   region: "cn" | "intl",
 ): Promise<AccountQuotaResult> {
-  const origin = region === "intl" ? "https://api.z.ai" : "https://open.bigmodel.cn";
+  const origin = region === "intl" ? vendorEndpoints.zhipu.api : vendorEndpoints.zhipu.apiCn;
   const usageUrl =
     region === "intl"
-      ? "https://z.ai/manage-apikey/subscription"
-      : "https://bigmodel.cn/usercenter/glm-coding/usage";
+      ? vendorEndpoints.zhipu.usage
+      : vendorEndpoints.zhipu.usageCn;
   const emptyResult = { ...noValue, usageUrl };
   let limitResult: AccountQuotaResult | null = null;
   try {
@@ -222,7 +224,7 @@ export async function readGlmOrZaiQuota(
   if (region === "intl") {
     try {
       const subRes = await getQuotaJson(
-        "https://api.z.ai/api/biz/subscription/list",
+        vendorEndpoints.zhipu.subscriptions,
         token,
         account,
       );
@@ -396,120 +398,62 @@ export async function readApiBalance(
   account: Pick<ManagedAccount, "baseUrl" | "kind"> & AccountQuotaRoute,
   apiKey: string,
 ): Promise<AccountQuotaResult | null> {
-  if (!account.baseUrl) return null;
-  let url: URL;
-  try {
-    url = new URL(account.baseUrl);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== "https:" || url.port || url.username || url.password) return null;
-  const host = url.hostname;
-  if (host === "open.bigmodel.cn") {
-    return readGlmOrZaiQuota(account, apiKey, "cn");
-  }
-  if (host === "api.z.ai") {
-    return readGlmOrZaiQuota(account, apiKey, "intl");
-  }
-  if ((host === "api.minimaxi.com" || host === "api.minimax.io") && apiKey.startsWith("sk-cp-")) {
-    const usageUrl =
-      host === "api.minimaxi.com"
-        ? "https://platform.minimaxi.com/user-center/payment/token-plan"
-        : "https://platform.minimax.io/user-center/payment/token-plan";
+  const target = billingTarget(account.baseUrl, apiKey);
+  if (!target) return null;
+  const { endpoint, usageUrl } = target;
+  if (target.kind === "zhipu") return readGlmOrZaiQuota(account, apiKey, target.region);
+  if (target.kind === "minimax" || target.kind === "kimi") {
     try {
-      const response = await getQuotaJson(
-        new URL("/v1/token_plan/remains", url.origin).href,
-        apiKey,
-        account,
-      );
-      if (response.status === 401 || response.status === 403) {
+      const response = await getQuotaJson(endpoint, apiKey, account);
+      if (response.status === 401 || response.status === 403)
         return { ...noValue, status: "unavailable", usageUrl };
-      }
-      return response.status === 200
+      if (response.status !== 200) return { ...noValue, status: "unknown", usageUrl };
+      return target.kind === "minimax"
         ? parseMiniMaxTokenPlanBody(response.body, usageUrl)
-        : { ...noValue, status: "unknown", usageUrl };
+        : parseKimiCodingQuotaBody(response.body, usageUrl);
     } catch {
       return { ...noValue, status: "unknown", usageUrl };
     }
   }
-  if ((host === "api.kimi.com" || host === "api.kimi.ai") && /^\/coding(?:\/|$)/.test(url.pathname)) {
-    const usageUrl = "https://www.kimi.com/code/console";
-    try {
-      const response = await getQuotaJson(
-        new URL("/coding/v1/usages", url.origin).href,
-        apiKey,
-        account,
-      );
-      if (response.status === 401 || response.status === 403) {
-        return { ...noValue, status: "unavailable", usageUrl };
-      }
-      return response.status === 200
-        ? parseKimiCodingQuotaBody(response.body, usageUrl)
-        : { ...noValue, status: "unknown", usageUrl };
-    } catch {
-      return { ...noValue, status: "unknown", usageUrl };
-    }
-  }
-  let endpoint: string;
-  let usageUrl: string;
-  if (host === "api.deepseek.com") {
-    endpoint = "/user/balance";
-    usageUrl = "https://platform.deepseek.com/usage";
-  } else if (host === "api.moonshot.cn" || host === "api.moonshot.ai") {
-    endpoint = "/v1/users/me/balance";
-    usageUrl = host.endsWith(".cn")
-      ? "https://platform.kimi.com/console/account"
-      : "https://platform.kimi.ai/console/account";
-  } else if (host === "openrouter.ai") {
-    endpoint = "/api/v1/credits";
-    usageUrl = "https://openrouter.ai/settings/credits";
-  } else if (host === "api.siliconflow.cn" || host === "api.siliconflow.com") {
-    endpoint = "/v1/user/info";
-    usageUrl = host.endsWith(".cn")
-      ? "https://cloud.siliconflow.cn/account/ak"
-      : "https://cloud.siliconflow.com/account/ak";
-  } else {
-    return null;
-  }
-
   try {
-    const response = await getQuotaJson(new URL(endpoint, url.origin).href, apiKey, account);
+    const response = await getQuotaJson(endpoint, apiKey, account);
     if (response.status < 200 || response.status >= 300) {
-      return { ...noValue, status: billingError(host, response.status), usageUrl };
+      return { ...noValue, status: billingError(target.kind, response.status), usageUrl };
     }
     const body = response.body;
-    if (host === "api.deepseek.com") {
+    if (target.kind === "deepseek") {
       const data = deepSeekBalance.parse(body);
       return result(
         data.balance_infos.map((b) => ({ currency: b.currency, amount: b.total_balance })),
         data.is_available,
       );
     }
-    if (host === "openrouter.ai") {
+    if (target.kind === "openrouter") {
       const { data } = openRouterBalance.parse(body);
       return result([
         {
-          currency: "USD",
+          currency: target.currency,
           amount: Number((data.total_credits - data.total_usage).toPrecision(15)),
         },
       ]);
     }
-    if (host === "api.siliconflow.cn" || host === "api.siliconflow.com") {
+    if (target.kind === "siliconflow") {
       const parsed = siliconFlowBalance.parse(body);
       const val = parsed.data.totalBalance ?? parsed.data.balance;
       if (val === undefined) return { ...noValue, status: "unknown", usageUrl };
-      return result([{ currency: host.endsWith(".cn") ? "CNY" : "USD", amount: val }]);
+      return result([{ currency: target.currency, amount: val }]);
     }
+    if (target.kind !== "moonshot") return null;
     const { data } = moonshotBalance.parse(body);
     return result([
-      { currency: host.endsWith(".cn") ? "CNY" : "USD", amount: data.available_balance },
+      { currency: target.currency, amount: data.available_balance },
     ]);
   } catch {
     return { ...noValue, status: "unknown", usageUrl };
   }
 }
 
-const ONE_API_QUOTA_PER_USD = 500_000;
+const ONE_API_QUOTA_PER_USD = quotaUnitsPerUsd;
 
 function asRow(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)

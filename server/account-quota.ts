@@ -1,3 +1,4 @@
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -97,7 +98,7 @@ async function readGenericCustomAccountQuota(
       status: "unavailable",
       remainingPct: null,
       resetsAt: null,
-      usageUrl: "https://z.ai/manage-apikey/subscription",
+      usageUrl: vendorEndpoints.zhipu.usage,
     };
   }
 
@@ -106,11 +107,11 @@ async function readGenericCustomAccountQuota(
     return readMiniMaxQuota(account, config);
   }
   const vendorFallbacks: Array<[string | undefined, string]> = [
-    [env.DEEPSEEK_API_KEY?.trim(), "https://api.deepseek.com"],
-    [env.MOONSHOT_API_KEY?.trim(), "https://api.moonshot.cn"],
-    [env.OPENROUTER_API_KEY?.trim(), "https://openrouter.ai"],
-    [env.SILICONFLOW_API_KEY?.trim(), "https://api.siliconflow.cn"],
-    [env.KIMI_API_KEY?.trim() || env.KIMI_TOKEN?.trim(), "https://api.kimi.com/coding/v1"],
+    [env.DEEPSEEK_API_KEY?.trim(), vendorEndpoints.deepseek.api],
+    [env.MOONSHOT_API_KEY?.trim(), vendorEndpoints.moonshot.api],
+    [env.OPENROUTER_API_KEY?.trim(), vendorEndpoints.openrouter.api],
+    [env.SILICONFLOW_API_KEY?.trim(), vendorEndpoints.siliconflow.api],
+    [env.KIMI_API_KEY?.trim() || env.KIMI_TOKEN?.trim(), vendorEndpoints.kimi.api],
   ];
   for (const [key, defaultBase] of vendorFallbacks) {
     if (!key) continue;
@@ -177,7 +178,7 @@ export async function readAccountQuota(
       return {
         ...empty,
         status: "unsupported",
-        usageUrl: "https://platform.openai.com/settings/organization/billing/overview",
+        usageUrl: vendorEndpoints.openai.billing,
       };
     }
     // The enable switch controls agent launch/pool selection. A manual read may inspect a saved login.

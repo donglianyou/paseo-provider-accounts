@@ -1,9 +1,14 @@
 import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
+import { domesticBootstrap, packageSpec } from "./launcher-bootstrap";
+import launcher from "./launcher-config.json";
+import presets from "./provider-presets.json";
+import operations from "./operations.json";
+import modelProfiles from "./model-profiles.json";
 
 export const PROVIDER_ID_REGEX = /^[a-z][a-z0-9-]*$/;
 
-export const CODEX_MODEL_CHECK_INTERVAL_MS = 5 * 60 * 60 * 1000;
+export const CODEX_MODEL_CHECK_INTERVAL_MS = operations.timers.modelMinutes.initial * 60_000;
 
 export function enabledCodexProviders(
   configured: Record<string, { extends?: string; enabled?: boolean }>,
@@ -90,18 +95,7 @@ export type EditableAccountKind = z.infer<typeof EditableAccountKindSchema>;
 export const AntigravitySubmodeSchema = z.enum(["google-oauth", "api-key", "relay"]);
 export type AntigravitySubmode = z.infer<typeof AntigravitySubmodeSchema>;
 
-export const DomesticAcpPresetSchema = z.enum([
-  "trae",
-  "qoder",
-  "qoder-cn",
-  "minimax-code",
-  "workbuddy",
-  "codebuddy",
-  "zcode",
-  "kimi",
-  "qwen-code",
-  "custom-acp",
-]);
+export const DomesticAcpPresetSchema = z.enum(Object.keys(presets) as (keyof typeof presets)[]);
 export type DomesticAcpPreset = z.infer<typeof DomesticAcpPresetSchema>;
 
 export const CodeBuddyRegionSchema = z.enum(["internal", "ioa", "overseas", "self_hosted"]);
@@ -131,231 +125,27 @@ export interface DomesticAcpPresetMeta {
   readonly guide: string;
 }
 
-export const DOMESTIC_ACP_PRESETS: Record<DomesticAcpPreset, DomesticAcpPresetMeta> = {
-  trae: {
-    preset: "trae",
-    title: "TRAE CLI",
-    badge: "TRAE",
-    defaultLabel: "TRAE CLI",
-    idPrefix: "trae",
-    defaultCommand: ["traecli", "acp", "serve"],
-    isolatedDirEnv: "TRAE_HOME",
-    defaultDirPrefix: ".trae",
-    defaultDesktopDir: ".trae",
-    supportsReuseDesktopDir: true,
-    supportsCliLogin: true,
-    supportsLogout: true,
-    supportsRegionSelect: false,
-    tokenEnv: "TRAECLI_PERSONAL_ACCESS_TOKEN",
-    tokenLabel: "Personal Access Token (TRAECLI_PERSONAL_ACCESS_TOKEN, optional)",
-    tokenPlaceholder: "Optional PAT for headless or cross-host setups; leave blank for browser SSO",
-    hostEnv: "TRAECLI_HOST",
-    hostLabel: "Enterprise Host URL (TRAECLI_HOST, optional)",
-    hostPlaceholder: "Leave blank for public cloud, e.g. https://api.example.com",
-    installUrl: "https://docs.trae.cn/cli_get-started-with-trae-cli",
-    guide:
-      "Multi-account isolation uses separate TRAE_HOME directories. After saving, click Browser Sign In to run traecli login, or provide a PAT to exchange for session credentials.",
-  },
-  qoder: {
-    preset: "qoder",
-    title: "Qoder International (qoder.com)",
-    badge: "Qoder",
-    defaultLabel: "Qoder CLI",
-    idPrefix: "qoder",
-    defaultCommand: ["qoder", "--acp"],
-    isolatedDirEnv: "QODER_CONFIG_DIR",
-    defaultDirPrefix: ".qoder",
-    defaultDesktopDir: ".qoder",
-    supportsReuseDesktopDir: true,
-    supportsCliLogin: true,
-    supportsLogout: true,
-    supportsRegionSelect: false,
-    tokenEnv: "QODER_PERSONAL_ACCESS_TOKEN",
-    tokenLabel: "Personal Access Token (QODER_PERSONAL_ACCESS_TOKEN, recommended for sync)",
-    tokenPlaceholder: "Optional Qoder PAT for headless cross-host sharing; leave blank for browser sign-in",
-    hostEnv: null,
-    hostLabel: "",
-    hostPlaceholder: "",
-    installUrl: "https://docs.qoder.com/cli/installation",
-    guide:
-      "Qoder International (qoder.com) uses qoder --acp with an isolated QODER_CONFIG_DIR (default ~/.qoder) or QODER_PERSONAL_ACCESS_TOKEN for cross-host sync. Fully isolated from Qoder CN.",
-  },
-  "qoder-cn": {
-    preset: "qoder-cn",
-    title: "Qoder CN (qoder.cn)",
-    badge: "Qoder CN",
-    defaultLabel: "Qoder CLI CN",
-    idPrefix: "qoder-cn",
-    defaultCommand: ["qodercn", "--acp"],
-    isolatedDirEnv: "QODERCN_CONFIG_DIR",
-    defaultDirPrefix: ".qoder-cn",
-    defaultDesktopDir: ".qoder-cn",
-    supportsReuseDesktopDir: true,
-    supportsCliLogin: true,
-    supportsLogout: true,
-    supportsRegionSelect: false,
-    tokenEnv: "QODERCN_PERSONAL_ACCESS_TOKEN",
-    tokenLabel: "Personal Access Token (QODERCN_PERSONAL_ACCESS_TOKEN, recommended for sync)",
-    tokenPlaceholder: "Optional Qoder CN PAT for headless cross-host sharing; leave blank for browser sign-in",
-    hostEnv: null,
-    hostLabel: "",
-    hostPlaceholder: "",
-    installUrl: "https://docs.qoder.cn/cli/what-is-qoder-cli-cn",
-    guide:
-      "Qoder CN (qoder.cn) uses qodercn --acp with an isolated QODERCN_CONFIG_DIR (default ~/.qoder-cn, can reuse desktop login) or QODERCN_PERSONAL_ACCESS_TOKEN. Fully isolated from Qoder International.",
-  },
-  workbuddy: {
-    preset: "workbuddy",
-    title: "WorkBuddy",
-    badge: "WorkBuddy",
-    defaultLabel: "WorkBuddy",
-    idPrefix: "workbuddy",
-    defaultCommand: ["codebuddy", "--acp"],
-    isolatedDirEnv: "CODEBUDDY_CONFIG_DIR",
-    defaultDirPrefix: ".workbuddy",
-    defaultDesktopDir: ".workbuddy",
-    supportsReuseDesktopDir: true,
-    supportsCliLogin: false,
-    supportsLogout: false,
-    supportsRegionSelect: true,
-    tokenEnv: "CODEBUDDY_API_KEY",
-    tokenLabel: "API Key (CODEBUDDY_API_KEY, optional)",
-    tokenPlaceholder: "sk-... (leave blank to reuse QR or desktop sign-in)",
-    hostEnv: "CODEBUDDY_BASE_URL",
-    hostLabel: "Self-Hosted Gateway URL (CODEBUDDY_BASE_URL)",
-    hostPlaceholder: "https://codebuddy.example.com",
-    installUrl: "https://www.workbuddy.cn",
-    guide:
-      "Use the standalone CodeBuddy CLI with the WorkBuddy account directory. Reuse ~/.workbuddy for the first account or enter an API key for an isolated account.",
-  },
-  codebuddy: {
-    preset: "codebuddy",
-    title: "CodeBuddy",
-    badge: "CodeBuddy",
-    defaultLabel: "CodeBuddy Code",
-    idPrefix: "codebuddy",
-    defaultCommand: ["codebuddy", "--acp"],
-    isolatedDirEnv: "CODEBUDDY_CONFIG_DIR",
-    defaultDirPrefix: ".codebuddy",
-    defaultDesktopDir: ".codebuddy",
-    supportsReuseDesktopDir: true,
-    supportsCliLogin: false,
-    supportsLogout: false,
-    supportsRegionSelect: true,
-    tokenEnv: "CODEBUDDY_API_KEY",
-    tokenLabel: "API Key (CODEBUDDY_API_KEY, recommended)",
-    tokenPlaceholder: "sk-... (or leave blank and sign in via terminal in an isolated directory)",
-    hostEnv: "CODEBUDDY_BASE_URL",
-    hostLabel: "Self-Hosted Endpoint URL (CODEBUDDY_BASE_URL)",
-    hostPlaceholder: "https://codebuddy.example.com",
-    installUrl: "https://www.codebuddy.cn/cli/",
-    guide:
-      "Select China (internal) for mainland accounts. Multiple accounts coexist via distinct CODEBUDDY_API_KEY values or isolated CODEBUDDY_CONFIG_DIR directories.",
-  },
-  zcode: {
-    preset: "zcode",
-    title: "ZCode",
-    badge: "ZCode",
-    defaultLabel: "ZCode",
-    idPrefix: "zcode",
-    defaultCommand: ["npx", "-y", "zcode-acp-server@0.88.1", "server"],
-    isolatedDirEnv: "ZCODE_HOME",
-    defaultDirPrefix: ".zcode",
-    defaultDesktopDir: ".zcode",
-    supportsReuseDesktopDir: true,
-    supportsCliLogin: false,
-    supportsLogout: false,
-    supportsRegionSelect: false,
-    tokenEnv: "ZCODE_CODING_PLAN_API_KEY",
-    tokenLabel: "BigModel Coding Plan API key",
-    tokenPlaceholder: "",
-    hostEnv: null,
-    hostLabel: "",
-    hostPlaceholder: "",
-    installUrl: "https://github.com/william0wang/zcode-acp",
-    guide:
-      "Bridges the official local ZCode client via zcode-acp-server (requires Node.js >= 22 and ZCode installed). Reuse ~/.zcode for your first account, or enable an isolated ZCODE_HOME and run the copied setup command.",
-  },
-  "minimax-code": {
-    preset: "minimax-code", title: "MiniMax Code", badge: "MiniMax", defaultLabel: "MiniMax Code",
-    idPrefix: "minimax-code", defaultCommand: ["mcode", "acp"], isolatedDirEnv: "MINIMAX_DATA_DIR",
-    defaultDirPrefix: ".minimax-code-account", defaultDesktopDir: ".minimax",
-    supportsReuseDesktopDir: true, supportsCliLogin: true, supportsLogout: true, supportsRegionSelect: false,
-    tokenEnv: "MINIMAX_API_KEY", tokenLabel: "MiniMax API key", tokenPlaceholder: "Optional API key",
-    hostEnv: null, hostLabel: "", hostPlaceholder: "", installUrl: "https://agent.minimax.cn",
-    guide: "Sign in with MiniMax CLI on each host (or provide a MiniMax API key for cross-host use).",
-  },
-  kimi: {
-    preset: "kimi",
-    title: "Kimi Code",
-    badge: "Kimi",
-    defaultLabel: "Kimi Code",
-    idPrefix: "kimi",
-    defaultCommand: ["kimi", "acp"],
-    isolatedDirEnv: "KIMI_SHARE_DIR",
-    defaultDirPrefix: ".kimi",
-    defaultDesktopDir: ".kimi",
-    supportsReuseDesktopDir: true,
-    supportsCliLogin: true,
-    supportsLogout: false,
-    supportsRegionSelect: false,
-    tokenEnv: "KIMI_API_KEY",
-    tokenLabel: "Kimi API Key (KIMI_API_KEY, optional)",
-    tokenPlaceholder: "sk-... (leave blank to sign in with kimi login)",
-    hostEnv: "KIMI_BASE_URL",
-    hostLabel: "Custom API Base URL (KIMI_BASE_URL, optional)",
-    hostPlaceholder: "Leave blank for the default official endpoint",
-    installUrl: "https://github.com/MoonshotAI/kimi-code",
-    guide: "Configure separate KIMI_API_KEY values or isolate accounts with separate KIMI_SHARE_DIR directories and kimi login.",
-  },
-  "qwen-code": {
-    preset: "qwen-code",
-    title: "Qwen Code",
-    badge: "Qwen Code",
-    defaultLabel: "Qwen Code",
-    idPrefix: "qwen-code",
-    defaultCommand: ["npx", "-y", "@qwen-code/qwen-code@0.26.0", "--acp", "--experimental-skills"],
-    isolatedDirEnv: "QWEN_DIR",
-    defaultDirPrefix: ".qwen",
-    defaultDesktopDir: ".qwen",
-    supportsReuseDesktopDir: true,
-    supportsCliLogin: false,
-    supportsLogout: false,
-    supportsRegionSelect: false,
-    tokenEnv: "OPENAI_API_KEY",
-    tokenLabel: "DashScope API Key (OPENAI_API_KEY, optional)",
-    tokenPlaceholder: "sk-... (e.g. DashScope Coding Plan key)",
-    hostEnv: "OPENAI_BASE_URL",
-    hostLabel: "Compatible Endpoint URL (OPENAI_BASE_URL, optional)",
-    hostPlaceholder: "e.g. https://coding.dashscope.aliyuncs.com/v1",
-    installUrl: "https://qwenlm.github.io/qwen-code-docs/en/users/overview",
-    guide:
-      "Configure separate DashScope API keys and compatible Base URLs per account (or use a Claude Relay for Anthropic-compatible endpoints).",
-  },
-  "custom-acp": {
-    preset: "custom-acp",
-    title: "Custom ACP Agent",
-    badge: "ACP",
-    defaultLabel: "Custom ACP Agent",
-    idPrefix: "custom-acp",
-    defaultCommand: ["my-agent", "--acp"],
-    isolatedDirEnv: null,
-    defaultDirPrefix: ".acp-agent",
-    defaultDesktopDir: ".acp-agent",
-    supportsReuseDesktopDir: true,
-    supportsCliLogin: false,
-    supportsLogout: false,
-    supportsRegionSelect: false,
-    tokenEnv: "API_KEY",
-    tokenLabel: "API Key value (optional)",
-    tokenPlaceholder: "sk-...",
-    hostEnv: null,
-    hostLabel: "",
-    hostPlaceholder: "",
-    installUrl: "https://agentclientprotocol.com",
-    guide: "Connect any standard ACP (stdio) agent CLI by specifying its launch command and optional environment variables.",
-  },
-};
+const presetCommand = z.tuple([z.string().min(1)]).rest(z.string());
+const presetDir = z.enum(ISOLATED_DIR_ENV_KEYS).nullable();
+function presetMeta(preset: DomesticAcpPreset): DomesticAcpPresetMeta {
+  const meta = presets[preset];
+  return {
+    ...meta,
+    preset,
+    isolatedDirEnv: presetDir.parse(meta.isolatedDirEnv),
+    defaultCommand: presetCommand.parse(
+      meta.defaultCommand.map((part) => {
+        if (part !== "{{package}}") return part;
+        if (!Object.hasOwn(launcher.packages, preset)) throw Error("Missing launcher package");
+        return packageSpec(preset as keyof typeof launcher.packages);
+      }),
+    ),
+  };
+}
+
+export const DOMESTIC_ACP_PRESETS = Object.fromEntries(
+  DomesticAcpPresetSchema.options.map((id) => [id, presetMeta(id)]),
+) as Record<DomesticAcpPreset, DomesticAcpPresetMeta>;
 
 const reservedEnvPrefix = /^(?:PASEO|NODE|NPM|GIT|SSH|LD|DYLD|XDG|JAVA|PYTHON|RUBY|PERL|SHELL|SYSTEM|USER|DOTNET|COMSPEC|ELECTRON|DOCKER|TMP|TEMP|VIRTUAL|CARGO|RUSTUP|GRADLE|GOPATH)_/;
 
@@ -591,7 +381,11 @@ export function classifyProviderMeta(id: string, cfg: ProviderConfigLike): Class
       (DomesticAcpPresetSchema.options as readonly string[]).includes(explicitPreset)
     ) {
       preset = explicitPreset as DomesticAcpPreset;
-    } else if (id === "minimax-code" || canonicalAcpProgram(firstBin) === "mcode" || cmdJoined.includes("@minimax-ai/code@")) {
+    } else if (
+      id === "minimax-code" ||
+      canonicalAcpProgram(firstBin) === "mcode" ||
+      cmdJoined.includes(launcher.packages["minimax-code"].name + "@")
+    ) {
       preset = "minimax-code";
     } else if (id === "traecli" || id.startsWith("trae") || cmdJoined.includes("traecli")) {
       preset = "trae";
@@ -716,161 +510,35 @@ export type ThinkingInferenceContext =
   | "claude-relay"
   | "codex-relay";
 
-export const ANTIGRAVITY_THINKING_WITH_EXTRA: readonly ModelThinkingOption[] = [
-  { id: "low", label: "Low" },
-  { id: "medium", label: "Medium" },
-  { id: "high", label: "High", isDefault: true },
-  { id: "xhigh", label: "Extra" },
-];
+const profiles = new Map(
+  Object.entries(modelProfiles.profiles).map(
+    ([name, options]) => [name, z.array(ModelThinkingOptionSchema).parse(options)] as const,
+  ),
+);
+function thinkingProfile(name: string): readonly ModelThinkingOption[] {
+  const profile = profiles.get(name);
+  if (!profile) throw Error("Unknown model profile " + name);
+  return profile;
+}
 
-export const ANTIGRAVITY_THINKING_HIGH_DEFAULT: readonly ModelThinkingOption[] = [
-  { id: "low", label: "Low" },
-  { id: "medium", label: "Medium" },
-  { id: "high", label: "High", isDefault: true },
-];
+// Keep the public exports for callers using the previous account contracts.
+export const {
+  ANTIGRAVITY_THINKING_WITH_EXTRA,
+  ANTIGRAVITY_THINKING_HIGH_DEFAULT,
+  ANTIGRAVITY_THINKING_MEDIUM_DEFAULT,
+  CODEX_THINKING_GPT6,
+  CODEX_THINKING_GPT56_ULTRA,
+  CODEX_THINKING_GPT5_MAX,
+  CODEX_THINKING_STANDARD,
+} = modelProfiles.profiles;
 
-export const ANTIGRAVITY_THINKING_MEDIUM_DEFAULT: readonly ModelThinkingOption[] = [
-  { id: "low", label: "Low" },
-  { id: "medium", label: "Medium", isDefault: true },
-  { id: "high", label: "High" },
-];
-
-export const CODEX_THINKING_GPT6: readonly ModelThinkingOption[] = [
-  {
-    id: "low",
-    label: "low",
-    description: "Fast responses with lighter reasoning",
-    isDefault: true,
-  },
-  {
-    id: "medium",
-    label: "medium",
-    description: "Balances speed and reasoning depth for everyday tasks",
-  },
-  {
-    id: "high",
-    label: "high",
-    description: "Greater reasoning depth for complex problems",
-  },
-  {
-    id: "xhigh",
-    label: "xhigh",
-    description: "Extra high reasoning depth for complex problems",
-  },
-  {
-    id: "max",
-    label: "max",
-    description: "Maximum reasoning depth for the hardest problems",
-  },
-  {
-    id: "ultra",
-    label: "ultra",
-    description: "Maximum reasoning with automatic task delegation",
-  },
-];
-
-export const CODEX_THINKING_GPT56_ULTRA: readonly ModelThinkingOption[] = [
-  { id: "low", label: "low", description: "Fast responses with lighter reasoning" },
-  {
-    id: "medium",
-    label: "medium",
-    description: "Balances speed and reasoning depth for everyday tasks",
-    isDefault: true,
-  },
-  { id: "high", label: "high", description: "Greater reasoning depth for complex problems" },
-  { id: "xhigh", label: "xhigh", description: "Extra high reasoning depth for complex problems" },
-  { id: "max", label: "max", description: "Maximum reasoning depth for the hardest problems" },
-  {
-    id: "ultra",
-    label: "ultra",
-    description: "Maximum reasoning with automatic task delegation",
-  },
-];
-
-export const CODEX_THINKING_GPT5_MAX: readonly ModelThinkingOption[] = [
-  { id: "low", label: "low", description: "Fast responses with lighter reasoning" },
-  {
-    id: "medium",
-    label: "medium",
-    description: "Balances speed and reasoning depth for everyday tasks",
-    isDefault: true,
-  },
-  { id: "high", label: "high", description: "Greater reasoning depth for complex problems" },
-  { id: "xhigh", label: "xhigh", description: "Extra high reasoning depth for complex problems" },
-  { id: "max", label: "max", description: "Maximum reasoning depth for the hardest problems" },
-];
-
-export const CODEX_THINKING_STANDARD: readonly ModelThinkingOption[] = [
-  { id: "low", label: "low", description: "Fast responses with lighter reasoning" },
-  {
-    id: "medium",
-    label: "medium",
-    description: "Balances speed and reasoning depth for everyday tasks",
-    isDefault: true,
-  },
-  { id: "high", label: "high", description: "Greater reasoning depth for complex problems" },
-  { id: "xhigh", label: "xhigh", description: "Extra high reasoning depth for complex problems" },
-];
-
-// Exact per-model thinkingOptions for Antigravity CLI (agy 1.5+).
-// Omitting top-level `isDefault` on `ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES` preserves runtime default model selection.
-export const ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES: readonly ModelEntry[] = [
-  {
-    id: "gemini-4-neon",
-    label: "Gemini 4 Neon",
-    thinkingOptions: [...ANTIGRAVITY_THINKING_WITH_EXTRA],
-  },
-  {
-    id: "gemini-4-carbon",
-    label: "Gemini 4 Carbon",
-    thinkingOptions: [...ANTIGRAVITY_THINKING_HIGH_DEFAULT],
-  },
-  {
-    id: "gemini-4-argon",
-    label: "Gemini 4 Argon",
-    thinkingOptions: [...ANTIGRAVITY_THINKING_HIGH_DEFAULT],
-  },
-  {
-    id: "gemini-4-hydrogen",
-    label: "Gemini 4 Hydrogen",
-    thinkingOptions: [...ANTIGRAVITY_THINKING_WITH_EXTRA],
-  },
-  {
-    id: "gemini-pro-orchestrator-neon",
-    label: "Orchestrator (Neon)",
-    thinkingOptions: [],
-  },
-  {
-    id: "gemini-pro-orchestrator",
-    label: "Orchestrator (Carbon)",
-    thinkingOptions: [],
-  },
-  {
-    id: "gemini-pro-orchestrator-argon",
-    label: "Orchestrator (Argon)",
-    thinkingOptions: [],
-  },
-  {
-    id: "gemini-3.8-flash",
-    label: "Gemini 3.8 Flash",
-    thinkingOptions: [...ANTIGRAVITY_THINKING_MEDIUM_DEFAULT],
-  },
-  {
-    id: "claude-opus-5-5",
-    label: "Claude Opus 5.5",
-    thinkingOptions: [...ANTIGRAVITY_THINKING_MEDIUM_DEFAULT],
-  },
-  {
-    id: "claude-sonnet-5-5",
-    label: "Claude Sonnet 5.5",
-    thinkingOptions: [...ANTIGRAVITY_THINKING_MEDIUM_DEFAULT],
-  },
-  {
-    id: "gpt-oss-120b-medium",
-    label: "GPT-OSS 120B (Medium)",
-    thinkingOptions: [],
-  },
-];
+export const ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES: readonly ModelEntry[] = modelProfiles.builtIn.map(
+  ({ profile, ...model }) =>
+    ModelEntrySchema.parse({
+      ...model,
+      thinkingOptions: thinkingProfile(profile),
+    }),
+);
 
 export const ANTIGRAVITY_DEFAULT_ACP_MODELS: readonly ModelEntry[] =
   ANTIGRAVITY_BUILTIN_MODEL_OVERRIDES.map((model, idx) => ({
@@ -885,23 +553,18 @@ function cloneThinkingOptions(
   return options.map((opt) => ({ ...opt }));
 }
 
-function inferGeminiOrAntigravityThinkingOptions(
-  normalizedBaseId: string,
-): ModelThinkingOption[] {
-  if (
-    normalizedBaseId.includes("orchestrator") ||
-    normalizedBaseId.startsWith("gpt-oss") ||
-    /-(?:low|medium|high|xhigh|minimal)$/i.test(normalizedBaseId)
-  ) {
-    return [];
-  }
-  if (/^gemini-4-(?:neon|hydrogen)(?:$|[-@])/i.test(normalizedBaseId)) {
-    return cloneThinkingOptions(ANTIGRAVITY_THINKING_WITH_EXTRA);
-  }
-  if (normalizedBaseId.includes("flash") || normalizedBaseId.startsWith("claude-")) {
-    return cloneThinkingOptions(ANTIGRAVITY_THINKING_MEDIUM_DEFAULT);
-  }
-  return cloneThinkingOptions(ANTIGRAVITY_THINKING_HIGH_DEFAULT);
+// Compile the packaged catalog once. Explicit provider metadata always wins.
+const inferenceRules = new Map(
+  Object.entries(modelProfiles.rules).map(
+    ([context, rules]) =>
+      [
+        context,
+        rules.map(({ pattern, profile }) => ({ match: new RegExp(pattern, "i"), profile })),
+      ] as const,
+  ),
+);
+function profileForModel(baseId: string, context: string) {
+  return inferenceRules.get(context)?.find((rule) => rule.match.test(baseId))?.profile;
 }
 
 export function inferModelThinkingOptions(
@@ -913,49 +576,10 @@ export function inferModelThinkingOptions(
     .toLowerCase()
     .replace(/\[\d+[mk]\]$/i, "");
   if (!baseId) return undefined;
-
-  if (context === "antigravity" || context === "antigravity-relay") {
-    return inferGeminiOrAntigravityThinkingOptions(baseId);
-  }
-
-  if (context === "claude-relay") {
-    if (
-      baseId.startsWith("gemini-") ||
-      baseId.includes("orchestrator") ||
-      baseId.startsWith("gpt-oss")
-    ) {
-      return inferGeminiOrAntigravityThinkingOptions(baseId);
-    }
-    if (/-(?:low|medium|high|xhigh|minimal)$/i.test(baseId)) {
-      return [];
-    }
-    // Leave native `claude-*` models undefined so Paseo's built-in Claude manifest resolves exact metadata.
-    return undefined;
-  }
-
-  // codex-relay
-  if (baseId === "codex-auto-review" || baseId.includes("auto-review")) {
-    return [];
-  }
-  if (/-(?:low|medium|high|xhigh|minimal)$/i.test(baseId)) {
-    return [];
-  }
-  if (baseId.startsWith("gpt-6")) {
-    return cloneThinkingOptions(CODEX_THINKING_GPT6);
-  }
-  if (baseId === "gpt-5.6-sol" || baseId === "gpt-5.6-terra") {
-    return cloneThinkingOptions(CODEX_THINKING_GPT56_ULTRA);
-  }
-  if (baseId === "gpt-5.6-luna") {
-    return cloneThinkingOptions(CODEX_THINKING_GPT5_MAX);
-  }
-  if (baseId.startsWith("gpt-5") || baseId.includes("codex") || /^o[1-9]/.test(baseId)) {
-    return cloneThinkingOptions(CODEX_THINKING_STANDARD);
-  }
-  if (baseId.startsWith("gemini-")) {
-    return inferGeminiOrAntigravityThinkingOptions(baseId);
-  }
-  return undefined;
+  const family = context === "antigravity-relay" ? "antigravity" : context;
+  let profile = profileForModel(baseId, family);
+  if (profile && inferenceRules.has(profile)) profile = profileForModel(baseId, profile);
+  return profile ? cloneThinkingOptions(thinkingProfile(profile)) : undefined;
 }
 
 export function enrichModelsWithThinkingOptions(
@@ -1308,7 +932,11 @@ export const resetScheduleRpc = defineRpc({
     enabled: z.boolean().optional(),
     identity: fingerprint.optional(),
   }),
-  output: z.object({ identity: fingerprint.nullable(), failed: z.boolean() }),
+  output: z.object({
+    identity: fingerprint.nullable(),
+    failed: z.boolean(),
+    intervalMinutes: z.number().int().positive().optional(),
+  }),
 });
 
 export const accountQuotaRpc = defineRpc({
@@ -1331,8 +959,8 @@ export const remoteRelayQuotaRpc = defineRpc({
   output: AccountQuotaResultSchema,
 });
 
-export const DEFAULT_CHECKIN_TIME = "10:05";
-export const DEFAULT_CHECKIN_TIMEZONE = "Asia/Shanghai";
+export const DEFAULT_CHECKIN_TIME = operations.checkin.schedule;
+export const DEFAULT_CHECKIN_TIMEZONE = operations.checkin.timezone;
 export const CHECKIN_TIME_REGEX = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
 export const RELAY_CHECKIN_TOKEN_ENV = "PASEO_RELAY_CHECKIN_TOKEN";
@@ -2283,26 +1911,43 @@ export function isQoderEntryDispatcherPath(
   return /(?:^|\/)\.qoder(?:-cn)?\/entry\/qoder(?:-?cn)?(?:\.(?:exe|cmd|bat))?$/i.test(norm);
 }
 
-const LEGACY_NPX_QODER_PKG_RE = /^@(?:qoder-ai\/qodercli|qodercn-ai\/qoderclicn)(?:@.+)?$/i;
+function qoderPackagePreset(value: string) {
+  const token = value.trim().toLowerCase();
+  return (["qoder", "qoder-cn"] as const).find((preset) => {
+    const name = launcher.packages[preset].name.toLowerCase();
+    return token === name || (token.startsWith(name + "@") && token.length > name.length + 1);
+  });
+}
 
 export function isLegacyNpxQoderCommand(command: readonly string[] | undefined): boolean {
   if (!command || command.length < 3) return false;
   const bin = portableExecutable(command[0] ?? "").toLowerCase();
   if (bin !== "npx") return false;
-  return command.some((arg) => LEGACY_NPX_QODER_PKG_RE.test(arg.trim()));
+  return command.some((arg) => !!qoderPackagePreset(arg));
 }
 
-export const MINIMAX_ACP_PACKAGE_VERSION = "0.8.4";
-export const MINIMAX_ACP_PACKAGE_COMMAND = ["npx", "-y", "-p", `@minimax-ai/code@${MINIMAX_ACP_PACKAGE_VERSION}`, "mcode", "acp"] as const;
+export const MINIMAX_ACP_PACKAGE_VERSION = launcher.packages["minimax-code"].version;
+export const MINIMAX_ACP_PACKAGE_COMMAND = [
+  "npx",
+  "-y",
+  "-p",
+  packageSpec("minimax-code"),
+  ...presets["minimax-code"].defaultCommand,
+] as const;
 
 export function isMiniMaxPackageCommand(command: readonly string[]): boolean {
-  return command.length === 6 && canonicalAcpProgram(command[0]) === "npx" &&
-    command[1] === "-y" && (command[2] === "-p" || command[2] === "--package") &&
-    /^@minimax-ai\/code@[0-9.]+$/.test(command[3]) && command[4] === "mcode" && command[5] === "acp";
+  const args = presets["minimax-code"].defaultCommand;
+  const packagePrefix = launcher.packages["minimax-code"].name + "@";
+  return (
+    command.length === 4 + args.length &&
+    canonicalAcpProgram(command[0]) === "npx" &&
+    command[1] === "-y" &&
+    (command[2] === "-p" || command[2] === "--package") &&
+    command[3]?.startsWith(packagePrefix) &&
+    /^[0-9.]+$/.test(command[3].slice(packagePrefix.length)) &&
+    args.every((arg, index) => arg === command[index + 4])
+  );
 }
-
-const domesticBootstrap =
-  "import {spawn,spawnSync} from 'node:child_process';import fs from 'node:fs';import os from 'node:os';import path from 'node:path';import {pathToFileURL} from 'node:url';const home=process.env.PASEO_HOME||path.join(os.homedir(),'.paseo');let config={};try{config=JSON.parse(fs.readFileSync(path.join(home,'config.json'),'utf8'));}catch{}const plugin=config.plugins?.['provider-accounts'];const pluginLauncher=config.pluginsEnabled!==false&&plugin?.path&&plugin.enabled!==false?path.join(plugin.path,'server','domestic-launcher.mjs'):'';const runtimeLauncher=path.join(home,'plugin-data','provider-accounts','runtime','domestic-launcher.mjs');const preset=process.argv[1],action=process.argv[2]||'acp';let handled=false;for(const candidate of [pluginLauncher,runtimeLauncher]){if(!candidate||!fs.existsSync(candidate))continue;const runtime=await import(pathToFileURL(candidate).href);const presetOk=(preset!=='qoder'&&preset!=='qoder-cn')||(Array.isArray(runtime.supportedPresets)&&runtime.supportedPresets.includes(preset));if(presetOk&&(action==='acp'||runtime.supportsActions)){await runtime.launch(preset,action);handled=true;break;}}if(!handled){const u=os.homedir(),w=process.platform==='win32',sNpx=path.join(path.dirname(process.execPath),w?'npx.cmd':'npx'),np=fs.existsSync(sNpx)?sNpx:w?'npx.cmd':'npx',sNpm=path.join(path.dirname(process.execPath),w?'npm.cmd':'npm'),npmB=fs.existsSync(sNpm)?sNpm:w?'npm.cmd':'npm',q=String.fromCharCode(34),qt=b=>w&&b.includes(' ')?q+b+q:b,exp=v=>{const t=(v||'').trim();return !t?'':t==='~'?u:t.startsWith('~/')||t.startsWith('~\\\\')?path.join(u,t.slice(2)):t;},isF=c=>{try{return fs.existsSync(c)&&fs.statSync(c).isFile();}catch{return false;}},run=(b,a,sh=w)=>{const ch=spawn(sh?qt(b):b,a,{windowsHide:true,stdio:'inherit',shell:sh});for(const s of ['SIGINT','SIGTERM'])process.once(s,()=>ch.kill(s));ch.once('error',e=>{console.error(e.message);process.exitCode=1;});ch.once('exit',c=>{process.exitCode=c??1;});};if(preset==='workbuddy'){const cfgDir=exp(process.env.CODEBUDDY_CONFIG_DIR)||path.join(u,'.workbuddy');process.env.CODEBUDDY_CONFIG_DIR=cfgDir;const snap=path.join(cfgDir,'paseo-auth-snapshot.json');if(!process.env.CODEBUDDY_API_KEY&&!process.env.CODEBUDDY_AUTH_TOKEN){if(process.env.CODEBUDDY_AUTH_SNAPSHOT_PATH){process.env.CODEBUDDY_AUTH_SNAPSHOT_PATH=exp(process.env.CODEBUDDY_AUTH_SNAPSHOT_PATH);process.env.CODEBUDDY_CREDENTIALS_IN_MEMORY||='1';}else if(fs.existsSync(snap)){process.env.CODEBUDDY_AUTH_SNAPSHOT_PATH=snap;process.env.CODEBUDDY_CREDENTIALS_IN_MEMORY='1';}}const pd=(process.env.PATH||'').split(path.delimiter).filter(d=>d&&!/workbuddy/i.test(d));const cs=w?[...pd.map(d=>path.join(d,'codebuddy.cmd')),path.join(process.env.LOCALAPPDATA||path.join(u,'AppData','Local'),'Dongliyun','Paseo','npm-global','codebuddy.cmd'),path.join(process.env.LOCALAPPDATA||path.join(u,'AppData','Local'),'Paseo','npm-global','codebuddy.cmd'),path.join(process.env.APPDATA||path.join(u,'AppData','Roaming'),'npm','codebuddy.cmd')]:[...pd.map(d=>path.join(d,'codebuddy')),path.join(u,'.npm-global','bin','codebuddy'),path.join(u,'.local','bin','codebuddy'),'/usr/local/bin/codebuddy','/opt/homebrew/bin/codebuddy'];const b=cs.find(c=>fs.existsSync(c))||np;run(b,b===np?['-y','--package=@tencent-ai/codebuddy-code@2.185.0','codebuddy','--acp']:['--acp']);}else if(preset==='trae'){const nm=w?'traecli.exe':'traecli',dirs=[...(w?[path.join(process.env.LOCALAPPDATA||path.join(u,'AppData','Local'),'Programs','TraeCLI','bin')]:[]),path.join(u,'.local','bin'),path.join(u,'.trae','bin'),...(process.env.PATH||'').split(path.delimiter).filter(Boolean),...(!w?[path.join(u,'.npm-global','bin'),'/opt/homebrew/bin','/usr/local/bin']:[])];const b=dirs.map(d=>path.join(d,nm)).find(c=>fs.existsSync(c))||nm;if(process.env.TRAECLI_PERSONAL_ACCESS_TOKEN){const r=spawnSync(qt(b),['login','--with-trae-pat'],{windowsHide:true,stdio:'ignore',shell:w,timeout:30000});if(r.status!==0)throw Error('TRAE PAT sign-in failed on this host.');}run(b,['acp','serve']);}else if(preset==='minimax-code'){const rawD=(process.env.MINIMAX_DATA_DIR||'').trim();if(rawD){const dd=exp(rawD);fs.mkdirSync(dd,{recursive:true,mode:0o700});process.env.MINIMAX_DATA_DIR=dd;}const nms=w?['mcode.exe','mcode.cmd']:['mcode'],dirs=[path.join(u,'.minimax-code','bin'),...(process.env.PATH||'').split(path.delimiter).filter(Boolean),...(w?[path.join(process.env.LOCALAPPDATA||path.join(u,'AppData','Local'),'Dongliyun','Paseo','npm-global'),path.join(process.env.LOCALAPPDATA||path.join(u,'AppData','Local'),'Paseo','npm-global'),path.join(process.env.APPDATA||path.join(u,'AppData','Roaming'),'npm')]:[path.join(u,'.local','bin'),path.join(u,'.npm-global','bin'),'/opt/homebrew/bin','/usr/local/bin'])];const inst=dirs.flatMap(d=>nms.map(n=>path.join(d,n))).find(c=>fs.existsSync(c));let b=inst,pf=[],sh=inst?w&&/\\.(?:cmd|bat)$/i.test(inst):false;if(!b){const ver='0.8.4',abi=String(process.versions.modules||''),rtTag='runtime-'+ver+(abi?'-abi'+abi:''),rtRoot=path.join(u,'.paseo-provider-accounts','minimax-code'),findCli=(minMin)=>{const ex=path.join(rtRoot,rtTag,'node_modules','@minimax-ai','code','cli.js');if(fs.existsSync(ex))return ex;const cs=[];for(const [base,reqAbi] of [[path.join(u,'.minimax-code','acp-releases'),false],[rtRoot,minMin>0]]){try{for(const ent of fs.readdirSync(base)){const am=/-abi(\\d+)(?:$|-)/i.exec(ent);if(am&&abi&&am[1]!==abi)continue;if(reqAbi&&abi&&!am)continue;const cp=path.join(base,ent,'node_modules','@minimax-ai','code','cli.js');if(!fs.existsSync(cp))continue;const m=/(\\d+)\\.(\\d+)\\.(\\d+)/.exec(ent);const tv=m?[+m[1],+m[2],+m[3]]:[0,0,0];if(tv[0]>0||tv[1]>=minMin)cs.push({tv,cp});}}catch{}}cs.sort((x,y)=>(y.tv[0]-x.tv[0])||(y.tv[1]-x.tv[1])||(y.tv[2]-x.tv[2]));return cs[0]?.cp||null;};let cli=findCli(8);if(!cli){const td=path.join(rtRoot,rtTag),tc=path.join(td,'node_modules','@minimax-ai','code','cli.js'),lk=path.join(rtRoot,rtTag+'.lock');fs.mkdirSync(rtRoot,{recursive:true,mode:0o700});const dl=Date.now()+300000;let err=null;while(Date.now()<dl){if(fs.existsSync(tc)){cli=tc;break;}let fd=null;try{fd=fs.openSync(lk,'wx',0o600);}catch(e){if(e&&e.code==='EEXIST'){try{if(Date.now()-fs.statSync(lk).mtimeMs>360000){fs.rmSync(lk,{force:true});continue;}}catch{continue;}await new Promise(r=>setTimeout(r,250));continue;}err=e;break;}const st=fs.mkdtempSync(path.join(rtRoot,'install-'));try{if(fs.existsSync(tc)){cli=tc;break;}fs.writeFileSync(path.join(st,'package.json'),JSON.stringify({private:true}),'utf8');const r=spawnSync(w?qt(npmB):npmB,['install','--no-save','--no-audit','--no-fund','@minimax-ai/code@'+ver],{cwd:st,windowsHide:true,stdio:['ignore',2,2],shell:w,timeout:300000});const sc=path.join(st,'node_modules','@minimax-ai','code','cli.js');if(r.status!==0||!fs.existsSync(sc))throw Error('Could not install @minimax-ai/code@'+ver+'.');try{fs.renameSync(st,td);}catch(re){if(!fs.existsSync(tc))throw re;}cli=tc;break;}catch(e){err=e;break;}finally{fs.rmSync(st,{recursive:true,force:true});if(fd!==null){try{fs.closeSync(fd);}catch{}}fs.rmSync(lk,{force:true});}}if(!cli)cli=findCli(0);if(!cli)throw err||Error('Timed out installing @minimax-ai/code@'+ver+'.');}b=process.execPath;pf=[cli];sh=false;}if(action==='login'){run(b,[...pf,'login','--no-browser'],sh);}else if(action==='logout'){run(b,[...pf,'logout'],sh);}else{if(process.env.MINIMAX_API_KEY){const r=spawnSync(sh?qt(b):b,[...pf,'provider','set-minimax-key','--api-key-env','MINIMAX_API_KEY'],{windowsHide:true,stdio:'ignore',shell:sh,timeout:30000});if(r.status!==0)throw Error('MiniMax Code could not configure the account API key.');}run(b,[...pf,'acp'],sh);}}else if(preset==='qoder'||preset==='qoder-cn'){const cn=preset==='qoder-cn',dEnv=cn?'QODERCN_CONFIG_DIR':'QODER_CONFIG_DIR',rDir=(process.env[dEnv]||'').trim();if(rDir){const ed=exp(rDir);fs.mkdirSync(ed,{recursive:true,mode:0o700});process.env[dEnv]=ed;}const sk=cn?/[\\\\/]\\.qoder-cn[\\\\/]entry[\\\\/]?$/i:/[\\\\/]\\.qoder[\\\\/]entry[\\\\/]?$/i,pd=(process.env.PATH||process.env.Path||'').split(path.delimiter).map(d=>d.trim()).filter(d=>d&&!sk.test(d)),cliN=w?(cn?['qoderclicn.exe','qoderclicn.cmd']:['qodercli.exe','qodercli.cmd']):(cn?['qoderclicn']:['qodercli']),alN=w?(cn?['qodercn.exe','qodercn.cmd']:['qoder.exe','qoder.cmd']):(cn?['qodercn']:['qoder']),vDirs=[];let pDirs=[];if(w){const la=process.env.LOCALAPPDATA||path.join(u,'AppData','Local'),rn=path.join(process.env.APPDATA||path.join(u,'AppData','Roaming'),'npm'),vr=[path.join(la,'Dongliyun','Paseo'),path.join(la,'Paseo')];try{for(const ent of fs.readdirSync(la,{withFileTypes:true})){if(ent.isDirectory()){const cand=path.join(la,ent.name,'Paseo');if(fs.existsSync(cand)&&!vr.includes(cand))vr.push(cand);}}}catch{}for(const r of vr){if(cn){vDirs.push(path.join(r,'providers','qoder-cn'),path.join(r,'providers','qodercn'));}else{vDirs.push(path.join(r,'providers','qoder'));}}pDirs=[...pd,...vr.map(r=>path.join(r,'npm-global')),rn,path.join(u,'.local','bin'),path.join(u,cn?'.qoder-cn':'.qoder','bin',cn?'qoderclicn':'qodercli')];}else{pDirs=[...pd,path.join(u,'.npm-global','bin'),path.join(u,'.local','bin'),'/opt/homebrew/bin','/usr/local/bin','/usr/bin',path.join(u,cn?'.qoder-cn':'.qoder','bin',cn?'qoderclicn':'qodercli')];}const sec=path.join(u,'.qodersec','bin',w?(cn?'qoderclicn.exe':'qodercli.exe'):(cn?'qoderclicn':'qodercli')),found=vDirs.flatMap(d=>[...cliN,...alN].map(n=>path.join(d,n))).find(isF)||pDirs.flatMap(d=>cliN.map(n=>path.join(d,n))).find(isF)||pDirs.flatMap(d=>alN.map(n=>path.join(d,n))).find(isF)||(isF(sec)?sec:null),actA=action==='login'?['login']:action==='logout'?['logout']:['--acp'];if(found){run(found,actA,w&&/\\.(?:cmd|bat)$/i.test(found));}else{run(np,['-y','--package='+(cn?'@qodercn-ai/qoderclicn@latest':'@qoder-ai/qodercli@latest'),cn?'qoderclicn':'qodercli',...actA],w);}}else if(preset==='zcode'){if(process.env.ZCODE_CODING_PLAN_API_KEY)process.env.ZCODE_PROVIDER='builtin:bigmodel-coding-plan';const nms=w?['zcode-acp-server.cmd','zcode-acp-server.exe']:['zcode-acp-server'],dirs=[...(process.env.PATH||'').split(path.delimiter).filter(Boolean),...(w?[path.join(process.env.LOCALAPPDATA||path.join(u,'AppData','Local'),'Dongliyun','Paseo','npm-global'),path.join(process.env.APPDATA||path.join(u,'AppData','Roaming'),'npm')]:[path.join(u,'.npm-global','bin'),path.join(u,'.local','bin'),'/opt/homebrew/bin','/usr/local/bin'])];const b=dirs.flatMap(d=>nms.map(n=>path.join(d,n))).find(c=>fs.existsSync(c))||np;run(b,b===np?['-y','zcode-acp-server@0.88.1','server']:['server']);}else{throw Error('Unknown ACP preset.');}}";
 
 export function domesticActionCommand(
   preset: DomesticAcpPreset,
@@ -2347,14 +1992,7 @@ export function domesticAccountDirectory(id: string) {
 }
 
 export function isManagedDomesticPreset(preset: DomesticAcpPreset | null | undefined) {
-  return (
-    preset === "workbuddy" ||
-    preset === "trae" ||
-    preset === "minimax-code" ||
-    preset === "zcode" ||
-    preset === "qoder" ||
-    preset === "qoder-cn"
-  );
+  return !!preset && launcher.managedPresets.includes(preset);
 }
 
 export function isWorkBuddyPreset(
@@ -2423,10 +2061,11 @@ export function normalizePortableAcpCommand(
   }
   if (command.length === 0) return [];
   if (isLegacyNpxQoderCommand(command)) {
-    const pkgIdx = command.findIndex((arg) => LEGACY_NPX_QODER_PKG_RE.test(arg.trim()));
-    const pkgArg = pkgIdx >= 0 ? command[pkgIdx]!.trim().toLowerCase() : "";
+    const pkgIdx = command.findIndex((arg) => !!qoderPackagePreset(arg));
     const bin =
-      preset === "qoder-cn" || pkgArg.startsWith("@qodercn-ai/qoderclicn") ? "qodercn" : "qoder";
+      preset === "qoder-cn" || qoderPackagePreset(command[pkgIdx] ?? "") === "qoder-cn"
+        ? "qodercn"
+        : "qoder";
     const tail = pkgIdx >= 0 ? command.slice(pkgIdx + 1) : ["--acp"];
     return [bin, ...(tail.length > 0 ? tail : ["--acp"])];
   }

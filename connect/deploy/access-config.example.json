@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "workspace": "paseo-gateway",
+  "service": {
+    "concurrency": 4,
+    "timeout": 120,
+    "rpm": 60
+  },
+  "limits": {
+    "concurrency": 32,
+    "timeout": 600,
+    "rpm": 3000,
+    "keys": 64,
+    "hosts": 12,
+    "models": 2048,
+    "origins": 32
+  },
+  "keyDays": [
+    7,
+    30,
+    90,
+    0
+  ],
+  "defaultDays": 30,
+  "tuning": {
+    "modelCache": 5,
+    "peerCache": 15,
+    "peerDeadline": 4500,
+    "catalogDeadline": 10000,
+    "bodyMiB": 4
+  },
+  "http": {
+    "maxConnections": 128,
+    "headersMs": 10000,
+    "uploadMs": 30000,
+    "headerKiB": 16,
+    "idleGraceMs": 10000,
+    "preflightSeconds": 600
+  }
+}

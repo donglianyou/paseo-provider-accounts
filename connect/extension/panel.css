@@ -171,6 +171,17 @@ button.primary:hover {
   color: var(--muted);
   padding: 6px;
 }
+details {
+  margin: 0 0 12px;
+}
+summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 13px;
+}
+details[open] summary {
+  margin-bottom: 8px;
+}
 #origin {
   display: block;
   white-space: normal;

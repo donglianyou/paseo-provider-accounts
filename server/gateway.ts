@@ -1,10 +1,25 @@
-import { endpoint, gatewayDeployment } from "./gateway-access";
+import { endpoint } from "./gateway-access";
+import {
+  effectiveSettings,
+  resolveAccessConfig,
+  readAccessConfig,
+  type CatalogConfig,
+  type AccessConfig,
+} from "./access-config";
+import {
+  bounds,
+  defaultTuning,
+  localGateway,
+  channelProfiles,
+  tuningFields,
+} from "../shared/access-config";
 import { mcpCall } from "./gateway-mcp";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { z } from "zod";
 import {
+  withinLimits,
   gatewaySettings,
   keyInfo,
   type GatewayCommand,
@@ -16,7 +31,7 @@ import { GatewayError, dispatch, type GatewayRoute } from "./gateway-routes";
 
 const savedState = z.object({
   settings: gatewaySettings,
-  keys: z.array(keyInfo.extend({ digest: z.string().length(64) })).max(64),
+  keys: z.array(keyInfo.extend({ digest: z.string().length(64) })).max(bounds.limits.keys.max),
 });
 type Saved = z.infer<typeof savedState>;
 type Directory = Map<string, GatewayRoute>;
@@ -30,8 +45,15 @@ function indexRoutes(routes: GatewayRoute[]): Directory {
 }
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
-function issueKey(command: Extract<GatewayCommand, { action: "issue" }>, keys: Saved["keys"]) {
-  if (keys.length >= 64) throw Error("Key limit reached");
+function issueKey(
+  command: Extract<GatewayCommand, { action: "issue" }>,
+  keys: Saved["keys"],
+  { profile, restrictDays }: AccessConfig,
+) {
+  if (keys.length >= profile.limits.keys) throw Error("Key limit reached");
+  if ((command.models?.length ?? 0) > profile.limits.models) throw Error("Model limit reached");
+  if (restrictDays && !profile.keyDays.includes(command.days ?? 0))
+    throw Error("Key duration is not allowed");
   const secret = "sk-pa-" + randomBytes(32).toString("base64url");
   const created = Date.now();
   const key = {
@@ -61,10 +83,10 @@ function json(res: ServerResponse, status: number, data: unknown) {
   res.end(JSON.stringify(data));
 }
 
-async function body(req: IncomingMessage, signal: AbortSignal, mcp = false) {
+async function body(req: IncomingMessage, signal: AbortSignal, maxMiB: number, mcp = false) {
   if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json")
     throw new GatewayError(415, "expected_json");
-  const limit = 4 * 1024 * 1024;
+  const limit = maxMiB * 1024 * 1024;
   if (Number(req.headers["content-length"]) > limit)
     throw new GatewayError(413, "request_too_large");
   const chunks: Buffer[] = [];
@@ -92,19 +114,41 @@ async function body(req: IncomingMessage, signal: AbortSignal, mcp = false) {
 }
 
 export class Gateway {
-  private state: Saved = {
-    settings: {
-      enabled: false,
-      port: 8787,
-      concurrency: 4,
-      timeout: 120,
-      rpm: 60,
-      origins: [],
-      models: [],
-    },
-    keys: [],
-  };
-  private readonly deployment = gatewayDeployment(process.env);
+  private config = resolveAccessConfig({}, {});
+  private state: Saved = { settings: this.config.initial, keys: [] };
+  private configIssue?: GatewayState["configIssue"];
+  private storedPort = localGateway.port;
+  private forStorage(next: Saved) {
+    const { settings } = next;
+    const { profile } = this.config;
+    const tuning = Object.fromEntries(
+      tuningFields
+        .filter((key) => settings.tuning?.[key] !== profile.initialTuning[key])
+        .map((key) => [key, settings.tuning?.[key]]),
+    );
+    return {
+      ...next,
+      settings: {
+        ...settings,
+        port: profile.pinnedPort === undefined ? settings.port : this.storedPort,
+        tuning,
+      },
+    };
+  }
+  private tuning = defaultTuning;
+  private applyState(next: Saved) {
+    this.state = next;
+    this.tuning = { ...defaultTuning, ...next.settings.tuning };
+    this.rebuildGrants();
+  }
+  private get catalogConfig(): CatalogConfig {
+    return {
+      workspace: this.config.profile.workspace,
+      providers: this.config.providers,
+      peerDeadline: this.tuning.peerDeadline,
+      agentTimeoutMs: this.config.profile.limits.timeout * 1000,
+    };
+  }
   private usage = new Map<string, { calls: number; lastUsed: number }>();
   private keysByDigest = new Map<string, Saved["keys"][number]>();
   private grants = new Map<string, Set<string>>();
@@ -142,8 +186,11 @@ export class Gateway {
   private metrics = { success: 0, failed: 0, lastMs: 0, lastStatus: 0 };
   constructor(
     private file: string,
-    private catalog: (models?: string[]) => Promise<GatewayRoute[]>,
-    private peers?: (ids: string[]) => Promise<GatewayRoute[]>,
+    private catalog: (
+      models: string[] | undefined,
+      options: CatalogConfig,
+    ) => Promise<GatewayRoute[]>,
+    private peers?: (ids: string[], options: CatalogConfig) => Promise<GatewayRoute[]>,
   ) {}
 
   private serial<T>(operation: () => Promise<T>) {
@@ -158,12 +205,25 @@ export class Gateway {
   start() {
     return this.serial(async () => {
       try {
-        this.state = savedState.parse(JSON.parse(await readFile(this.file, "utf8")));
+        this.config = await readAccessConfig(this.file, process.env);
+      } catch {
+        this.problem = "storage";
+        this.configIssue = "file";
+        return;
+      }
+      this.applyState({ settings: this.config.initial, keys: [] });
+      try {
+        const saved = savedState.parse(JSON.parse(await readFile(this.file, "utf8")));
+        this.storedPort = saved.settings.port;
+        this.applyState({ ...saved, settings: effectiveSettings(this.config, saved.settings) });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.problem = "storage";
         return;
       }
-      this.rebuildGrants();
+      if (!withinLimits(this.state.settings, this.config.profile)) {
+        this.configIssue = "limits";
+        return;
+      }
       if (this.state.settings.enabled) {
         try {
           this.server = await this.listen(this.state.settings.port);
@@ -182,11 +242,12 @@ export class Gateway {
   private remoteCache?: { until: number; routes: Promise<Directory> };
   private remoteRoutes() {
     const ids = this.state.settings.hosts;
-    if (!ids?.length || !this.peers) return Promise.resolve(new Map<string, GatewayRoute>());
-    if (!this.remoteCache || this.remoteCache.until < Date.now()) {
+    if (!ids?.length || !this.peers || ids.length > this.config.profile.limits.hosts)
+      return Promise.resolve(new Map<string, GatewayRoute>());
+    if (!this.remoteCache || this.remoteCache.until <= Date.now()) {
       this.remoteCache = {
-        until: Date.now() + 15000,
-        routes: this.peers(ids)
+        until: Date.now() + this.tuning.peerCache * 1000,
+        routes: this.peers(ids, this.catalogConfig)
           .then(indexRoutes)
           .catch(() => new Map<string, GatewayRoute>()),
       };
@@ -198,11 +259,14 @@ export class Gateway {
       return this.cache.routes;
     let timer: NodeJS.Timeout;
     const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new GatewayError(504, "catalog_timeout")), 10000);
+      timer = setTimeout(
+        () => reject(new GatewayError(504, "catalog_timeout")),
+        this.tuning.catalogDeadline,
+      );
       timer.unref();
     });
     const routes = Promise.race([
-      this.catalog(all ? undefined : this.state.settings.models),
+      this.catalog(all ? undefined : this.state.settings.models, this.catalogConfig),
       deadline,
     ])
       .then(indexRoutes)
@@ -211,8 +275,20 @@ export class Gateway {
         if (this.cache?.routes === routes) this.invalidate();
         throw error;
       });
-    this.cache = { all, routes, until: Date.now() + 5000 };
+    this.cache = { all, routes, until: Date.now() + this.tuning.modelCache * 1000 };
     return routes;
+  }
+
+  private applyListener(previous: GatewaySettings, replacement?: Server) {
+    const { settings } = this.state;
+    this.problem = null;
+    this.configIssue = undefined;
+    this.invalidate();
+    if (!settings.enabled || replacement || reduced(previous, settings)) this.abort();
+    if (replacement || !settings.enabled) {
+      this.stop();
+      this.server = replacement;
+    }
   }
 
   manage(command: GatewayCommand): Promise<GatewayState> {
@@ -228,13 +304,16 @@ export class Gateway {
       let next = this.state;
       let replacement: Server | undefined;
       if (command.action === "issue") {
-        const issued = issueKey(command, next.keys);
+        if (this.configIssue) throw Error("Resolve gateway configuration first");
+        const issued = issueKey(command, next.keys, this.config);
         next = { ...next, keys: issued.keys };
         secret = issued.secret;
       } else if (command.action === "revoke") {
         next = { ...next, keys: next.keys.filter((k) => k.id !== command.id) };
       } else {
-        const settings = gatewaySettings.parse(command.settings);
+        const settings = effectiveSettings(this.config, command.settings, next.settings);
+        if (!withinLimits(settings, this.config.profile))
+          throw Error("Gateway settings exceed configured limits");
         next = { ...next, settings };
         if (settings.enabled && (!this.server || settings.port !== this.state.settings.port)) {
           try {
@@ -246,22 +325,15 @@ export class Gateway {
         }
       }
       try {
-        await writeFileAtomic(this.file, JSON.stringify(next));
+        await writeFileAtomic(this.file, JSON.stringify(this.forStorage(next)));
       } catch {
         replacement?.close();
         throw Error("Cannot save gateway settings");
       }
       const previous = this.state.settings;
-      this.state = next;
-      this.rebuildGrants();
+      this.applyState(next);
       if (command.action === "save") {
-        this.problem = null;
-        this.invalidate();
-        if (!next.settings.enabled || replacement || reduced(previous, next.settings)) this.abort();
-        if (replacement || !next.settings.enabled) {
-          this.stop();
-          this.server = replacement;
-        }
+        this.applyListener(previous, replacement);
       } else if (command.action === "revoke") {
         this.abort(command.id);
         this.limits.delete(command.id);
@@ -275,7 +347,7 @@ export class Gateway {
 
   private async snapshot(secret: string | undefined, reuse: boolean): Promise<GatewayState> {
     let problem = this.problem;
-    let routes = reuse && this.displayed;
+    let routes = this.problem === "storage" ? [] : reuse && this.displayed;
     if (!routes) {
       const settings = this.state.settings;
       const [local, remote] = await Promise.all([
@@ -293,7 +365,9 @@ export class Gateway {
       if (this.state.settings === settings && !problem) this.displayed = routes;
     }
     return {
-      ...this.deployment,
+      ...this.config.deployment,
+      profile: this.config.profile,
+      configIssue: this.configIssue,
       settings: this.state.settings,
       running: Boolean(this.server?.listening),
       problem,
@@ -314,8 +388,13 @@ export class Gateway {
   }
 
   private listen(port: number) {
+    const { http, profile, deployment } = this.config;
     const server = createServer(
-      { headersTimeout: 10000, requestTimeout: 30000, maxHeaderSize: 16384 },
+      {
+        headersTimeout: http.headersMs,
+        requestTimeout: http.uploadMs,
+        maxHeaderSize: http.headerKiB * 1024,
+      },
       (req, res) => {
         if (this.server !== server) {
           res.writeHead(503);
@@ -325,11 +404,11 @@ export class Gateway {
         void this.handle(req, res);
       },
     );
-    server.maxConnections = 128;
-    server.setTimeout(610000);
+    server.maxConnections = http.maxConnections;
+    server.setTimeout(profile.limits.timeout * 1000 + http.idleGraceMs);
     return new Promise<Server>((resolve, reject) => {
       server.once("error", reject);
-      server.listen(port, this.deployment.proxyMode ? "0.0.0.0" : "127.0.0.1", () => {
+      server.listen(port, deployment.proxyMode ? "0.0.0.0" : localGateway.host, () => {
         server.off("error", reject);
         resolve(server);
       });
@@ -365,7 +444,7 @@ export class Gateway {
       );
       if (req.method === "OPTIONS") {
         res.setHeader("Vary", "Origin, Access-Control-Request-Headers");
-        res.setHeader("Access-Control-Max-Age", "600");
+        res.setHeader("Access-Control-Max-Age", String(this.config.http.preflightSeconds));
         res.writeHead(204);
         res.end();
         return;
@@ -459,10 +538,10 @@ export class Gateway {
         if (!res.writableFinished) controller.abort();
       });
       const run = async () => {
-        const agents = key.agents && origin === undefined && channel !== "extension";
+        const agents = key.agents && origin === undefined && channelProfiles[channel].agents;
         const resolve = (model?: unknown) => this.permitted(key.id, agents, signal, model);
-        if (channel === "mcp") {
-          const message = await body(req, signal, true);
+        if (admission.mcp) {
+          const message = await body(req, signal, this.tuning.bodyMiB, true);
           const result = await mcpCall(message, resolve, signal);
           if (signal.aborted) return;
           if (result === null) {
@@ -471,7 +550,7 @@ export class Gateway {
           } else json(res, 200, result);
           return;
         }
-        const input = list ? null : await body(req, signal);
+        const input = list ? null : await body(req, signal, this.tuning.bodyMiB);
         const routes = await resolve(input?.model);
         if (!input) {
           json(res, 200, {

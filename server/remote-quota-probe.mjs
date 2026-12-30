@@ -1,3 +1,5 @@
+import vendorEndpoints, { billingTarget, quotaUnitsPerUsd } from "./runtime-config.generated.mjs";
+import { windowsPaseoBins, windowsPaseoRoots } from "./installation-paths.mjs";
 import { ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -11,47 +13,32 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-const ONE_API_QUOTA_PER_USD = 500_000;
+const ONE_API_QUOTA_PER_USD = quotaUnitsPerUsd;
 const RELAY_CHECKIN_TOKEN_ENV = "PASEO_RELAY_CHECKIN_TOKEN";
 const RELAY_CHECKIN_USER_ENV = "PASEO_RELAY_CHECKIN_USER";
 
-const CLAUDE_PAGE = "https://claude.ai/settings/usage";
-const CLAUDE_CONSOLE_PAGE = "https://platform.claude.com/usage";
-const GOOGLE_PAGE = "https://antigravity.google/docs/cli/commands/usage";
-const STUDIO_PAGE = "https://aistudio.google.com/rate-limit";
-const OPENAI_BILLING_PAGE = "https://platform.openai.com/settings/organization/billing/overview";
+const CLAUDE_PAGE = vendorEndpoints.anthropic.usage;
+const CLAUDE_CONSOLE_PAGE = vendorEndpoints.anthropic.console;
+const GOOGLE_PAGE = vendorEndpoints.google.usage;
+const STUDIO_PAGE = vendorEndpoints.google.studio;
+const OPENAI_BILLING_PAGE = vendorEndpoints.openai.billing;
 
 const KIMI_AI_SLOT = `kimi-code-env-${createHash("sha256")
-  .update(JSON.stringify({ oauthHost: "https://auth.kimi.ai", baseUrl: "https://api.kimi.ai/coding/v1" }))
+  .update(JSON.stringify({ oauthHost: vendorEndpoints.kimi.auth, baseUrl: vendorEndpoints.kimi.apiAi }))
   .digest("hex")
   .slice(0, 16)}`;
 
-const MINIMAX_REGIONS = {
-  cn: {
-    api: "https://api.minimaxi.com",
-    agentApi: "https://agent.minimaxi.com",
-    oauthQuota:
-      "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains?business=Agent&device_platform=mcode",
-    usage: "https://platform.minimaxi.com/user-center/payment/token-plan",
-  },
-  global: {
-    api: "https://api.minimax.io",
-    agentApi: "https://agent.minimax.io",
-    oauthQuota:
-      "https://platform.minimax.io/v1/api/openplatform/coding_plan/remains?business=Agent&device_platform=mcode",
-    usage: "https://platform.minimax.io/user-center/payment/token-plan",
-  },
-};
+const MINIMAX_REGIONS = { cn: vendorEndpoints.minimax.cn, global: vendorEndpoints.minimax.global };
 
 const MINIMAX_OFFICIAL_ORIGINS = new Map([
   [MINIMAX_REGIONS.cn.api, "cn"],
   [MINIMAX_REGIONS.global.api, "global"],
-  ["https://agent.minimax.cn", "cn"],
-  ["https://agent.minimaxi.com", "cn"],
-  ["https://www.minimaxi.com", "cn"],
-  ["https://platform.minimaxi.com", "cn"],
-  ["https://agent.minimax.io", "global"],
-  ["https://platform.minimax.io", "global"],
+  [vendorEndpoints.minimax.chinaAgent, "cn"],
+  [vendorEndpoints.minimax.cn.agentApi, "cn"],
+  [vendorEndpoints.minimax.web, "cn"],
+  [vendorEndpoints.minimax.platformCn, "cn"],
+  [vendorEndpoints.minimax.global.agentApi, "global"],
+  [vendorEndpoints.minimax.platform, "global"],
 ]);
 
 const noValue = { remainingPct: null, resetsAt: null };
@@ -410,11 +397,11 @@ function parseGlmLimitWindows(body) {
 }
 
 async function readGlmOrZaiQuota(route, token, region) {
-  const origin = region === "intl" ? "https://api.z.ai" : "https://open.bigmodel.cn";
+  const origin = region === "intl" ? vendorEndpoints.zhipu.api : vendorEndpoints.zhipu.apiCn;
   const usageUrl =
     region === "intl"
-      ? "https://z.ai/manage-apikey/subscription"
-      : "https://bigmodel.cn/usercenter/glm-coding/usage";
+      ? vendorEndpoints.zhipu.usage
+      : vendorEndpoints.zhipu.usageCn;
   let limitResult = null;
   try {
     const res = await getQuotaJson(`${origin}/api/monitor/usage/quota/limit`, token, route);
@@ -436,7 +423,7 @@ async function readGlmOrZaiQuota(route, token, region) {
   }
   if (region === "intl") {
     try {
-      const subRes = await getQuotaJson("https://api.z.ai/api/biz/subscription/list", token, route);
+      const subRes = await getQuotaJson(vendorEndpoints.zhipu.subscriptions, token, route);
       if (subRes.status === 401 || subRes.status === 403) {
         return limitResult ?? empty("unavailable", usageUrl);
       }
@@ -585,72 +572,35 @@ function summarizeMiniMax(body, usageUrl, allowUsageCountAsRemaining = false) {
 }
 
 async function readApiBalance(baseUrl, apiKey, route) {
-  if (!baseUrl || !apiKey) return null;
-  let url;
-  try {
-    url = new URL(baseUrl);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== "https:" || url.port || url.username || url.password) return null;
-  const host = url.hostname;
-  if (host === "open.bigmodel.cn") return readGlmOrZaiQuota(route, apiKey, "cn");
-  if (host === "api.z.ai") return readGlmOrZaiQuota(route, apiKey, "intl");
-  if ((host === "api.minimaxi.com" || host === "api.minimax.io") && apiKey.startsWith("sk-cp-")) {
-    const usageUrl =
-      host === "api.minimaxi.com" ? MINIMAX_REGIONS.cn.usage : MINIMAX_REGIONS.global.usage;
+  const target = billingTarget(baseUrl, apiKey);
+  if (!target) return null;
+  const { endpoint, usageUrl } = target;
+  if (target.kind === "zhipu") return readGlmOrZaiQuota(route, apiKey, target.region);
+  if (target.kind === "minimax" || target.kind === "kimi") {
     try {
-      const res = await getQuotaJson(new URL("/v1/token_plan/remains", url.origin).href, apiKey, route);
+      const res = await getQuotaJson(endpoint, apiKey, route);
       if (res.status === 401 || res.status === 403) return empty("unavailable", usageUrl);
-      return res.status === 200 ? summarizeMiniMax(res.body, usageUrl, false) : empty("unknown", usageUrl);
+      if (res.status !== 200) return empty("unknown", usageUrl);
+      return target.kind === "minimax"
+        ? summarizeMiniMax(res.body, usageUrl, false)
+        : parseKimiCodingQuotaBody(res.body, usageUrl);
     } catch {
       return empty("unknown", usageUrl);
     }
   }
-  if ((host === "api.kimi.com" || host === "api.kimi.ai") && /^\/coding(?:\/|$)/.test(url.pathname)) {
-    const usageUrl = "https://www.kimi.com/code/console";
-    try {
-      const res = await getQuotaJson(new URL("/coding/v1/usages", url.origin).href, apiKey, route);
-      if (res.status === 401 || res.status === 403) return empty("unavailable", usageUrl);
-      return res.status === 200 ? parseKimiCodingQuotaBody(res.body, usageUrl) : empty("unknown", usageUrl);
-    } catch {
-      return empty("unknown", usageUrl);
-    }
-  }
-  let endpoint;
-  let usageUrl;
-  if (host === "api.deepseek.com") {
-    endpoint = "/user/balance";
-    usageUrl = "https://platform.deepseek.com/usage";
-  } else if (host === "api.moonshot.cn" || host === "api.moonshot.ai") {
-    endpoint = "/v1/users/me/balance";
-    usageUrl = host.endsWith(".cn")
-      ? "https://platform.kimi.com/console/account"
-      : "https://platform.kimi.ai/console/account";
-  } else if (host === "openrouter.ai") {
-    endpoint = "/api/v1/credits";
-    usageUrl = "https://openrouter.ai/settings/credits";
-  } else if (host === "api.siliconflow.cn" || host === "api.siliconflow.com") {
-    endpoint = "/v1/user/info";
-    usageUrl = host.endsWith(".cn")
-      ? "https://cloud.siliconflow.cn/account/ak"
-      : "https://cloud.siliconflow.com/account/ak";
-  } else {
-    return null;
-  }
   try {
-    const res = await getQuotaJson(new URL(endpoint, url.origin).href, apiKey, route);
+    const res = await getQuotaJson(endpoint, apiKey, route);
     if (res.status < 200 || res.status >= 300) {
       const errStatus =
         res.status === 401 || res.status === 403
-          ? host === "openrouter.ai"
+          ? target.kind === "openrouter"
             ? "unsupported"
             : "unavailable"
           : "unknown";
       return empty(errStatus, usageUrl);
     }
     const body = asRow(res.body);
-    if (host === "api.deepseek.com") {
+    if (target.kind === "deepseek") {
       const infos = Array.isArray(body.balance_infos) ? body.balance_infos : [];
       const balances = infos
         .map((b) => {
@@ -667,7 +617,7 @@ async function readApiBalance(baseUrl, apiKey, route) {
           : balances.some((b) => b.amount > 0);
       return { ...noValue, status: available ? "available" : "exhausted", balances };
     }
-    if (host === "openrouter.ai") {
+    if (target.kind === "openrouter") {
       const d = asRow(body.data);
       const totalCredits = asNum(d.total_credits);
       const totalUsage = asNum(d.total_usage);
@@ -676,26 +626,26 @@ async function readApiBalance(baseUrl, apiKey, route) {
       return {
         ...noValue,
         status: amount > 0 ? "available" : "exhausted",
-        balances: [{ currency: "USD", amount }],
+        balances: [{ currency: target.currency, amount }],
       };
     }
-    if (host === "api.siliconflow.cn" || host === "api.siliconflow.com") {
+    if (target.kind === "siliconflow") {
       const d = asRow(body.data);
       const val = asNum(d.totalBalance ?? d.balance);
       if (val === undefined) return empty("unknown", usageUrl);
       return {
         ...noValue,
         status: val > 0 ? "available" : "exhausted",
-        balances: [{ currency: host.endsWith(".cn") ? "CNY" : "USD", amount: val }],
+        balances: [{ currency: target.currency, amount: val }],
       };
     }
-    if (body.code !== 0) return empty("unknown", usageUrl);
+    if (target.kind !== "moonshot" || body.code !== 0) return empty("unknown", usageUrl);
     const avail = asNum(asRow(body.data).available_balance);
     if (avail === undefined) return empty("unknown", usageUrl);
     return {
       ...noValue,
       status: avail > 0 ? "available" : "exhausted",
-      balances: [{ currency: host.endsWith(".cn") ? "CNY" : "USD", amount: avail }],
+      balances: [{ currency: target.currency, amount: avail }],
     };
   } catch {
     return empty("unknown", usageUrl);
@@ -1061,8 +1011,7 @@ function findCli(names, extraDirs = []) {
   const home = os.homedir();
   const defaults = isWin
     ? [
-        path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Dongliyun", "Paseo", "npm-global"),
-        path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Paseo", "npm-global"),
+        ...windowsPaseoBins(),
         path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "npm"),
         path.join(home, ".local", "bin"),
       ]
@@ -1213,8 +1162,8 @@ async function fetchCodexLivePlanExpiry(codexHome, route) {
     ...(accountId ? { "ChatGPT-Account-Id": accountId } : {}),
   };
   const subUrl = accountId
-    ? `https://chatgpt.com/backend-api/subscriptions?account_id=${encodeURIComponent(accountId)}`
-    : "https://chatgpt.com/backend-api/subscriptions";
+    ? `${vendorEndpoints.openai.subscriptions}?account_id=${encodeURIComponent(accountId)}`
+    : vendorEndpoints.openai.subscriptions;
   try {
     const subRes = await getQuotaJson(subUrl, accessToken, route, headers);
     if (subRes.status === 401) {
@@ -1237,7 +1186,7 @@ async function fetchCodexLivePlanExpiry(codexHome, route) {
   }
   try {
     const checkRes = await getQuotaJson(
-      "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27",
+      vendorEndpoints.openai.accountCheck,
       accessToken,
       route,
       headers,
@@ -1405,7 +1354,7 @@ async function probeCodexOfficial(providerId, account, config, providers, route)
       const accountId = typeof tokens.account_id === "string" ? tokens.account_id.trim() : "";
       try {
         const res = await getQuotaJson(
-          "https://chatgpt.com/backend-api/wham/usage",
+          vendorEndpoints.openai.wham + "usage",
           accessToken,
           route,
           {
@@ -1599,7 +1548,7 @@ async function probeClaudeOfficial(providerId, account, config, route) {
     token = resolved.token;
   }
   try {
-    const res = await getQuotaJson("https://api.anthropic.com/api/oauth/usage", token, route, {
+    const res = await getQuotaJson(vendorEndpoints.anthropic.api + "/api/oauth/usage", token, route, {
       "anthropic-beta": "oauth-2025-04-20",
     });
     if (res.status === 401 || res.status === 403) return empty("unavailable", CLAUDE_PAGE);
@@ -1685,8 +1634,7 @@ async function probeAntigravity(account, config, route) {
   const isWin = process.platform === "win32";
   const agyExtraDirs = isWin
     ? [
-        path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Dongliyun", "Paseo", "providers", "antigravity"),
-        path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Paseo", "providers", "antigravity"),
+        ...windowsPaseoRoots().map((root) => path.join(root, "providers", "antigravity")),
         path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "agy", "bin"),
         path.join(home, ".antigravity", "bin"),
       ]
@@ -2038,18 +1986,18 @@ async function probeBuddy(account, config, route, usageUrl) {
   const token = typeof auth.accessToken === "string" ? auth.accessToken.trim() : "";
   if (!rawDomain && !token) return empty("unavailable", usageUrl);
   const accepted = [
-    "www.codebuddy.cn",
-    "https://www.codebuddy.cn",
-    "https://www.codebuddy.cn/",
-    "www.workbuddy.cn",
-    "https://www.workbuddy.cn",
-    "https://www.workbuddy.cn/",
+    new URL(vendorEndpoints.codebuddy.origin).hostname,
+    vendorEndpoints.codebuddy.origin,
+    vendorEndpoints.codebuddy.origin + "/",
+    new URL(vendorEndpoints.codebuddy.workbuddy).hostname,
+    vendorEndpoints.codebuddy.workbuddy,
+    vendorEndpoints.codebuddy.workbuddy + "/",
   ].includes(rawDomain);
   if (!accepted) return empty("unsupported", usageUrl);
   if (!token) return empty("unavailable", usageUrl);
   const resolvedUsageUrl = isWorkBuddy
-    ? "https://www.workbuddy.cn/docs/workbuddy/Usage"
-    : "https://www.codebuddy.cn/profile/plan";
+    ? vendorEndpoints.codebuddy.workbuddyUsage
+    : vendorEndpoints.codebuddy.usage;
   const enterpriseId = selected.enterpriseId ?? selected.enterprise_id;
   const hasExplicitType = typeof selected.type === "string" && selected.type.trim().length > 0;
   if (hasExplicitType && selected.type !== "personal" && typeof enterpriseId !== "string") {
@@ -2057,8 +2005,8 @@ async function probeBuddy(account, config, route, usageUrl) {
   }
   const enterprise = typeof enterpriseId === "string" && enterpriseId !== "";
   const endpoint = enterprise
-    ? "https://www.codebuddy.cn/billing/meter/get-enterprise-user-usage"
-    : "https://www.codebuddy.cn/billing/meter/get-user-resource-summary";
+    ? vendorEndpoints.codebuddy.enterprise
+    : vendorEndpoints.codebuddy.personal;
   const res = await getQuotaJson(
     endpoint,
     token,
@@ -2112,28 +2060,28 @@ async function probeKimi(account, config, route, usageUrl) {
   const env = asStringRecord(config.env);
   const explicitRaw = (env.KIMI_BASE_URL || account.baseUrl || "").trim().replace(/\/+$/, "");
   const normalized =
-    explicitRaw === "https://api.kimi.com/coding" || explicitRaw === "https://api.kimi.ai/coding"
+    explicitRaw === vendorEndpoints.kimi.coding || explicitRaw === vendorEndpoints.kimi.codingAi
       ? `${explicitRaw}/v1`
       : explicitRaw;
-  if (normalized && !["https://api.kimi.com/coding/v1", "https://api.kimi.ai/coding/v1"].includes(normalized)) {
+  if (normalized && ![vendorEndpoints.kimi.api, vendorEndpoints.kimi.apiAi].includes(normalized)) {
     return empty("unsupported");
   }
   const candidates =
     env.KIMI_CODE_HOME || env.KIMI_SHARE_DIR || account.isolatedDir
       ? [expandHome(env.KIMI_CODE_HOME || env.KIMI_SHARE_DIR || account.isolatedDir)]
       : [path.join(os.homedir(), ".kimi-code"), path.join(os.homedir(), ".kimi")];
-  let base = normalized || "https://api.kimi.com/coding/v1";
+  let base = normalized || vendorEndpoints.kimi.api;
   let token = (env.KIMI_API_KEY || env.KIMI_TOKEN || "").trim();
   if (!token) {
     const portable = decodePortableLoginPayload(env.PASEO_ACCOUNT_LOGIN);
     if (portable) token = String(portable.access_token || portable.accessToken || portable.token || "").trim();
   }
   const slots =
-    normalized === "https://api.kimi.ai/coding/v1"
-      ? [{ file: `${KIMI_AI_SLOT}.json`, baseUrl: "https://api.kimi.ai/coding/v1" }, { file: "kimi-code.json", baseUrl: "https://api.kimi.ai/coding/v1" }]
-      : normalized === "https://api.kimi.com/coding/v1"
-        ? [{ file: "kimi-code.json", baseUrl: "https://api.kimi.com/coding/v1" }]
-        : [{ file: "kimi-code.json", baseUrl: "https://api.kimi.com/coding/v1" }, { file: `${KIMI_AI_SLOT}.json`, baseUrl: "https://api.kimi.ai/coding/v1" }];
+    normalized === vendorEndpoints.kimi.apiAi
+      ? [{ file: `${KIMI_AI_SLOT}.json`, baseUrl: vendorEndpoints.kimi.apiAi }, { file: "kimi-code.json", baseUrl: vendorEndpoints.kimi.apiAi }]
+      : normalized === vendorEndpoints.kimi.api
+        ? [{ file: "kimi-code.json", baseUrl: vendorEndpoints.kimi.api }]
+        : [{ file: "kimi-code.json", baseUrl: vendorEndpoints.kimi.api }, { file: `${KIMI_AI_SLOT}.json`, baseUrl: vendorEndpoints.kimi.apiAi }];
   for (const dir of candidates) {
     if (token) break;
     for (const slot of slots) {
@@ -2458,7 +2406,7 @@ async function probeZcode(account, config, route, usageUrl) {
     }
   }
   if (apiKey) {
-    const region = baseUrl.includes("api.z.ai") || Boolean(env.Z_AI_API_KEY || env.ZAI_API_KEY) ? "intl" : "cn";
+    const region = baseUrl.includes(new URL(vendorEndpoints.zhipu.api).hostname) || Boolean(env.Z_AI_API_KEY || env.ZAI_API_KEY) ? "intl" : "cn";
     const httpRes = await readGlmOrZaiQuota(route, apiKey, region);
     if (httpRes.status !== "unknown") return httpRes;
   }
@@ -2484,7 +2432,7 @@ async function inspectLocalDeepSeekHarness(env, isolatedDir) {
       // Ignore missing .env.
     }
   }
-  return apiKey ? { apiKey, baseUrl: "https://api.deepseek.com" } : null;
+  return apiKey ? { apiKey, baseUrl: vendorEndpoints.deepseek.api } : null;
 }
 
 async function probeGlmOrCustom(account, config, route) {
@@ -2499,7 +2447,7 @@ async function probeGlmOrCustom(account, config, route) {
       if (bal) return bal;
     }
     if (/deepseek-harness|(?:^|[/\\\s])dsh(?:\.exe|\.cmd)?(?:\s|$)/i.test(joined)) {
-      return empty("unavailable", "https://platform.deepseek.com/usage");
+      return empty("unavailable", vendorEndpoints.deepseek.usage);
     }
   }
 
@@ -2544,17 +2492,17 @@ async function probeGlmOrCustom(account, config, route) {
     return primary;
   }
   if (/(?:^|[^a-z])(glm-acp-agent|glm-agent|zai|z\.ai|bigmodel|zhipu)(?:[^a-z]|$)/i.test(joined)) {
-    return empty("unavailable", "https://z.ai/manage-apikey/subscription");
+    return empty("unavailable", vendorEndpoints.zhipu.usage);
   }
 
   if (env.MINIMAX_API_KEY?.trim()) {
     return probeMiniMax(account, config, route);
   }
   const vendorFallbacks = [
-    [env.MOONSHOT_API_KEY?.trim(), "https://api.moonshot.cn"],
-    [env.OPENROUTER_API_KEY?.trim(), "https://openrouter.ai"],
-    [env.SILICONFLOW_API_KEY?.trim(), "https://api.siliconflow.cn"],
-    [env.KIMI_API_KEY?.trim() || env.KIMI_TOKEN?.trim(), "https://api.kimi.com/coding/v1"],
+    [env.MOONSHOT_API_KEY?.trim(), vendorEndpoints.moonshot.api],
+    [env.OPENROUTER_API_KEY?.trim(), vendorEndpoints.openrouter.api],
+    [env.SILICONFLOW_API_KEY?.trim(), vendorEndpoints.siliconflow.api],
+    [env.KIMI_API_KEY?.trim() || env.KIMI_TOKEN?.trim(), vendorEndpoints.kimi.api],
   ];
   for (const [key, defaultBase] of vendorFallbacks) {
     if (!key) continue;
@@ -2622,22 +2570,22 @@ export async function probeAccountQuota(input) {
     if (preset === "minimax-code" || (preset === "custom-acp" && providerId === "minimax-code")) {
       return probeMiniMax(account, config, route);
     }
-    if (preset === "qoder") return probeQoder(account, config, route, "https://docs.qoder.com/cli/usage");
-    if (preset === "qoder-cn") return probeQoder(account, config, route, "https://docs.qoder.cn/cli/usage");
-    if (preset === "trae") return probeTrae(account, config, route, "https://www.trae.cn");
-    if (preset === "workbuddy") return probeBuddy(account, config, route, "https://www.workbuddy.cn/docs/workbuddy/Usage");
+    if (preset === "qoder") return probeQoder(account, config, route, vendorEndpoints.qoder.docs);
+    if (preset === "qoder-cn") return probeQoder(account, config, route, vendorEndpoints.qoder.docsCn);
+    if (preset === "trae") return probeTrae(account, config, route, vendorEndpoints.trae.web);
+    if (preset === "workbuddy") return probeBuddy(account, config, route, vendorEndpoints.codebuddy.workbuddyUsage);
     if (preset === "codebuddy") {
       return probeBuddy(
         account,
         config,
         route,
         account.codebuddyRegion === "overseas"
-          ? "https://www.codebuddy.ai/profile/plan"
-          : "https://www.codebuddy.cn/profile/plan",
+          ? vendorEndpoints.codebuddy.usageGlobal
+          : vendorEndpoints.codebuddy.usage,
       );
     }
-    if (preset === "kimi") return probeKimi(account, config, route, "https://www.kimi.com/code/console");
-    if (preset === "zcode") return probeZcode(account, config, route, "https://bigmodel.cn/usercenter/glm-coding/usage");
+    if (preset === "kimi") return probeKimi(account, config, route, vendorEndpoints.kimi.usage);
+    if (preset === "zcode") return probeZcode(account, config, route, vendorEndpoints.zhipu.usageCn);
     if (preset === "qwen-code") {
       const base = (account.baseUrl || env.OPENAI_BASE_URL || "").trim();
       const key = env.OPENAI_API_KEY?.trim() || env.DASHSCOPE_API_KEY?.trim();
@@ -2652,7 +2600,7 @@ export async function probeAccountQuota(input) {
         "unsupported",
         base && !/^https:\/\/coding\.dashscope\.aliyuncs\.com(?:\/|$)/.test(base)
           ? undefined
-          : "https://bailian.console.aliyun.com/cn-beijing/subscription/coding-plan",
+          : vendorEndpoints.qwen.usage,
       );
     }
     return probeGlmOrCustom(account, config, route);

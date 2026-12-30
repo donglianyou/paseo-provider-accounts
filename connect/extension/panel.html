@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src https: http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'none'"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'none'"
     />
     <title>Paseo · 模型助手</title>
     <link rel="stylesheet" href="panel.css" />
@@ -51,7 +51,6 @@
               id="url"
               type="url"
               required
-              value="http://127.0.0.1:8787"
               placeholder="https://example.com/ai"
               spellcheck="false"
           /></label>
@@ -63,6 +62,12 @@
               placeholder="粘贴此设备的专用密钥"
               required
           /></label>
+          <details>
+            <summary>连接选项</summary>
+            <label
+              >请求超时（秒）<input id="timeout" type="number" min="0.001" step="0.001" required
+            /></label>
+          </details>
           <div id="extension" hidden>
             <p>将以下来源加入网关的「浏览器来源」后保存。</p>
             <button id="origin" type="button" title="复制扩展来源"></button>
@@ -83,7 +88,6 @@
           <textarea
             id="prompt"
             rows="4"
-            maxlength="60000"
             aria-label="提问"
             placeholder="输入问题或粘贴文本…"
           ></textarea>

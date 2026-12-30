@@ -1,3 +1,4 @@
+import vendorEndpoints, { checkinSchedule, launcherConfig, quotaUnitsPerUsd } from "./runtime-config.generated.mjs";
 import { once } from "node:events";
 import { createConnection } from "node:net";
 import { execFile } from "node:child_process";
@@ -14,22 +15,22 @@ const execFileAsync = promisify(execFile);
 const RELAY_CHECKIN_TOKEN_ENV = "PASEO_RELAY_CHECKIN_TOKEN";
 const RELAY_CHECKIN_USER_ENV = "PASEO_RELAY_CHECKIN_USER";
 const RELAY_CHECKIN_PATH_ENV = "PASEO_RELAY_CHECKIN_PATH";
-const ONE_API_QUOTA_PER_USD = 500_000;
+const ONE_API_QUOTA_PER_USD = quotaUnitsPerUsd;
 
-const CODEBUDDY_ORIGIN = "https://www.codebuddy.cn";
+const CODEBUDDY_ORIGIN = vendorEndpoints.codebuddy.origin;
 const CODEBUDDY_ACCEPTED_DOMAINS = new Set([
-  "www.codebuddy.cn",
-  "https://www.codebuddy.cn",
-  "https://www.codebuddy.cn/",
-  "www.workbuddy.cn",
-  "https://www.workbuddy.cn",
-  "https://www.workbuddy.cn/",
+  new URL(vendorEndpoints.codebuddy.origin).hostname,
+  vendorEndpoints.codebuddy.origin,
+  vendorEndpoints.codebuddy.origin + "/",
+  new URL(vendorEndpoints.codebuddy.workbuddy).hostname,
+  vendorEndpoints.codebuddy.workbuddy,
+  vendorEndpoints.codebuddy.workbuddy + "/",
 ]);
 const CODEBUDDY_RISK_PATTERN = /risk|device|turing|风控|设备|风险/i;
 
 const QODER_ALREADY_PATTERN = /already\s*(?:claimed|checked|signed|completed)|已领取|已签到|重复领取/i;
 
-const TRAE_CN_API_ORIGIN = "https://api.trae.cn";
+const TRAE_CN_API_ORIGIN = vendorEndpoints.trae.api;
 const TRAE_HEADER_LEN = 6;
 const TRAE_KEY_LEN = 32;
 const TRAE_SHA512_LEN = 64;
@@ -361,7 +362,7 @@ async function readBalanceAfterClaim(reader, balanceBefore, deps) {
 }
 
 function formatDayKey(date, timezone) {
-  const tz = asString(timezone) || "Asia/Shanghai";
+  const tz = asString(timezone) || checkinSchedule.timezone;
   try {
     const parts = new Intl.DateTimeFormat("en-US", {
       timeZone: tz,
@@ -542,7 +543,7 @@ function getCodeBuddyDesktopAuthDir(homeDir, platform, procEnv) {
 function desktopWorkBuddyLogin(session) {
   if (
     session?.account?.type === "" &&
-    session.auth?.domain === "www.workbuddy.cn" &&
+    session.auth?.domain === new URL(vendorEndpoints.codebuddy.workbuddy).hostname &&
     workBuddyUid(session)
   ) {
     return { ...session, account: { ...session.account, type: "personal" } };
@@ -1174,7 +1175,7 @@ async function resolveMiniMaxCredentials(ctx, env) {
 }
 
 function buildMiniMaxAgentUrl(region, pathname, nowMs, platform, userId = "0") {
-  const agentApi = region === "global" ? "https://agent.minimax.io" : "https://agent.minimaxi.com";
+  const agentApi = region === "global" ? vendorEndpoints.minimax.global.agentApi : vendorEndpoints.minimax.cn.agentApi;
   const url = new URL(pathname, agentApi);
   const lang = region === "cn" ? "zh" : "en";
   const tzOffset = String(new Date(nowMs).getTimezoneOffset() * -60);
@@ -1409,7 +1410,7 @@ export const supportsMiniMaxStatusCheck = true;
 export function miniMaxClaimWindow(ctx, key) {
   const prior = ctx.completedByDedupKey?.get(key);
   const now = ctx.deps?.now?.() ?? new Date();
-  const retryAfter = (date) => new Date(date.getTime() + 5 * 60_000).toISOString();
+  const retryAfter = (date) => new Date(date.getTime() + checkinSchedule.confirmationMinutes * 60_000).toISOString();
   if (!prior?.awaitingConfirmation || prior.dayKey !== ctx.dayKey) {
     return { wait: false, miniMaxRetryAt: retryAfter(now) };
   }
@@ -1873,7 +1874,7 @@ async function executeMiniMax(ctx, env) {
       );
       url.searchParams.set("device_platform", "web");
       url.searchParams.set("is_desktop", "1");
-      url.searchParams.set("desktop_version", "0.8.4");
+      url.searchParams.set("desktop_version", launcherConfig.packages["minimax-code"].version);
       const claim = action === "claim";
       return httpRequest({
         url: url.href,
@@ -2166,7 +2167,7 @@ async function executeQoder(ctx, env) {
   const reused = reuseDedupRecord(ctx, kind, dedupKey);
   if (reused) return reused;
 
-  const origin = isCn ? "https://openapi.qoder.com.cn" : "https://openapi.qoder.sh";
+  const origin = isCn ? vendorEndpoints.qoder.apiCn : vendorEndpoints.qoder.api;
   const platform = ctx.deps?.platform ?? process.platform;
   const headers = {
     Authorization: `Bearer ${creds.token}`,
@@ -3747,7 +3748,7 @@ function readCheckinSeed(seed) {
  */
 export async function runRemoteCheckin(payload, deps) {
   const now = deps?.now ? deps.now() : new Date();
-  const timezone = asString(payload?.timezone) || "Asia/Shanghai";
+  const timezone = asString(payload?.timezone) || checkinSchedule.timezone;
   const dayKey = asString(payload?.dayKey) || formatDayKey(now, timezone);
   const mode = payload?.mode === "inspect" ? "inspect" : "claim";
   const hostLabel = asString(payload?.hostLabel);
@@ -3877,14 +3878,14 @@ function scheduledTargets(config, state, payload, now) {
   const owner = inst.distribution;
   if (owner?.kind !== "replica" || owner.sourceServerId !== payload.scheduledBy) return [];
   if (state.enabled === false) return [];
-  const timezone = state.timezone || "Asia/Shanghai";
+  const timezone = state.timezone || checkinSchedule.timezone;
   const time = new Intl.DateTimeFormat("en-GB", {
     timeZone: timezone,
     hourCycle: "h23",
     hour: "2-digit",
     minute: "2-digit",
   }).format(now);
-  if (time < (state.scheduleTime || "10:05") || formatDayKey(now, timezone) !== payload.dayKey)
+  if (time < (state.scheduleTime || checkinSchedule.schedule) || formatDayKey(now, timezone) !== payload.dayKey)
     return [];
   return payload.accounts.filter(
     (account) => !state.disabledAccountIds?.includes(account.id) && allowed(account),
@@ -3958,7 +3959,7 @@ function addReceipt(seed, record, mode, scheduledAt) {
     isTraeBusy(record.message)
   ) {
     const age = scheduledAt - Date.parse(record.checkedAt);
-    if (age >= 0 && age < 15 * 60_000) seed[record.dedupKey] ??= record;
+    if (age >= 0 && age < checkinSchedule.manualMinutes * 60_000) seed[record.dedupKey] ??= record;
     return;
   }
   if (

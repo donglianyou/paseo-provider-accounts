@@ -1,0 +1,74 @@
+{
+  "local": {
+    "host": "127.0.0.1",
+    "port": 8787
+  },
+  "channels": {
+    "api": {
+      "prefix": "",
+      "protocol": "native",
+      "icon": "Globe",
+      "agents": true
+    },
+    "mcp": {
+      "prefix": "/mcp",
+      "protocol": "mcp",
+      "icon": "Wrench",
+      "agents": true
+    },
+    "acp": {
+      "prefix": "/acp",
+      "protocol": "chat",
+      "icon": "Code",
+      "agents": true
+    },
+    "sdk": {
+      "prefix": "/sdk",
+      "protocol": "chat",
+      "icon": "Braces",
+      "agents": true
+    },
+    "desktop": {
+      "prefix": "/desktop",
+      "protocol": "chat",
+      "icon": "Monitor",
+      "agents": true
+    },
+    "extension": {
+      "prefix": "/extension",
+      "protocol": "chat",
+      "icon": "Puzzle",
+      "agents": false
+    }
+  },
+  "clients": {
+    "timeoutMs": 130000,
+    "discoveryMs": 12000,
+    "maxEventBytes": 4194304,
+    "hotkey": "CommandOrControl+Shift+Space",
+    "historyMessages": 16,
+    "historyChars": 200000,
+    "inputChars": 60000,
+    "acp": {
+      "maxSessions": 32,
+      "historyMessages": 24,
+      "historyChars": 256000
+    },
+    "extensionKeys": {
+      "default": "Ctrl+Shift+Y",
+      "mac": "Command+Shift+Y"
+    },
+    "limits": {
+      "timerMs": 2147483647,
+      "maxSessions": 256,
+      "historyChars": 2097152,
+      "historyMessages": 256
+    },
+    "desktopWindow": {
+      "width": 500,
+      "height": 690,
+      "minWidth": 380,
+      "minHeight": 530
+    }
+  }
+}

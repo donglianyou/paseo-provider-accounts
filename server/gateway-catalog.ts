@@ -3,7 +3,11 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { mkdtemp, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { asModels, modelProviderIds, modelUrls } from "../shared/model-catalog";
+import { z } from "zod";
+import vendorEndpoints from "../shared/vendor-endpoints.json";
+import adapters from "../shared/provider-adapters.json";
+import { catalogDefaults, type CatalogConfig } from "./access-config";
+import { asModels, modelProviderIds, modelUrls, modelEndpoint } from "../shared/model-catalog";
 import { asStringRecord, buildManagedAccount, readAccountProviders } from "./accounts";
 import { GatewayError, type GatewayRoute } from "./gateway-routes";
 
@@ -12,6 +16,7 @@ type Paseo = PluginHandlerContext["paseo"];
 function agentRunner(
   paseo: Paseo,
   provider: string,
+  timeoutMs: number,
   modeId?: string,
 ): Extract<GatewayRoute, { kind: "agent" }>["run"] {
   return async (prompt, signal, emit) => {
@@ -21,6 +26,7 @@ function agentRunner(
         (options) => paseo.agents.create({ ...options, cwd }),
         provider,
         modeId,
+        timeoutMs,
         prompt,
         signal,
         emit,
@@ -32,35 +38,82 @@ function agentRunner(
   };
 }
 
-function directRoutes(
-  account: Awaited<ReturnType<typeof buildManagedAccount>>,
+type Account = Awaited<ReturnType<typeof buildManagedAccount>>;
+const direct = z
+  .object({
+    protocol: z.enum(["openai", "anthropic"]),
+    upstream: z.enum(["openai", "anthropic"]).optional(),
+    auth: z.enum(["anthropic", "bearer", "x-api-key"]),
+  })
+  .strict();
+const builtins = new Map(Object.entries(z.record(z.string(), direct).parse(adapters.direct)));
+const modes = new Map(Object.entries(adapters.agentModes));
+
+function binding(
+  account: Account,
   credential: string,
   env: Record<string, string>,
+  options: CatalogConfig,
+) {
+  if (account.proxyUrl || account.proxySource) return;
+  const standard = builtins.get(account.kind);
+  if (standard) {
+    if (!credential) return;
+    return {
+      url: standard.upstream ? vendorEndpoints[standard.upstream].api : account.baseUrl,
+      protocol: standard.protocol,
+      credential,
+      bearer:
+        standard.auth === "bearer" ||
+        (standard.auth === "anthropic" && env.ANTHROPIC_AUTH_TOKEN?.trim() === credential),
+    };
+  }
+  // Custom adapters opt in by provider ID. Use only the matching endpoint and
+  // key pair from that provider, never an inherited CLI login or a global secret.
+  if (!Object.hasOwn(options.providers, account.id)) return;
+  const custom = options.providers[account.id];
+  const endpoint = modelEndpoint(env);
+  if (!endpoint) return;
+  const key = endpoint.keys.map((name) => env[name]?.trim()).find(Boolean);
+  if (!key || (credential && key !== credential)) return;
+  return {
+    url: endpoint.baseUrl,
+    credential: key,
+    protocol: custom.protocol,
+    bearer: custom.auth === "bearer",
+  };
+}
+
+function directRoutes(
+  account: Account,
+  credential: string,
+  env: Record<string, string>,
+  options: CatalogConfig,
 ): GatewayRoute[] {
-  if (!credential || account.proxyUrl || account.proxySource) return [];
-  const claude = account.kind === "claude-relay" || account.kind === "claude-official";
-  const codex = account.kind === "codex-relay" || account.kind === "codex-official";
-  if (!claude && !codex) return [];
-  let url = account.baseUrl;
-  if (account.kind === "codex-official") url = "https://api.openai.com";
-  if (account.kind === "claude-official") url = "https://api.anthropic.com";
-  if (!url) return [];
-  let base: string;
   try {
-    base = modelUrls(url)[0].slice(0, -"/models".length);
+    const match = binding(account, credential, env, options);
+    if (!match?.url) return [];
+    const url = new URL(match.url);
+    if (url.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
+      return [];
+    const base = modelUrls(match.url)[0].slice(0, -"/models".length);
+    return account.models.map(({ id: model }) => ({
+      id: account.id + "/" + model,
+      kind: match.protocol,
+      model,
+      base,
+      credential: match.credential,
+      bearer: match.bearer,
+    }));
   } catch {
     return [];
   }
-  return account.models.map(({ id: model }) => ({
-    id: account.id + "/" + model,
-    kind: claude ? "anthropic" : "openai",
-    model,
-    base,
-    credential,
-    bearer: codex || env.ANTHROPIC_AUTH_TOKEN?.trim() === credential,
-  }));
 }
-export async function gatewayCatalog(paseo: Paseo, models?: string[]): Promise<GatewayRoute[]> {
+export async function gatewayCatalog(
+  paseo: Paseo,
+  models?: string[],
+  options: CatalogConfig = catalogDefaults,
+): Promise<GatewayRoute[]> {
   const selected = models && new Set(models.map((id) => id.replace(/^agent\//, "").split("/")[0]));
   if (selected?.size === 0) return [];
   const { rawProviders, entries, snapshotMap } = await readAccountProviders(paseo, { quick: true });
@@ -81,17 +134,15 @@ export async function gatewayCatalog(paseo: Paseo, models?: string[]): Promise<G
       }).catch(() => null);
       if (!account || !account.enabled || account.authState === "logged_out") return [];
 
-      const routes = directRoutes(account, credential, asStringRecord(cfg.env));
-      let modeId: string | undefined;
-      if (account.kind.startsWith("codex-")) modeId = "read-only";
-      if (account.kind.startsWith("claude-")) modeId = "plan";
+      const routes = directRoutes(account, credential, asStringRecord(cfg.env), options);
+      const modeId = modes.get(account.kind.split("-")[0]);
       if (entry?.status === "ready") {
         for (const { id: model } of account.models) {
           const provider = id + "/" + model;
           routes.push({
             kind: "agent",
             id: "agent/" + provider,
-            run: agentRunner(paseo, provider, modeId),
+            run: agentRunner(paseo, provider, options.agentTimeoutMs, modeId),
           });
         }
       }
@@ -106,6 +157,7 @@ async function runAgent(
   create: Workspace["agents"]["create"],
   provider: string,
   modeId: string | undefined,
+  timeoutMs: number,
   prompt: string,
   signal: AbortSignal,
   emit?: (text: string) => void,
@@ -140,7 +192,7 @@ async function runAgent(
       await subscription.ready;
     }
     if (signal.aborted) throw new GatewayError(503, "request_cancelled");
-    const result = await agent.run(prompt, { timeoutMs: 600000 });
+    const result = await agent.run(prompt, { timeoutMs });
     if (result.status === "permission") throw new GatewayError(403, "agent_permission_required");
     if (result.status !== "idle" || !result.lastMessage)
       throw new GatewayError(502, "agent_failed");
@@ -153,15 +205,23 @@ async function runAgent(
   }
 }
 
-function dedicated(workspace: { workspaceDirectory?: string; archivingAt?: string | null } | null) {
+function dedicated(
+  name: string,
+  workspace: { workspaceDirectory?: string; archivingAt?: string | null } | null,
+) {
   return (
     workspace &&
     !workspace.archivingAt &&
-    workspace.workspaceDirectory?.split(/[\\/]/).findLast(Boolean) === "paseo-gateway"
+    workspace.workspaceDirectory?.split(/[\\/]/).findLast(Boolean) === name
   );
 }
 
-async function inspectPeer(paseo: Paseo, serverId: string, discovery: AbortSignal) {
+async function inspectPeer(
+  paseo: Paseo,
+  serverId: string,
+  discovery: AbortSignal,
+  options: CatalogConfig,
+) {
   const peer = await paseo.hosts.client(serverId);
   let closed: Promise<unknown> | undefined;
   const close = () => {
@@ -171,11 +231,13 @@ async function inspectPeer(paseo: Paseo, serverId: string, discovery: AbortSigna
   try {
     if (discovery.aborted) return [];
     const [list, snapshot] = await Promise.all([
-      peer.workspaces.list({ filter: { query: "paseo-gateway" } }),
+      peer.workspaces.list({ filter: { query: options.workspace } }),
       peer.providers.snapshot(),
     ]);
     if (discovery.aborted) return [];
-    const [candidate, duplicate] = list.entries.filter(dedicated);
+    const [candidate, duplicate] = list.entries.filter((entry) =>
+      dedicated(options.workspace, entry),
+    );
     if (!candidate || duplicate) return [];
     const workspaceId = candidate.id;
     const tag = createHash("sha256")
@@ -189,7 +251,6 @@ async function inspectPeer(paseo: Paseo, serverId: string, discovery: AbortSigna
         continue;
       for (const model of asModels(entry.models)) {
         const provider = entry.provider + "/" + model.id;
-        const modes: Record<string, string> = { codex: "read-only", claude: "plan" };
         routes.push({
           id: "agent/remote~" + tag + "/" + provider,
           kind: "agent",
@@ -198,12 +259,13 @@ async function inspectPeer(paseo: Paseo, serverId: string, discovery: AbortSigna
             const target = await paseo.hosts.client(serverId);
             try {
               const workspace = target.workspaces.ref(workspaceId);
-              if (!dedicated(await workspace.refresh()))
+              if (!dedicated(options.workspace, await workspace.refresh()))
                 throw new GatewayError(503, "workspace_unavailable");
               return await runAgent(
-                (options) => workspace.agents.create(options),
+                (input) => workspace.agents.create(input),
                 provider,
-                Object.hasOwn(modes, entry.provider) ? modes[entry.provider] : undefined,
+                modes.get(entry.provider),
+                options.agentTimeoutMs,
                 prompt,
                 signal,
                 emit,
@@ -223,19 +285,23 @@ async function inspectPeer(paseo: Paseo, serverId: string, discovery: AbortSigna
   }
 }
 
-export async function peerCatalog(paseo: Paseo, hosts: string[]) {
+export async function peerCatalog(
+  paseo: Paseo,
+  hosts: string[],
+  options: CatalogConfig = catalogDefaults,
+) {
   const results = await Promise.all(
     [...new Set(hosts)].map(async (id) => {
       const controller = new AbortController();
       let timer: NodeJS.Timeout | undefined;
       try {
         return await Promise.race([
-          inspectPeer(paseo, id, controller.signal),
+          inspectPeer(paseo, id, controller.signal, options),
           new Promise<GatewayRoute[]>((resolve) => {
             timer = setTimeout(() => {
               controller.abort();
               resolve([]);
-            }, 4500);
+            }, options.peerDeadline);
             timer.unref();
           }),
         ]);

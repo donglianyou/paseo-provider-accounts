@@ -1,3 +1,5 @@
+import launcherConfig from "../shared/launcher-config.json";
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -244,7 +246,7 @@ function buildMiniMaxAgentUrl(
   platform: NodeJS.Platform,
   userId = "0",
 ): URL {
-  const agentApi = region === "global" ? "https://agent.minimax.io" : "https://agent.minimaxi.com";
+  const agentApi = region === "global" ? vendorEndpoints.minimax.global.agentApi : vendorEndpoints.minimax.cn.agentApi;
   const url = new URL(pathname, agentApi);
   const lang = region === "cn" ? "zh" : "en";
   const tzOffset = String(new Date(nowMs).getTimezoneOffset() * -60);
@@ -410,7 +412,7 @@ export async function executeMiniMaxCheckin(
       );
       url.searchParams.set("device_platform", "web");
       url.searchParams.set("is_desktop", "1");
-      url.searchParams.set("desktop_version", "0.8.4");
+      url.searchParams.set("desktop_version", launcherConfig.packages["minimax-code"].version);
       const claim = action === "claim";
       return httpRequest({
         url: url.href,

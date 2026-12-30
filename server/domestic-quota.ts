@@ -1,3 +1,4 @@
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, mkdtemp, rm } from "node:fs/promises";
@@ -484,7 +485,7 @@ async function readZcodeDirectHttpQuota(
     }
   }
   if (!apiKey) return null;
-  const region = baseUrl.includes("api.z.ai") || Boolean(env.Z_AI_API_KEY || env.ZAI_API_KEY)
+  const region = baseUrl.includes(new URL(vendorEndpoints.zhipu.api).hostname) || Boolean(env.Z_AI_API_KEY || env.ZAI_API_KEY)
     ? "intl"
     : "cn";
   return readGlmOrZaiQuota(account, apiKey, region);
@@ -546,29 +547,26 @@ async function buddyQuota(account: ManagedAccount, config: RawProviderConfig, us
   const token = typeof auth.accessToken === "string" ? auth.accessToken.trim() : "";
   if (!rawDomain && !token) return empty("unavailable", usageUrl);
   const acceptedDomain = [
-    "www.codebuddy.cn",
-    "https://www.codebuddy.cn",
-    "https://www.codebuddy.cn/",
-    "www.workbuddy.cn",
-    "https://www.workbuddy.cn",
-    "https://www.workbuddy.cn/",
+    new URL(vendorEndpoints.codebuddy.origin).hostname,
+    vendorEndpoints.codebuddy.origin,
+    vendorEndpoints.codebuddy.origin + "/",
+    new URL(vendorEndpoints.codebuddy.workbuddy).hostname,
+    vendorEndpoints.codebuddy.workbuddy,
+    vendorEndpoints.codebuddy.workbuddy + "/",
   ].includes(rawDomain);
   if (!acceptedDomain) return empty("unsupported", usageUrl);
   if (!token) return empty("unavailable", usageUrl);
   const resolvedUsageUrl =
     account.domesticPreset === "workbuddy"
-      ? "https://www.workbuddy.cn/docs/workbuddy/Usage"
-      : "https://www.codebuddy.cn/profile/plan";
+      ? vendorEndpoints.codebuddy.workbuddyUsage
+      : vendorEndpoints.codebuddy.usage;
   const enterpriseId = selected.enterpriseId ?? selected.enterprise_id;
   const hasExplicitType = typeof selected.type === "string" && selected.type.trim().length > 0;
   if (hasExplicitType && selected.type !== "personal" && typeof enterpriseId !== "string")
     return empty("unsupported", resolvedUsageUrl);
   const enterprise = typeof enterpriseId === "string" && enterpriseId !== "";
-  const route = enterprise
-    ? "/billing/meter/get-enterprise-user-usage"
-    : "/billing/meter/get-user-resource-summary";
   const result = await getQuotaJson(
-    "https://www.codebuddy.cn" + route,
+    enterprise ? vendorEndpoints.codebuddy.enterprise : vendorEndpoints.codebuddy.personal,
     token,
     account,
     enterprise ? { "X-Enterprise-Id": enterpriseId } : {},
@@ -579,7 +577,7 @@ async function buddyQuota(account: ManagedAccount, config: RawProviderConfig, us
 }
 
 const KIMI_AI_SLOT = `kimi-code-env-${createHash("sha256")
-  .update(JSON.stringify({ oauthHost: "https://auth.kimi.ai", baseUrl: "https://api.kimi.ai/coding/v1" }))
+  .update(JSON.stringify({ oauthHost: vendorEndpoints.kimi.auth, baseUrl: vendorEndpoints.kimi.apiAi }))
   .digest("hex")
   .slice(0, 16)}`;
 
@@ -587,19 +585,19 @@ async function kimiQuota(account: ManagedAccount, config: RawProviderConfig, usa
   const env = asStringRecord(config.env);
   const explicitBaseRaw = (env.KIMI_BASE_URL || account.baseUrl || "").trim().replace(/\/+$/, "");
   const normalizedExplicit =
-    explicitBaseRaw === "https://api.kimi.com/coding" || explicitBaseRaw === "https://api.kimi.ai/coding"
+    explicitBaseRaw === vendorEndpoints.kimi.coding || explicitBaseRaw === vendorEndpoints.kimi.codingAi
       ? `${explicitBaseRaw}/v1`
       : explicitBaseRaw;
   if (
     normalizedExplicit &&
-    !["https://api.kimi.com/coding/v1", "https://api.kimi.ai/coding/v1"].includes(normalizedExplicit)
+    ![vendorEndpoints.kimi.api, vendorEndpoints.kimi.apiAi].includes(normalizedExplicit)
   )
     return empty("unsupported");
   const candidates =
     env.KIMI_CODE_HOME || env.KIMI_SHARE_DIR || account.isolatedDir
       ? [expandUserPath(env.KIMI_CODE_HOME || env.KIMI_SHARE_DIR || account.isolatedDir!)]
       : [path.join(homedir(), ".kimi-code"), path.join(homedir(), ".kimi")];
-  let base = normalizedExplicit || "https://api.kimi.com/coding/v1";
+  let base = normalizedExplicit || vendorEndpoints.kimi.api;
   let token: unknown = env.KIMI_API_KEY || env.KIMI_TOKEN;
   if (!token) {
     const portable = decodePortableLoginPayload(env.PASEO_ACCOUNT_LOGIN);
@@ -608,16 +606,16 @@ async function kimiQuota(account: ManagedAccount, config: RawProviderConfig, usa
     }
   }
   const slots: Array<{ file: string; baseUrl: string }> =
-    normalizedExplicit === "https://api.kimi.ai/coding/v1"
+    normalizedExplicit === vendorEndpoints.kimi.apiAi
       ? [
-          { file: `${KIMI_AI_SLOT}.json`, baseUrl: "https://api.kimi.ai/coding/v1" },
-          { file: "kimi-code.json", baseUrl: "https://api.kimi.ai/coding/v1" },
+          { file: `${KIMI_AI_SLOT}.json`, baseUrl: vendorEndpoints.kimi.apiAi },
+          { file: "kimi-code.json", baseUrl: vendorEndpoints.kimi.apiAi },
         ]
-      : normalizedExplicit === "https://api.kimi.com/coding/v1"
-        ? [{ file: "kimi-code.json", baseUrl: "https://api.kimi.com/coding/v1" }]
+      : normalizedExplicit === vendorEndpoints.kimi.api
+        ? [{ file: "kimi-code.json", baseUrl: vendorEndpoints.kimi.api }]
         : [
-            { file: "kimi-code.json", baseUrl: "https://api.kimi.com/coding/v1" },
-            { file: `${KIMI_AI_SLOT}.json`, baseUrl: "https://api.kimi.ai/coding/v1" },
+            { file: "kimi-code.json", baseUrl: vendorEndpoints.kimi.api },
+            { file: `${KIMI_AI_SLOT}.json`, baseUrl: vendorEndpoints.kimi.apiAi },
           ];
   for (const dir of candidates) {
     if (token) break;
@@ -713,17 +711,17 @@ export async function readDomesticQuota(
     return readMiniMaxQuota(account, config);
   if (!preset || preset === "custom-acp") return empty("unsupported");
   const portals: Partial<Record<string, string>> = {
-    qoder: "https://docs.qoder.com/cli/usage",
-    "qoder-cn": "https://docs.qoder.cn/cli/usage",
-    trae: "https://www.trae.cn",
-    zcode: "https://bigmodel.cn/usercenter/glm-coding/usage",
-    workbuddy: "https://www.workbuddy.cn/docs/workbuddy/Usage",
+    qoder: vendorEndpoints.qoder.docs,
+    "qoder-cn": vendorEndpoints.qoder.docsCn,
+    trae: vendorEndpoints.trae.web,
+    zcode: vendorEndpoints.zhipu.usageCn,
+    workbuddy: vendorEndpoints.codebuddy.workbuddyUsage,
     codebuddy:
       account.codebuddyRegion === "overseas"
-        ? "https://www.codebuddy.ai/profile/plan"
-        : "https://www.codebuddy.cn/profile/plan",
-    kimi: "https://www.kimi.com/code/console",
-    "qwen-code": "https://bailian.console.aliyun.com/cn-beijing/subscription/coding-plan",
+        ? vendorEndpoints.codebuddy.usageGlobal
+        : vendorEndpoints.codebuddy.usage,
+    kimi: vendorEndpoints.kimi.usage,
+    "qwen-code": vendorEndpoints.qwen.usage,
   };
   const url = portals[preset];
   if (!url) return empty("unsupported");

@@ -2,7 +2,7 @@ const { app, BrowserWindow, globalShortcut, ipcMain, session } = require("electr
 const { join } = require("node:path");
 const { pathToFileURL } = require("node:url");
 const page = join(__dirname, "..", "extension", "panel.html");
-const hotkey = "CommandOrControl+Shift+Space";
+let connectedTimeout;
 let win,
   client,
   controller,
@@ -32,14 +32,14 @@ function invoke(name, handler) {
 }
 async function launch() {
   const { transport, gatewayRoot } = await import("../extension/transport.mjs");
+  const { desktopOptions } = await import("../client-options.mjs");
+  const options = desktopOptions(process.env);
+  const hotkey = options.shortcut;
   session.defaultSession.setPermissionRequestHandler((_, __, callback) => callback(false));
   session.defaultSession.setPermissionCheckHandler(() => false);
   win = new BrowserWindow({
     title: "Paseo",
-    width: 500,
-    height: 690,
-    minWidth: 380,
-    minHeight: 530,
+    ...options.window,
     show: false,
     autoHideMenuBar: true,
     webPreferences: {
@@ -65,21 +65,33 @@ async function launch() {
     controller?.abort();
     app.quit();
   });
-  registered = globalShortcut.register(hotkey, show);
-  invoke("info", () => ({ registered, url: connectedUrl, models: Boolean(client) }));
-  invoke("connect", async (url, key) => {
+  try {
+    registered = Boolean(hotkey) && globalShortcut.register(hotkey, show);
+  } catch {
+    registered = false;
+  }
+  invoke("info", () => ({
+    registered,
+    hotkey,
+    url: connectedUrl ?? options.url,
+    timeout: connectedTimeout ?? options.timeout,
+    models: Boolean(client),
+  }));
+  invoke("connect", async (url, key, timeout = options.timeout) => {
     const root = gatewayRoot(url);
-    const candidate = transport({ url: root, key, channel: "desktop" });
-    const models = await candidate.models({ signal: AbortSignal.timeout(12000) });
+    const candidate = transport({ url: root, key, channel: "desktop", timeout });
+    const models = await candidate.models({ signal: AbortSignal.timeout(options.discovery) });
     client = candidate;
     connectedUrl = root;
+    connectedTimeout = timeout;
     return models;
   });
-  invoke("models", () => client.models({ signal: AbortSignal.timeout(12000) }));
+  invoke("models", () => client.models({ signal: AbortSignal.timeout(options.discovery) }));
   invoke("forget", () => {
     controller?.abort();
     client = undefined;
     connectedUrl = undefined;
+    connectedTimeout = undefined;
   });
   invoke("cancel", () => controller?.abort());
   invoke("ask", async (model, messages) => {

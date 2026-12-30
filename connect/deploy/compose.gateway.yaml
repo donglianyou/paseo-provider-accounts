@@ -1,18 +1,19 @@
-# Merge with the online Paseo compose file. Keep 8787 off the host's public ports.
+# Merge with the online Compose file. The listener stays off the public host ports.
 services:
   paseo:
     environment:
-      PASEO_ACCOUNTS_PUBLIC_URL: "https://${PASEO_GATEWAY_HOST:?Set PASEO_GATEWAY_HOST}/ai"
+      PASEO_ACCOUNTS_PUBLIC_URL: "https://${PASEO_GATEWAY_HOST:?Set PASEO_GATEWAY_HOST}${PASEO_GATEWAY_PREFIX:-/ai}"
       PASEO_ACCOUNTS_PROXY: "1"
+      PASEO_ACCOUNTS_PORT: "${PASEO_GATEWAY_PORT:-8787}"
     labels:
-      traefik.http.routers.paseo-access.rule: "Host(`${PASEO_GATEWAY_HOST:?Set PASEO_GATEWAY_HOST}`) && PathPrefix(`/ai/`)"
-      traefik.http.routers.paseo-access.entrypoints: https
-      traefik.http.routers.paseo-access.priority: "160"
-      traefik.http.routers.paseo-access.tls.certresolver: letsencrypt
+      traefik.http.routers.paseo-access.rule: "Host(`${PASEO_GATEWAY_HOST:?Set PASEO_GATEWAY_HOST}`) && PathPrefix(`${PASEO_GATEWAY_PREFIX:-/ai}/`)"
+      traefik.http.routers.paseo-access.entrypoints: "${PASEO_GATEWAY_ENTRYPOINT:-https}"
+      traefik.http.routers.paseo-access.priority: "${PASEO_GATEWAY_PRIORITY:-160}"
+      traefik.http.routers.paseo-access.tls.certresolver: "${PASEO_GATEWAY_CERT_RESOLVER:-letsencrypt}"
       traefik.http.routers.paseo-access.middlewares: paseo-access-rate,paseo-access-inflight,paseo-access-prefix
       traefik.http.routers.paseo-access.service: paseo-access
-      traefik.http.middlewares.paseo-access-rate.ratelimit.average: "12"
-      traefik.http.middlewares.paseo-access-rate.ratelimit.burst: "24"
-      traefik.http.middlewares.paseo-access-inflight.inflightreq.amount: "64"
-      traefik.http.middlewares.paseo-access-prefix.stripprefix.prefixes: /ai
-      traefik.http.services.paseo-access.loadbalancer.server.port: "8787"
+      traefik.http.middlewares.paseo-access-rate.ratelimit.average: "${PASEO_GATEWAY_RATE:-12}"
+      traefik.http.middlewares.paseo-access-rate.ratelimit.burst: "${PASEO_GATEWAY_BURST:-24}"
+      traefik.http.middlewares.paseo-access-inflight.inflightreq.amount: "${PASEO_GATEWAY_INFLIGHT:-64}"
+      traefik.http.middlewares.paseo-access-prefix.stripprefix.prefixes: "${PASEO_GATEWAY_PREFIX:-/ai}"
+      traefik.http.services.paseo-access.loadbalancer.server.port: "${PASEO_GATEWAY_PORT:-8787}"

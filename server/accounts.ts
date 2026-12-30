@@ -1,3 +1,5 @@
+import { packageSpec } from "../shared/launcher-bootstrap";
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { matchModelEndpoint, asModels, mergeCatalog, modelProviderIds, modelUrls } from "../shared/model-catalog";
 import { ANTIGRAVITY_SYNC_ENV_KEYS, clearAntigravitySnapshot, readLocalAntigravityAuth } from "./antigravity-auth-sync";
 import { clearAntigravityKeyring, ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
@@ -11,7 +13,8 @@ import {
   setCachedPlanExpiry,
 } from "./plan-expiry-cache";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
+import { windowsPaseoRoots } from "./installation-paths.mjs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
@@ -30,7 +33,6 @@ import {
   domesticAccountDirectory,
   ISOLATED_DIR_ENV_KEYS,
   LOAD_SSH_PROXY_LAUNCHER,
-  MINIMAX_ACP_PACKAGE_VERSION,
   MINIMAX_AUTH_SOURCE_DIR_ENV,
   MINIMAX_AUTH_SOURCE_SERVER_ENV,
   PROVIDER_ID_REGEX,
@@ -141,40 +143,9 @@ let inFlightUsageRefresh: Promise<boolean> | null = null;
 
 function findWindowsPaseoInstallPaths(subpathSegments: readonly string[]): string[] {
   if (process.platform !== "win32") return [];
-  const home = os.homedir();
-  const localAppData = process.env.LOCALAPPDATA ?? path.join(home, "AppData", "Local");
-  const results: string[] = [];
-  const seen = new Set<string>();
-  const pushCandidate = (candidate: string) => {
-    const resolved = path.resolve(candidate);
-    if (!seen.has(resolved)) {
-      seen.add(resolved);
-      results.push(resolved);
-    }
-  };
-
-  pushCandidate(path.join(localAppData, "Paseo", ...subpathSegments));
-
-  const paseoHome = process.env.PASEO_HOME?.trim();
-  if (paseoHome) {
-    const resolvedHome = path.resolve(paseoHome);
-    pushCandidate(path.join(resolvedHome, ...subpathSegments));
-    const parent = path.dirname(resolvedHome);
-    pushCandidate(path.join(parent, ...subpathSegments));
-    pushCandidate(path.join(parent, "Paseo", ...subpathSegments));
-  }
-
-  try {
-    for (const entry of readdirSync(localAppData, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const candidate = path.join(localAppData, entry.name, "Paseo", ...subpathSegments);
-      if (existsSync(candidate)) pushCandidate(candidate);
-    }
-  } catch {
-    // Ignore unreadable %LOCALAPPDATA%.
-  }
-
-  return results;
+  return windowsPaseoRoots(os.homedir(), process.env, true).map((root) =>
+    path.join(root, ...subpathSegments),
+  );
 }
 
 export function resolvePaseoExecutable(): string {
@@ -1172,7 +1143,7 @@ async function reconcileAccountProviders(
           command,
           env: { ...asStringRecord(baseCfg.env), PASEO_ACP_PRESET: meta.domesticPreset },
           ...(isQoderPreset(meta.domesticPreset) &&
-          (baseCfg.installLink === "https://qoder.com" || !baseCfg.installLink)
+          (baseCfg.installLink === vendorEndpoints.qoder.legacyInstall || !baseCfg.installLink)
             ? { installLink: DOMESTIC_ACP_PRESETS[meta.domesticPreset].installUrl }
             : {}),
         };
@@ -1197,7 +1168,7 @@ async function reconcileAccountProviders(
         nextCfg = {
           ...baseCfg,
           command: [installedQoder, ...(normalizedTail.length > 0 ? normalizedTail : ["--acp"])],
-          ...(baseCfg.installLink === "https://qoder.com" || !baseCfg.installLink
+          ...(baseCfg.installLink === vendorEndpoints.qoder.legacyInstall || !baseCfg.installLink
             ? { installLink: DOMESTIC_ACP_PRESETS[qoderPreset].installUrl }
             : {}),
         };
@@ -2103,12 +2074,12 @@ function buildTerminalLoginCommand(
         : resolveDomesticDefaultCommand(preset);
     const base =
       launch[0] === "mcode"
-        ? ["npx", "-y", "-p", `@minimax-ai/code@${MINIMAX_ACP_PACKAGE_VERSION}`, "mcode"]
+        ? ["npx", "-y", "-p", packageSpec("minimax-code"), "mcode"]
         : launch.slice(0, -1);
     return miniMaxLoginCommand(base, isolatedDir, isWin);
   }
   if (preset === "zcode") {
-    return `${formatEnvPrefix("ZCODE_HOME", isolatedDir)}npx -y --package=zcode-acp-server@0.88.1 zcode-acp setup --provider bigmodel`;
+    return `${formatEnvPrefix("ZCODE_HOME", isolatedDir)}npx -y --package=${packageSpec("zcode")} zcode-acp setup --provider bigmodel`;
   }
   if (isQoderPreset(preset)) {
     const isCn = preset === "qoder-cn";

@@ -1,3 +1,4 @@
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import {
   normalizeProxyAddress,
@@ -491,7 +492,7 @@ const probeSocks = (host, port) => new Promise((resolve) => {
 });
 
 const probeDirect = (kind) => new Promise((resolve) => {
-  const url = kind === 'claude' ? 'https://api.anthropic.com/' : kind === 'codex' ? 'https://api.openai.com/' : 'https://accounts.google.com/generate_204';
+  const url = kind === 'claude' ? ${JSON.stringify(vendorEndpoints.anthropic.api + "/")} : kind === 'codex' ? ${JSON.stringify(vendorEndpoints.openai.api + "/")} : ${JSON.stringify(vendorEndpoints.google.connectivity)};
   let settled = false;
   const done = (ok) => { if (settled) return; settled = true; resolve(ok); };
   const req = https.request(url, { method: 'HEAD', timeout: 3500, agent: false }, (res) => { res.resume(); done(typeof res.statusCode === 'number' && res.statusCode > 0); });

@@ -1,3 +1,4 @@
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { translateDiagnostic } from "./diagnostics";
 import {
   CODEX_PLUGIN_SOURCE,
@@ -1138,9 +1139,9 @@ export function EditAccountModal({
   const isSessionSyncForm = isQoderForm || isWorkBuddyForm || isMiniMaxForm;
   const qoderPatGuideUrl =
     domesticPreset === "qoder-cn"
-      ? "https://qoder.cn/account/integrations"
+      ? vendorEndpoints.qoder.integrationsCn
       : domesticPreset === "qoder"
-        ? "https://qoder.com/account/integrations"
+        ? vendorEndpoints.qoder.integrations
         : null;
   const activeDomesticMeta = DOMESTIC_ACP_PRESETS[domesticPreset];
   const isCustomAcp = isDomestic && domesticPreset === "custom-acp";

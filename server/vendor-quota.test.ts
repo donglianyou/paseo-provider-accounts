@@ -204,7 +204,7 @@ it("reports Antigravity auth errors as unavailable rather than unknown", async (
 
 async function configureResetAccount(provider: "codex" | "claude") {
   vi.stubEnv("PASEO_HOME", dir);
-  const env = provider === "codex" ? { CODEX_HOME: dir } : { CLAUDE_CODE_OAUTH_TOKEN: "oauth" };
+  const env = provider === "codex" ? { CODEX_HOME: dir } : { CLAUDE_CODE_OAUTH_TOKEN: "oauth", CLAUDE_CONFIG_DIR: dir };
   await writeFile(
     path.join(dir, "config.json"),
     JSON.stringify({ agents: { providers: { [provider]: { env } } } }),

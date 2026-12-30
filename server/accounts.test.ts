@@ -444,6 +444,9 @@ test("discovers Windows launchers from the app directory, a sibling of PASEO_HOM
     vi.stubEnv("PATH", "");
     vi.stubEnv("PASEO_HOME", home);
     vi.stubEnv("PASEO_BIN", undefined);
+    vi.stubEnv("PASEO_INSTALL_DIR", path.join(local, "ExampleVendor", "Paseo"));
+    expect(resolvePaseoExecutable()).toBe(vendorPaseo);
+    vi.stubEnv("PASEO_INSTALL_DIR", "relative");
     expect(resolvePaseoExecutable()).toBe(direct);
     await rm(direct);
     expect(resolvePaseoExecutable()).toBe(sibling);

@@ -7,21 +7,11 @@ import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RuntimeBundleOutput } from "../shared/contracts";
+import { RUNTIME_LAUNCHER_FILES } from "../shared/runtime-files";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
-export const RUNTIME_LAUNCHER_FILES = [
-  "codex-source.mjs",
-  "codex-source-input.mjs",
-  "codex-paseo-target.mjs",
-  "codex-source-bridge.cjs",
-  "antigravity-storage.mjs",
-  "ssh-proxy-launcher.mjs",
-  "domestic-launcher.mjs",
-  "remote-quota-probe.mjs",
-  "remote-checkin.mjs",
-  "reset-cards.mjs",
-] as const;
+export { RUNTIME_LAUNCHER_FILES };
 
 export interface BuildRuntimeBundleOptions {
   bypassCache?: boolean;

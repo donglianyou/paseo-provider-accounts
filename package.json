@@ -1,6 +1,6 @@
 {
   "name": "paseo-provider-accounts",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Manage agent accounts, switch between official and relay endpoints, and use a signed-in Codex account across Paseo hosts.",
   "license": "MIT",
   "type": "module",
@@ -11,6 +11,7 @@
     "README.md",
     "index.client.tsx",
     "index.server.ts",
+    "scripts/sync-config.mjs",
     "client/",
     "connect/",
     "server/",
@@ -18,7 +19,9 @@
     "assets/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "config:sync": "node scripts/sync-config.mjs",
+    "config:check": "node scripts/sync-config.mjs --check",
+    "typecheck": "npm run config:check && tsc --noEmit",
     "test": "vitest run"
   },
   "devDependencies": {

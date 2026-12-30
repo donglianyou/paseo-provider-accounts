@@ -1,0 +1,142 @@
+{
+  "service": {
+    "concurrency": 4,
+    "timeout": 120,
+    "rpm": 60
+  },
+  "workspace": "paseo-gateway",
+  "keyDays": [
+    7,
+    30,
+    90,
+    0
+  ],
+  "defaultDays": 30,
+  "tuning": {
+    "modelCache": {
+      "min": 0,
+      "max": 300,
+      "initial": 5
+    },
+    "peerCache": {
+      "min": 0,
+      "max": 600,
+      "initial": 15
+    },
+    "peerDeadline": {
+      "min": 250,
+      "max": 60000,
+      "initial": 4500
+    },
+    "catalogDeadline": {
+      "min": 250,
+      "max": 60000,
+      "initial": 10000
+    },
+    "bodyMiB": {
+      "min": 1,
+      "max": 32,
+      "initial": 4
+    }
+  },
+  "limits": {
+    "concurrency": {
+      "min": 1,
+      "initial": 32,
+      "max": 128
+    },
+    "timeout": {
+      "min": 5,
+      "initial": 600,
+      "max": 3600
+    },
+    "rpm": {
+      "min": 1,
+      "initial": 3000,
+      "max": 60000
+    },
+    "keys": {
+      "min": 1,
+      "initial": 64,
+      "max": 256
+    },
+    "hosts": {
+      "min": 1,
+      "initial": 12,
+      "max": 32
+    },
+    "models": {
+      "min": 1,
+      "initial": 2048,
+      "max": 8192
+    },
+    "origins": {
+      "min": 1,
+      "initial": 32,
+      "max": 128
+    }
+  },
+  "input": {
+    "originChars": 300,
+    "modelChars": 512,
+    "hostChars": 200,
+    "nameChars": 48,
+    "keyDays": 365,
+    "workspaceChars": 80,
+    "durationChoices": 12,
+    "rpcIdChars": 512,
+    "promptChars": 256000
+  },
+  "http": {
+    "maxConnections": {
+      "min": 1,
+      "initial": 128,
+      "max": 4096
+    },
+    "headersMs": {
+      "min": 1000,
+      "initial": 10000,
+      "max": 120000
+    },
+    "uploadMs": {
+      "min": 1000,
+      "initial": 30000,
+      "max": 600000
+    },
+    "headerKiB": {
+      "min": 4,
+      "initial": 16,
+      "max": 64
+    },
+    "idleGraceMs": {
+      "min": 0,
+      "initial": 10000,
+      "max": 120000
+    },
+    "preflightSeconds": {
+      "min": 0,
+      "initial": 600,
+      "max": 86400
+    }
+  },
+  "port": {
+    "min": 1024,
+    "max": 65535
+  },
+  "stream": {
+    "pendingChars": 1048576,
+    "highWaterBytes": 1048576
+  },
+  "pages": {
+    "models": {
+      "first": 12,
+      "more": 20
+    },
+    "grants": {
+      "first": 5,
+      "more": 15
+    },
+    "keyPreview": 3,
+    "hostPreview": 12
+  }
+}

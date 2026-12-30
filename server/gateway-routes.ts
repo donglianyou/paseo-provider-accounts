@@ -4,6 +4,8 @@ import type { ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { z } from "zod";
+import { stream as streamLimits } from "../shared/access-defaults.json";
+import { anthropic } from "../shared/provider-adapters.json";
 
 export class GatewayError extends Error {
   constructor(
@@ -71,7 +73,7 @@ function anthropicBody(input: Input) {
     messages: rows.filter((r) => r.role === "user" || r.role === "assistant"),
     system: system || undefined,
     stream: input.stream,
-    max_tokens: input.max_completion_tokens ?? input.max_tokens ?? 4096,
+    max_tokens: input.max_completion_tokens ?? input.max_tokens ?? anthropic.outputTokens,
     temperature: input.temperature,
     top_p: input.top_p,
     stop_sequences: typeof input.stop === "string" ? [input.stop] : input.stop,
@@ -88,7 +90,7 @@ async function upstream(
     "content-type": "application/json",
     accept: input.stream ? "text/event-stream" : "application/json",
   };
-  if (route.kind === "anthropic") headers["anthropic-version"] = "2023-06-01";
+  if (route.kind === "anthropic") headers["anthropic-version"] = anthropic.apiVersion;
   if (route.bearer) headers.authorization = "Bearer " + route.credential;
   else headers["x-api-key"] = route.credential;
   const response = await fetch(route.base + path, {
@@ -144,7 +146,7 @@ function streamHeaders(res: ServerResponse) {
 function chatOutput(model: string, res: ServerResponse) {
   const base = { id: "chatcmpl-" + randomUUID(), model, created: Math.floor(Date.now() / 1000) };
   function chunk(delta: Input, finish_reason: string | null = null) {
-    if (res.writableLength > 1024 * 1024) {
+    if (res.writableLength > streamLimits.highWaterBytes) {
       res.destroy();
       return;
     }
@@ -201,7 +203,7 @@ function agentOutput(model: string, res: ServerResponse, claude: boolean) {
   const usage = { input_tokens: 0, output_tokens: 0 };
   let sequence = 0;
   function event(type: string, fields: Input) {
-    if (res.writableLength > 1024 * 1024) {
+    if (res.writableLength > streamLimits.highWaterBytes) {
       res.destroy();
       return;
     }
@@ -324,7 +326,7 @@ async function translateAnthropic(
         return;
       }
     }
-    if (pending.length > 1024 * 1024) throw new GatewayError(502, "upstream_failed");
+    if (pending.length > streamLimits.pendingChars) throw new GatewayError(502, "upstream_failed");
   }
   throw new GatewayError(502, "incomplete_stream");
 }

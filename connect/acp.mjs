@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { editorOptions } from "./client-options.mjs";
+import metadata from "./extension/manifest.json" with { type: "json" };
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { transport, GatewayRequestError } from "./extension/transport.mjs";
@@ -11,12 +13,14 @@ function send(message) {
 }
 const result = (id, value) => send({ id, result: value });
 const fail = (id, code, message) => send({ id, error: { code, message } });
-const historyLimit = 256000;
+const options = editorOptions(process.env);
+const historyLimit = options.historyChars;
 let initialized = false;
 
 function client() {
   return transport({
-    url: process.env.PASEO_GATEWAY_URL || "http://127.0.0.1:8787",
+    url: options.url,
+    timeout: options.timeout,
     key: process.env.PASEO_GATEWAY_KEY,
     channel: "acp",
   });
@@ -66,7 +70,7 @@ async function prompt(id, sessionId, session, blocks) {
     if (controller.signal.aborted) return result(id, { stopReason: "cancelled" });
     session.history.push(current, { role: "assistant", content });
     while (
-      session.history.length > 24 ||
+      session.history.length > options.historyMessages ||
       session.history.reduce((sum, m) => sum + m.content.length, 0) > historyLimit
     )
       session.history.splice(0, 2);
@@ -79,12 +83,14 @@ async function prompt(id, sessionId, session, blocks) {
   }
 }
 async function newSession(id) {
-  const models = await client().models({ signal: lifetime.signal });
+  const models = await client().models({
+    signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(options.discovery)]),
+  });
   if (lifetime.signal.aborted) return;
   if (!models.length) return fail(id, -32000, "No models granted");
   const model = process.env.PASEO_GATEWAY_MODEL || models[0];
   if (!models.includes(model)) return fail(id, -32602, "Selected model unavailable");
-  if (sessions.size >= 32) return fail(id, -32000, "Close an existing session");
+  if (sessions.size >= options.maxSessions) return fail(id, -32000, "Close an existing session");
   const sessionId = randomUUID();
   const session = { model, models, history: [], active: null };
   sessions.set(sessionId, session);
@@ -108,7 +114,7 @@ async function handle(message) {
     initialized = true;
     return result(id, {
       protocolVersion: 1,
-      agentInfo: { name: "paseo-gateway", title: "Paseo", version: "1.6.0" },
+      agentInfo: { name: "paseo-gateway", title: "Paseo", version: metadata.version },
       agentCapabilities: {
         loadSession: false,
         promptCapabilities: { image: false, audio: false, embeddedContext: false },

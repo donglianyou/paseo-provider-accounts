@@ -1,4 +1,4 @@
-import { gatewayRoot, transport } from "./transport.mjs";
+import { gatewayRoot, transport, localUrl, defaults } from "./transport.mjs";
 
 const $ = (id) => document.getElementById(id);
 const desktop = window.paseoDesktop;
@@ -51,6 +51,7 @@ function loading(value) {
     "selection",
     "reset",
     "url",
+    "timeout",
     "key",
   ])
     $(id).disabled = value;
@@ -81,7 +82,7 @@ function populate(models) {
   showSetup(false);
   if (!models.length) notice("没有可用模型，请在工作台核对模型授权和密钥范围。");
 }
-async function extensionConnect(root, key, restore) {
+async function extensionConnect(root, key, restore, timeout) {
   const origin = new URL(root).origin;
   const allowed = restore
     ? await chrome.permissions.contains(permission(origin))
@@ -91,9 +92,9 @@ async function extensionConnect(root, key, restore) {
     return;
   }
   try {
-    const candidate = transport({ url: root, key, channel: "extension" });
-    const models = await candidate.models({ signal: AbortSignal.timeout(12000) });
-    if (!restore) await chrome.storage.session.set({ connection: { url: root, key } });
+    const candidate = transport({ url: root, key, channel: "extension", timeout });
+    const models = await candidate.models({ signal: AbortSignal.timeout(defaults.discoveryMs) });
+    if (!restore) await chrome.storage.session.set({ connection: { url: root, key, timeout } });
     if (savedOrigin && savedOrigin !== origin) await releaseOrigin(savedOrigin);
     savedOrigin = origin;
     client = candidate;
@@ -108,11 +109,12 @@ async function connect(url, key, restore = false) {
   notice();
   try {
     const root = gatewayRoot(url);
+    const timeout = Math.round($("timeout").valueAsNumber * 1000);
     let models;
     if (desktop) {
-      models = restore ? await invoke("models") : await invoke("connect", root, key);
+      models = restore ? await invoke("models") : await invoke("connect", root, key, timeout);
     } else {
-      models = await extensionConnect(root, key, restore);
+      models = await extensionConnect(root, key, restore, timeout);
       if (!models) return;
     }
     $("url").value = root;
@@ -136,7 +138,7 @@ $("refresh").addEventListener("click", async () => {
     populate(
       desktop
         ? await invoke("models")
-        : await client.models({ signal: AbortSignal.timeout(12000) }),
+        : await client.models({ signal: AbortSignal.timeout(defaults.discoveryMs) }),
     );
   } catch (error) {
     problem(error);
@@ -231,8 +233,11 @@ async function ask() {
       return;
     }
     if (!answer) throw Error();
-    history = [...messages, { role: "assistant", content: answer }].slice(-16);
-    while (history.reduce((n, m) => n + m.content.length, 0) > 200000) history.splice(0, 2);
+    history = [...messages, { role: "assistant", content: answer }].slice(
+      -defaults.historyMessages,
+    );
+    while (history.reduce((n, m) => n + m.content.length, 0) > defaults.historyChars)
+      history.splice(0, 2);
     if ($("prompt").value.trim() === text) $("prompt").value = "";
   } catch (error) {
     if (controller.signal.aborted) notice("已停止");
@@ -254,6 +259,10 @@ $("prompt").addEventListener("keydown", (event) => {
   }
 });
 async function start() {
+  $("url").value = localUrl;
+  $("timeout").max = String(defaults.limits.timerMs / 1000);
+  $("timeout").value = defaults.timeoutMs / 1000;
+  $("prompt").maxLength = defaults.inputChars;
   showSetup(true);
   if (desktop) {
     document.body.classList.add("desktop");
@@ -264,9 +273,12 @@ async function start() {
       if (!$("chat").hidden) $("prompt").focus();
     });
     const info = await invoke("info");
+    $("url").value = info.url;
+    $("timeout").value = info.timeout / 1000;
+    const unavailable = info.hotkey ? "快捷键不可用，可从任务栏打开" : "已关闭全局快捷键";
     $("shortcut").textContent = info.registered
-      ? "Ctrl / ⌘ + Shift + Space 唤起"
-      : "快捷键被占用，仍可从任务栏打开";
+      ? info.hotkey.replace("CommandOrControl", "Ctrl / ⌘").split("+").join(" + ") + " 唤起"
+      : unavailable;
     if (!info.registered) $("mode").textContent = "Esc 最小化";
     if (info.models) {
       $("url").value = info.url;
@@ -277,7 +289,10 @@ async function start() {
     $("hint").textContent = "在工作台创建「浏览器扩展」密钥，仅可使用直连模型。";
     $("extension").hidden = false;
     $("selection").hidden = false;
-    $("shortcut").textContent = "Ctrl / ⌘ + Shift + Y";
+    const commands = await chrome.commands.getAll();
+    $("shortcut").textContent =
+      commands.find((command) => command.name === "_execute_action")?.shortcut ||
+      "在浏览器中设置快捷键";
     $("mode").textContent = "选中文本需手动发送";
     $("origin").textContent = location.origin;
     $("origin").addEventListener("click", () => copy(location.origin));
@@ -286,7 +301,8 @@ async function start() {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
         const [result] = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          func: () => window.getSelection()?.toString().slice(0, 60000),
+          args: [defaults.inputChars],
+          func: (limit) => window.getSelection()?.toString().slice(0, limit),
         });
         if (!result.result) {
           notice("请先在网页中选择一段文字。");
@@ -304,6 +320,7 @@ async function start() {
       savedOrigin = new URL(connection.url).origin;
       $("forget").hidden = false;
       $("url").value = connection.url;
+      $("timeout").value = (connection.timeout ?? defaults.timeoutMs) / 1000;
       await connect(connection.url, connection.key, true);
     }
   }

@@ -1,3 +1,4 @@
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import os from "node:os";
@@ -12,29 +13,16 @@ import { syncMiniMaxAuthFromSource } from "./domestic-launcher.mjs";
 import { getQuotaJson } from "./quota-http";
 
 type Region = "cn" | "global";
-const regions = {
-  cn: {
-    api: "https://api.minimaxi.com",
-    agentApi: "https://agent.minimaxi.com",
-    oauthQuota: "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains?business=Agent&device_platform=mcode",
-    usage: "https://platform.minimaxi.com/user-center/payment/token-plan",
-  },
-  global: {
-    api: "https://api.minimax.io",
-    agentApi: "https://agent.minimax.io",
-    oauthQuota: "https://platform.minimax.io/v1/api/openplatform/coding_plan/remains?business=Agent&device_platform=mcode",
-    usage: "https://platform.minimax.io/user-center/payment/token-plan",
-  },
-};
+const regions = { cn: vendorEndpoints.minimax.cn, global: vendorEndpoints.minimax.global };
 const officialOrigins = new Map<string, Region>([
   [regions.cn.api, "cn"],
   [regions.global.api, "global"],
-  ["https://agent.minimax.cn", "cn"],
-  ["https://agent.minimaxi.com", "cn"],
-  ["https://www.minimaxi.com", "cn"],
-  ["https://platform.minimaxi.com", "cn"],
-  ["https://agent.minimax.io", "global"],
-  ["https://platform.minimax.io", "global"],
+  [vendorEndpoints.minimax.chinaAgent, "cn"],
+  [vendorEndpoints.minimax.cn.agentApi, "cn"],
+  [vendorEndpoints.minimax.web, "cn"],
+  [vendorEndpoints.minimax.platformCn, "cn"],
+  [vendorEndpoints.minimax.global.agentApi, "global"],
+  [vendorEndpoints.minimax.platform, "global"],
 ]);
 const configSchema = z.object({
   defaultModel: z.string().optional(),

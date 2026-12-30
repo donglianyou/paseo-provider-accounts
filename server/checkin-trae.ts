@@ -1,3 +1,4 @@
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { executeTraeDesktop } from "./remote-checkin.mjs";
 import { isTraeBusy } from "../shared/checkin-schedule";
 import { createDecipheriv, createHash, timingSafeEqual } from "node:crypto";
@@ -28,7 +29,7 @@ import {
   type Row,
 } from "./checkin-utils";
 
-const TRAE_CN_API_ORIGIN = "https://api.trae.cn";
+const TRAE_CN_API_ORIGIN = vendorEndpoints.trae.api;
 const TRAE_HEADER_LEN = 6;
 const TRAE_KEY_LEN = 32;
 const TRAE_SHA512_LEN = 64;

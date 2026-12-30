@@ -73,6 +73,7 @@ describe("buildRuntimeBundle", () => {
       typeof buildRuntimeBundle
     >[0];
     let child: ChildProcessWithoutNullStreams | undefined;
+    let closed = Promise.resolve();
     let stdout = "";
     try {
       await ensureLocalStandaloneRuntime(paseo, { paseoHome: tmpHome });
@@ -106,6 +107,10 @@ describe("buildRuntimeBundle", () => {
                     cwd: tmpHome,
                     env: { ...process.env, PASEO_HOME: tmpHome },
                   });
+                  const processToClose = child;
+                  closed = new Promise<void>((resolve) => {
+                    processToClose.once("close", () => resolve());
+                  });
                   child.stdout.on("data", (chunk) => {
                     stdout += String(chunk);
                   });
@@ -131,6 +136,8 @@ describe("buildRuntimeBundle", () => {
       expect(child?.killed).toBe(true);
     } finally {
       child?.kill();
+      // Windows holds the test directory until the child has released its cwd.
+      await closed;
       await rm(tmpHome, { recursive: true, force: true });
     }
   });

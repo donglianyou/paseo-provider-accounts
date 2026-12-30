@@ -1,3 +1,4 @@
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { createDecipheriv } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -387,7 +388,7 @@ export async function executeQoderCheckin(
   const reused = reuseDedupRecord(ctx, kind, dedupKey);
   if (reused) return reused;
 
-  const origin = isCn ? "https://openapi.qoder.com.cn" : "https://openapi.qoder.sh";
+  const origin = isCn ? vendorEndpoints.qoder.apiCn : vendorEndpoints.qoder.api;
   const platform = resolvePlatform(ctx.deps);
   const headers: Record<string, string> = {
     Authorization: `Bearer ${creds.token}`,

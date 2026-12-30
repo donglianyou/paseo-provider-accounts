@@ -1,3 +1,5 @@
+import { launcherConfig } from "./runtime-config.generated.mjs";
+import { windowsPaseoBins, windowsPaseoRoots } from "./installation-paths.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -24,9 +26,15 @@ const npm = existsSync(siblingNpx) ? siblingNpx : win ? "npx.cmd" : "npx";
 const siblingNpm = path.join(path.dirname(process.execPath), win ? "npm.cmd" : "npm");
 const npmCli = existsSync(siblingNpm) ? siblingNpm : win ? "npm.cmd" : "npm";
 
-export const MINIMAX_RUNTIME_VERSION = "0.8.4";
+const { packages, install } = launcherConfig;
+const miniMax = packages["minimax-code"];
+const cliSegments = [...miniMax.name.split("/"), miniMax.portable.entry];
+function packageSpec(id) {
+  return packages[id].name + "@" + packages[id].version;
+}
+export const MINIMAX_RUNTIME_VERSION = miniMax.version;
 export const supportsActions = true;
-export const supportedPresets = ["trae", "workbuddy", "minimax-code", "zcode", "qoder", "qoder-cn"];
+export const supportedPresets = launcherConfig.managedPresets;
 
 const MINIMAX_CLIENT_ID = "mcode-public";
 const MINIMAX_BUILD_ENV = "prod";
@@ -406,7 +414,7 @@ function configure(bin, args, label, useShell = win) {
     windowsHide: true,
     stdio: "ignore",
     shell: useShell,
-    timeout: 30000,
+    timeout: install.configureMs,
   });
   if (result.status !== 0) throw new Error(label);
 }
@@ -424,16 +432,14 @@ function compareSemverDesc(a, b) {
   return 0;
 }
 
-function findCachedMiniMaxCli({ minMajor = 0, minMinor = 8 } = {}) {
+function findCachedMiniMaxCli(minMinor = miniMax.minimumCachedMinor) {
   const abi = String(process.versions.modules || "");
   const root = path.join(home, ".paseo-provider-accounts", "minimax-code");
   const exactCli = path.join(
     root,
     `runtime-${MINIMAX_RUNTIME_VERSION}${abi ? `-abi${abi}` : ""}`,
     "node_modules",
-    "@minimax-ai",
-    "code",
-    "cli.js",
+    ...cliSegments,
   );
   if (existsSync(exactCli)) return exactCli;
 
@@ -444,10 +450,10 @@ function findCachedMiniMaxCli({ minMajor = 0, minMinor = 8 } = {}) {
         const abiMatch = /-abi(\d+)(?:$|-)/i.exec(entry);
         if (abiMatch && abi && abiMatch[1] !== abi) continue;
         if (requireAbiMatch && abi && !abiMatch) continue;
-        const cliPath = path.join(baseDir, entry, "node_modules", "@minimax-ai", "code", "cli.js");
+        const cliPath = path.join(baseDir, entry, "node_modules", ...cliSegments);
         if (!existsSync(cliPath)) continue;
         const ver = parseSemverTuple(entry) ?? [0, 0, 0];
-        if (ver[0] > minMajor || (ver[0] === minMajor && ver[1] >= minMinor)) {
+        if (ver[0] > 0 || ver[1] >= minMinor) {
           candidates.push({ ver, cliPath });
         }
       }
@@ -463,18 +469,18 @@ function findCachedMiniMaxCli({ minMajor = 0, minMinor = 8 } = {}) {
 }
 
 async function ensureManagedMiniMaxCli() {
-  const existing = findCachedMiniMaxCli({ minMajor: 0, minMinor: 8 });
+  const existing = findCachedMiniMaxCli();
   if (existing) return existing;
 
   const abi = String(process.versions.modules || "");
   const runtimeTag = `runtime-${MINIMAX_RUNTIME_VERSION}${abi ? `-abi${abi}` : ""}`;
   const root = path.join(home, ".paseo-provider-accounts", "minimax-code");
   const targetDir = path.join(root, runtimeTag);
-  const cliPath = path.join(targetDir, "node_modules", "@minimax-ai", "code", "cli.js");
+  const cliPath = path.join(targetDir, "node_modules", ...cliSegments);
   const lockPath = path.join(root, `${runtimeTag}.lock`);
   mkdirSync(root, { recursive: true, mode: 0o700 });
 
-  const deadline = Date.now() + 300_000;
+  const deadline = Date.now() + install.timeoutMs;
   let lastError = null;
   while (Date.now() < deadline) {
     if (existsSync(cliPath)) return cliPath;
@@ -485,14 +491,14 @@ async function ensureManagedMiniMaxCli() {
     } catch (err) {
       if (err && err.code === "EEXIST") {
         try {
-          if (Date.now() - statSync(lockPath).mtimeMs > 360_000) {
+          if (Date.now() - statSync(lockPath).mtimeMs > install.staleLockMs) {
             rmSync(lockPath, { force: true });
             continue;
           }
         } catch {
           continue;
         }
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        await new Promise((resolve) => setTimeout(resolve, install.lockRetryMs));
         continue;
       }
       lastError = err;
@@ -508,7 +514,7 @@ async function ensureManagedMiniMaxCli() {
         "--no-save",
         "--no-audit",
         "--no-fund",
-        `@minimax-ai/code@${MINIMAX_RUNTIME_VERSION}`,
+        packageSpec("minimax-code"),
       ];
       const useShell = win;
       const run = spawnSync(useShell ? quoteWindowsBinary(npmCli) : npmCli, installArgs, {
@@ -516,11 +522,11 @@ async function ensureManagedMiniMaxCli() {
         windowsHide: true,
         stdio: ["ignore", 2, 2],
         shell: useShell,
-        timeout: 300_000,
+        timeout: install.timeoutMs,
       });
-      const stagedCli = path.join(stage, "node_modules", "@minimax-ai", "code", "cli.js");
+      const stagedCli = path.join(stage, "node_modules", ...cliSegments);
       if (run.status !== 0 || !existsSync(stagedCli)) {
-        throw new Error(`Could not install @minimax-ai/code@${MINIMAX_RUNTIME_VERSION}.`);
+        throw new Error(`Could not install ${packageSpec("minimax-code")}.`);
       }
       try {
         renameSync(stage, targetDir);
@@ -545,9 +551,9 @@ async function ensureManagedMiniMaxCli() {
   }
 
   // Last-resort fallback to any previously installed older runtime (e.g. offline host).
-  const legacyCli = findCachedMiniMaxCli({ minMajor: 0, minMinor: 0 });
+  const legacyCli = findCachedMiniMaxCli(0);
   if (legacyCli) return legacyCli;
-  throw lastError ?? new Error(`Timed out installing @minimax-ai/code@${MINIMAX_RUNTIME_VERSION}.`);
+  throw lastError ?? new Error(`Timed out installing ${packageSpec("minimax-code")}.`);
 }
 
 export async function resolveMiniMaxInvocation() {
@@ -557,17 +563,7 @@ export async function resolveMiniMaxInvocation() {
     ...(process.env.PATH ?? "").split(path.delimiter).filter(Boolean),
     ...(win
       ? [
-          path.join(
-            process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"),
-            "Dongliyun",
-            "Paseo",
-            "npm-global",
-          ),
-          path.join(
-            process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"),
-            "Paseo",
-            "npm-global",
-          ),
+          ...windowsPaseoBins(),
           path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "npm"),
         ]
       : [
@@ -594,29 +590,6 @@ function isRegularFile(candidate) {
   } catch {
     return false;
   }
-}
-
-function collectWindowsPaseoRoots(localAppData, p) {
-  const roots = [];
-  const seen = new Set();
-  const add = (dir) => {
-    const key = dir.toLowerCase();
-    if (!dir || seen.has(key)) return;
-    seen.add(key);
-    roots.push(dir);
-  };
-  add(p.join(localAppData, "Dongliyun", "Paseo"));
-  add(p.join(localAppData, "Paseo"));
-  try {
-    for (const entry of readdirSync(localAppData, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const candidate = p.join(localAppData, entry.name, "Paseo");
-      if (existsSync(candidate)) add(candidate);
-    }
-  } catch {
-    // Ignore unreadable LOCALAPPDATA directory.
-  }
-  return roots;
 }
 
 export function resolveQoderInvocation(
@@ -666,9 +639,8 @@ export function resolveQoderInvocation(
   let providerDirs = [];
   let primaryDirs = [];
   if (isWin) {
-    const localApp = env.LOCALAPPDATA || p.join(homeDir, "AppData", "Local");
     const roamingNpm = p.join(env.APPDATA || p.join(homeDir, "AppData", "Roaming"), "npm");
-    const vendorRoots = collectWindowsPaseoRoots(localApp, p);
+    const vendorRoots = windowsPaseoRoots(homeDir,env);
     providerDirs = dedupeDirs(
       vendorRoots.flatMap((root) =>
         isCn
@@ -750,7 +722,7 @@ export function resolveQoderInvocation(
     bin: npmBin,
     prefix: [
       "-y",
-      `--package=${isCn ? "@qodercn-ai/qoderclicn@latest" : "@qoder-ai/qodercli@latest"}`,
+      `--package=${packageSpec(isCn ? "qoder-cn" : "qoder")}`,
       isCn ? "qoderclicn" : "qodercli",
     ],
     useShell: isWin,
@@ -810,19 +782,7 @@ export async function launch(preset, action = "acp") {
     const candidates = win
       ? [
           ...pathDirs.map((dir) => path.join(dir, "codebuddy.cmd")),
-          path.join(
-            process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"),
-            "Dongliyun",
-            "Paseo",
-            "npm-global",
-            "codebuddy.cmd",
-          ),
-          path.join(
-            process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"),
-            "Paseo",
-            "npm-global",
-            "codebuddy.cmd",
-          ),
+          ...windowsPaseoBins().map((dir) => path.join(dir, "codebuddy.cmd")),
           path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "npm", "codebuddy.cmd"),
         ]
       : [
@@ -835,7 +795,7 @@ export async function launch(preset, action = "acp") {
     bin = firstInstalled(candidates, npm);
     args =
       bin === npm
-        ? ["-y", "--package=@tencent-ai/codebuddy-code@2.185.0", "codebuddy", "--acp"]
+        ? ["-y", "--package=" + packageSpec("workbuddy"), "codebuddy", "--acp"]
         : ["--acp"];
   } else if (preset === "minimax-code") {
     const rawDataDir = (process.env.MINIMAX_DATA_DIR || "").trim();
@@ -897,7 +857,7 @@ export async function launch(preset, action = "acp") {
       ...(process.env.PATH ?? "").split(path.delimiter).filter(Boolean),
       ...(win
         ? [
-            path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Dongliyun", "Paseo", "npm-global"),
+            ...windowsPaseoBins(),
             path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "npm"),
           ]
         : [
@@ -908,7 +868,7 @@ export async function launch(preset, action = "acp") {
           ]),
     ];
     bin = firstInstalled(directories.flatMap((dir) => names.map((name) => path.join(dir, name))), npm);
-    args = bin === npm ? ["-y", "zcode-acp-server@0.88.1", "server"] : ["server"];
+    args = bin === npm ? ["-y", packageSpec("zcode"), "server"] : ["server"];
   } else {
     throw new Error("Unknown ACP preset.");
   }

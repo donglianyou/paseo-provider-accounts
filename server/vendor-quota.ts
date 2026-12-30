@@ -1,3 +1,4 @@
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -14,11 +15,11 @@ import {
 } from "./accounts";
 import { getQuotaJson } from "./quota-http";
 
-const claudePage = "https://claude.ai/settings/usage";
-const consolePage = "https://platform.claude.com/usage";
-const googlePage = "https://antigravity.google/docs/cli/commands/usage";
-const studioPage = "https://aistudio.google.com/rate-limit";
-const claudeEndpoint = "https://api.anthropic.com/api/oauth/usage";
+const claudePage = vendorEndpoints.anthropic.usage;
+const consolePage = vendorEndpoints.anthropic.console;
+const googlePage = vendorEndpoints.google.usage;
+const studioPage = vendorEndpoints.google.studio;
+const claudeEndpoint = vendorEndpoints.anthropic.api + "/api/oauth/usage";
 interface Window {
   label: string;
   remainingPct: number;

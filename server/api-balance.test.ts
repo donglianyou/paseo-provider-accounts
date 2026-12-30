@@ -8,6 +8,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { AccountQuotaResultSchema, isAccountQuotaEligible } from "../shared/contracts";
 import { readAccountQuota } from "./account-quota";
 import { readApiBalance, readRelayAccountQuota } from "./api-balance";
+import { billingTarget } from "../shared/billing";
 import { getQuotaJson } from "./quota-http";
 import { inspectDeepSeekHarness } from "./deepseek-account";
 
@@ -17,6 +18,21 @@ const reply = (body: unknown, code = 200) =>
   vi.fn().mockResolvedValue({ ok: code === 200, status: code, json: async () => body });
 
 describe("account balances", () => {
+  test("trusted billing profiles match only the configured origin, path and credential type", () => {
+    expect(billingTarget("https://api.kimi.ai/coding/v1", "fixture")).toMatchObject({
+      kind: "kimi",
+      endpoint: "https://api.kimi.ai/coding/v1/usages",
+    });
+    expect(billingTarget("https://api.kimi.ai/coding-extra", "fixture")).toBeNull();
+    expect(billingTarget("https://api.kimi.ai.example.org/coding", "fixture")).toBeNull();
+    expect(billingTarget("https://api.moonshot.cn:8443", "fixture")).toBeNull();
+    expect(billingTarget("https://api.minimax.io", "fixture")).toBeNull();
+    expect(billingTarget("https://api.minimax.io", "sk-cp-test")?.kind).toBe("minimax");
+    expect(billingTarget("https://api.siliconflow.com/v1", "fixture")).toMatchObject({
+      currency: "USD",
+    });
+  });
+
   test("looks up the selected card inside the daemon and only returns its balance", async () => {
     const get = reply({
       is_available: false,

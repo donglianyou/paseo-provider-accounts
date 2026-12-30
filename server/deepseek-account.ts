@@ -1,3 +1,4 @@
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { stat, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -42,6 +43,6 @@ export async function inspectDeepSeekHarness(
   if (!apiKey) return null;
   return {
     apiKey,
-    baseUrl: env.DEEPSEEK_BASE_URL || settings.DEEPSEEK_BASE_URL || "https://api.deepseek.com",
+    baseUrl: env.DEEPSEEK_BASE_URL || settings.DEEPSEEK_BASE_URL || vendorEndpoints.deepseek.api,
   };
 }

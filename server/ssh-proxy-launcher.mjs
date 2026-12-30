@@ -1,3 +1,4 @@
+import vendorEndpoints from "./runtime-config.generated.mjs";
 import { ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
 export { ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
 import { execFile, spawn } from "node:child_process";
@@ -1148,10 +1149,10 @@ export async function discoverAndSaveSshRoute(sourceServerId, options = {}) {
 export function canReachUpstreamDirectly(agentKind, timeoutMs = 3_000) {
   const urlString =
     agentKind === "claude"
-      ? "https://api.anthropic.com/"
+      ? vendorEndpoints.anthropic.api + "/"
       : agentKind === "codex"
-        ? "https://api.openai.com/"
-        : "https://accounts.google.com/generate_204";
+        ? vendorEndpoints.openai.api + "/"
+        : vendorEndpoints.google.connectivity;
   return new Promise((resolve) => {
     let settled = false;
     const done = (ok) => {

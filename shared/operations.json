@@ -1,0 +1,55 @@
+{
+  "checkin": {
+    "schedule": "10:05",
+    "timezone": "Asia/Shanghai",
+    "retryMinutes": 60,
+    "confirmationMinutes": 5,
+    "manualMinutes": 15
+  },
+  "login": {
+    "outputChars": 4000,
+    "retentionMinutes": 10,
+    "submitWaitMs": 2500,
+    "remoteReadyMs": 12000,
+    "quickProbeMs": 1200,
+    "remoteCommandMs": 20000
+  },
+  "timers": {
+    "modelMinutes": {
+      "env": "PASEO_ACCOUNTS_MODEL_INTERVAL_MIN",
+      "min": 5,
+      "initial": 300,
+      "max": 10080
+    },
+    "startupMs": {
+      "env": "PASEO_ACCOUNTS_STARTUP_MS",
+      "min": 1000,
+      "initial": 15000,
+      "max": 300000
+    },
+    "checkinMinutes": {
+      "env": "PASEO_ACCOUNTS_CHECKIN_INTERVAL_MIN",
+      "min": 1,
+      "initial": 5,
+      "max": 60
+    },
+    "staggerMs": {
+      "env": "PASEO_ACCOUNTS_CHECKIN_STAGGER_MS",
+      "min": 0,
+      "initial": 4000,
+      "max": 30000
+    },
+    "resetMinutes": {
+      "env": "PASEO_ACCOUNTS_RESET_INTERVAL_MIN",
+      "min": 1,
+      "initial": 5,
+      "max": 1440
+    },
+    "loginMinutes": {
+      "env": "PASEO_ACCOUNTS_LOGIN_TIMEOUT_MIN",
+      "min": 1,
+      "initial": 5,
+      "max": 30
+    }
+  }
+}

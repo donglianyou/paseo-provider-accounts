@@ -1,0 +1,146 @@
+{
+  "direct": {
+    "codex-official": {
+      "protocol": "openai",
+      "auth": "bearer",
+      "upstream": "openai"
+    },
+    "codex-relay": {
+      "protocol": "openai",
+      "auth": "bearer"
+    },
+    "claude-official": {
+      "protocol": "anthropic",
+      "auth": "anthropic",
+      "upstream": "anthropic"
+    },
+    "claude-relay": {
+      "protocol": "anthropic",
+      "auth": "anthropic"
+    }
+  },
+  "agentModes": {
+    "codex": "read-only",
+    "claude": "plan"
+  },
+  "endpoints": [
+    [
+      "ANTHROPIC_BASE_URL",
+      "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_API_KEY"
+    ],
+    [
+      "OPENAI_BASE_URL",
+      "OPENAI_API_KEY"
+    ],
+    [
+      "GEMINI_BASE_URL",
+      "GEMINI_API_KEY",
+      "GOOGLE_API_KEY"
+    ],
+    [
+      "DEEPSEEK_BASE_URL",
+      "DEEPSEEK_API_KEY"
+    ],
+    [
+      "KIMI_BASE_URL",
+      "KIMI_API_KEY"
+    ],
+    [
+      "CODEBUDDY_BASE_URL",
+      "CODEBUDDY_API_KEY"
+    ],
+    [
+      "BASE_URL",
+      "API_KEY"
+    ]
+  ],
+  "anthropic": {
+    "apiVersion": "2023-06-01",
+    "outputTokens": 4096
+  },
+  "quotaUnitsPerUsd": 500000,
+  "billing": [
+    {
+      "kind": "zhipu",
+      "api": "zhipu.apiCn",
+      "usage": "zhipu.usageCn",
+      "region": "cn"
+    },
+    {
+      "kind": "zhipu",
+      "api": "zhipu.api",
+      "usage": "zhipu.usage",
+      "region": "intl"
+    },
+    {
+      "kind": "minimax",
+      "api": "minimax.cn.api",
+      "usage": "minimax.cn.usage",
+      "path": "/v1/token_plan/remains",
+      "keyPrefix": "sk-cp-"
+    },
+    {
+      "kind": "minimax",
+      "api": "minimax.global.api",
+      "usage": "minimax.global.usage",
+      "path": "/v1/token_plan/remains",
+      "keyPrefix": "sk-cp-"
+    },
+    {
+      "kind": "kimi",
+      "api": "kimi.api",
+      "usage": "kimi.usage",
+      "path": "/coding/v1/usages",
+      "basePath": "/coding"
+    },
+    {
+      "kind": "kimi",
+      "api": "kimi.apiAi",
+      "usage": "kimi.usage",
+      "path": "/coding/v1/usages",
+      "basePath": "/coding"
+    },
+    {
+      "kind": "deepseek",
+      "api": "deepseek.api",
+      "usage": "deepseek.usage",
+      "path": "/user/balance"
+    },
+    {
+      "kind": "moonshot",
+      "api": "moonshot.api",
+      "usage": "kimi.account",
+      "path": "/v1/users/me/balance",
+      "currency": "CNY"
+    },
+    {
+      "kind": "moonshot",
+      "api": "moonshot.apiGlobal",
+      "usage": "kimi.accountAi",
+      "path": "/v1/users/me/balance",
+      "currency": "USD"
+    },
+    {
+      "kind": "openrouter",
+      "api": "openrouter.api",
+      "usage": "openrouter.usage",
+      "path": "/api/v1/credits",
+      "currency": "USD"
+    },
+    {
+      "kind": "siliconflow",
+      "api": "siliconflow.api",
+      "usage": "siliconflow.cloudCn",
+      "path": "/v1/user/info",
+      "currency": "CNY"
+    },
+    {
+      "kind": "siliconflow",
+      "api": "siliconflow.apiGlobal",
+      "usage": "siliconflow.cloud",
+      "path": "/v1/user/info",
+      "currency": "USD"
+    }
+  ]
+}

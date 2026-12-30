@@ -1,3 +1,5 @@
+import { billingTarget } from "../shared/billing";
+import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import {
   AccountQuotaResultSchema,
@@ -80,46 +82,20 @@ function readRelayBaseUrl(env: Record<string, string>, account: ManagedAccount):
     env.API_BASE_URL?.trim() ||
     null;
   if (explicit) return explicit;
-  if (env.DEEPSEEK_API_KEY?.trim()) return "https://api.deepseek.com";
-  if (env.Z_AI_API_KEY?.trim() || env.ZAI_API_KEY?.trim()) return "https://api.z.ai";
+  if (env.DEEPSEEK_API_KEY?.trim()) return vendorEndpoints.deepseek.api;
+  if (env.Z_AI_API_KEY?.trim() || env.ZAI_API_KEY?.trim()) return vendorEndpoints.zhipu.api;
   if (env.BIGMODEL_API_KEY?.trim() || env.ZHIPU_API_KEY?.trim() || env.ZHIPUAI_API_KEY?.trim()) {
-    return "https://open.bigmodel.cn";
+    return vendorEndpoints.zhipu.apiCn;
   }
-  if (env.MOONSHOT_API_KEY?.trim()) return "https://api.moonshot.cn";
-  if (env.OPENROUTER_API_KEY?.trim()) return "https://openrouter.ai";
-  if (env.SILICONFLOW_API_KEY?.trim()) return "https://api.siliconflow.cn";
-  if (env.KIMI_API_KEY?.trim() || env.KIMI_TOKEN?.trim()) return "https://api.kimi.com/coding/v1";
+  if (env.MOONSHOT_API_KEY?.trim()) return vendorEndpoints.moonshot.api;
+  if (env.OPENROUTER_API_KEY?.trim()) return vendorEndpoints.openrouter.api;
+  if (env.SILICONFLOW_API_KEY?.trim()) return vendorEndpoints.siliconflow.api;
+  if (env.KIMI_API_KEY?.trim() || env.KIMI_TOKEN?.trim()) return vendorEndpoints.kimi.api;
   return null;
 }
 
 function isKnownBillingOrigin(baseUrl: string | null, apiKey: string | null): boolean {
-  if (!baseUrl || !apiKey) return false;
-  try {
-    const url = new URL(baseUrl);
-    if (url.protocol !== "https:" || url.port || url.username || url.password) return false;
-    const host = url.hostname.toLowerCase();
-    if (
-      host === "api.deepseek.com" ||
-      host === "api.moonshot.cn" ||
-      host === "api.moonshot.ai" ||
-      host === "openrouter.ai" ||
-      host === "api.siliconflow.cn" ||
-      host === "api.siliconflow.com" ||
-      host === "open.bigmodel.cn" ||
-      host === "api.z.ai"
-    ) {
-      return true;
-    }
-    if ((host === "api.minimaxi.com" || host === "api.minimax.io") && apiKey.startsWith("sk-cp-")) {
-      return true;
-    }
-    if ((host === "api.kimi.com" || host === "api.kimi.ai") && /^\/coding(?:\/|$)/.test(url.pathname)) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
+  return billingTarget(baseUrl, apiKey) !== null;
 }
 
 function isLoopbackProxy(proxyUrl: string | null): boolean {

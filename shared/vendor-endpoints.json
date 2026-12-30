@@ -1,0 +1,97 @@
+{
+  "openai": {
+    "api": "https://api.openai.com",
+    "billing": "https://platform.openai.com/settings/organization/billing/overview",
+    "subscriptions": "https://chatgpt.com/backend-api/subscriptions",
+    "accountCheck": "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27",
+    "wham": "https://chatgpt.com/backend-api/wham/"
+  },
+  "anthropic": {
+    "api": "https://api.anthropic.com",
+    "usage": "https://claude.ai/settings/usage",
+    "console": "https://platform.claude.com/usage"
+  },
+  "google": {
+    "connectivity": "https://accounts.google.com/generate_204",
+    "studio": "https://aistudio.google.com/rate-limit",
+    "usage": "https://antigravity.google/docs/cli/commands/usage"
+  },
+  "qoder": {
+    "api": "https://openapi.qoder.sh",
+    "apiCn": "https://openapi.qoder.com.cn",
+    "docs": "https://docs.qoder.com/cli/usage",
+    "docsCn": "https://docs.qoder.cn/cli/usage",
+    "integrations": "https://qoder.com/account/integrations",
+    "integrationsCn": "https://qoder.cn/account/integrations",
+    "legacyInstall": "https://qoder.com"
+  },
+  "minimax": {
+    "cn": {
+      "api": "https://api.minimaxi.com",
+      "agentApi": "https://agent.minimaxi.com",
+      "oauthQuota": "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains?business=Agent&device_platform=mcode",
+      "usage": "https://platform.minimaxi.com/user-center/payment/token-plan"
+    },
+    "global": {
+      "api": "https://api.minimax.io",
+      "agentApi": "https://agent.minimax.io",
+      "oauthQuota": "https://platform.minimax.io/v1/api/openplatform/coding_plan/remains?business=Agent&device_platform=mcode",
+      "usage": "https://platform.minimax.io/user-center/payment/token-plan"
+    },
+    "chinaAgent": "https://agent.minimax.cn",
+    "web": "https://www.minimaxi.com",
+    "platform": "https://platform.minimax.io",
+    "platformCn": "https://platform.minimaxi.com"
+  },
+  "codebuddy": {
+    "origin": "https://www.codebuddy.cn",
+    "workbuddy": "https://www.workbuddy.cn",
+    "usage": "https://www.codebuddy.cn/profile/plan",
+    "usageGlobal": "https://www.codebuddy.ai/profile/plan",
+    "workbuddyUsage": "https://www.workbuddy.cn/docs/workbuddy/Usage",
+    "enterprise": "https://www.codebuddy.cn/billing/meter/get-enterprise-user-usage",
+    "personal": "https://www.codebuddy.cn/billing/meter/get-user-resource-summary"
+  },
+  "kimi": {
+    "auth": "https://auth.kimi.ai",
+    "coding": "https://api.kimi.com/coding",
+    "codingAi": "https://api.kimi.ai/coding",
+    "api": "https://api.kimi.com/coding/v1",
+    "apiAi": "https://api.kimi.ai/coding/v1",
+    "account": "https://platform.kimi.com/console/account",
+    "accountAi": "https://platform.kimi.ai/console/account",
+    "usage": "https://www.kimi.com/code/console"
+  },
+  "zhipu": {
+    "api": "https://api.z.ai",
+    "apiCn": "https://open.bigmodel.cn",
+    "usage": "https://z.ai/manage-apikey/subscription",
+    "usageCn": "https://bigmodel.cn/usercenter/glm-coding/usage",
+    "subscriptions": "https://api.z.ai/api/biz/subscription/list"
+  },
+  "trae": {
+    "api": "https://api.trae.cn",
+    "web": "https://www.trae.cn"
+  },
+  "deepseek": {
+    "api": "https://api.deepseek.com",
+    "usage": "https://platform.deepseek.com/usage"
+  },
+  "openrouter": {
+    "api": "https://openrouter.ai",
+    "usage": "https://openrouter.ai/settings/credits"
+  },
+  "moonshot": {
+    "api": "https://api.moonshot.cn",
+    "apiGlobal": "https://api.moonshot.ai"
+  },
+  "siliconflow": {
+    "api": "https://api.siliconflow.cn",
+    "cloud": "https://cloud.siliconflow.com/account/ak",
+    "cloudCn": "https://cloud.siliconflow.cn/account/ak",
+    "apiGlobal": "https://api.siliconflow.com"
+  },
+  "qwen": {
+    "usage": "https://bailian.console.aliyun.com/cn-beijing/subscription/coding-plan"
+  }
+}

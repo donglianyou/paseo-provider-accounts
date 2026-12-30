@@ -92,15 +92,15 @@ export default function contribute(server: PluginServerContext) {
   let gatewayPaseo: PluginHandlerContext["paseo"] | undefined;
   const gateway = new Gateway(
     join(home, "plugin-data", "provider-accounts", "gateway.json"),
-    async (models) => {
+    async (models, options) => {
       if (!gatewayPaseo) await requestCheckinContext(home);
       if (!gatewayPaseo) throw Error("Host unavailable");
-      return gatewayCatalog(gatewayPaseo, models);
+      return gatewayCatalog(gatewayPaseo, models, options);
     },
-    async (hosts) => {
+    async (hosts, options) => {
       if (!gatewayPaseo) await requestCheckinContext(home);
       if (!gatewayPaseo) throw Error("Host unavailable");
-      return peerCatalog(gatewayPaseo, hosts);
+      return peerCatalog(gatewayPaseo, hosts, options);
     },
   );
   void gateway.start();
@@ -143,9 +143,9 @@ export default function contribute(server: PluginServerContext) {
   checkinManager.start(startupPaseo);
   resets.start(startupPaseo);
   server.handle(resetCardsRpc, (input) => runReset(input));
-  server.handle(resetScheduleRpc, (input, { paseo }) => {
+  server.handle(resetScheduleRpc, async (input, { paseo }) => {
     resets.start(paseo);
-    return resets.settings(input);
+    return { ...(await resets.settings(input)), intervalMinutes: resets.intervalMinutes };
   });
 
   // Guard sessions against unsupported client-remembered `service_tier: "flex"` on ChatGPT OAuth Codex

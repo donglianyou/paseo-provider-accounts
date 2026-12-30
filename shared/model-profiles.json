@@ -1,0 +1,284 @@
+{
+  "profiles": {
+    "none": [],
+    "ANTIGRAVITY_THINKING_HIGH_DEFAULT": [
+      {
+        "id": "low",
+        "label": "Low"
+      },
+      {
+        "id": "medium",
+        "label": "Medium"
+      },
+      {
+        "id": "high",
+        "label": "High",
+        "isDefault": true
+      }
+    ],
+    "ANTIGRAVITY_THINKING_MEDIUM_DEFAULT": [
+      {
+        "id": "low",
+        "label": "Low"
+      },
+      {
+        "id": "medium",
+        "label": "Medium",
+        "isDefault": true
+      },
+      {
+        "id": "high",
+        "label": "High"
+      }
+    ],
+    "ANTIGRAVITY_THINKING_WITH_EXTRA": [
+      {
+        "id": "low",
+        "label": "Low"
+      },
+      {
+        "id": "medium",
+        "label": "Medium"
+      },
+      {
+        "id": "high",
+        "label": "High",
+        "isDefault": true
+      },
+      {
+        "id": "xhigh",
+        "label": "Extra"
+      }
+    ],
+    "CODEX_THINKING_GPT56_ULTRA": [
+      {
+        "id": "low",
+        "label": "low",
+        "description": "Fast responses with lighter reasoning"
+      },
+      {
+        "id": "medium",
+        "label": "medium",
+        "description": "Balances speed and reasoning depth for everyday tasks",
+        "isDefault": true
+      },
+      {
+        "id": "high",
+        "label": "high",
+        "description": "Greater reasoning depth for complex problems"
+      },
+      {
+        "id": "xhigh",
+        "label": "xhigh",
+        "description": "Extra high reasoning depth for complex problems"
+      },
+      {
+        "id": "max",
+        "label": "max",
+        "description": "Maximum reasoning depth for the hardest problems"
+      },
+      {
+        "id": "ultra",
+        "label": "ultra",
+        "description": "Maximum reasoning with automatic task delegation"
+      }
+    ],
+    "CODEX_THINKING_GPT5_MAX": [
+      {
+        "id": "low",
+        "label": "low",
+        "description": "Fast responses with lighter reasoning"
+      },
+      {
+        "id": "medium",
+        "label": "medium",
+        "description": "Balances speed and reasoning depth for everyday tasks",
+        "isDefault": true
+      },
+      {
+        "id": "high",
+        "label": "high",
+        "description": "Greater reasoning depth for complex problems"
+      },
+      {
+        "id": "xhigh",
+        "label": "xhigh",
+        "description": "Extra high reasoning depth for complex problems"
+      },
+      {
+        "id": "max",
+        "label": "max",
+        "description": "Maximum reasoning depth for the hardest problems"
+      }
+    ],
+    "CODEX_THINKING_GPT6": [
+      {
+        "id": "low",
+        "label": "low",
+        "description": "Fast responses with lighter reasoning",
+        "isDefault": true
+      },
+      {
+        "id": "medium",
+        "label": "medium",
+        "description": "Balances speed and reasoning depth for everyday tasks"
+      },
+      {
+        "id": "high",
+        "label": "high",
+        "description": "Greater reasoning depth for complex problems"
+      },
+      {
+        "id": "xhigh",
+        "label": "xhigh",
+        "description": "Extra high reasoning depth for complex problems"
+      },
+      {
+        "id": "max",
+        "label": "max",
+        "description": "Maximum reasoning depth for the hardest problems"
+      },
+      {
+        "id": "ultra",
+        "label": "ultra",
+        "description": "Maximum reasoning with automatic task delegation"
+      }
+    ],
+    "CODEX_THINKING_STANDARD": [
+      {
+        "id": "low",
+        "label": "low",
+        "description": "Fast responses with lighter reasoning"
+      },
+      {
+        "id": "medium",
+        "label": "medium",
+        "description": "Balances speed and reasoning depth for everyday tasks",
+        "isDefault": true
+      },
+      {
+        "id": "high",
+        "label": "high",
+        "description": "Greater reasoning depth for complex problems"
+      },
+      {
+        "id": "xhigh",
+        "label": "xhigh",
+        "description": "Extra high reasoning depth for complex problems"
+      }
+    ]
+  },
+  "builtIn": [
+    {
+      "id": "gemini-4-neon",
+      "label": "Gemini 4 Neon",
+      "profile": "ANTIGRAVITY_THINKING_WITH_EXTRA"
+    },
+    {
+      "id": "gemini-4-carbon",
+      "label": "Gemini 4 Carbon",
+      "profile": "ANTIGRAVITY_THINKING_HIGH_DEFAULT"
+    },
+    {
+      "id": "gemini-4-argon",
+      "label": "Gemini 4 Argon",
+      "profile": "ANTIGRAVITY_THINKING_HIGH_DEFAULT"
+    },
+    {
+      "id": "gemini-4-hydrogen",
+      "label": "Gemini 4 Hydrogen",
+      "profile": "ANTIGRAVITY_THINKING_WITH_EXTRA"
+    },
+    {
+      "id": "gemini-pro-orchestrator-neon",
+      "label": "Orchestrator (Neon)",
+      "profile": "none"
+    },
+    {
+      "id": "gemini-pro-orchestrator",
+      "label": "Orchestrator (Carbon)",
+      "profile": "none"
+    },
+    {
+      "id": "gemini-pro-orchestrator-argon",
+      "label": "Orchestrator (Argon)",
+      "profile": "none"
+    },
+    {
+      "id": "gemini-3.8-flash",
+      "label": "Gemini 3.8 Flash",
+      "profile": "ANTIGRAVITY_THINKING_MEDIUM_DEFAULT"
+    },
+    {
+      "id": "claude-opus-5-5",
+      "label": "Claude Opus 5.5",
+      "profile": "ANTIGRAVITY_THINKING_MEDIUM_DEFAULT"
+    },
+    {
+      "id": "claude-sonnet-5-5",
+      "label": "Claude Sonnet 5.5",
+      "profile": "ANTIGRAVITY_THINKING_MEDIUM_DEFAULT"
+    },
+    {
+      "id": "gpt-oss-120b-medium",
+      "label": "GPT-OSS 120B (Medium)",
+      "profile": "none"
+    }
+  ],
+  "rules": {
+    "antigravity": [
+      {
+        "pattern": "orchestrator|^gpt-oss|-(?:low|medium|high|xhigh|minimal)$",
+        "profile": "none"
+      },
+      {
+        "pattern": "^gemini-4-(?:neon|hydrogen)(?:$|[-@])",
+        "profile": "ANTIGRAVITY_THINKING_WITH_EXTRA"
+      },
+      {
+        "pattern": "flash|^claude-",
+        "profile": "ANTIGRAVITY_THINKING_MEDIUM_DEFAULT"
+      },
+      {
+        "pattern": ".",
+        "profile": "ANTIGRAVITY_THINKING_HIGH_DEFAULT"
+      }
+    ],
+    "claude-relay": [
+      {
+        "pattern": "^gemini-|orchestrator|^gpt-oss",
+        "profile": "antigravity"
+      },
+      {
+        "pattern": "-(?:low|medium|high|xhigh|minimal)$",
+        "profile": "none"
+      }
+    ],
+    "codex-relay": [
+      {
+        "pattern": "auto-review|-(?:low|medium|high|xhigh|minimal)$",
+        "profile": "none"
+      },
+      {
+        "pattern": "^gpt-6",
+        "profile": "CODEX_THINKING_GPT6"
+      },
+      {
+        "pattern": "^gpt-5\\.6-(?:sol|terra)$",
+        "profile": "CODEX_THINKING_GPT56_ULTRA"
+      },
+      {
+        "pattern": "^gpt-5\\.6-luna$",
+        "profile": "CODEX_THINKING_GPT5_MAX"
+      },
+      {
+        "pattern": "^gpt-5|codex|^o[1-9]",
+        "profile": "CODEX_THINKING_STANDARD"
+      },
+      {
+        "pattern": "^gemini-",
+        "profile": "antigravity"
+      }
+    ]
+  }
+}
