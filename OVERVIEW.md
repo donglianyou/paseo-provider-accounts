@@ -2,6 +2,8 @@
 
 Manage built-in and isolated coding agent accounts from Paseo. Switch between official services and compatible third-party relays, check quotas, and manage sign-ins and proxy settings on connected hosts.
 
+On the plugin host, open **API gateway** to allow individual models, issue per-client keys and enable the loopback listener. Use the full model ID with an OpenAI-compatible client. Reserve Agent access for trusted callers because providers can use host tools and retain conversations. See the [gateway guide](README.md#api-gateway) for endpoints, streaming and website setup.
+
 Select a remote host to read its saved configuration, even if the plugin isn't installed there. If provider status is unavailable, choose **Retry** to read it again. **Refresh** updates the model list and can repair outdated launcher commands and synced Antigravity sign-ins.
 
 The plugin updates the provider entries and CLI settings used to start agents, stages standalone cross-host launcher scripts under `$PASEO_HOME/plugin-data/provider-accounts/runtime/` when needed, and manages SSH routes, proxy connectivity checks, and interactive CLI login or sign-out on the selected host. Isolated accounts can use separate configuration directories. Depending on the CLI, you can sign in with a browser or device code, configure an API key or personal access token, or use a CLI login command in a terminal.

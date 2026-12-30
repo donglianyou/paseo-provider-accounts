@@ -277,7 +277,7 @@ async function readInstallation(home: string) {
   return installation;
 }
 
-async function requestCheckinContext(home: string): Promise<void> {
+export async function requestCheckinContext(home: string): Promise<void> {
   const installation = await readInstallation(home);
   if (!installation?.path) return;
   // The daemon evaluates the plugin in memory. Resolve the Node SDK from

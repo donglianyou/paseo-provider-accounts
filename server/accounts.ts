@@ -1099,7 +1099,7 @@ export async function bootstrapHealIsolatedDirsFromDisk(): Promise<void> {
   }
 }
 
-async function readAccountProviders(paseo: PaseoApi, options?: { quick?: boolean }) {
+export async function readAccountProviders(paseo: PaseoApi, options?: { quick?: boolean }) {
   const pending = Promise.resolve()
     .then(() => paseo.providers.snapshot())
     .catch(() => null);
@@ -2198,7 +2198,7 @@ function applyCodeBuddyRegionEnv(
   }
 }
 
-async function buildManagedAccount(
+export async function buildManagedAccount(
   id: string,
   cfg: RawProviderConfig,
   snapshotEntry?: {

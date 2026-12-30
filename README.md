@@ -16,6 +16,69 @@ paseo plugin add github:donglianyou/paseo-provider-accounts
 
 Open **Accounts** from the Paseo sidebar or **Provider accounts and relays** from the Command Center. Select a host to inspect its providers and login status. Use **Add account** for an isolated account, or edit a built-in provider to change its endpoint or proxy.
 
+## API gateway
+
+From **Accounts**, select the host running this plugin and open **API gateway**.
+The gateway starts disabled with an empty allowlist. Each host owns its listener and keys.
+
+1. Under **Models**, enable individual model IDs. Copy the full ID, including the account prefix. If a model is missing, check the login and **Manage models**, then refresh the gateway.
+2. Under **Access keys**, create a named key per client. Copy it immediately to the client's secret store. Leave **Allow Agent calls** off for API-only clients.
+3. Under **Connection**, enable the listener and apply settings. Copy the Base URL to an OpenAI-compatible client. The default is `http://127.0.0.1:8787/v1` on the plugin host.
+
+Use the gateway key as a Bearer token or `x-api-key`. Do not give applications upstream credentials.
+Set `GATEWAY_KEY` in your shell before running these examples. Replace `my-account/my-model`
+with an ID returned by the first request.
+
+```sh
+curl http://127.0.0.1:8787/v1/models -H "Authorization: Bearer $GATEWAY_KEY"
+curl -N http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"my-account/my-model","messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
+| Model route | POST endpoints under `/v1` | Behavior |
+| --- | --- | --- |
+| OpenAI-compatible API key | `/chat/completions`, `/responses` | Native JSON or SSE. Supported features depend on the configured upstream. |
+| Claude API key | `/messages`, `/chat/completions` | Native Messages or text chat converted to Messages. |
+| `agent/<provider>/<model>` | `/chat/completions`, `/responses`, `/messages` | Text conversation in a fresh background Paseo session. Requires a ready provider, selectable model and an Agent-enabled key. |
+
+Direct routes reuse supported Codex and Claude API-key accounts. Accounts with a configured
+proxy use the Agent route to preserve their network settings. A direct route never falls
+back to an Agent. Send the conversation history on each Agent request. The adapter flattens
+text roles into a prompt. It does not implement client tool calls, files, saved response IDs,
+sampling controls or exact token limits. Stream granularity depends on the provider. Token
+usage is unavailable for Agent requests. Where Messages requires counts, zero means unknown.
+
+**Keep Agent keys private.** Treat them as host access. The plugin requests tool denial,
+uses an empty temporary directory and archives the session afterwards. Providers may still
+use host tools, read local files or retain conversations. Do not pass untrusted input to an
+Agent. Requests with an Origin header cannot use Agent routes. Origin checks alone cannot
+authenticate a caller.
+
+The listener binds only to IPv4 loopback. For other devices, use an authenticated HTTPS
+reverse proxy to the listener and disable response buffering for SSE. Set proxy timeouts
+above the gateway timeout. Keep the gateway key in the website backend. Browser access to
+direct models requires an exact allowed HTTPS origin (local HTTP development is supported).
+Never embed a shared key in frontend code.
+
+The gateway stores settings and key digests in
+`$PASEO_HOME/plugin-data/provider-accounts/gateway.json`, outside the plugin installation.
+Revocation interrupts active calls for that key. To rotate, create a replacement, update
+the client and revoke the old key. Refresh the panel for process-local counts and last
+request duration. The gateway does not log prompts or responses.
+
+| HTTP status | Check |
+| --- | --- |
+| 401 / 403 | Key, browser origin, Agent permission or a blocked tool request |
+| 404 | Endpoint and the exact model ID visible to this key |
+| 413 / 415 | JSON request body up to 4 MiB with `Content-Type: application/json` |
+| 429 | Per-key requests per minute, host concurrency or upstream quota |
+| 502 / 503 / 504 | Provider availability, login, client cancellation or timeout |
+
+If the new port is occupied, the previous listener and saved settings remain intact.
+A malformed settings file disables startup. Back it up before repair. The gateway does
+not replay failed generations. A disconnected or timed-out request may still incur upstream costs.
+
 ## WorkBuddy and MiniMax Code on Windows
 
 Provider Accounts checks the Windows user's default WorkBuddy and

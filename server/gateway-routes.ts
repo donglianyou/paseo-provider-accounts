@@ -1,0 +1,350 @@
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import type { ServerResponse } from "node:http";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { z } from "zod";
+
+export class GatewayError extends Error {
+  constructor(
+    readonly status: number,
+    code: string,
+  ) {
+    super(code);
+  }
+}
+
+export type GatewayRoute =
+  | {
+      id: string;
+      kind: "agent";
+      run: (prompt: string, signal: AbortSignal, emit?: (text: string) => void) => Promise<string>;
+    }
+  | {
+      id: string;
+      kind: "openai" | "anthropic";
+      base: string;
+      model: string;
+      credential: string;
+      bearer: boolean;
+    };
+
+const text = z.union([
+  z.string(),
+  z
+    .array(z.object({ type: z.enum(["text", "input_text", "output_text"]), text: z.string() }))
+    .min(1)
+    .transform((parts) => parts.map((p) => p.text).join("")),
+]);
+const messages = z
+  .array(z.object({ role: z.enum(["developer", "system", "user", "assistant"]), content: text }))
+  .min(1);
+
+type Input = Record<string, unknown>;
+function conversation(input: Input, responses: boolean) {
+  if (
+    (input.tools && (!Array.isArray(input.tools) || input.tools.length)) ||
+    (input.tool_choice && input.tool_choice !== "none" && input.tool_choice !== "auto") ||
+    input.response_format ||
+    input.previous_response_id ||
+    (input.n !== undefined && input.n !== 1)
+  )
+    throw new GatewayError(400, "text_only");
+  let data = responses ? input.input : input.messages;
+  if (responses && typeof data === "string") data = [{ role: "user", content: data }];
+  const parsed = messages.safeParse(data);
+  if (!parsed.success) throw new GatewayError(400, "expected_text_messages");
+  const rows = parsed.data;
+  if (responses && typeof input.instructions === "string")
+    rows.unshift({ role: "system", content: input.instructions });
+  return rows;
+}
+
+function anthropicBody(input: Input) {
+  const rows = conversation(input, false);
+  const system = rows
+    .filter((r) => r.role === "system" || r.role === "developer")
+    .map((r) => r.content)
+    .join("\n");
+  return {
+    messages: rows.filter((r) => r.role === "user" || r.role === "assistant"),
+    system: system || undefined,
+    stream: input.stream,
+    max_tokens: input.max_completion_tokens ?? input.max_tokens ?? 4096,
+    temperature: input.temperature,
+    top_p: input.top_p,
+    stop_sequences: typeof input.stop === "string" ? [input.stop] : input.stop,
+  };
+}
+
+async function upstream(
+  route: Exclude<GatewayRoute, { kind: "agent" }>,
+  path: string,
+  input: Input,
+  signal: AbortSignal,
+) {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: input.stream ? "text/event-stream" : "application/json",
+  };
+  if (route.kind === "anthropic") headers["anthropic-version"] = "2023-06-01";
+  if (route.bearer) headers.authorization = "Bearer " + route.credential;
+  else headers["x-api-key"] = route.credential;
+  const response = await fetch(route.base + path, {
+    method: "POST",
+    redirect: "error",
+    signal,
+    headers,
+    body: JSON.stringify({ ...input, model: route.model }),
+  });
+  const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  if (
+    !response.ok ||
+    !response.body ||
+    type !== (input.stream ? "text/event-stream" : "application/json")
+  ) {
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status === 429) throw new GatewayError(429, "upstream_rate_limit");
+    if ([400, 404, 413, 422].includes(response.status))
+      throw new GatewayError(response.status, "upstream_rejected_request");
+    throw new GatewayError(502, "upstream_failed");
+  }
+  return response;
+}
+
+function streamHeaders(res: ServerResponse) {
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "X-Accel-Buffering": "no",
+  });
+}
+
+function chatOutput(model: string, res: ServerResponse) {
+  const base = { id: "chatcmpl-" + randomUUID(), model, created: Math.floor(Date.now() / 1000) };
+  function chunk(delta: Input, finish_reason: string | null = null) {
+    if (res.writableLength > 1024 * 1024) {
+      res.destroy();
+      return;
+    }
+    res.write(
+      "data: " +
+        JSON.stringify({
+          ...base,
+          object: "chat.completion.chunk",
+          choices: [{ index: 0, delta, finish_reason }],
+        }) +
+        "\n\n",
+    );
+  }
+  return {
+    emit(content: string) {
+      if (!res.headersSent) {
+        streamHeaders(res);
+        chunk({ role: "assistant" });
+      }
+      chunk({ content });
+    },
+    finish(content: string, stream: boolean, reason = "stop") {
+      if (stream) {
+        if (!res.headersSent) this.emit(content);
+        chunk({}, reason);
+        res.end("data: [DONE]\n\n");
+      } else {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ...base,
+            object: "chat.completion",
+            choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: reason }],
+          }),
+        );
+      }
+    },
+  };
+}
+
+function agentOutput(model: string, res: ServerResponse, claude: boolean) {
+  const messageId = "msg_" + randomUUID();
+  const message = { id: messageId, role: "assistant", type: "message" };
+  const response = {
+    id: "resp_" + randomUUID(),
+    object: "response",
+    model,
+    created_at: Math.floor(Date.now() / 1000),
+    error: null,
+  };
+  const item = { ...message, status: "in_progress", content: [] };
+  const offset = { item_id: messageId, output_index: 0, content_index: 0 };
+  const block = { type: "output_text", annotations: [], text: "" };
+  const usage = { input_tokens: 0, output_tokens: 0 };
+  let sequence = 0;
+  function event(type: string, fields: Input) {
+    if (res.writableLength > 1024 * 1024) {
+      res.destroy();
+      return;
+    }
+    res.write(
+      "event: " +
+        type +
+        "\n" +
+        "data: " +
+        JSON.stringify({ type, ...fields, ...(!claude && { sequence_number: sequence++ }) }) +
+        "\n\n",
+    );
+  }
+  function emit(value: string) {
+    if (!res.headersSent) {
+      streamHeaders(res);
+      if (claude) {
+        event("message_start", {
+          message: {
+            ...message,
+            model,
+            content: [],
+            stop_reason: null,
+            stop_sequence: null,
+            usage,
+          },
+        });
+        event("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+      } else {
+        const progress = { response: { ...response, output: [], status: "in_progress" } };
+        event("response.created", progress);
+        event("response.in_progress", progress);
+        event("response.output_item.added", { output_index: 0, item });
+        event("response.content_part.added", { ...offset, part: block });
+      }
+    }
+    if (claude)
+      event("content_block_delta", { index: 0, delta: { type: "text_delta", text: value } });
+    else event("response.output_text.delta", { ...offset, delta: value });
+  }
+  function finish(value: string, stream: boolean) {
+    const part = { ...block, text: value };
+    const completed = { ...item, status: "completed", content: [part] };
+    const result = claude
+      ? {
+          ...message,
+          model,
+          content: [{ type: "text", text: value }],
+          usage,
+          stop_reason: "end_turn",
+          stop_sequence: null,
+        }
+      : { ...response, output: [completed], status: "completed" };
+    if (!stream) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(result));
+      return;
+    }
+    if (!res.headersSent) emit(value);
+    if (claude) {
+      event("content_block_stop", { index: 0 });
+      event("message_delta", {
+        delta: { stop_reason: "end_turn", stop_sequence: null },
+        usage: { output_tokens: 0 },
+      });
+      event("message_stop", {});
+    } else {
+      event("response.output_text.done", { ...offset, text: value });
+      event("response.content_part.done", { ...offset, part });
+      event("response.output_item.done", { output_index: 0, item: completed });
+      event("response.completed", { response: result });
+    }
+    res.end();
+  }
+  return { emit, finish };
+}
+
+async function translateAnthropic(
+  response: Response,
+  res: ServerResponse,
+  model: string,
+  stream: boolean,
+  signal: AbortSignal,
+) {
+  const output = chatOutput(model, res);
+  const finish = (reason: unknown) => (reason === "max_tokens" ? "length" : "stop");
+  if (!stream) {
+    const result = (await response.json()) as {
+      content: Array<{ type: string; text: string }>;
+      stop_reason: string;
+    };
+    output.finish(
+      result.content
+        .filter((block) => block.type === "text")
+        .map((block) => block.text)
+        .join(""),
+      false,
+      finish(result.stop_reason),
+    );
+    return;
+  }
+  const decoder = new TextDecoder();
+  let pending = "",
+    reason = "stop";
+  for await (const bytes of response.body!) {
+    pending += decoder.decode(bytes, { stream: true });
+    let index: number;
+    while ((index = pending.indexOf("\n")) >= 0) {
+      const line = pending.slice(0, index).trimEnd();
+      pending = pending.slice(index + 1);
+      if (!line.startsWith("data:")) continue;
+      const event = JSON.parse(line.slice(5));
+      if (event.type === "error") throw new GatewayError(502, "upstream_failed");
+      if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
+        output.emit(event.delta.text);
+        if (res.writableNeedDrain) await once(res, "drain", { signal });
+      }
+      if (event.type === "message_delta") reason = finish(event.delta.stop_reason);
+      if (event.type === "message_stop") {
+        output.finish("", true, reason);
+        return;
+      }
+    }
+    if (pending.length > 1024 * 1024) throw new GatewayError(502, "upstream_failed");
+  }
+  throw new GatewayError(502, "incomplete_stream");
+}
+
+export async function dispatch(
+  route: GatewayRoute,
+  path: string,
+  input: Input,
+  res: ServerResponse,
+  signal: AbortSignal,
+) {
+  const chat = path === "/v1/chat/completions";
+  if (route.kind === "agent") {
+    const rows = conversation(input, path === "/v1/responses");
+    if (path === "/v1/messages" && input.system !== undefined) {
+      const system = text.safeParse(input.system);
+      if (!system.success) throw new GatewayError(400, "expected_text_messages");
+      rows.unshift({ role: "system", content: system.data });
+    }
+    const prompt =
+      rows.length === 1 && rows[0].role === "user" && !rows[0].content.trimStart().startsWith("/")
+        ? rows[0].content
+        : rows.map((row) => row.role + ": " + row.content).join("\n\n");
+    const output = chat
+      ? chatOutput(route.id, res)
+      : agentOutput(route.id, res, path === "/v1/messages");
+    const result = await route.run(prompt, signal, input.stream ? output.emit : undefined);
+    if (signal.aborted) throw new GatewayError(503, "request_cancelled");
+    output.finish(result, Boolean(input.stream));
+    return;
+  }
+  const translate = chat && route.kind === "anthropic";
+  if (!chat && (route.kind === "anthropic") !== (path === "/v1/messages"))
+    throw new GatewayError(400, "unsupported_endpoint");
+  const stream = await upstream(
+    route,
+    translate ? "/messages" : path.slice(3),
+    translate ? anthropicBody(input) : input,
+    signal,
+  );
+  if (translate) return translateAnthropic(stream, res, route.id, Boolean(input.stream), signal);
+  if (input.stream) streamHeaders(res);
+  else res.writeHead(200, { "Content-Type": "application/json" });
+  await pipeline(Readable.fromWeb(stream.body!), res, { signal });
+}

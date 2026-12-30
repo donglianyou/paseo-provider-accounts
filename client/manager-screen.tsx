@@ -6,6 +6,7 @@ import { detectRemoteBrowserAccess } from "./web";
 import { codexSyncFeedback, translateDiagnostic } from "./diagnostics";
 import { CodexPairingRequired, prepareCodexPaseoLink } from "./codex-paseo-link";
 import { messages, type Translate } from "./messages";
+import { GatewayLauncher } from "./gateway-modal";
 import { useTranslation } from "@getpaseo/plugin/client";
 import type { PluginScreenProps, PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useHosts, useRpc, useSettings } from "@getpaseo/plugin/client";
@@ -2900,6 +2901,12 @@ export function AccountsManagerView({
               disabled={!isTargetOnline}
               theme={theme}
               onPress={() => setSshRouteModalOpen(true)}
+            />
+            <GatewayLauncher
+              theme={theme}
+              host={activeHost.label}
+              local={isLocalPluginHost}
+              disabled={!isTargetOnline}
             />
             <ActionButton
               grid

@@ -65,7 +65,7 @@ import { runReset } from "./server/reset-cards.mjs";
 import { ResetMonitor } from "./server/reset-monitor";
 import { readAccountQuota } from "./server/account-quota";
 import { readApiBalance, readRelayAccountQuota } from "./server/api-balance";
-import { CheckinManager } from "./server/checkin-manager";
+import { CheckinManager, requestCheckinContext } from "./server/checkin-manager";
 import { CodexModelMonitor } from "./server/codex-model-monitor";
 import { codexPoolMembers, readCodexQuota } from "./server/codex-quota";
 import { deployAcpKey } from "./server/deploy-acp-key";
@@ -81,7 +81,28 @@ import { deleteSshRoute, listSshRoutes, saveSshRoute, testSshRoute } from "./ser
 import { startCodexLinks } from "./server/codex-paseo-service";
 import { SshTunnelManager } from "./server/ssh-tunnel-manager";
 
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { gatewayRpc } from "./shared/gateway";
+import { Gateway } from "./server/gateway";
+import { gatewayCatalog } from "./server/gateway-catalog";
+
 export default function contribute(server: PluginServerContext) {
+  const home = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
+  let gatewayPaseo: PluginHandlerContext["paseo"] | undefined;
+  const gateway = new Gateway(
+    join(home, "plugin-data", "provider-accounts", "gateway.json"),
+    async (models) => {
+      if (!gatewayPaseo) await requestCheckinContext(home);
+      if (!gatewayPaseo) throw Error("Host unavailable");
+      return gatewayCatalog(gatewayPaseo, models);
+    },
+  );
+  void gateway.start();
+  server.handle(gatewayRpc, (input, { paseo }) => {
+    gatewayPaseo = paseo;
+    return gateway.manage(input);
+  });
   const stopLinks = startCodexLinks(server);
   const loginManager = new LoginManager();
   const tunnelManager = new SshTunnelManager();
@@ -92,6 +113,7 @@ export default function contribute(server: PluginServerContext) {
   let reconciledOnce = false;
 
   const ensureReconciledOnce = (paseo: PluginHandlerContext["paseo"]) => {
+    gatewayPaseo = paseo;
     resets.start(paseo);
     checkinManager.attachPaseo(paseo);
     modelMonitor.attachPaseo(paseo);
@@ -269,6 +291,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(getCheckinStateRpc, async (_input, { paseo }) => {
+    gatewayPaseo = paseo;
     checkinManager.attachPaseo(paseo);
     return checkinManager.getState();
   });
@@ -345,6 +368,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(saveAccountRpc, async (input, { paseo }) => {
     const result = await saveAccount(paseo, input);
+    gateway.invalidate();
     if (result.account.enabled && result.account.proxySource?.serverId && !result.account.proxySource.fixedProxyUrl) {
       void tunnelManager.ensureTunnel(result.account.proxySource.serverId, { waitMs: 0 }).catch(() => undefined);
     }
@@ -352,15 +376,15 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(toggleAccountRpc, async ({ id, enabled }, { paseo }) => {
-    return toggleAccount(paseo, id, enabled);
+    return toggleAccount(paseo, id, enabled).finally(() => gateway.invalidate());
   });
 
   server.handle(deleteAccountRpc, async ({ id, deleteCredentialsDir }, { paseo }) => {
-    return deleteAccount(paseo, id, deleteCredentialsDir ?? false);
+    return deleteAccount(paseo, id, deleteCredentialsDir ?? false).finally(() => gateway.invalidate());
   });
 
   server.handle(logoutAccountRpc, async ({ id }, { paseo }) => {
-    return logoutAccount(paseo, id);
+    return logoutAccount(paseo, id).finally(() => gateway.invalidate());
   });
 
   server.handle(testProxyRpc, async ({ proxyUrl }) => {
@@ -425,6 +449,7 @@ export default function contribute(server: PluginServerContext) {
     resets.dispose();
     modelMonitor.dispose();
     await Promise.all([
+      gateway.dispose(),
       stopLinks(),
       loginManager.disposeAll(),
       tunnelManager.disposeAll(),
