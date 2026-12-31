@@ -36,7 +36,10 @@ type Saved = z.infer<typeof savedState>;
 type Directory = Map<string, GatewayRoute>;
 
 function loginExpired(route: GatewayRoute) {
-  return route.kind === "agent" && route.loginDeadline !== undefined && route.loginDeadline <= Date.now();
+  return route.kind === "agent" && (
+    (route.loginDeadline !== undefined && route.loginDeadline <= Date.now()) ||
+    route.loginRejected?.() === true
+  );
 }
 
 function indexRoutes(routes: GatewayRoute[]): Directory {
@@ -494,7 +497,6 @@ export class Gateway {
       const route = directory.get(model);
       if (route && agents && loginExpired(route)) {
         // A caller may still have this model selected from a previous list.
-        this.invalidate();
         throw new GatewayError(424, "upstream_login_expired");
       }
       return route && (agents || route.kind !== "agent") ? [route] : [];
@@ -605,6 +607,7 @@ export class Gateway {
               signal.aborted ? "request_cancelled" : "upstream_failed",
             );
       status = fault.status;
+      if (status === 424) this.invalidate();
       if (this.active.has(controller)) this.metrics.failed++;
       if (res.destroyed || res.writableEnded) return;
       if (res.headersSent) {

@@ -682,6 +682,7 @@
     "officialGoogleCliReady": "Google 官方 CLI 已就绪",
     "officialGoogleCliSingleAccountInSystem": "Google 官方 CLI（系统钥匙串单账号模式）",
     "accountCredentialConfigured": "{{title}} · 已配置专属密钥/Token",
+    "workBuddyLoginRejected": "WorkBuddy 登录已失效。请在来源主机用 CodeBuddy CLI 重新登录同一账号，再下发该账号。",
     "workBuddyLoginExpired": "WorkBuddy 登录已过期。请在来源主机重新登录并下发账号，或填写新的 API Key。",
     "acpConnectedCliSignInIsUnverified": "ACP 已连接，CLI 登录状态未验证",
     "acpReady": "{{title}} · ACP 已就绪",

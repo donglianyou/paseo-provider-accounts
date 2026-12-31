@@ -53,6 +53,12 @@ The bundled clients take a **root URL** such as `http://127.0.0.1:8787` or `http
 
 To opt into remote Agents, connect a trusted Paseo host and open one empty folder as a dedicated workspace there. Use the name shown in the panel, which defaults to `paseo-gateway`. Select that host in **Models**, apply, then enable individual `agent/remote~…` IDs. Only ready providers in the remote host's catalog are eligible. The hub uses the existing Paseo connection and leaves credentials on the remote host.
 
+### WorkBuddy sign-in recovery
+
+A WorkBuddy CLI can list models after its login has been revoked. If an Agent call fails and the official China personal quota endpoint rejects the same unexpired login with HTTP 401, the gateway returns `424 upstream_login_expired`. It temporarily omits the affected models while preserving their grants. Sign in to the original China account using `/login` in the standalone CodeBuddy CLI on the source host. Resend the same account with login sharing enabled, then refresh the models. Existing desktop keys still work.
+
+On secure clients with Web Crypto and a working Paseo terminal on the source host, a direct personal China login can be checked before deployment. A rejected or expired login can be replaced with a verified newer CLI login for the same user and site. This check skips custom API endpoints, API keys and configured proxies.
+
 ## Configuration and upgrades
 
 No configuration file is required. Adjust cache lifetimes, discovery deadlines and request size under **Service → Performance and capacity**. Apply changes to take effect. Cache lifetimes of zero disable reuse. The restore button uses the current host defaults.

@@ -655,6 +655,7 @@
     "officialGoogleCliReady": "공식 Google CLI 준비",
     "officialGoogleCliSingleAccountInSystem": "공식 Google CLI (시스템 인증서 저장소에서 단일 계정)",
     "accountCredentialConfigured": "{{title}} · 계정 인증서 구성",
+    "workBuddyLoginRejected": "WorkBuddy 로그인이 거부되었습니다. 원본 호스트의 CodeBuddy CLI에서 같은 계정으로 다시 로그인한 후 계정을 다시 전송하세요.",
     "workBuddyLoginExpired": "WorkBuddy 로그인이 만료되었습니다. 원본 호스트에서 다시 로그인하고 계정을 다시 전송하거나 새 API 키를 입력하세요.",
     "acpConnectedCliSignInIsUnverified": "ACP에 연결되었습니다. CLI 로그인 상태는 확인되지 않았습니다.",
     "acpReady": "{{title}} · ACP 준비",

@@ -655,6 +655,7 @@
     "officialGoogleCliReady": "Google CLI officiel prêt",
     "officialGoogleCliSingleAccountInSystem": "Google CLI officiel (compte unique dans le magasin de crédits du système)",
     "accountCredentialConfigured": "{{title}} · Configuration de la carte de crédit du compte",
+    "workBuddyLoginRejected": "WorkBuddy a refusé cette connexion. Sur l’hôte source, reconnectez-vous au même compte avec la CLI CodeBuddy, puis renvoyez le compte.",
     "workBuddyLoginExpired": "La session WorkBuddy a expiré. Reconnectez-vous sur l’hôte source et renvoyez le compte ou saisissez une nouvelle clé API.",
     "acpConnectedCliSignInIsUnverified": "ACP connecté. L’état de connexion à la CLI reste à vérifier.",
     "acpReady": "{{title}} · ACP prêt",

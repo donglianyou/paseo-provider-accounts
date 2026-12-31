@@ -655,6 +655,7 @@
     "officialGoogleCliReady": "رسمي Google CLI جاهز",
     "officialGoogleCliSingleAccountInSystem": "Google CLI الرسمي (حساب واحد في متجر الاعتمادات النظامية)",
     "accountCredentialConfigured": "{{title}} · تصنيف اعتماد الحساب",
+    "workBuddyLoginRejected": "رفض WorkBuddy تسجيل الدخول. سجّل الدخول مجددًا بالحساب نفسه عبر CodeBuddy CLI على المضيف المصدر ثم أعد إرسال الحساب.",
     "workBuddyLoginExpired": "انتهت صلاحية جلسة WorkBuddy. سجّل الدخول مجددًا على المضيف المصدر وأعد إرسال الحساب أو أدخل مفتاح API جديدًا.",
     "acpConnectedCliSignInIsUnverified": "ACP متصل. لم تُتحقق حالة تسجيل الدخول عبر CLI.",
     "acpReady": "{{title}} · ACP جاهز",

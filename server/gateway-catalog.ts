@@ -11,6 +11,7 @@ import { asModels, modelProviderIds, modelUrls, modelEndpoint } from "../shared/
 import { asStringRecord, buildManagedAccount, readAccountProviders } from "./accounts";
 import { GatewayError, type GatewayRoute } from "./gateway-routes";
 import { toolSystem } from "./gateway-tool-decision";
+import type { WorkBuddyLogin } from "./workbuddy-login";
 
 type Paseo = PluginHandlerContext["paseo"];
 
@@ -19,6 +20,7 @@ function agentRunner(
   provider: string,
   timeoutMs: number,
   profile: SessionProfile,
+  checkLogin?: () => Promise<boolean>,
 ): Extract<GatewayRoute, { kind: "agent" }>["run"] {
   return async (prompt, signal, emit, outputSchema) => {
     const cwd = await mkdtemp(join(tmpdir(), "paseo-chat-"));
@@ -45,6 +47,16 @@ function agentRunner(
         emit,
         outputSchema,
       );
+    } catch (error) {
+      if (
+        checkLogin && !signal.aborted && error instanceof GatewayError &&
+        error.status === 502 && error.message === "agent_failed"
+      ) {
+        if (await checkLogin() && !signal.aborted) {
+          throw new GatewayError(424, "upstream_login_expired");
+        }
+      }
+      throw error;
     } finally {
       if (workspace) await paseo.workspaces.archive(workspace).catch(() => undefined);
       // Never recursively remove a directory an external agent has used.
@@ -149,20 +161,22 @@ export async function gatewayCatalog(
       const entry = snapshotMap.get(id);
       if (cfg.enabled === false || entry?.enabled === false) return [];
       let credential = "";
-      let loginDeadline: number | undefined;
+      let login: WorkBuddyLogin | undefined;
       const account = await buildManagedAccount(id, cfg, entry, {
         quick: true,
         readQoderStatus: false,
         refreshCodexSubscription: false,
-        onLoginDeadline: (deadline) => {
-          loginDeadline = deadline;
+        onWorkBuddyLogin: (value) => {
+          login = value;
         },
         onApiKey: (key) => {
           credential = key.trim();
         },
       }).catch(() => null);
       if (!account || !account.enabled) return [];
-      if (account.authState === "logged_out" && !loginDeadline) return [];
+      const loginDeadline = login?.deadline;
+      const checkFailure = login?.checkFailure;
+      if (account.authState === "logged_out" && !loginDeadline && !login?.rejected?.()) return [];
 
       // Keep expired model IDs for stale, authorized clients. The gateway omits them
       // from discovery and reports a login error before dispatching a request.
@@ -177,7 +191,11 @@ export async function gatewayCatalog(
             kind: "agent",
             id: "agent/" + provider,
             loginDeadline,
-            run: agentRunner(paseo, provider, options.agentTimeoutMs, profile),
+            loginRejected: login?.rejected,
+            run: agentRunner(
+              paseo, provider, options.agentTimeoutMs, profile,
+              checkFailure && (() => checkFailure(account)),
+            ),
           });
         }
       }

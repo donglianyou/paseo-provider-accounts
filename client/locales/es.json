@@ -655,6 +655,7 @@
     "officialGoogleCliReady": "Google oficial CLI listo",
     "officialGoogleCliSingleAccountInSystem": "Google CLI oficial (cuenta única en la tienda de credenciales del sistema)",
     "accountCredentialConfigured": "{{title}} · Configuración de credenciales de cuenta",
+    "workBuddyLoginRejected": "WorkBuddy rechazó el inicio de sesión. Vuelve a iniciar sesión con la misma cuenta en la CLI de CodeBuddy del equipo de origen y reenvíala.",
     "workBuddyLoginExpired": "La sesión de WorkBuddy ha caducado. Inicia sesión en el equipo de origen y reenvía la cuenta, o introduce una nueva clave de API.",
     "acpConnectedCliSignInIsUnverified": "ACP está conectado. No se ha verificado el inicio de sesión en la CLI.",
     "acpReady": "{{title}} · ACP listo",

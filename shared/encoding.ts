@@ -4,7 +4,7 @@ for (let i = 0; i < BASE64_ALPHABET.length; i += 1) {
   BASE64_LOOKUP[BASE64_ALPHABET.charCodeAt(i)] = i;
 }
 
-function utf8Encode(text: string): Uint8Array {
+export function utf8Encode(text: string): Uint8Array<ArrayBuffer> {
   const bytes: number[] = [];
   for (let i = 0; i < text.length; i += 1) {
     let code = text.charCodeAt(i);
@@ -37,7 +37,7 @@ function utf8Encode(text: string): Uint8Array {
   return new Uint8Array(bytes);
 }
 
-function utf8Decode(bytes: Uint8Array): string {
+export function utf8Decode(bytes: Uint8Array): string {
   const parts: string[] = [];
   let i = 0;
   while (i < bytes.length) {
@@ -85,6 +85,10 @@ export function utf8ToBase64(text: string): string {
 }
 
 export function base64ToUtf8(base64: string): string {
+  return utf8Decode(base64ToBytes(base64));
+}
+
+export function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
   const cleaned = base64.replace(/[^A-Za-z0-9+/=]/g, "");
   const bytes: number[] = [];
   for (let i = 0; i < cleaned.length; i += 4) {
@@ -102,7 +106,7 @@ export function base64ToUtf8(base64: string): string {
     if (!Number.isNaN(c2) && c2 !== 61) bytes.push((triple >> 8) & 0xff);
     if (!Number.isNaN(c3) && c3 !== 61) bytes.push(triple & 0xff);
   }
-  return utf8Decode(new Uint8Array(bytes));
+  return new Uint8Array(bytes);
 }
 
 export function chunkBase64Lines(base64: string, width = 180): string[] {

@@ -1,4 +1,5 @@
-import { workBuddyDeadline } from "../shared/workbuddy-session";
+import { prepareWorkBuddyDeploy } from "./workbuddy-deploy";
+import { workBuddyDeadline, workBuddyRejected } from "../shared/workbuddy-session";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { accountListOptions, accountLoadErrorKey, type LoadReason } from "./account-loading";
 import { exportClaudeAuthRpc, importClaudeAuthRpc, type ClaudeSyncedAuth } from "../shared/contracts";
@@ -1148,8 +1149,22 @@ export function AccountsManagerView({
         if (typeof login !== "string" || !login) {
           throw new Error("The source sign-in has changed. Reopen the account and retry.");
         }
-        if (portablePreset === "workbuddy" && (workBuddyDeadline(login) ?? Infinity) <= Date.now()) {
-          throw new Error(t("diagnostics.workBuddyLoginExpired"));
+        let selectedLogin = login;
+        if (portablePreset === "workbuddy") {
+          const result = await withFreshPaseoClient(
+            deployOriginId, (source) => prepareWorkBuddyDeploy(source, id, login), portableHostRetry,
+          );
+          if (result.state === "changed") {
+            throw new Error("The source sign-in has changed. Reopen the account and retry.");
+          }
+          if (
+            result.state !== "ready" ||
+            (editing.authSummary === workBuddyRejected && result.login === login)
+          ) throw new Error(t("diagnostics.workBuddyLoginRejected"));
+          selectedLogin = result.login;
+          if ((workBuddyDeadline(selectedLogin) ?? Infinity) <= Date.now()) {
+            throw new Error(t("diagnostics.workBuddyLoginExpired"));
+          }
         }
         const results = await Promise.allSettled(
           deployTargets.map(async (targetId) => {
@@ -1171,7 +1186,7 @@ export function AccountsManagerView({
               ) {
                 throw new Error(`Provider ID ${id} is already in use on the target host.`);
               }
-              const baseEntry = portableLoginEntry(portablePreset, input.label, login, {
+              const baseEntry = portableLoginEntry(portablePreset, input.label, selectedLogin, {
                 isWindows: isWindowsTarget,
               });
               const nextEnv: Record<string, string> = { ...baseEntry.env };

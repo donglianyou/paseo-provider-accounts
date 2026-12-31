@@ -1,4 +1,5 @@
-import { workBuddyDeadline, workBuddyExpired } from "../shared/workbuddy-session";
+import { workBuddyExpired, workBuddyRejected } from "../shared/workbuddy-session";
+import { copiedWorkBuddyLogin, inspectWorkBuddyLogin, type WorkBuddyLogin } from "./workbuddy-login";
 import { packageSpec } from "../shared/launcher-bootstrap";
 import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { matchModelEndpoint, asModels, mergeCatalog, modelProviderIds, modelUrls } from "../shared/model-catalog";
@@ -2191,7 +2192,7 @@ export async function buildManagedAccount(
   inspection: {
     quick?: boolean;
     onApiKey?: (apiKey: string) => void;
-    onLoginDeadline?: (deadline: number) => void;
+    onWorkBuddyLogin?: (login: WorkBuddyLogin) => void;
     onExpiryFingerprint?: (fingerprint: string) => void;
     readQoderStatus?: boolean;
     refreshCodexSubscription?: boolean;
@@ -2484,25 +2485,28 @@ export async function buildManagedAccount(
       ? null
       : buildTerminalLoginCommand(domesticPreset, restoredCommand, rawDir ? isolatedDir : null);
 
-    let deadline: number | undefined;
+    let login: WorkBuddyLogin | undefined;
     if (domesticPreset === "workbuddy") {
+      let raw: string | undefined;
       if (usesCopiedLogin(cfg.command, "workbuddy")) {
         // The copied launcher uses only its snapshot. Its executable is Node, not a login CLI.
         terminalLoginCommand = null;
-        deadline = workBuddyDeadline(env.PASEO_ACCOUNT_LOGIN);
+        raw = await copiedWorkBuddyLogin(env);
       } else if (!rawKey && !env.CODEBUDDY_AUTH_TOKEN && isolatedDir) {
         const snapshot = env.CODEBUDDY_AUTH_SNAPSHOT_PATH?.trim();
         const file = snapshot
           ? expandUserPath(snapshot)
           : path.join(isolatedDir, "paseo-auth-snapshot.json");
-        deadline = workBuddyDeadline(await readFile(file, "utf8").catch(() => undefined));
+        raw = await readFile(file, "utf8").catch(() => undefined);
       }
-      if (deadline) inspection.onLoginDeadline?.(deadline);
+      login = inspectWorkBuddyLogin(id, raw, env);
+      inspection.onWorkBuddyLogin?.(login);
     }
-    if (deadline && deadline <= Date.now()) {
+    const rejected = login?.rejected?.();
+    if (rejected || (login?.deadline && login.deadline <= Date.now())) {
       authState = "logged_out";
       if (enabled) providerStatus = "error";
-      authSummary = workBuddyExpired;
+      authSummary = rejected ? workBuddyRejected : workBuddyExpired;
     } else if (isQoderPreset(domesticPreset)) {
       const isCn = domesticPreset === "qoder-cn";
       const dirEnvKey = isCn ? "QODERCN_CONFIG_DIR" : "QODER_CONFIG_DIR";

@@ -1,3 +1,4 @@
+import * as quotaHttp from "./quota-http";
 import { buildManagedAccount } from "./accounts";
 import { workBuddyDeadline } from "../shared/workbuddy-session";
 import { clientTools as limits } from "../shared/access-defaults.json";
@@ -1859,5 +1860,78 @@ test("a cached route stops accepting requests at login expiry and recovers after
     expect(run).toHaveBeenCalledTimes(2);
   } finally {
     clock.mockRestore();
+  }
+});
+
+test("a rejected workbuddy2 login fails as 424 before streaming, independent of workbuddy", async () => {
+  const { gateway, settings, base, headers, catalog } = await fixture();
+  const model = "agent/workbuddy2/hy4.1-flash";
+  const first = "agent/workbuddy/hy4.1-flash";
+  const login = (token: string) => JSON.stringify({
+    provider: "workbuddy", version: 1,
+    session: {
+      account: { type: "personal", uid: "user" },
+      auth: {
+        accessToken: token, domain: "www.codebuddy.cn", expiresAt: Date.now() + 3_600_000,
+        refreshToken: "refresh", refreshExpiresAt: Date.now() + 7_200_000,
+      },
+    },
+  });
+  const cfg = (token: string) => ({
+    extends: "acp",
+    command: ["node", "--import=data:text/javascript;base64,bGVnYWN5", "-e", "0", "workbuddy"],
+    env: { PASEO_ACP_PRESET: "workbuddy", PASEO_ACCOUNT_LOGIN: login(token) },
+  });
+  const providers = { workbuddy: cfg("primary"), workbuddy2: cfg("denied") };
+  const entries = Object.keys(providers).map((provider) => ({
+    provider, status: "ready" as const, models: [{ id: "hy4.1-flash", label: "Flash" }],
+  }));
+  const archive = vi.fn(async () => undefined);
+  const create = vi.fn(async ({ config }: { config: { provider: string } }) => ({
+    archive,
+    timeline: { subscribe: () => Object.assign(vi.fn(), { ready: Promise.resolve() }) },
+    run: async () => ({
+      status: "idle",
+      lastMessage: config.provider.startsWith("workbuddy2/") &&
+        providers.workbuddy2.env.PASEO_ACCOUNT_LOGIN.includes("denied") ? "" : "ok",
+    }),
+  }));
+  catalog.mockImplementation(() => gatewayCatalog({
+    config: { get: async () => ({ config: { providers } }) },
+    providers: { snapshot: async () => ({ entries }) },
+    agents: { create },
+  } as unknown as Parameters<typeof gatewayCatalog>[0]));
+  const probe = vi.spyOn(quotaHttp, "getQuotaJson").mockResolvedValue({ status: 401, body: null });
+  try {
+    await gateway.manage({ action: "save", settings: { ...settings, models: [first, model] } });
+    const listed = async () => (await (await fetch(base + "/models", { headers })).json())
+      .data.map((item: { id: string }) => item.id);
+    expect(await listed()).toEqual([first, model]);
+    expect(probe).not.toHaveBeenCalled();
+    const failed = await post(base, headers, { model, stream: true });
+    expect(failed.status).toBe(424);
+    expect((await failed.json()).error.code).toBe("upstream_login_expired");
+    expect(probe).toHaveBeenCalledWith(
+      "https://www.codebuddy.cn/billing/meter/get-user-resource-summary",
+      "denied", expect.objectContaining({ id: "workbuddy2" }), {}, "POST", undefined, 4000,
+    );
+    expect(archive).toHaveBeenCalledOnce();
+    expect(await listed()).toEqual([first]);
+    const state = await gateway.manage({ action: "status" });
+    expect(state.routes.map((r) => r.id)).toEqual([first]);
+    expect(state.settings.models).toContain(model);
+    const account = await buildManagedAccount("workbuddy2", providers.workbuddy2, entries[1]);
+    expect(account).toMatchObject({ authState: "logged_out", providerStatus: "error" });
+    expect(account.authSummary).toContain("WorkBuddy rejected");
+    expect((await post(base, headers, { model })).status).toBe(424);
+    expect(create).toHaveBeenCalledOnce();
+    expect((await post(base, headers, { model: first })).status).toBe(200);
+    providers.workbuddy2 = cfg("new-login");
+    await gateway.manage({ action: "status" });
+    expect(await listed()).toEqual([first, model]);
+    expect((await post(base, headers, { model })).status).toBe(200);
+    expect(probe).toHaveBeenCalledOnce();
+  } finally {
+    probe.mockRestore();
   }
 });

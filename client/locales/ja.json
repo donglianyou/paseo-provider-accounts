@@ -655,6 +655,7 @@
     "officialGoogleCliReady": "公式Google  CLI 準備が整った",
     "officialGoogleCliSingleAccountInSystem": "公式 Google CLI (システム認証商店での単一アカウント)",
     "accountCredentialConfigured": "{{title}} · アカウント認証設定",
+    "workBuddyLoginRejected": "WorkBuddy の認証が無効です。送信元の CodeBuddy CLI で同じアカウントに再ログインし、再送してください。",
     "workBuddyLoginExpired": "WorkBuddy のログイン期限が切れました。送信元で再ログインしてアカウントを再送するか、新しい API キーを入力してください。",
     "acpConnectedCliSignInIsUnverified": "ACP 接続済み。CLI のログイン状態は未確認です。",
     "acpReady": "{{title}} · ACP準備",
