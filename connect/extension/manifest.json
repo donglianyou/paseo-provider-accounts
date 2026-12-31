@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Paseo · 模型助手",
   "description": "从浏览器连接自己的 Paseo 网关，手动选择文本后发送给已授权的模型。",
-  "version": "1.9.2",
+  "version": "1.9.3",
   "minimum_chrome_version": "116",
   "action": {
     "default_popup": "panel.html",
