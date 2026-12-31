@@ -6,6 +6,10 @@ import { createContext, useContext, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 import type { StyleProp, ViewStyle } from "react-native";
 
+// The host clamps the card to the viewport and owns compact sheet sizing.
+// Hosts using the original 0.22.4 modal API safely ignore this optional prop.
+export const accountModalLayout = { desktopMaxWidth: 880 } as const;
+
 // Compact sheets can render outside the screen provider through a native portal.
 export const CompactLayout = createContext(true);
 

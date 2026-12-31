@@ -13,7 +13,7 @@ import {
 import { mergeCatalog } from "../shared/model-catalog";
 import { messages } from "./messages";
 import { fetchAccountModels, saveAccountModels } from "./model-management";
-import { ActionButton } from "./ui-kit";
+import { accountModalLayout, ActionButton } from "./ui-kit";
 
 const styles = StyleSheet.create({
   form: { gap: 12 },
@@ -151,7 +151,7 @@ export function ModelModal({
       defaultChip: [styles.chip, { borderColor: accent }],
       label: [styles.item, { color }],
       primary: [styles.item, { color: accent }],
-      shrink: { flexShrink: 1 },
+      shrink: { minWidth: 0, flexShrink: 1 },
     }),
     [theme.colors.surface1, color, foregroundMuted, statusDanger, borderColor, accent],
   );
@@ -227,7 +227,7 @@ export function ModelModal({
     : t("editor.leaveBlankToDiscoverModelsAutomaticallyOn");
   return (
     <Modal open title={t("account.manageModels")} onOpenChange={handleOpenChange}>
-      <Modal.Content style={view.content}>
+      <Modal.Content {...accountModalLayout} style={view.content}>
         <View style={styles.form} pointerEvents={saving ? "none" : "auto"}>
           <Text style={view.title}>
             {hostLabel} · {account.label} ({account.id})

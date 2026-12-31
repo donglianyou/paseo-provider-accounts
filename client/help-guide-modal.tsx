@@ -4,7 +4,7 @@ import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { messages } from "./messages";
-import { ActionButton, StatusPill, type PillTone } from "./ui-kit";
+import { accountModalLayout, ActionButton, StatusPill, type PillTone } from "./ui-kit";
 
 export type HelpGuideTab = "hosts" | "accounts" | "network" | "workflow";
 
@@ -264,7 +264,7 @@ export function HelpGuideModal({
       open={open}
       onOpenChange={(next) => (!next ? onClose() : undefined)}
     >
-      <Modal.Content style={{ backgroundColor: theme.colors.surface1 }}>
+      <Modal.Content {...accountModalLayout} style={{ backgroundColor: theme.colors.surface1 }}>
         <View style={styles.container}>
           <View style={styles.tabBar}>
             {tabs.map((tab) => {

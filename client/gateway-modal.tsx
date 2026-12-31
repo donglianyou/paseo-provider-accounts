@@ -30,7 +30,7 @@ import {
 import { messages } from "./messages";
 import { GatewayGuide } from "./gateway-guide";
 import { connectionAddress } from "./connection-guide.mjs";
-import { ActionButton, StatusPill } from "./ui-kit";
+import { accountModalLayout, ActionButton, StatusPill } from "./ui-kit";
 
 const styles = StyleSheet.create({
   stack: { gap: 12 },
@@ -1399,7 +1399,7 @@ export function GatewayModal({
   const issue = error || statusIssue(t, state);
   return (
     <Modal open title={t("gateway.title")} onOpenChange={close}>
-      <Modal.Content style={css.surface}>
+      <Modal.Content {...accountModalLayout} style={css.surface}>
         <View style={styles.stack}>
           {!state?.secret && (
             <Status panel={panel} host={host} base={base} state={state} refresh={refresh} />

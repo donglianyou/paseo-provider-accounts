@@ -45,7 +45,7 @@ import {
   type SaveAccountInput,
   type ThinkingInferenceContext,
 } from "../shared/contracts";
-import { ActionButton } from "./ui-kit";
+import { accountModalLayout, ActionButton } from "./ui-kit";
 
 const modalStyles = StyleSheet.create({
   form: {
@@ -58,7 +58,7 @@ const modalStyles = StyleSheet.create({
   },
   typeTile: {
     flexGrow: 1,
-    flexBasis: "47%",
+    flexBasis: "30%",
     minWidth: 148,
     padding: 12,
     borderRadius: 10,
@@ -201,6 +201,13 @@ const modalStyles = StyleSheet.create({
     borderRadius: 8,
     borderWidth: 1,
     maxWidth: "100%",
+  },
+  modelChoice: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    minWidth: 0,
+    flexShrink: 1,
   },
   inlineInput: {
     flexGrow: 1,
@@ -1625,7 +1632,7 @@ export function EditAccountModal({
       open={open}
       onOpenChange={(next) => (!next && !isSaving ? onClose() : undefined)}
     >
-      <Modal.Content style={{ backgroundColor: theme.colors.surface1 }}>
+      <Modal.Content {...accountModalLayout} style={{ backgroundColor: theme.colors.surface1 }}>
         <View style={modalStyles.form}>
           <View
             pointerEvents={isSaving ? "none" : "auto"}
@@ -2359,11 +2366,12 @@ export function EditAccountModal({
                               accessibilityRole="button"
                               disabled={isSaving}
                               onPress={() => makeModelDefault(model.id)}
-                              style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                              style={modalStyles.modelChoice}
                             >
                               <Text
                                 numberOfLines={1}
                                 style={{
+                                  flexShrink: 1,
                                   fontSize: 12,
                                   fontWeight: idx === 0 ? "600" : "400",
                                   color: theme.colors.foreground,
@@ -2547,11 +2555,12 @@ export function EditAccountModal({
                                 accessibilityRole="button"
                                 disabled={isSaving}
                                 onPress={() => makeModelDefault(model.id)}
-                                style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                                style={modalStyles.modelChoice}
                               >
                                 <Text
                                   numberOfLines={1}
                                   style={{
+                                    flexShrink: 1,
                                     fontSize: 12,
                                     fontWeight: idx === 0 ? "600" : "400",
                                     color: theme.colors.foreground,
@@ -2564,6 +2573,7 @@ export function EditAccountModal({
                                   <Text
                                     numberOfLines={1}
                                     style={{
+                                      flexShrink: 1,
                                       fontSize: 10,
                                       color: theme.colors.foregroundMuted,
                                     }}
@@ -2755,6 +2765,7 @@ export function EditAccountModal({
                                     <Text
                                       numberOfLines={1}
                                       style={{
+                                        flexShrink: 1,
                                         fontSize: 12,
                                         color: checked
                                           ? theme.colors.foreground
@@ -2767,6 +2778,7 @@ export function EditAccountModal({
                                       <Text
                                         numberOfLines={1}
                                         style={{
+                                          flexShrink: 1,
                                           fontSize: 10,
                                           color: theme.colors.foregroundMuted,
                                         }}

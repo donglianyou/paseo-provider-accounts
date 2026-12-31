@@ -7,7 +7,7 @@ import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { SshRouteTestResult, SshSourceRoute } from "../shared/contracts";
-import { ActionButton, StatusPill } from "./ui-kit";
+import { accountModalLayout, ActionButton, StatusPill } from "./ui-kit";
 
 const styles = StyleSheet.create({
   form: {
@@ -270,7 +270,7 @@ export function SshRouteModal({
       open={open}
       onOpenChange={(next) => (!next && !saving ? onClose() : undefined)}
     >
-      <Modal.Content style={{ backgroundColor: theme.colors.surface1 }}>
+      <Modal.Content {...accountModalLayout} style={{ backgroundColor: theme.colors.surface1 }}>
         <View style={styles.form}>
           <View
             style={[

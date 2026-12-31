@@ -257,6 +257,12 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+it("asks the host for a wider account dialog without fixing the body width", () => {
+  const [body] = findAll(renderModal(makeProps()), (el) => el.type === Modal.Content);
+  expect(body.props.desktopMaxWidth).toBe(880);
+  expect(body.props.style).not.toHaveProperty("width");
+});
+
 describe("EditAccountModal save state and selection stability", () => {
   it("stays on Antigravity, shows saving state, and locks all controls when saving triggers a parent rerender", async () => {
     let resolveSubmit!: () => void;

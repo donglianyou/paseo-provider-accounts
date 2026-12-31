@@ -7,7 +7,7 @@ import { openExternalUrl } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { StyleSheet, Text, View } from "react-native";
 import type { LoginJobSnapshot } from "../shared/contracts";
-import { ActionButton, StatusPill } from "./ui-kit";
+import { accountModalLayout, ActionButton, StatusPill } from "./ui-kit";
 
 const loginStyles = StyleSheet.create({
   container: {
@@ -163,7 +163,7 @@ export function LoginModal({
         }
       }}
     >
-      <Modal.Content style={{ backgroundColor: theme.colors.surface1 }}>
+      <Modal.Content {...accountModalLayout} style={{ backgroundColor: theme.colors.surface1 }}>
         <View style={loginStyles.container}>
           <View
             style={[

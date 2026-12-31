@@ -14,7 +14,7 @@ import {
   type LanProxyProfile,
   type ProxyTestResult,
 } from "../shared/contracts";
-import { ActionButton, StatusPill } from "./ui-kit";
+import { accountModalLayout, ActionButton, StatusPill } from "./ui-kit";
 
 const styles = StyleSheet.create({
   form: {
@@ -301,7 +301,7 @@ export function LanProxyModal({
       open={open}
       onOpenChange={(next) => (!next && !applying ? onClose() : undefined)}
     >
-      <Modal.Content style={{ backgroundColor: theme.colors.surface1 }}>
+      <Modal.Content {...accountModalLayout} style={{ backgroundColor: theme.colors.surface1 }}>
         <View style={styles.form}>
           <View
             style={[
