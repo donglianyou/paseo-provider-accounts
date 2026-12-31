@@ -11,12 +11,15 @@ const portablePackages = Object.fromEntries(
 
 // This program runs under the destination daemon's Node, including hosts which
 // do not have this plugin installed. Keep its imports limited to Node builtins.
+// Scope --noproxy to the failed public registry for one npm invocation. It also
+// takes precedence over a stale proxy in .npmrc. Never change the ACP environment.
 export const portableLoginProgram = String.raw`
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import {spawn, spawnSync} from "node:child_process";
+try {
 const id = process.argv[1];
 const packages = ${JSON.stringify(portablePackages)};
 if (!Object.hasOwn(packages, id)) throw Error("Unknown provider");
@@ -42,12 +45,30 @@ const tools = path.join(root, "runtime-" + version);
 prepare(tools, stage => {
   fs.writeFileSync(path.join(stage,"package.json"), JSON.stringify({private:true}));
   const win = process.platform === "win32";
-  const args = ["install","--no-save","--no-audit","--no-fund",pkg+"@"+version];
-  const siblingNpm = path.join(path.dirname(process.execPath), win ? "npm.cmd" : "npm");
-  const npmBin = fs.existsSync(siblingNpm) ? siblingNpm : "npm";
-  const run = spawnSync(win ? "cmd.exe" : npmBin, win ? ["/d","/c",npmBin,...args] : args,
-    {cwd:stage, windowsHide:true, stdio:["ignore",2,2], timeout:${launcher.install.timeoutMs}});
-  if (run.status !== 0) throw Error("Could not install "+pkg+"@"+version);
+  const nodeDir = path.dirname(process.execPath);
+  const cli = path.join(nodeDir,"node_modules/npm/bin/npm-cli.js");
+  const sibling = path.join(nodeDir,win ? "npm.cmd" : "npm");
+  const npm = fs.existsSync(sibling) ? sibling : "npm";
+  const args = ["install","--no-save","--no-audit","--no-fund"];
+  if (id === "workbuddy") args.push("--prefer-offline","--fetch-retries=1","--fetch-retry-mintimeout=500");
+  args.push(pkg+"@"+version);
+  const until = Date.now() + ${launcher.install.timeoutMs};
+  function install(extra) {
+    const opts = {cwd:stage, windowsHide:true, stdio:["ignore","ignore","pipe"], encoding:"utf8", timeout:Math.max(1,until-Date.now())};
+    if (fs.existsSync(cli)) return spawnSync(process.execPath,[cli,...args,...extra],opts);
+    return win ? spawnSync("cmd.exe",["/d","/c",npm,...args,...extra],opts) : spawnSync(npm,[...args,...extra],opts);
+  }
+  let run = install([]);
+  const refused = /request to https:\/\/(registry\.npmjs\.org|(?:registry|cdn)\.npmmirror\.com)\/\S* failed, reason: connect ECONNREFUSED (?:127\.0\.0\.1|localhost|\[?::1\]?):\d+\b/i.exec(run.stderr || "");
+  const retryDirect = id === "workbuddy" && run.status !== 0 && refused && Date.now() < until;
+  if (retryDirect) {
+    const hosts = refused[1].toLowerCase().endsWith("npmmirror.com") ? "registry.npmmirror.com,cdn.npmmirror.com" : "registry.npmjs.org";
+    run = install(["--noproxy="+hosts]);
+  }
+  if (run.status !== 0) {
+    const code = run.error?.code || /npm (?:error|ERR!) code ([A-Z0-9_]+)/i.exec(run.stderr || "")?.[1] || "exit "+run.status;
+    throw Error("Could not install "+pkg+"@"+version+" (npm "+code+(retryDirect ? ", local proxy refused connection, direct registry retry failed" : "")+")");
+  }
 });
 const dir = path.join(root, "account-"+hash(raw).slice(0,24));
 const write = (file, value) => {
@@ -95,6 +116,7 @@ const child = spawn(process.execPath,[path.join(tools,"node_modules",pkg,bin),ar
 for (const signal of ["SIGTERM","SIGINT"]) process.once(signal,()=>child.kill(signal));
 child.on("error",e=>{ console.error(e.message);process.exitCode=1; });
 child.on("exit",code=>{ process.exitCode=code??1; });
+} catch (error) { console.error(error instanceof SyntaxError ? "Invalid provider login" : error.message); process.exitCode = 1; }
 `.replace(/\r?\n/g, " ").trim();
 
 export function portableLoginEntry(id, label, login, options = {}) {

@@ -94,6 +94,7 @@ import {
   extractProviderSnapshotEntries,
   hasEnabledLocalPlugin,
   isTransientHostError,
+  type HostRetryOptions,
   pickRemoteWorkspaceId,
   runRemoteNodeJson,
   runRemoteOneShotProvider,
@@ -2071,7 +2072,7 @@ export async function replaceProvidersForHost(
   config: TargetConfig,
   removeProviders: string[],
   providers: Record<string, RawProviderConfig>,
-  retryOpts?: { delaysMs?: readonly number[] },
+  retryOpts?: HostRetryOptions,
 ) {
   if (!removeProviders.length) {
     await withFreshPaseoClient(serverId, (client) => client.config.patch({ providers }), retryOpts);

@@ -24,6 +24,8 @@ The plugin updates the provider entries and CLI settings used to start agents, s
 
 Choose **Send to other hosts** on the source account and select online targets. If some hosts fail, the dialog shows their errors and keeps only those hosts selected for retry. Sign in on each target if the account only supports copying settings.
 
+When a WorkBuddy target first installs its CLI, npm uses the configured proxy. If a loopback proxy refuses the connection, the installer retries once directly against the same public registry (npm or npmmirror). This leaves proxy settings unchanged. After upgrading the management plugin, resend the account to failed hosts to update their launcher.
+
 Select a host and choose **Manage models** on an account. The plugin loads selectable models from the agent or queries a configured compatible model endpoint on that host. Remote endpoint checks need a workspace and Node.js. **Fetch upstream models** refreshes the choices. Add IDs, remove models with ×, or select a default. Saving pins the list for that account on that host. For agents that only report pinned models, clear the list and save to resume discovery. Codex relays require at least one model.
 
 While the manager is open it periodically refreshes enabled agents on the selected host. Each host running the plugin also checks enabled Codex accounts every five hours by default in the background. The first check records the model list. Account cards highlight additions until the next successful check. The plugin stores model IDs and the check time in `$PASEO_HOME/plugin-data/provider-accounts/codex-models.json`.

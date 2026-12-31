@@ -2,6 +2,7 @@ import { workBuddyDeadline } from "../shared/workbuddy-session";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { accountListOptions, accountLoadErrorKey, type LoadReason } from "./account-loading";
 import { exportClaudeAuthRpc, importClaudeAuthRpc, type ClaudeSyncedAuth } from "../shared/contracts";
+import { portableHostRetry, verifyPortableProvider } from "./portable-deploy";
 import { portableLoginEntry } from "../shared/portable-login.mjs";
 import { detectRemoteBrowserAccess, managementHosts, managementTarget } from "./web";
 import { codexSyncFeedback, translateDiagnostic } from "./diagnostics";
@@ -122,7 +123,7 @@ import {
 } from "./remote-host-adapter";
 import {
   detectRemoteIsWindows,
-  extractProviderSnapshotEntries,
+  isHostLivenessTimeout,
   stageRuntimeBundleViaPaseoClient,
   withFreshPaseoClient,
 } from "./remote-exec";
@@ -1136,8 +1137,12 @@ export function AccountsManagerView({
         !input.apiKey?.trim()
       ) {
         const id = input.id;
-        const saved = (await withFreshPaseoClient(deployOriginId, (c) => c.config.get())).config
-          .providers?.[id];
+        const { config: source } = await withFreshPaseoClient(
+          deployOriginId,
+          (c) => c.config.get(),
+          portableHostRetry,
+        );
+        const saved = source.providers?.[id];
         const login = (saved?.env as Record<string, unknown> | undefined)?.PASEO_ACCOUNT_LOGIN;
         if (typeof login !== "string" || !login) {
           throw new Error("The source sign-in has changed. Reopen the account and retry.");
@@ -1156,6 +1161,7 @@ export function AccountsManagerView({
                   const isWin = await detectRemoteIsWindows(target, config);
                   return { targetConfig: config, isWindowsTarget: isWin };
                 },
+                portableHostRetry,
               );
               const previous = targetConfig.providers?.[id];
               if (
@@ -1193,25 +1199,22 @@ export function AccountsManagerView({
                 {
                   [id]: { ...entry, enabled: targetConfig.providers?.[id]?.enabled ?? true },
                 },
+                portableHostRetry,
               );
               if (targetConfig.providers?.[id]?.enabled === false) return;
-              const live = await withFreshPaseoClient(targetId, async (target) => {
-                await target.providers.refresh({ providers: [id] });
-                const entries = extractProviderSnapshotEntries(await target.providers.snapshot());
-                return entries.find((p) => p.provider === id);
-              });
-              if (live?.status !== "ready" || !live.models?.length) {
-                throw new Error(live?.error || "No available models");
-              }
+              await verifyPortableProvider(targetId, id);
             } catch (error) {
-              throw new Error(
-                targetLabel + ": " + (error instanceof Error ? error.message : String(error)),
-              );
+              const detail = isHostLivenessTimeout(error)
+                ? t("checkin.traeInstallTimeout")
+                : error instanceof Error ? error.message : String(error);
+              throw new Error(targetLabel + ": " + detail);
             }
           }),
         );
         const failures = results.flatMap((r) =>
-          r.status === "rejected" ? [String(r.reason)] : [],
+          r.status === "rejected"
+            ? [r.reason instanceof Error ? r.reason.message : String(r.reason)]
+            : [],
         );
         if (failures.length)
           throw new DeploymentError(

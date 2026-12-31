@@ -3,6 +3,7 @@ import {
   stageRuntimeBundle,
   withTransientHostRetry,
   type HostPaseoClient,
+  type HostRetryOptions,
 } from "../shared/remote-exec";
 
 export * from "../shared/remote-exec";
@@ -11,7 +12,7 @@ export const stageRuntimeBundleViaPaseoClient = stageRuntimeBundle.bind(null, ge
 export async function withFreshPaseoClient<T>(
   serverId: string,
   fn: (client: HostPaseoClient) => Promise<T>,
-  options?: { delaysMs?: readonly number[] },
+  options?: HostRetryOptions,
 ): Promise<T> {
   return withTransientHostRetry(() => fn(getPaseoClient(serverId)), options);
 }

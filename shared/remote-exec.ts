@@ -144,9 +144,18 @@ export function isDisconnectedHostError(err: unknown): boolean {
   return /host is disconnected|connection changed|client is released/i.test(msg);
 }
 
+export interface HostRetryOptions {
+  delaysMs?: readonly number[];
+  retryLiveness?: boolean;
+}
+
+export function isHostLivenessTimeout(error: unknown): boolean {
+  return /\bliveness check timed out\b/i.test(errorTextWithCause(error));
+}
+
 export async function withTransientHostRetry<T>(
   fn: () => Promise<T>,
-  options?: { delaysMs?: readonly number[] },
+  options?: HostRetryOptions,
 ): Promise<T> {
   const delays = options?.delaysMs ?? DEFAULT_HOST_RETRY_DELAYS_MS;
   let lastError: unknown;
@@ -155,7 +164,9 @@ export async function withTransientHostRetry<T>(
       return await fn();
     } catch (err) {
       lastError = err;
-      if (attempt >= delays.length || !isTransientHostError(err)) {
+      const retryable =
+        isTransientHostError(err) || (options?.retryLiveness && isHostLivenessTimeout(err));
+      if (attempt >= delays.length || !retryable) {
         throw err;
       }
       const waitMs = delays[attempt] ?? 0;
