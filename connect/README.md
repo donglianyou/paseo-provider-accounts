@@ -1,5 +1,7 @@
 # Paseo 接入中心
 
+[通用接入步骤与可复制示例](GUIDE.zh-CN.md) · [English connection guide](GUIDE.md) · [配置与升级说明](CONFIGURATION.md)
+
 工作台负责账号、可用模型和访问授权。每个应用使用自己的密钥，调用时只会看到自己有权使用的模型。首次安装默认关闭服务，开放模型、接入主机和访问密钥均为空。
 
 | 用途 | 在「接入指南」选择 | 客户端填写 | 使用方式 |
@@ -130,6 +132,10 @@ Chat Completions 支持 `tools`、`tool_calls` 和 `role: tool`，Responses 使�
 网关核对本轮可用的函数名、调用数量、参数结构及常用类型、必填项、枚举和额外属性限制。客户端仍需按完整业务规则检查参数并决定是否执行。工具结果属于外部输入。不要仅凭模型建议授予新的操作权限。
 
 ## MCP
+
+请先在 **统一授权** 选择 MCP 通道和允许使用的模型。仅有 API 权限的密钥不能调用 MCP。选择 **接入指南 → MCP**，按客户端支持的格式复制。只接受单个服务器时复制「单条配置」。完整文件中已有其他服务时，只合并所需条目。
+
+Motty 0.5.20 的「设置 → MCP」用于向其他客户端开放 Motty，本身没有导入外部 MCP 的入口。要在右侧 AI 助手中使用模型，请按 [API 方式](#windows-上的-dbx-和-motty) 配置。要在 Motty 里调用网关的 MCP 工具，点 **＋ → 本地终端 → PowerShell**，在已安装并配置好 Codex CLI 的电脑上使用 [Codex · PowerShell 示例](GUIDE.zh-CN.md#mcp)，输入独立的 MCP 密钥后通过 `/mcp` 确认工具。参阅 [Motty MCP 服务说明](https://motty.page/zh/docs/assistant/mcp)、[Codex MCP 配置](https://developers.openai.com/codex/mcp/) 和 [VS Code MCP 配置](https://code.visualstudio.com/docs/copilot/reference/mcp-configuration)。
 
 在支持 Streamable HTTP 的工具中新增服务器，填入下列 URL 与请求头。按工具的密钥存储方式替换占位符。不要将含真实密钥的配置提交到项目。
 

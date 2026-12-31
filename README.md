@@ -28,9 +28,11 @@ The manager uses the available panel width. Large panels show accounts in two co
 
 ## Access hub
 
+[Connection instructions and examples](connect/GUIDE.md) · [通用接入步骤与配置示例](connect/GUIDE.zh-CN.md)
+
 [中文接入指南与部署示例](connect/README.md) · [配置与升级说明](connect/CONFIGURATION.md) · [Client source](connect/) · [Optional Traefik overlay](connect/deploy/compose.gateway.yaml)
 
-Open **Access hub** in **Accounts**. The gateway starts disabled with no models, peers or keys enabled.
+Open **Access hub** in **Accounts**. The gateway starts disabled with no models, peers or keys enabled. Under **Connect**, pick a channel and a client format to see its fields, copy a sample or copy the full guide. The panel uses the current gateway URL and omits real keys. For MCP, use a client that imports Streamable HTTP servers. A server-only settings page exports its own connection details.
 
 1. In **Service**, enable the listener. In **Models**, select individual models. Apply your changes. If models are missing, check the login and the account's model selection, then refresh.
 2. In **Connect**, choose a client and copy the address. Choose **Create access** to open **Access**. Pick the channel, expiration and specific models. Copy the key into the client's secret store. Grant Agent access only to trusted clients.

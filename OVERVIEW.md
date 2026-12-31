@@ -10,6 +10,8 @@ When migrating, back up settings privately and test each target’s standalone c
 
 ### Access hub
 
+Open **Access hub → Connect**, select a channel and pick the format your client accepts. Copy individual URLs, a sample or the full instructions. The guide uses your current gateway address and leaves out real keys. See [connection examples and checks](connect/GUIDE.md).
+
 Open **Access hub** from any target to manage the central gateway. Enable **Service**, select individual **Models** and apply. Under **Connect**, choose API, MCP, ACP, JavaScript SDK, desktop or browser extension. Issue a dedicated key with an expiry and the minimum required models. Use the complete model ID. By default, only the local machine can reach the listener. For other devices, configure an HTTPS reverse proxy. Reserve Agent access for trusted callers because providers can use host tools and retain conversations. Agent routes can return client function calls for Chat Completions, Responses and Messages. The calling application must review, authorize and run them. See the [setup guide](README.md#access-hub) for clients, remote hosts and deployment.
 
 In **Access**, use **Edit** to change a key’s name, channels, expiry, Agent permission or models without changing the key. **Copy key** can copy a saved key again. If an older entry only has a digest, enter its original key once to verify it and save an encrypted copy. If the original is lost, **Reset** immediately invalidates it. Update all affected clients.
@@ -35,6 +37,8 @@ Codex accounts linked to another host reset on the source. Remote automatic rese
 Daily auto check-in runs on the daemon for supported accounts, including WorkBuddy and CodeBuddy China personal OAuth accounts, MiniMax Code OAuth accounts, Qoder and Qoder CN, TRAE CN desktop sessions, and compatible New API or One API relays with a configured check-in token or session cookie. You can set the daily check-in time, pause auto check-in globally or per account, and trigger an immediate check-in from the Accounts screen. The daemon stores check-in state under `$PASEO_HOME/plugin-data/provider-accounts/checkin-state.json`, deduplicates shared accounts within the same day, catches up after sleep or wake, and stops without bypassing CAPTCHA or risk challenges.
 
 For shared installations, the source coordinates online replicas and respects their local schedules and pauses. Replicas read each other’s saved daily results. Each waits up to ten minutes for the source before catching up locally. Independent installations follow their own schedules. App-only connections need an online client with the Accounts sidebar item loaded. Hosts without the plugin need Node.js.
+
+Expand **All hosts & agents check-in** to see records from all hosts grouped by account. Each row lists its source hosts. Offline hosts and read errors appear separately. The account management target at the top does not filter these results.
 
 Choose **Claim points** or **Retry** on the fleet row to use an online host with the matching login. TRAE CN requires a desktop login. A CLI login or PAT alone cannot claim credits. After TRAE reports congestion, automatic retries wait at least 15 minutes. **Submitted, awaiting confirmation** means further checks that day only query the result. Disconnected hosts cannot share results in real time. Daily records are grouped by account when hosts reconnect.
 

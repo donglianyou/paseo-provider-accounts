@@ -1,11 +1,16 @@
 import { describe, expect, test, vi } from "vitest";
 import manifest from "../paseo-plugin.json";
+import access from "../shared/access.json";
+import { channels } from "../shared/access-config";
+import { connectionGuide, guideText } from "./connection-guide.mjs";
 import { codexSyncFeedback, translateDiagnostic } from "./diagnostics";
 import { messages, type Translate } from "./messages";
 
 const locales = ["en", "zh-CN", "ja", "ko", "es", "fr", "pt-BR", "ru", "ar"];
 
-type Resource = { readonly [key: string]: string | Resource };
+interface Resource {
+  readonly [key: string]: string | Resource;
+}
 
 function flatten(resource: Resource, parent = ""): Map<string, string> {
   const entries = new Map<string, string>();
@@ -24,7 +29,44 @@ function placeholders(value: string): string[] {
   return [...value.matchAll(/{{(\w+)}}/g)].map((match) => match[1]).sort();
 }
 
+function guideTranslator(locale: string) {
+  const catalog = flatten(messages.resources[locale]);
+  return (key: string, values: Record<string, string>) => {
+    const template = catalog.get(key);
+    if (!template) throw Error(locale + " missing " + key);
+    return template.replace(/{{(\w+)}}/g, (_, name) => values[name]);
+  };
+}
+
 describe("plugin translations", () => {
+  test("each localized channel includes usable setup, verification, examples and troubleshooting", () => {
+    for (const locale of locales) {
+      const translate = guideTranslator(locale);
+      for (const channel of channels) {
+        const guide = connectionGuide(
+          channel,
+          "https://gateway.example.org/team",
+          access,
+          translate,
+        );
+        if (!guide) throw Error(channel);
+        expect(guide.steps.length).toBeGreaterThan(0);
+        expect(guide.examples.length).toBeGreaterThan(0);
+        expect(guide.troubleshooting.length).toBeGreaterThan(0);
+        expect(new Set(guide.examples.map((e) => e.label)).size).toBe(guide.examples.length);
+        for (const example of guide.examples) {
+          const text = guideText(guide, example, "https://example.org/clients");
+          expect(text).not.toMatch(/{{\w+}}|\bundefined\b|sk-pa-[\w-]+/);
+          expect(text).toContain(guide.verify);
+          expect(text).toContain(guide.troubleLabel);
+          for (const tip of guide.troubleshooting) expect(text).toContain(tip);
+          expect(text).toContain(example.hint);
+          if (example.language === "json") expect(JSON.parse(example.code)).toBeTruthy();
+        }
+      }
+    }
+  });
+
   test("ships the full runtime catalog for each canonical Paseo locale", () => {
     expect(Object.keys(messages.resources).sort()).toEqual([...locales].sort());
     const english = flatten(messages.resources.en);
@@ -161,14 +203,20 @@ describe("plugin translations", () => {
 
   test("translates recognized RPC diagnostics and preserves external errors", () => {
     const t = vi.fn<Translate>().mockReturnValue("Localized diagnostic");
-    expect(translateDiagnostic(t, "The Qoder account returned 0 available models. Sign out and switch to a working account, or enter QODER_PERSONAL_ACCESS_TOKEN in Edit."))
-      .toBe("Localized diagnostic");
+    expect(
+      translateDiagnostic(
+        t,
+        "The Qoder account returned 0 available models. Sign out and switch to a working account, or enter QODER_PERSONAL_ACCESS_TOKEN in Edit.",
+      ),
+    ).toBe("Localized diagnostic");
     expect(t).toHaveBeenCalledWith(expect.any(String), {
       badge: "Qoder",
       tokenEnvKey: "QODER_PERSONAL_ACCESS_TOKEN",
     });
     t.mockClear();
-    expect(translateDiagnostic(t, "Example CLI exited with status 127")).toBe("Example CLI exited with status 127");
+    expect(translateDiagnostic(t, "Example CLI exited with status 127")).toBe(
+      "Example CLI exited with status 127",
+    );
     expect(t).not.toHaveBeenCalled();
   });
 });

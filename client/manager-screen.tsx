@@ -3140,8 +3140,6 @@ export function AccountsManagerView({
           state={checkinState}
           pluginHostId={host.id}
           pluginHostLabel={host.label}
-          activeHostId={activeHost.serverId}
-          activeHostLabel={activeHost.label}
           isLocalHost={isLocalPluginHost}
           loading={checkinQuery.isPending}
           savingSettings={savingCheckinSettings}
@@ -3157,7 +3155,6 @@ export function AccountsManagerView({
           onRunFleetAll={() => void handleRunFleetCheckin("claim")}
           runningAccount={Object.keys(runningCheckinIds).length > 0}
           onClaim={claimFromFleet}
-          onSelectHost={selectHost}
         />
       ) : null}
 

@@ -16,8 +16,6 @@ import {
 import {
   bounds,
   defaultProfile,
-  clientDefaults,
-  channelAddress,
   localAddress,
   localGateway,
   channelProfiles,
@@ -30,10 +28,13 @@ import {
   type AccessProfile,
 } from "../shared/access-config";
 import { messages } from "./messages";
+import { GatewayGuide } from "./gateway-guide";
+import { connectionAddress } from "./connection-guide.mjs";
 import { ActionButton, StatusPill } from "./ui-kit";
 
 const styles = StyleSheet.create({
   stack: { gap: 12 },
+  tile: { flexBasis: "30%", minWidth: 102, flexGrow: 1 },
   row: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
   fill: { flexGrow: 1, flexBasis: 140, minWidth: 0, gap: 6 },
   card: { borderWidth: 1, borderRadius: 14, padding: 14, gap: 12 },
@@ -141,7 +142,8 @@ function usePanel(
   };
   return { theme, busy, t, css, copy, input, hosts, profile, clearError };
 }
-type Panel = ReturnType<typeof usePanel>;
+export type GatewayPanel = ReturnType<typeof usePanel>;
+type Panel = GatewayPanel;
 interface Controls {
   panel: Panel;
   form: Form;
@@ -487,17 +489,17 @@ function Choice<T extends string | number>({
   locked?: boolean;
 }) {
   const select = useCallback(() => pick(value), [pick, value]);
-  return (
+  const button = (
     <ActionButton
       theme={panel.theme}
       label={label}
       icon={icon}
-      grid={grid}
       variant={selected ? "primary" : "outline"}
       disabled={panel.busy || locked}
       onPress={select}
     />
   );
+  return grid ? <View style={styles.tile}>{button}</View> : button;
 }
 
 function ChannelChoices({
@@ -525,106 +527,6 @@ function ChannelChoices({
           grid={grid}
         />
       ))}
-    </View>
-  );
-}
-
-function Guide({
-  panel,
-  root,
-  channel,
-  select,
-  authorize,
-}: {
-  panel: Panel;
-  root: string;
-  channel: Channel;
-  select: (value: Channel) => void;
-  authorize: () => void;
-}) {
-  const { theme, css, t, copy } = panel;
-  const address = channelAddress(channel, root);
-  const examples = {
-    api:
-      "curl -sS '" +
-      (channelAddress("api", root) + "/models").replaceAll("'", "'\\''") +
-      '\' -H "Authorization: Bearer $PASEO_GATEWAY_KEY"',
-    mcp: JSON.stringify(
-      {
-        type: "http",
-        url: channelAddress("mcp", root),
-        headers: { Authorization: "Bearer <MCP_KEY>" },
-      },
-      null,
-      2,
-    ),
-    acp: "node /path/to/connect/acp.mjs\nPASEO_GATEWAY_URL=" + root + "\nPASEO_GATEWAY_KEY=<KEY>",
-    sdk:
-      'import { createGateway } from "./connect/sdk.mjs";\nconst ai = createGateway({\n  url: "' +
-      root +
-      '",\n  key: process.env.PASEO_GATEWAY_KEY\n});\nconsole.log(await ai.models());',
-    desktop: "cd connect/desktop\nnpm ci\nnpm start",
-    extension: "connect/extension · " + clientDefaults.extensionKeys.default,
-  };
-  const example = examples[channel];
-  const selected = useMemo(() => [channel], [channel]);
-  const copyAddress = useCallback(() => void copy(address, "URL"), [address, copy]);
-  const copyExample = useCallback(
-    () => void copy(example, channel.toUpperCase()),
-    [example, channel, copy],
-  );
-  const source = useCallback(
-    () => void copy(panel.profile.clientSource, "URL"),
-    [copy, panel.profile.clientSource],
-  );
-  return (
-    <View style={css.card}>
-      <Text style={css.hint}>{t("gateway.setup")}</Text>
-      <ChannelChoices grid panel={panel} selected={selected} pick={select} />
-      <View style={css.line}>
-        <Text style={css.label}>{channelName(panel, channel)}</Text>
-        <ActionButton
-          theme={theme}
-          label={t("gateway.configure")}
-          variant="secondary"
-          icon="Key"
-          onPress={authorize}
-        />
-      </View>
-      <Text style={css.hint}>
-        {t(`gateway.${channel}Help`, {
-          hotkey: clientDefaults.hotkey.replace("CommandOrControl", "Ctrl/⌘"),
-        })}
-      </Text>
-      <View style={styles.row}>
-        <View style={styles.fill}>
-          <Text selectable style={css.title}>
-            {address}
-          </Text>
-        </View>
-        <ActionButton
-          icon="Copy"
-          label={t("gateway.copy")}
-          theme={theme}
-          variant="outline"
-          onPress={copyAddress}
-        />
-      </View>
-      <Text selectable style={css.example}>
-        {example}
-      </Text>
-      <View style={styles.row}>
-        <ActionButton
-          theme={theme}
-          variant="outline"
-          label={t("gateway.example")}
-          icon="Copy"
-          onPress={copyExample}
-        />
-        {channel !== "api" && channel !== "mcp" && (
-          <ActionButton theme={theme} variant="ghost" label={t("gateway.files")} onPress={source} />
-        )}
-      </View>
     </View>
   );
 }
@@ -1281,6 +1183,7 @@ function Editor({
   const { css, t, busy, theme } = panel;
   const [tab, setTab] = useState<Tab>("guide");
   const [channel, setChannel] = useState<Channel>("api");
+  const selectedChannel = useMemo(() => [channel], [channel]);
   const guide = useCallback(() => setTab("guide"), []);
   const settings = useCallback(() => setTab("settings"), []);
   const keys = useCallback(() => setTab("keys"), []);
@@ -1361,7 +1264,18 @@ function Editor({
       </View>
       {tab !== "settings" && saveBar}
       {tab === "guide" && (
-        <Guide panel={panel} root={base} channel={channel} select={setChannel} authorize={keys} />
+        <GatewayGuide
+          key={channel}
+          panel={panel}
+          root={base}
+          channel={channel}
+          state={state}
+          authorize={keys}
+          models={models}
+          settings={settings}
+        >
+          <ChannelChoices grid panel={panel} selected={selectedChannel} pick={setChannel} />
+        </GatewayGuide>
       )}
       {tab === "settings" && (
         <>
@@ -1369,7 +1283,7 @@ function Editor({
             panel={panel}
             form={form}
             change={change}
-            base={channelAddress("api", base)}
+            base={connectionAddress(channelProfiles.api, base)}
             model={model}
             proxy={state.proxyMode}
           />

@@ -133,38 +133,11 @@ const panelStyles = StyleSheet.create({
   hostList: {
     gap: 8,
   },
-  hostStrip: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 6,
-  },
-  hostChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    borderRadius: 999,
-    borderWidth: 1,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    maxWidth: "100%",
-  },
   hostCard: {
     borderRadius: 9,
     borderWidth: 1,
     padding: 9,
     gap: 7,
-  },
-  fleetDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 999,
-    flexShrink: 0,
-  },
-  hostName: {
-    fontSize: 11,
-    fontWeight: "600",
-    flexShrink: 1,
   },
   agentList: {
     gap: 6,
@@ -343,8 +316,6 @@ export interface CheckinPanelProps {
   state: CheckinStateOutput | null;
   pluginHostId: string;
   pluginHostLabel: string;
-  activeHostId: string;
-  activeHostLabel: string;
   isLocalHost: boolean;
   loading: boolean;
   savingSettings: boolean;
@@ -360,7 +331,6 @@ export interface CheckinPanelProps {
   onRunFleetAll: () => void;
   runningAccount: boolean;
   onClaim: (serverId: string, providerId: string, label: string) => void;
-  onSelectHost?: (serverId: string) => void;
 }
 
 function AgentCheckinRow({
@@ -465,8 +435,6 @@ export function CheckinPanel({
   state,
   pluginHostId,
   pluginHostLabel,
-  activeHostId,
-  activeHostLabel,
   isLocalHost,
   loading,
   savingSettings,
@@ -482,7 +450,6 @@ export function CheckinPanel({
   onRunFleetAll,
   runningAccount,
   onClaim,
-  onSelectHost,
 }: CheckinPanelProps) {
   const { t, locale } = useTranslation(messages);
   const [timeDraft, setTimeDraft] = useState(state?.scheduleTime ?? "10:05");
@@ -539,16 +506,17 @@ export function CheckinPanel({
     };
   }, [hosts, fleetCatalog, state, pluginHostId, todayKey, locale]);
 
-  const hostErrors = useMemo(
-    () =>
-      hostStatuses.filter(
-        (h) => h.hostStatus === "online" && h.snapshotStatus === "error" && Boolean(h.snapshotError),
-      ),
+  const hostText = useMemo(
+    () => ({
+      muted: [panelStyles.emptyHostText, { color: theme.colors.foregroundMuted }],
+      error: [panelStyles.emptyHostText, { color: theme.colors.statusDanger }],
+    }),
+    [theme.colors.foregroundMuted, theme.colors.statusDanger],
+  );
+  const hostIssues = useMemo(
+    () => hostStatuses.filter((h) => h.hostStatus !== "online" || h.snapshotStatus === "error"),
     [hostStatuses],
   );
-  const showHostStrip =
-    hostStatuses.length > 1 ||
-    hostStatuses.some((h) => h.hostStatus !== "online" || h.snapshotStatus === "error");
 
   const nextRunText = useMemo(
     () => formatCheckinDateTime(state?.nextRunAt, locale, state?.timezone),
@@ -745,7 +713,7 @@ export function CheckinPanel({
               accessibilityLanguage={locale}
               style={[panelStyles.hintText, { color: theme.colors.foregroundMuted }]}
             >
-              {t("checkin.remoteHint", { host: activeHostLabel, pluginHost: pluginHostLabel })}
+              {t("checkin.remoteHint", { pluginHost: pluginHostLabel })}
             </Text>
           ) : null}
 
@@ -925,75 +893,22 @@ export function CheckinPanel({
 
               {detailsExpanded ? (
                 <View style={panelStyles.hostList}>
-                  {showHostStrip ? (
-                    <View style={panelStyles.hostStrip}>
-                      {hostStatuses.map((hostItem) => {
-                        const selected = hostItem.serverId === activeHostId;
-                        const isOffline = hostItem.hostStatus !== "online";
-                        const hasError = !isOffline && hostItem.snapshotStatus === "error";
-                        const dotColor = isOffline
-                          ? theme.colors.foregroundMuted
-                          : hasError
-                            ? theme.colors.statusDanger
-                            : theme.colors.statusSuccess;
-                        const chipSuffix = isOffline
-                          ? ` · ${t("checkin.fleetHostOffline")}`
-                          : hasError
-                            ? ` · ${t("checkin.fleetHostError")}`
-                            : "";
-                        return (
-                          <Pressable
-                            key={hostItem.serverId}
-                            accessibilityRole="button"
-                            onPress={() => onSelectHost?.(hostItem.serverId)}
-                            style={({ pressed }) => [
-                              panelStyles.hostChip,
-                              compact && { minHeight: 34 },
-                              {
-                                backgroundColor: selected
-                                  ? theme.colors.surface2
-                                  : theme.colors.surface1,
-                                borderColor: selected
-                                  ? theme.colors.accent
-                                  : hasError
-                                    ? theme.colors.statusDanger
-                                    : theme.colors.border,
-                                opacity: pressed ? 0.78 : 1,
-                              },
-                            ]}
-                          >
-                            <View style={[panelStyles.fleetDot, { backgroundColor: dotColor }]} />
-                            <Text
-                              accessibilityLanguage={locale}
-                              style={[
-                                panelStyles.hostName,
-                                {
-                                  color: hasError
-                                    ? theme.colors.statusDanger
-                                    : isOffline
-                                      ? theme.colors.foregroundMuted
-                                      : theme.colors.foreground,
-                                },
-                              ]}
-                            >
-                              {`${hostItem.hostLabel}${chipSuffix}`}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                  ) : null}
-
-                  {hostErrors.map((errHost) => (
-                    <Text
-                      key={`err:${errHost.serverId}`}
-                      accessibilityLanguage={locale}
-                      numberOfLines={3}
-                      style={[panelStyles.emptyHostText, { color: theme.colors.statusDanger }]}
-                    >
-                      {`${errHost.hostLabel}: ${errHost.snapshotError}`}
-                    </Text>
-                  ))}
+                  {hostIssues.map((host) => {
+                    const offline = host.hostStatus !== "online";
+                    const detail = offline
+                      ? t("checkin.fleetHostOffline")
+                      : host.snapshotError || t("checkin.fleetHostError");
+                    return (
+                      <Text
+                        key={host.serverId}
+                        accessibilityLanguage={locale}
+                        numberOfLines={3}
+                        style={offline ? hostText.muted : hostText.error}
+                      >
+                        {`${host.hostLabel} · ${detail}`}
+                      </Text>
+                    );
+                  })}
 
                   {uniqueAccounts.length > 0 ? (
                     <View
@@ -1026,7 +941,7 @@ export function CheckinPanel({
                   ) : (
                     <Text
                       accessibilityLanguage={locale}
-                      style={[panelStyles.emptyHostText, { color: theme.colors.foregroundMuted }]}
+                      style={hostText.muted}
                     >
                       {t("checkin.fleetNoAgentsOnHost")}
                     </Text>

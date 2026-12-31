@@ -66,12 +66,6 @@ export function fieldRange(name: ServiceField | TuningField, profile: AccessProf
   const service = name as Exclude<ServiceField, "port">;
   return { min: defaults.limits[service].min, max: profile.limits[service] };
 }
-export function channelAddress(channel: Channel, root: string) {
-  const definition = channelProfiles[channel];
-  if (definition.protocol === "native") return root + definition.prefix + "/v1";
-  if (definition.protocol === "mcp") return root + definition.prefix;
-  return root;
-}
 export function localAddress(port: number) {
   return "http://" + localGateway.host + ":" + port;
 }
