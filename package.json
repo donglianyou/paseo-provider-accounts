@@ -19,6 +19,7 @@
     "assets/"
   ],
   "scripts": {
+    "release": "node scripts/release.mjs && node scripts/verify-listing.mjs",
     "config:sync": "node scripts/sync-config.mjs",
     "config:check": "node scripts/sync-config.mjs --check",
     "typecheck": "npm run config:check && tsc --noEmit",

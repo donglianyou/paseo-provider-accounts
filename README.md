@@ -243,6 +243,6 @@ npm test
 
 ## Publishing to the self-hosted Paseo directory
 
-Push to `main` with a new stable package version and run `npm run config:sync` when changing it locally. If a push reuses the last published version, the release workflow increments the patch number and commits the synchronized files. Pull the resulting main branch before making the next change. The workflow publishes the commit and its version tag atomically, then checks both public registry documents. Rerun the workflow to retry verification without creating a duplicate release.
+Commit your changes, then run `npm run release` from a clean checkout. The command checks that your branch includes the current main branch. It keeps a higher stable version if you set one or increments the patch number if the previous version was reused. It synchronizes the package, desktop client, browser extension and lockfiles, publishes main and its tag atomically, then checks the public directory and detail page. Retrying a published release only verifies it.
 
-Maintain the short descriptions in `paseo-plugin.json` and the full descriptions in the two overview files. The self-hosted listing links each version to its exact Git commit. Installed plugins remain under the user's update settings. The public upstream Paseo review process is independent.
+Maintain the short descriptions in `paseo-plugin.json` and the full descriptions in the two overview files. The self-hosted Paseo registry refreshes on pushes to main independently of GitHub Actions. For an ordinary push without a release tag, the detail page appends the short commit to the package version. Updates to installed plugins remain under the user's control. The upstream Paseo review process is independent.

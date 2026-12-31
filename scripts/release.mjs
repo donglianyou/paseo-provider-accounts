@@ -3,6 +3,9 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 const read = (file) => JSON.parse(readFileSync(file, "utf8"));
+if (git("status", "--porcelain")) throw new Error("Commit changes before publishing");
+git("fetch", "--tags", "origin", "main");
+git("merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD");
 const pkg = read("package.json");
 const manifest = read("paseo-plugin.json");
 if (manifest.id !== "provider-accounts" || !manifest.translations["zh-CN"].description) {
@@ -31,6 +34,6 @@ const tag = "v" + pkg.version;
 if (git("status", "--porcelain", "--untracked-files=no")) {
   git("commit", "-am", "chore: synchronize Paseo release " + tag);
 }
-git("tag", tag);
-git("push", "--atomic", "origin", "HEAD:refs/heads/main", "refs/tags/" + tag);
+git("push", "--atomic", "origin", "HEAD:refs/heads/main", "HEAD:refs/tags/" + tag);
+git("fetch", "origin", "tag", tag);
 console.log(tag, git("rev-parse", "HEAD"));
