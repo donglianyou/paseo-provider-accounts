@@ -1,3 +1,5 @@
+import { probeAccountQuota } from "./remote-quota-probe.mjs";
+import { resolveCodeBuddySession } from "./remote-checkin.mjs";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -348,4 +350,47 @@ it("reads Kimi .ai global credential slot and ZCode direct BigModel HTTP fallbac
   } finally {
     spawnMock.mockRestore();
   }
+});
+
+it.each(["json", "base64", "invalid", "empty"])("isolates a second WorkBuddy login from the default snapshot (%s)", async (format) => {
+  const dir = await mkdtemp(path.join(folder, "buddy-second-"));
+  const session = (token: string) => ({
+    auth: { accessToken: token, domain: "www.codebuddy.cn" },
+    account: { type: "personal", uid: token },
+  });
+  await writeFile(path.join(dir, "paseo-auth-snapshot.json"), JSON.stringify({ session: session("first") }));
+  const account = { ...card("workbuddy", dir), id: "workbuddy2" };
+  const login = JSON.stringify({ provider: "workbuddy", version: 1, session: session("second") });
+  const env = {
+    PASEO_ACP_PRESET: "workbuddy",
+    PASEO_ACCOUNT_LOGIN: {
+      json: login,
+      base64: Buffer.from(login).toString("base64"),
+      invalid: "invalid",
+      empty: "",
+    }[format]!,
+  };
+  const fetch = vi.fn(async () => Response.json({
+    code: 0, data: { Packages: [{ CycleTotalCapacity: 20, CycleRemainCapacity: 12 }] },
+  }));
+  vi.stubGlobal("fetch", fetch);
+  const local = await readDomesticQuota(account, { env });
+  const remote = await probeAccountQuota({ account, config: { env } });
+  const checkin = await resolveCodeBuddySession({
+    account, config: { env }, dayKey: "2026-12-31", timezone: "UTC",
+  }, env);
+  if (format === "invalid" || format === "empty") {
+    expect(fetch).not.toHaveBeenCalled();
+    expect(checkin).toBeNull();
+    return;
+  }
+  expect(local.remainingPct).toBe(60);
+  expect(remote.remainingPct).toBe(60);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  for (const n of [1, 2]) {
+    expect(fetch).toHaveBeenNthCalledWith(n, expect.any(String), expect.objectContaining({
+      headers: expect.objectContaining({ Authorization: "Bearer second" }),
+    }));
+  }
+  expect(checkin).toEqual(session("second"));
 });

@@ -1,7 +1,9 @@
+import { portableLoginEntry } from "../shared/portable-login.mjs";
+import { workBuddyDeadline } from "../shared/workbuddy-session";
 import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { withTransientHostRetry } from "../shared/remote-exec";
-import { portableHostRetry, verifyPortableProvider } from "./portable-deploy";
+import { portableDeploymentPreset, portableHostRetry, verifyPortableProvider } from "./portable-deploy";
 import { replaceProvidersForHost } from "./remote-host-adapter";
 
 const resolveHost = vi.hoisted(() => vi.fn());
@@ -140,4 +142,28 @@ test("stops after the second discovery deadline", async () => {
   await vi.advanceTimersByTimeAsync(2_000);
   await pending;
   expect(host.providers.refresh).toHaveBeenCalledTimes(2);
+});
+
+test.each(["workbuddy", "workbuddy2", "workbuddy-3", "second-account"])(
+  "keeps the destination ID %s separate from the WorkBuddy launcher preset",
+  (id) => {
+    const preset = portableDeploymentPreset(id, "workbuddy");
+    expect(preset).toBe("workbuddy");
+    const login = JSON.stringify({
+      provider: "workbuddy", version: 1,
+      session: { auth: { accessToken: "test", expiresAt: 1700000000000 } },
+    });
+    const providers = { [id]: portableLoginEntry(preset!, id, login) };
+    expect(Object.keys(providers)).toEqual([id]);
+    expect(providers[id].command[4]).toBe("workbuddy");
+    expect(providers[id].env.PASEO_ACP_PRESET).toBe("workbuddy");
+    expect(workBuddyDeadline(providers[id].env.PASEO_ACCOUNT_LOGIN)).toBe(1700000000000);
+  },
+);
+
+test("preserves the other supported presets and rejects unrelated account types", () => {
+  expect(portableDeploymentPreset("minimax-code", "minimax-code")).toBe("minimax-code");
+  expect(portableDeploymentPreset("zcode", "zcode")).toBe("zcode");
+  expect(portableDeploymentPreset("workbuddy2", "custom-acp")).toBeUndefined();
+  expect(portableDeploymentPreset("other", "codebuddy")).toBeUndefined();
 });

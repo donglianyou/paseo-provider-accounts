@@ -10,6 +10,14 @@ import {
 // an arbitrary remote command (for example, a check-in) never ran.
 export const portableHostRetry = { retryLiveness: true } as const;
 
+// The provider ID identifies a card. The launcher and login payload use the
+// vendor preset even when the card is named workbuddy2 or workbuddy-3.
+export function portableDeploymentPreset(id?: string, preset?: string) {
+  if (!id) return;
+  if (preset === "workbuddy") return "workbuddy";
+  if (id === "workbuddy" || id === "minimax-code" || id === "zcode") return id;
+}
+
 function isRefreshDeadline(error: unknown) {
   const text = error instanceof Error ? error.message : String(error);
   return /^(?:No response to refresh_providers_snapshot_request after \d+ms|Timed out refreshing .+ after \d+ms\b)/i.test(

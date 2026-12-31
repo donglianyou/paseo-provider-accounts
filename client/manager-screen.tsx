@@ -2,7 +2,7 @@ import { workBuddyDeadline } from "../shared/workbuddy-session";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { accountListOptions, accountLoadErrorKey, type LoadReason } from "./account-loading";
 import { exportClaudeAuthRpc, importClaudeAuthRpc, type ClaudeSyncedAuth } from "../shared/contracts";
-import { portableHostRetry, verifyPortableProvider } from "./portable-deploy";
+import { portableDeploymentPreset, portableHostRetry, verifyPortableProvider } from "./portable-deploy";
 import { portableLoginEntry } from "../shared/portable-login.mjs";
 import { detectRemoteBrowserAccess, managementHosts, managementTarget } from "./web";
 import { codexSyncFeedback, translateDiagnostic } from "./diagnostics";
@@ -1126,12 +1126,13 @@ export function AccountsManagerView({
       const deployOriginLabel = activeHost.label;
       const deployTargets = targets.filter((target) => target !== deployOriginId);
 
+      const portablePreset = portableDeploymentPreset(input.id, input.domesticPreset);
       if (
         deployMode &&
         options.deployModelKey &&
         editing?.hasPortableLogin &&
         input.id &&
-        ["workbuddy", "minimax-code", "zcode"].includes(input.id) &&
+        portablePreset &&
         input.kind === "domestic-acp" &&
         deployTargets.length &&
         !input.apiKey?.trim()
@@ -1147,7 +1148,7 @@ export function AccountsManagerView({
         if (typeof login !== "string" || !login) {
           throw new Error("The source sign-in has changed. Reopen the account and retry.");
         }
-        if (id === "workbuddy" && (workBuddyDeadline(login) ?? Infinity) <= Date.now()) {
+        if (portablePreset === "workbuddy" && (workBuddyDeadline(login) ?? Infinity) <= Date.now()) {
           throw new Error(t("diagnostics.workBuddyLoginExpired"));
         }
         const results = await Promise.allSettled(
@@ -1170,7 +1171,7 @@ export function AccountsManagerView({
               ) {
                 throw new Error(`Provider ID ${id} is already in use on the target host.`);
               }
-              const baseEntry = portableLoginEntry(id, input.label, login, {
+              const baseEntry = portableLoginEntry(portablePreset, input.label, login, {
                 isWindows: isWindowsTarget,
               });
               const nextEnv: Record<string, string> = { ...baseEntry.env };

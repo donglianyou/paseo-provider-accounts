@@ -634,7 +634,9 @@ export async function resolveCodeBuddySession(ctx, env) {
   const snapshotPath = env.CODEBUDDY_AUTH_SNAPSHOT_PATH
     ? expandHomeWithBase(env.CODEBUDDY_AUTH_SNAPSHOT_PATH, homeDir)
     : path.join(dir, "paseo-auth-snapshot.json");
-  const snapshot = await readJsonFile(snapshotPath);
+  // A copied WorkBuddy launcher uses its own login, never a different desktop user.
+  const copied = env.PASEO_ACP_PRESET === "workbuddy" && Object.hasOwn(env, "PASEO_ACCOUNT_LOGIN");
+  const snapshot = copied ? null : await readJsonFile(snapshotPath);
   if (snapshot) {
     const nested = asRow(snapshot.session);
     if (hasPlainCodeBuddyToken(nested)) return nested;
@@ -648,7 +650,7 @@ export async function resolveCodeBuddySession(ctx, env) {
     if (hasPlainCodeBuddyToken(portable)) return portable;
   }
 
-  if (env.CODEBUDDY_AUTH_SNAPSHOT_PATH) return null;
+  if (copied || env.CODEBUDDY_AUTH_SNAPSHOT_PATH) return null;
   if (dir !== defaultDir) return isWorkBuddy ? isolatedWorkBuddySession(dir) : null;
   return defaultBuddySession(homeDir, dir, isWorkBuddy, ctx.deps);
 }

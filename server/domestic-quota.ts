@@ -513,7 +513,9 @@ async function buddyQuota(account: ManagedAccount, config: RawProviderConfig, us
     expandUserPath(env.CODEBUDDY_CONFIG_DIR || account.isolatedDir || defaultDir),
   );
   let session: Row = {};
-  const snapshot = await fileJson(
+  // A copied WorkBuddy launcher uses its own login, never a different desktop user.
+  const copied = env.PASEO_ACP_PRESET === "workbuddy" && Object.hasOwn(env, "PASEO_ACCOUNT_LOGIN");
+  const snapshot = copied ? {} : await fileJson(
     expandUserPath(env.CODEBUDDY_AUTH_SNAPSHOT_PATH || path.join(dir, "paseo-auth-snapshot.json")),
   );
   if (snapshot.session) session = row(snapshot.session);
@@ -522,7 +524,7 @@ async function buddyQuota(account: ManagedAccount, config: RawProviderConfig, us
     const portable = decodePortableLoginPayload(env.PASEO_ACCOUNT_LOGIN);
     if (portable?.session) session = row(portable.session);
     else if (portable && row(portable.auth).accessToken) session = portable;
-    else if (!env.CODEBUDDY_AUTH_SNAPSHOT_PATH && !snapshot.authToken && dir === defaultDir) {
+    else if (!copied && !env.CODEBUDDY_AUTH_SNAPSHOT_PATH && !snapshot.authToken && dir === defaultDir) {
       const publicDir =
         process.platform === "darwin"
           ? path.join(home, "Library", "Application Support")

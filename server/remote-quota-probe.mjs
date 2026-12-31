@@ -171,7 +171,8 @@ async function readJsonSafe(filePath) {
 function decodePortableLoginPayload(raw) {
   if (typeof raw !== "string" || !raw.trim()) return null;
   try {
-    const json = Buffer.from(raw.trim(), "base64").toString("utf8");
+    const login = raw.trim();
+    const json = login.startsWith("{") ? login : Buffer.from(login, "base64").toString("utf8");
     const parsed = JSON.parse(json);
     return asRow(parsed);
   } catch {
@@ -1950,7 +1951,9 @@ async function probeBuddy(account, config, route, usageUrl) {
   const defaultDir = path.resolve(home, isWorkBuddy ? ".workbuddy" : ".codebuddy");
   const dir = path.resolve(expandHome(env.CODEBUDDY_CONFIG_DIR || account.isolatedDir || defaultDir));
   let session = {};
-  const snap = asRow(
+  // A copied WorkBuddy launcher uses its own login, never a different desktop user.
+  const copied = env.PASEO_ACP_PRESET === "workbuddy" && Object.hasOwn(env, "PASEO_ACCOUNT_LOGIN");
+  const snap = copied ? {} : asRow(
     await readJsonSafe(expandHome(env.CODEBUDDY_AUTH_SNAPSHOT_PATH || path.join(dir, "paseo-auth-snapshot.json"))),
   );
   if (snap.session) session = asRow(snap.session);
@@ -1959,7 +1962,7 @@ async function probeBuddy(account, config, route, usageUrl) {
     const portable = decodePortableLoginPayload(env.PASEO_ACCOUNT_LOGIN);
     if (portable?.session) session = asRow(portable.session);
     else if (portable && asRow(portable.auth).accessToken) session = portable;
-    else if (!env.CODEBUDDY_AUTH_SNAPSHOT_PATH && !snap.authToken && dir === defaultDir) {
+    else if (!copied && !env.CODEBUDDY_AUTH_SNAPSHOT_PATH && !snap.authToken && dir === defaultDir) {
       const publicDir =
         process.platform === "darwin"
           ? path.join(home, "Library", "Application Support")
