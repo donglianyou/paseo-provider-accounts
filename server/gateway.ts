@@ -4,7 +4,6 @@ import {
   resolveAccessConfig,
   readAccessConfig,
   type CatalogConfig,
-  type AccessConfig,
 } from "./access-config";
 import {
   bounds,
@@ -14,14 +13,14 @@ import {
   tuningFields,
 } from "../shared/access-config";
 import { mcpCall } from "./gateway-mcp";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
+import { changeKey, hash, storedKey } from "./gateway-keys";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { z } from "zod";
 import {
   withinLimits,
   gatewaySettings,
-  keyInfo,
   type GatewayCommand,
   type GatewayState,
   type GatewaySettings,
@@ -31,7 +30,7 @@ import { GatewayError, dispatch, type GatewayRoute } from "./gateway-routes";
 
 const savedState = z.object({
   settings: gatewaySettings,
-  keys: z.array(keyInfo.extend({ digest: z.string().length(64) })).max(bounds.limits.keys.max),
+  keys: z.array(storedKey).max(bounds.limits.keys.max),
 });
 type Saved = z.infer<typeof savedState>;
 type Directory = Map<string, GatewayRoute>;
@@ -43,32 +42,6 @@ function indexRoutes(routes: GatewayRoute[]): Directory {
   }
   return directory;
 }
-const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-
-function issueKey(
-  command: Extract<GatewayCommand, { action: "issue" }>,
-  keys: Saved["keys"],
-  { profile, restrictDays }: AccessConfig,
-) {
-  if (keys.length >= profile.limits.keys) throw Error("Key limit reached");
-  if ((command.models?.length ?? 0) > profile.limits.models) throw Error("Model limit reached");
-  if (restrictDays && !profile.keyDays.includes(command.days ?? 0))
-    throw Error("Key duration is not allowed");
-  const secret = "sk-pa-" + randomBytes(32).toString("base64url");
-  const created = Date.now();
-  const key = {
-    id: randomUUID(),
-    name: command.name,
-    agents: command.agents,
-    channels: command.channels,
-    models: command.models,
-    expiresAt: command.days ? created + command.days * 86400000 : undefined,
-    created,
-    digest: hash(secret),
-  };
-  return { secret, keys: [...keys, key] };
-}
-
 function reduced(previous: GatewaySettings, next: GatewaySettings) {
   const models = new Set(next.models);
   return (
@@ -164,6 +137,7 @@ export class Gateway {
       if (
         key.agents &&
         key.channels &&
+        !key.localOnly &&
         (key.models ?? this.state.settings.models).some(
           (id) => id.startsWith("agent/remote~") && global.has(id),
         )
@@ -191,6 +165,7 @@ export class Gateway {
       options: CatalogConfig,
     ) => Promise<GatewayRoute[]>,
     private peers?: (ids: string[], options: CatalogConfig) => Promise<GatewayRoute[]>,
+    private keyFile = join(dirname(file), "gateway.key"),
   ) {}
 
   private serial<T>(operation: () => Promise<T>) {
@@ -294,34 +269,49 @@ export class Gateway {
   manage(command: GatewayCommand): Promise<GatewayState> {
     // Discovery runs outside the write queue so a slow peer cannot delay revocation.
     return this.serial(async () => {
-      let secret: string | undefined;
       if (command.action === "status") {
         if (!command.cached) this.invalidate(true);
         return;
       }
-
       if (this.problem === "storage") throw Error("Gateway settings are unreadable");
-      let next = this.state;
-      let replacement: Server | undefined;
-      if (command.action === "issue") {
-        if (this.configIssue) throw Error("Resolve gateway configuration first");
-        const issued = issueKey(command, next.keys, this.config);
-        next = { ...next, keys: issued.keys };
-        secret = issued.secret;
-      } else if (command.action === "revoke") {
-        next = { ...next, keys: next.keys.filter((k) => k.id !== command.id) };
-      } else {
-        const settings = effectiveSettings(this.config, command.settings, next.settings);
-        if (!withinLimits(settings, this.config.profile))
-          throw Error("Gateway settings exceed configured limits");
-        next = { ...next, settings };
-        if (settings.enabled && (!this.server || settings.port !== this.state.settings.port)) {
+      const previous = this.state.settings;
+      if (command.action !== "save") {
+        if (this.configIssue && (command.action === "issue" || command.action === "edit"))
+          throw Error("Resolve gateway configuration first");
+        const result = await changeKey(
+          this.keyFile,
+          command,
+          this.state.keys,
+          previous.models,
+          this.config,
+        );
+        if (result.keys) {
+          const next = { ...this.state, keys: result.keys };
           try {
-            replacement = await this.listen(settings.port);
+            await writeFileAtomic(this.file, JSON.stringify(this.forStorage(next)));
           } catch {
-            this.problem = "port";
-            return;
+            return { keyError: "storage" as const };
           }
+          this.applyState(next);
+          if (result.abort) this.abort(result.abort);
+          if (command.action === "revoke") {
+            this.limits.delete(command.id);
+            this.usage.delete(command.id);
+          }
+        }
+        return { secret: result.secret, keyError: result.keyError };
+      }
+      const settings = effectiveSettings(this.config, command.settings, previous);
+      if (!withinLimits(settings, this.config.profile))
+        throw Error("Gateway settings exceed configured limits");
+      const next = { ...this.state, settings };
+      let replacement: Server | undefined;
+      if (settings.enabled && (!this.server || settings.port !== previous.port)) {
+        try {
+          replacement = await this.listen(settings.port);
+        } catch {
+          this.problem = "port";
+          return;
         }
       }
       try {
@@ -330,24 +320,20 @@ export class Gateway {
         replacement?.close();
         throw Error("Cannot save gateway settings");
       }
-      const previous = this.state.settings;
       this.applyState(next);
-      if (command.action === "save") {
-        this.applyListener(previous, replacement);
-      } else if (command.action === "revoke") {
-        this.abort(command.id);
-        this.limits.delete(command.id);
-        this.usage.delete(command.id);
-      }
-      return secret;
-    }).then((secret) =>
-      this.snapshot(secret, command.action === "issue" || command.action === "revoke"),
+      this.applyListener(previous, replacement);
+    }).then((result) =>
+      this.snapshot(result, command.action !== "status" && command.action !== "save"),
     );
   }
 
-  private async snapshot(secret: string | undefined, reuse: boolean): Promise<GatewayState> {
+  private async snapshot(
+    result: Pick<GatewayState, "secret" | "keyError"> | undefined,
+    reuse: boolean,
+  ): Promise<GatewayState> {
     let problem = this.problem;
-    let routes = this.problem === "storage" ? [] : reuse && this.displayed;
+    let routes = reuse ? (this.displayed ?? []) : undefined;
+    if (this.problem === "storage") routes = [];
     if (!routes) {
       const settings = this.state.settings;
       const [local, remote] = await Promise.all([
@@ -371,17 +357,33 @@ export class Gateway {
       settings: this.state.settings,
       running: Boolean(this.server?.listening),
       problem,
-      keys: this.state.keys.map(({ id, name, agents, created, channels, models, expiresAt }) => ({
-        id,
-        name,
-        agents,
-        created,
-        channels: channels ?? ["api"],
-        models,
-        expiresAt,
-        ...this.usage.get(id),
-      })),
-      secret,
+      keys: this.state.keys.map(
+        ({
+          id,
+          name,
+          agents,
+          created,
+          channels,
+          models,
+          expiresAt,
+          revision,
+          localOnly,
+          sealed,
+        }) => ({
+          id,
+          name,
+          agents,
+          created,
+          channels: channels ?? ["api"],
+          localOnly: localOnly || !channels,
+          revision,
+          copyable: Boolean(sealed),
+          models,
+          expiresAt,
+          ...this.usage.get(id),
+        }),
+      ),
+      ...result,
       routes,
       metrics: { ...this.metrics, active: this.active.size },
     };

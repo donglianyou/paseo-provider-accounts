@@ -1,7 +1,8 @@
 import { clientTools as limits } from "../shared/access-defaults.json";
 import { createGateway } from "../connect/sdk.mjs";
 import { gatewayDeployment } from "./gateway-access";
-import { gatewaySettings } from "../shared/gateway";
+import { gatewayRpc, gatewaySettings } from "../shared/gateway";
+import * as storage from "./account-storage";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
@@ -47,7 +48,7 @@ async function fixture(peers?: (hosts: string[]) => Promise<GatewayRoute[]>) {
   return { gateway, settings, issued, headers, base, catalog, file, routes };
 }
 
-test("off by default, only a new key is shown once, revoke takes effect on a reused connection", async () => {
+test("off by default, routine responses hide credentials, revoke takes effect on a reused connection", async () => {
   const { gateway, settings, issued, base, headers, file, catalog } = await fixture();
   expect(issued.running).toBe(false);
   expect(issued.secret).toMatch(/^sk-/);
@@ -64,6 +65,349 @@ test("off by default, only a new key is shown once, revoke takes effect on a reu
   await gateway.manage({ action: "revoke", id: issued.keys[0].id });
   expect((await models()).status).toBe(401);
 });
+
+function targetKey({ id, revision }: { id: string; revision: number }) {
+  return { id, revision };
+}
+
+test("a pre-upgrade digest can be edited offline and rebound only with its own original secret", async () => {
+  const { gateway, issued, file, catalog, settings, headers, base } = await fixture();
+  const [{ id, created }] = issued.keys;
+  const secret = issued.secret!;
+  await gateway.dispose();
+  const before = JSON.parse(await readFile(file, "utf8"));
+  const { digest } = before.keys[0];
+  const expiresAt = created + 86400000;
+  before.keys = [{ id, name: "legacy", agents: true, created, digest, expiresAt }];
+  await writeFile(file, JSON.stringify(before));
+  const master = join(file, "..", "gateway.key");
+  await rm(master);
+  const legacy = new Gateway(file, catalog);
+  cleanup.push(() => legacy.dispose());
+  await legacy.start();
+  const list = await legacy.manage({ action: "status" });
+  expect(list.keys[0]).toMatchObject({
+    copyable: false,
+    localOnly: true,
+    revision: 0,
+    channels: ["api"],
+  });
+  expect(list.settings.models).toEqual([]);
+  expect(JSON.stringify(list)).not.toContain(digest);
+  const edit = await legacy.manage({
+    action: "edit",
+    id,
+    revision: 0,
+    name: "updated",
+    channels: ["api"],
+    agents: true,
+    models: null,
+  });
+  expect(edit.keys[0]).toMatchObject({
+    id,
+    name: "updated",
+    created,
+    expiresAt,
+    localOnly: true,
+    copyable: false,
+    revision: 1,
+  });
+  expect(edit.keys[0].models).toBeUndefined();
+  expect(edit.secret).toBeUndefined();
+  const target = targetKey(edit.keys[0]);
+  const unchanged = await readFile(file, "utf8");
+  const noCopy = await legacy.manage({ action: "reveal", ...target });
+  expect(noCopy.keyError).toBe("unavailable");
+  expect(noCopy.secret).toBeUndefined();
+  const wrong = await legacy.manage({ action: "restore", ...target, secret: "incorrect" });
+  expect(wrong.keyError).toBe("mismatch");
+  expect(wrong.secret).toBeUndefined();
+  expect(await readFile(file, "utf8")).toEqual(unchanged);
+  await expect(readFile(master)).rejects.toMatchObject({ code: "ENOENT" });
+  await legacy.manage({ action: "save", settings });
+  expect((await post(base, headers)).status).toBe(200);
+  // An incoming Bearer token must never silently opt the caller into storage.
+  await expect(readFile(master)).rejects.toMatchObject({ code: "ENOENT" });
+  const bound = await legacy.manage({ action: "restore", ...target, secret });
+  expect(bound.keys[0]).toMatchObject({ id, expiresAt, calls: 1, revision: 2, copyable: true });
+  expect(bound.secret).toBeUndefined();
+  const saved = await readFile(file, "utf8");
+  expect(saved).not.toContain(secret);
+  expect(JSON.parse(saved).keys[0].digest).toBe(digest);
+  expect(JSON.stringify(bound)).not.toContain(JSON.parse(saved).keys[0].sealed);
+  expect((await post(base, headers)).status).toBe(200);
+  await legacy.dispose();
+  const reloaded = new Gateway(file, catalog);
+  cleanup.push(() => reloaded.dispose());
+  await reloaded.start();
+  const copied = await reloaded.manage({ action: "reveal", ...targetKey(bound.keys[0]) });
+  expect(copied.secret).toBe(secret);
+  expect((await reloaded.manage({ action: "status" })).secret).toBeUndefined();
+  expect((await post(base, headers)).status).toBe(200);
+});
+
+test("editing applies scopes immediately and keeps key, expiry, offline grants and counters", async () => {
+  const { gateway, settings, catalog, base, routes } = await fixture();
+  routes.push({ id: "demo/other", kind: "agent", run: async () => "other" });
+  await gateway.manage({
+    action: "save",
+    settings: { ...settings, models: routes.map((route) => route.id) },
+  });
+  const grant = await gateway.manage({
+    action: "issue",
+    channels: ["api", "sdk"],
+    agents: true,
+    name: "app",
+    days: 30,
+    models: ["demo/text", "demo/other", "demo/paused"],
+  });
+  const first = grant.keys[1];
+  const headers = { authorization: "Bearer " + grant.secret, "content-type": "application/json" };
+  const sdk = base.replace("/v1", "/sdk/v1");
+  expect((await post(sdk, headers)).status).toBe(200);
+  catalog.mockClear();
+  const edited = await gateway.manage({
+    action: "edit",
+    ...targetKey(first),
+    name: "renamed",
+    agents: true,
+    channels: ["api"],
+    models: ["demo/text", "demo/paused"],
+  });
+  expect(edited.keys[1]).toMatchObject({
+    name: "renamed",
+    calls: 1,
+    created: first.created,
+    expiresAt: first.expiresAt,
+    models: ["demo/text", "demo/paused"],
+    revision: 1,
+  });
+  expect(edited.secret).toBeUndefined();
+  expect((await gateway.manage({ action: "reveal", ...targetKey(edited.keys[1]) })).secret).toBe(
+    grant.secret,
+  );
+  expect(catalog).not.toHaveBeenCalled();
+  expect((await post(sdk, headers)).status).toBe(403);
+  expect((await post(base, headers, { model: "demo/other" })).status).toBe(404);
+  expect((await post(base, headers)).status).toBe(200);
+  const blocked = await gateway.manage({
+    action: "edit",
+    ...targetKey(edited.keys[1]),
+    name: "paused",
+    agents: false,
+    channels: ["api"],
+    models: null,
+    days: 0,
+  });
+  expect(blocked.keys[1].expiresAt).toBeUndefined();
+  expect((await post(base, headers)).status).toBe(404);
+  expect(
+    (
+      await gateway.manage({
+        action: "edit",
+        ...targetKey(blocked.keys[1]),
+        name: "ignored",
+        agents: true,
+        channels: ["api"],
+        models: ["unknown"],
+      })
+    ).keyError,
+  ).toBe("policy");
+});
+
+test("reset changes only the credential, rejects stale actions and survives a restart", async () => {
+  const { gateway, settings, catalog, file, base } = await fixture();
+  await gateway.manage({ action: "save", settings });
+  const grant = await gateway.manage({
+    action: "issue",
+    name: "terminal",
+    agents: true,
+    channels: ["api"],
+    days: 7,
+    models: settings.models,
+  });
+  const key = grant.keys[1];
+  const target = targetKey(key);
+  const access = (secret?: string) =>
+    fetch(base + "/models", { headers: { authorization: "Bearer " + secret } });
+  expect((await access(grant.secret)).status).toBe(200);
+  const [reset, concurrent] = await Promise.all([
+    gateway.manage({ action: "rotate", ...target }),
+    gateway.manage({ action: "rotate", ...target }),
+  ]);
+  expect(reset.secret).toBeTruthy();
+  expect(reset.secret).not.toBe(grant.secret);
+  expect(reset.keys[1]).toMatchObject({ ...key, calls: 1, revision: 1 });
+  expect(concurrent.keyError).toBe("stale");
+  expect(concurrent.secret).toBeUndefined();
+  expect((await gateway.manage({ action: "reveal", ...target })).secret).toBeUndefined();
+  expect((await gateway.manage({ action: "revoke", ...target })).keyError).toBe("stale");
+  expect(
+    (
+      await gateway.manage({
+        action: "edit",
+        ...target,
+        name: "old",
+        agents: false,
+        channels: ["sdk"],
+        models: null,
+      })
+    ).keyError,
+  ).toBe("stale");
+  expect((await access(grant.secret)).status).toBe(401);
+  expect((await access(reset.secret)).status).toBe(200);
+  const data = await readFile(file, "utf8");
+  expect(data).not.toContain(grant.secret);
+  expect(data).not.toContain(reset.secret);
+  await gateway.dispose();
+  const next = new Gateway(file, catalog);
+  cleanup.push(() => next.dispose());
+  await next.start();
+  const latest = targetKey(reset.keys[1]);
+  expect((await next.manage({ action: "reveal", ...latest })).secret).toBe(reset.secret);
+  expect((await access(grant.secret)).status).toBe(401);
+  await next.manage({ action: "revoke", ...latest });
+  expect((await next.manage({ action: "reveal", ...latest })).keyError).toBe("stale");
+  expect((await access(reset.secret)).status).toBe(401);
+  expect(await readFile(file, "utf8")).not.toContain(JSON.parse(data).keys[1].sealed);
+});
+
+test("missing, damaged or swapped encrypted copies never interfere with API authentication", async () => {
+  const { gateway, issued, catalog, headers, base, settings, file } = await fixture();
+  await gateway.manage({ action: "save", settings });
+  const other = await gateway.manage({
+    action: "issue",
+    name: "other",
+    agents: false,
+    channels: ["api"],
+  });
+  await gateway.dispose();
+  const stored = JSON.parse(await readFile(file, "utf8"));
+  stored.keys[0].sealed = stored.keys[1].sealed;
+  await writeFile(file, JSON.stringify(stored));
+  const reload = new Gateway(file, catalog);
+  cleanup.push(() => reload.dispose());
+  await reload.start();
+  const target = targetKey(issued.keys[0]);
+  const reveal = await reload.manage({ action: "reveal", ...target });
+  expect(reveal.keyError).toBe("unavailable");
+  expect(reveal.secret).toBeUndefined();
+  expect((await post(base, headers)).status).toBe(200);
+  const master = join(file, "..", "gateway.key");
+  await rm(master);
+  const valid = targetKey(other.keys[1]);
+  expect((await reload.manage({ action: "reveal", ...valid })).keyError).toBe("unavailable");
+  await expect(readFile(master)).rejects.toMatchObject({ code: "ENOENT" });
+  await writeFile(master, "incomplete");
+  const failed = await reload.manage({ action: "rotate", ...target });
+  expect(failed.keyError).toBe("storage");
+  expect(failed.secret).toBeUndefined();
+  expect(await readFile(master, "utf8")).toBe("incomplete");
+  expect(await readFile(file, "utf8")).toBe(JSON.stringify(stored));
+  expect((await post(base, headers)).status).toBe(200);
+});
+
+test("key commands reject missing scope, duplicate grants, invalid changes and unversioned edits", () => {
+  const edit = {
+    action: "edit",
+    id: "demo",
+    revision: 0,
+    name: "label",
+    channels: ["api"],
+    agents: false,
+  };
+  const valid = { ...edit, models: ["demo/local"] };
+  expect(gatewayRpc.input.safeParse(edit).success).toBe(false);
+  for (const patch of [
+    { models: [] },
+    { models: ["demo/local", "demo/local"] },
+    { channels: [] },
+    { channels: ["api", "api"] },
+    { revision: undefined },
+    { days: -1 },
+    { name: "  " },
+  ])
+    expect(gatewayRpc.input.safeParse({ ...valid, ...patch }).success).toBe(false);
+  expect(gatewayRpc.input.safeParse({ ...edit, models: null, days: 0 }).success).toBe(true);
+  for (const action of ["restore", "rotate", "reveal"]) {
+    expect(gatewayRpc.input.safeParse({ action, id: "demo" }).success).toBe(false);
+  }
+});
+
+test("a failed atomic write cannot replace, reveal, edit or revoke the active credential", async () => {
+  const { gateway, settings, headers, base, issued, file } = await fixture();
+  await gateway.manage({ action: "save", settings });
+  const target = targetKey(issued.keys[0]);
+  const stored = await readFile(file, "utf8");
+  const save = vi.spyOn(storage, "writeFileAtomic").mockRejectedValue(new Error("unwritable"));
+  try {
+    for (const command of [
+      { action: "rotate" as const, ...target },
+      { action: "revoke" as const, ...target },
+      {
+        action: "edit" as const,
+        ...target,
+        name: "edit",
+        agents: false,
+        channels: ["api" as const],
+        models: null,
+      },
+      { action: "issue" as const, name: "client", agents: true },
+    ]) {
+      const result = await gateway.manage(command);
+      expect(result.keyError).toBe("storage");
+      expect(result.secret).toBeUndefined();
+      expect(result.keys).toEqual(issued.keys);
+    }
+  } finally {
+    save.mockRestore();
+  }
+  expect(await readFile(file, "utf8")).toBe(stored);
+  expect((await gateway.manage({ action: "reveal", ...target })).secret).toBe(issued.secret);
+  expect((await post(base, headers)).status).toBe(200);
+});
+
+test.each(["edit", "rotate"] as const)(
+  "%s interrupts only the affected key's in-flight request",
+  async (action) => {
+    const { gateway, base, settings, issued, headers, routes } = await fixture();
+    let finish = () => {};
+    const gate = new Promise<string>((resolve) => {
+      finish = () => resolve("finished");
+    });
+    const run = vi.fn(() => gate);
+    routes[0] = { id: "demo/text", kind: "agent", run };
+    await gateway.manage({ action: "save", settings });
+    const other = await gateway.manage({
+      action: "issue",
+      name: "other",
+      agents: true,
+      channels: ["api"],
+    });
+    const response = post(base, headers);
+    const unaffected = post(base, { ...headers, authorization: "Bearer " + other.secret });
+    try {
+      await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
+      const target = targetKey(issued.keys[0]);
+      await gateway.manage(
+        action === "rotate"
+          ? { action, ...target }
+          : {
+              action,
+              ...target,
+              name: "restricted",
+              agents: false,
+              channels: ["api"],
+              models: null,
+            },
+      );
+      expect((await response).status).toBe(503);
+    } finally {
+      finish();
+    }
+    expect((await unaffected).status).toBe(200);
+  },
+);
 
 function post(
   base: string,
@@ -716,7 +1060,15 @@ test("a slow remote refresh does not hold up local MCP requests, discovery or re
     action: "save",
     settings: { ...settings, hosts: ["peer"], models: [...settings.models, remoteId] },
   });
-  // Legacy API keys were created before remote access existed.
+  // Editing a key issued before remote access existed cannot implicitly add peers.
+  await gateway.manage({
+    action: "edit",
+    ...targetKey(issued.keys[0]),
+    name: "updated",
+    agents: true,
+    channels: ["api", "sdk"],
+    models: null,
+  });
   expect((await post(base, headers, { model: remoteId })).status).toBe(404);
   const grant = await gateway.manage({
     action: "issue",

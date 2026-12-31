@@ -81,6 +81,7 @@
     "modelChars": 512,
     "hostChars": 200,
     "nameChars": 48,
+    "keyChars": 256,
     "keyDays": 365,
     "workspaceChars": 80,
     "durationChoices": 12,
@@ -145,6 +146,7 @@
       "more": 15
     },
     "keyPreview": 3,
+    "secretSeconds": 60,
     "hostPreview": 12
   }
 }

@@ -83,6 +83,7 @@ function usePanel(
   theme: PluginTheme,
   busy: boolean,
   hostId: string,
+  clearError: () => void,
   profile: AccessProfile = defaultProfile,
 ) {
   const hosts = useHosts().filter((host) => host.serverId !== hostId);
@@ -93,8 +94,10 @@ function usePanel(
       try {
         await copyText(value);
         toast.show(t("login.copied", { label }), { variant: "success" });
+        return true;
       } catch {
         toast.error(t("login.couldNotCopySelectAndCopyIt", { label }));
+        return false;
       }
     },
     [t, toast],
@@ -117,6 +120,7 @@ function usePanel(
       hint: { ...styles.hint, color: c.foregroundMuted },
       warning: { ...styles.hint, color: c.statusWarning },
       error: { ...styles.hint, color: c.statusDanger },
+      keyRow: { ...styles.line, borderTopColor: c.border, gap: 6 },
       line: { ...styles.row, ...styles.line, borderTopColor: c.border },
       grid: { ...styles.row, alignItems: "stretch" },
       field: { ...styles.fill, flexBasis: "46%", justifyContent: "flex-end" },
@@ -135,7 +139,7 @@ function usePanel(
     editable: !busy,
     placeholderTextColor: theme.colors.foregroundMuted,
   };
-  return { theme, busy, t, css, copy, input, hosts, profile };
+  return { theme, busy, t, css, copy, input, hosts, profile, clearError };
 }
 type Panel = ReturnType<typeof usePanel>;
 interface Controls {
@@ -456,7 +460,7 @@ function Models({ panel, form, change, routes }: Controls & { routes: GatewaySta
   );
 }
 
-type Send = (command: GatewayCommand) => Promise<boolean>;
+type Send = (command: GatewayCommand) => Promise<"ok" | GatewayState["keyError"]>;
 
 function channelName(panel: Panel, id: Channel) {
   if (id === "desktop" || id === "extension") return panel.t(`gateway.${id}`);
@@ -625,68 +629,190 @@ function Guide({
   );
 }
 
+type Grant = GatewayState["keys"][number];
+type KeyMode = "edit" | "restore" | "rotate" | "revoke";
+type SelectKey = (key: Grant, mode: KeyMode) => void;
+
+function target({ id, revision }: Grant) {
+  return { id, revision };
+}
+
 function KeyRow({
   panel,
   item,
   send,
+  select,
 }: {
   panel: Panel;
-  item: GatewayState["keys"][number];
+  item: Grant;
   send: Send;
+  select: SelectKey;
 }) {
   const { css, t, theme, busy } = panel;
-  const [confirm, setConfirm] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const expand = useCallback(() => setExpanded(true), []);
-  const revoke = useCallback(() => {
-    if (confirm) void send({ action: "revoke", id: item.id });
-    setConfirm((value) => !value);
-  }, [confirm, item.id, send]);
-  const cancel = useCallback(() => setConfirm(false), []);
+  const copy = useCallback(async () => {
+    if (!item.copyable || (await send({ action: "reveal", ...target(item) })) === "unavailable")
+      select(item, "restore");
+  }, [item, select, send]);
+  const edit = useCallback(() => select(item, "edit"), [item, select]);
+  const rotate = useCallback(() => select(item, "rotate"), [item, select]);
+  const revoke = useCallback(() => select(item, "revoke"), [item, select]);
   const expired = item.expiresAt !== undefined && item.expiresAt <= Date.now();
   const expiry = item.expiresAt
     ? t("gateway.expires") + " " + new Date(item.expiresAt).toLocaleDateString()
     : t("gateway.forever");
   return (
-    <View style={css.line}>
-      <View style={styles.fill}>
-        <Text style={css.title}>{item.name}</Text>
+    <View style={css.keyRow}>
+      <View style={styles.row}>
+        <Text style={css.label}>{item.name}</Text>
+        {!item.copyable && <StatusPill theme={theme} tone="muted" label={t("gateway.legacy")} />}
+      </View>
+      <Text style={css.hint}>
+        {(item.channels ?? ["api"]).map((id) => channelName(panel, id)).join(" · ")}
+        {item.agents ? " + Agent" : ""}
+      </Text>
+      <Text style={expired ? css.warning : css.hint}>
+        {expired ? t("gateway.expired") : expiry} · {t("gateway.requests")} {item.calls ?? 0}
+      </Text>
+      {item.lastUsed !== undefined && (
         <Text style={css.hint}>
-          {(item.channels ?? ["api"]).map((id) => channelName(panel, id)).join(" · ")}
-          {item.agents ? " + Agent" : ""}
+          {t("gateway.lastUsed")} · {new Date(item.lastUsed).toLocaleString()}
         </Text>
-        <Text style={expired ? css.warning : css.hint}>
-          {expired ? t("gateway.expired") : expiry} · {t("gateway.requests")} {item.calls ?? 0}
+      )}
+      <Text selectable style={css.hint}>
+        {item.models
+          ? (expanded ? item.models : item.models.slice(0, bounds.pages.keyPreview)).join(", ")
+          : t("gateway.allModels")}
+      </Text>
+      {!expanded && item.models && item.models.length > bounds.pages.keyPreview && (
+        <ActionButton
+          theme={theme}
+          label={t("gateway.more") + " (" + (item.models.length - bounds.pages.keyPreview) + ")"}
+          variant="ghost"
+          onPress={expand}
+        />
+      )}
+      <View style={styles.row}>
+        <ActionButton
+          theme={theme}
+          icon="Copy"
+          disabled={busy}
+          label={t("gateway.copyKey")}
+          onPress={copy}
+        />
+        <ActionButton
+          theme={theme}
+          icon="Pencil"
+          variant="outline"
+          disabled={busy}
+          label={t("gateway.edit")}
+          onPress={edit}
+        />
+        <ActionButton
+          theme={theme}
+          icon="RefreshCw"
+          variant="outline"
+          disabled={busy}
+          label={t("gateway.rotate")}
+          onPress={rotate}
+        />
+        <ActionButton
+          theme={theme}
+          icon="Trash2"
+          variant="ghost"
+          disabled={busy}
+          label={t("gateway.revoke")}
+          onPress={revoke}
+        />
+      </View>
+    </View>
+  );
+}
+
+function KeyAction({
+  panel,
+  item,
+  mode,
+  send,
+  cancel,
+  select,
+}: {
+  panel: Panel;
+  item: Grant;
+  mode: Exclude<KeyMode, "edit">;
+  send: Send;
+  cancel: () => void;
+  select: SelectKey;
+}) {
+  const { css, t, theme, busy, input } = panel;
+  const [original, setOriginal] = useState("");
+  const restore = mode === "restore";
+  const rotate = useCallback(() => select(item, "rotate"), [item, select]);
+  const confirm = useCallback(async () => {
+    const key = target(item);
+    const result = await send(
+      mode === "restore"
+        ? { ...key, action: mode, secret: original.trim() }
+        : { ...key, action: mode },
+    );
+    if (result === "ok") cancel();
+    if (result === "mismatch") setOriginal("");
+  }, [item, send, mode, original, cancel]);
+  const label = {
+    restore: t("gateway.bind"),
+    rotate: t("gateway.confirmRotate"),
+    revoke: t("gateway.confirm"),
+  }[mode];
+  return (
+    <View style={restore ? css.card : css.highlight}>
+      <Text style={css.title}>
+        {label} · {item.name}
+      </Text>
+      {restore ? (
+        <>
+          <Text style={css.hint}>{t("gateway.restoreHelp")}</Text>
+          <TextInput
+            {...input}
+            accessibilityLabel={t("gateway.original")}
+            secureTextEntry
+            autoComplete="off"
+            maxLength={bounds.input.keyChars}
+            value={original}
+            onChangeText={setOriginal}
+            placeholder={t("gateway.original")}
+          />
+        </>
+      ) : (
+        <Text style={css.warning}>
+          {mode === "rotate" ? t("gateway.rotateHelp") : t("gateway.revokeHelp")}
         </Text>
-        {item.lastUsed !== undefined && (
-          <Text style={css.hint}>
-            {t("gateway.lastUsed")} · {new Date(item.lastUsed).toLocaleString()}
-          </Text>
-        )}
-        <Text selectable style={css.hint}>
-          {item.models
-            ? (expanded ? item.models : item.models.slice(0, bounds.pages.keyPreview)).join(", ")
-            : t("gateway.allModels")}
-        </Text>
-        {!expanded && item.models && item.models.length > bounds.pages.keyPreview && (
+      )}
+      <View style={styles.row}>
+        <ActionButton
+          theme={theme}
+          disabled={busy || (restore && !original.trim())}
+          variant={restore ? "primary" : "danger"}
+          label={label}
+          onPress={confirm}
+        />
+        <ActionButton
+          theme={theme}
+          variant="outline"
+          disabled={busy}
+          label={t("account.cancel")}
+          onPress={cancel}
+        />
+        {restore && (
           <ActionButton
             theme={theme}
-            label={t("gateway.more") + " (" + (item.models.length - bounds.pages.keyPreview) + ")"}
             variant="ghost"
-            onPress={expand}
+            disabled={busy}
+            label={t("gateway.rotate")}
+            onPress={rotate}
           />
         )}
       </View>
-      <ActionButton
-        theme={theme}
-        variant={confirm ? "danger" : "outline"}
-        disabled={busy}
-        label={confirm ? t("gateway.confirm") : t("gateway.revoke")}
-        onPress={revoke}
-      />
-      {confirm && (
-        <ActionButton theme={theme} variant="ghost" label={t("account.cancel")} onPress={cancel} />
-      )}
     </View>
   );
 }
@@ -743,7 +869,11 @@ function GrantScope({
               onChangeText={setQuery}
             />
           )}
-          {!visible.length && <Text style={css.warning}>{t("gateway.empty")}</Text>}
+          {!visible.length && (
+            <Text style={css.warning}>
+              {t(routes.length ? "gateway.empty" : "gateway.noGrants")}
+            </Text>
+          )}
           {visible.slice(0, limit).map((row) => (
             <ModelRow
               panel={panel}
@@ -762,24 +892,70 @@ function GrantScope({
   );
 }
 
-function Keys({
-  panel,
-  state,
-  send,
-  channel,
-}: {
+interface KeyProps {
   panel: Panel;
   state: GatewayState;
   send: Send;
   channel: Channel;
+}
+
+function KeyDuration({
+  panel,
+  item,
+  days,
+  setDays,
+}: {
+  panel: Panel;
+  item?: Grant;
+  days?: number;
+  setDays: (n?: number) => void;
 }) {
-  const { css, t, theme, busy, input } = panel;
-  const [name, setName] = useState("");
-  const [agents, setAgents] = useState(false);
-  const [scope, setScope] = useState<Channel[]>([channel]);
-  const [days, setDays] = useState(panel.profile.defaultDays);
-  const [models, setModels] = useState<string[]>([]);
-  const [all, setAll] = useState(false);
+  const { theme, t, css, busy } = panel;
+  const keep = useCallback(() => setDays(undefined), [setDays]);
+  const current = item?.expiresAt
+    ? t("gateway.expires") + " " + new Date(item.expiresAt).toLocaleString()
+    : t("gateway.forever");
+  return (
+    <>
+      <Text style={css.hint}>{t("gateway.duration")}</Text>
+      <View style={styles.row}>
+        {item && (
+          <ActionButton
+            theme={theme}
+            disabled={busy}
+            variant={days === undefined ? "primary" : "outline"}
+            label={t("gateway.keep")}
+            onPress={keep}
+          />
+        )}
+        {panel.profile.keyDays.map((n) => (
+          <Choice<number>
+            panel={panel}
+            value={n}
+            key={n}
+            label={n ? t("gateway.days", { n }) : t("gateway.forever")}
+            selected={n === days}
+            pick={setDays}
+          />
+        ))}
+      </View>
+      {item && (
+        <Text style={css.hint}>{days === undefined ? current : t("gateway.durationHelp")}</Text>
+      )}
+    </>
+  );
+}
+
+type FormProps = KeyProps & { item?: Grant; cancel: () => void };
+function useGrantDraft({ panel, state, send, channel, item, cancel }: FormProps) {
+  const [name, setName] = useState(item?.name ?? "");
+  const [agents, setAgents] = useState(item?.agents ?? false);
+  const [scope, setScope] = useState<Channel[]>(() => [...new Set(item?.channels ?? [channel])]);
+  const [days, setDays] = useState<number | undefined>(
+    item ? undefined : panel.profile.defaultDays,
+  );
+  const [models, setModels] = useState<string[]>(() => [...new Set(item?.models)]);
+  const [all, setAll] = useState(!!item && !item.models);
   const changeChannel = useCallback(
     (id: Channel) =>
       setScope((old) => (old.includes(id) ? old.filter((c) => c !== id) : [...old, id])),
@@ -788,39 +964,188 @@ function Keys({
   const canRun = scope.some((c) => channelProfiles[c].agents);
   const routes = useMemo(() => {
     const enabled = new Set(state.settings.models);
-    return state.routes.filter(
-      (route) => enabled.has(route.id) && (route.kind !== "agent" || (canRun && agents)),
-    );
-  }, [state, agents, canRun]);
-  const selected = useMemo(() => {
-    const ids = new Set(models);
-    return routes.filter((r) => ids.has(r.id)).map((r) => r.id);
-  }, [models, routes]);
-  const issue = useCallback(async () => {
-    if (
-      await send({
-        action: "issue",
-        name,
-        agents: canRun && agents,
-        channels: scope,
-        days: days || undefined,
-        models: all ? undefined : selected,
-      })
-    ) {
-      setAgents(false);
-      setName("");
-      setModels([]);
-      setAll(false);
+    const result = new Map<string, Model>();
+    for (const route of state.routes) {
+      if (enabled.has(route.id) && (route.kind !== "agent" || (canRun && agents))) {
+        result.set(route.id, route);
+      }
     }
-  }, [name, agents, canRun, scope, days, all, selected, send]);
+    // A refresh or an offline host must not erase a saved grant during a rename.
+    for (const id of item?.models ?? []) {
+      if (!result.has(id)) result.set(id, { id, kind: "offline" });
+    }
+    return [...result.values()];
+  }, [state.settings.models, state.routes, agents, canRun, item?.models]);
+  const selected = useMemo(() => {
+    const allowed = new Set(routes.map((r) => r.id));
+    return models.filter((id) => allowed.has(id));
+  }, [models, routes]);
+  const save = useCallback(async () => {
+    const fields = { name: name.trim(), agents: canRun && agents, channels: scope };
+    const result = await send(
+      item
+        ? { action: "edit", ...target(item), ...fields, days, models: all ? null : selected }
+        : {
+            action: "issue",
+            ...fields,
+            days: days || undefined,
+            models: all ? undefined : selected,
+          },
+    );
+    if (result === "ok") cancel();
+  }, [item, name, agents, canRun, scope, days, all, selected, send, cancel]);
+  return {
+    name,
+    setName,
+    agents,
+    setAgents,
+    scope,
+    changeChannel,
+    days,
+    setDays,
+    canRun,
+    models,
+    setModels,
+    all,
+    setAll,
+    routes,
+    selected,
+    save,
+  };
+}
+
+function validGrant(
+  scope: Channel[],
+  name: string,
+  all: boolean,
+  selected: string[],
+  maxModels: number,
+) {
+  return (
+    !!scope.length &&
+    !!name.trim() &&
+    (all || (selected.length > 0 && selected.length <= maxModels))
+  );
+}
+function KeyForm(props: FormProps) {
+  const { panel, state, item, cancel } = props;
+  const { css, t, theme, busy, input } = panel;
+  const {
+    name,
+    setName,
+    agents,
+    setAgents,
+    scope,
+    changeChannel,
+    days,
+    setDays,
+    canRun,
+    models,
+    setModels,
+    all,
+    setAll,
+    routes,
+    selected,
+    save,
+  } = useGrantDraft(props);
+  const full = !item && state.keys.length >= panel.profile.limits.keys;
   const disabled =
     busy ||
-    !scope.length ||
-    !name.trim() ||
-    !!state.secret ||
     !!state.configIssue ||
-    state.keys.length >= panel.profile.limits.keys ||
-    (!all && !selected.length);
+    full ||
+    !validGrant(scope, name, all, selected, panel.profile.limits.models);
+  return (
+    <View style={css.card}>
+      <Text style={css.title}>{item ? t("gateway.editKey") : t("gateway.issue")}</Text>
+      {full && <Text style={css.warning}>{t("gateway.keyLimit")}</Text>}
+      <TextInput
+        {...input}
+        accessibilityLabel={t("gateway.name")}
+        maxLength={bounds.input.nameChars}
+        value={name}
+        onChangeText={setName}
+        placeholder={t("gateway.name")}
+      />
+      <Text style={css.hint}>{t("gateway.channels")}</Text>
+      <ChannelChoices panel={panel} selected={scope} pick={changeChannel} />
+      <KeyDuration panel={panel} item={item} days={days} setDays={setDays} />
+      {canRun && (
+        <View style={css.line}>
+          <Text style={css.label}>{t("gateway.allow")}</Text>
+          <Switch
+            value={agents}
+            disabled={busy}
+            accessibilityLabel={t("gateway.allow")}
+            onValueChange={setAgents}
+          />
+        </View>
+      )}
+      {canRun && agents && <Text style={css.warning}>{t("gateway.risk")}</Text>}
+      {item?.localOnly && agents && <Text style={css.hint}>{t("gateway.localOnly")}</Text>}
+      <GrantScope
+        panel={panel}
+        routes={routes}
+        models={models}
+        setModels={setModels}
+        all={all}
+        setAll={setAll}
+      />
+      <View style={item ? styles.row : undefined}>
+        <ActionButton
+          label={item ? t("gateway.saveKey") : t("gateway.issue")}
+          theme={theme}
+          icon={item ? "Check" : "Plus"}
+          variant="primary"
+          disabled={disabled}
+          onPress={save}
+        />
+        {item && (
+          <ActionButton
+            theme={theme}
+            variant="outline"
+            disabled={busy}
+            label={t("account.cancel")}
+            onPress={cancel}
+          />
+        )}
+      </View>
+    </View>
+  );
+}
+
+function Keys(props: KeyProps) {
+  const { panel, state, send } = props;
+  const { css, t, clearError } = panel;
+  const [active, setActive] = useState<{ item: Grant; mode: KeyMode }>();
+  const select = useCallback<SelectKey>(
+    (item, mode) => {
+      if (mode !== "restore") clearError();
+      setActive({ item, mode });
+    },
+    [clearError],
+  );
+  const cancel = useCallback(() => {
+    clearError();
+    setActive(undefined);
+  }, [clearError]);
+  if (
+    active &&
+    state.keys.some((k) => k.id === active.item.id && k.revision === active.item.revision)
+  ) {
+    const { item, mode } = active;
+    if (mode === "edit") return <KeyForm key={item.id} {...props} item={item} cancel={cancel} />;
+    return (
+      <KeyAction
+        key={mode}
+        panel={panel}
+        item={item}
+        mode={mode}
+        send={send}
+        select={select}
+        cancel={cancel}
+      />
+    );
+  }
   return (
     <>
       {state.keys.length > 0 && (
@@ -829,67 +1154,11 @@ function Keys({
             {t("gateway.keys")} · {state.keys.length}
           </Text>
           {state.keys.map((item) => (
-            <KeyRow key={item.id} item={item} panel={panel} send={send} />
+            <KeyRow key={item.id} item={item} panel={panel} send={send} select={select} />
           ))}
         </View>
       )}
-      <View style={css.card}>
-        <Text style={css.title}>{t("gateway.issue")}</Text>
-        {state.keys.length >= panel.profile.limits.keys && (
-          <Text style={css.warning}>{t("gateway.keyLimit")}</Text>
-        )}
-        <TextInput
-          {...input}
-          accessibilityLabel={t("gateway.name")}
-          maxLength={bounds.input.nameChars}
-          value={name}
-          onChangeText={setName}
-          placeholder={t("gateway.name")}
-        />
-        <Text style={css.hint}>{t("gateway.channels")}</Text>
-        <ChannelChoices panel={panel} selected={scope} pick={changeChannel} />
-        <Text style={css.hint}>{t("gateway.duration")}</Text>
-        <View style={styles.row}>
-          {panel.profile.keyDays.map((n) => (
-            <Choice
-              panel={panel}
-              value={n}
-              key={n}
-              label={n ? t("gateway.days", { n }) : t("gateway.forever")}
-              selected={n === days}
-              pick={setDays}
-            />
-          ))}
-        </View>
-        {canRun && (
-          <View style={css.line}>
-            <Text style={css.label}>{t("gateway.allow")}</Text>
-            <Switch
-              value={agents}
-              disabled={busy}
-              accessibilityLabel={t("gateway.allow")}
-              onValueChange={setAgents}
-            />
-          </View>
-        )}
-        {canRun && agents && <Text style={css.warning}>{t("gateway.risk")}</Text>}
-        <GrantScope
-          panel={panel}
-          routes={routes}
-          models={models}
-          setModels={setModels}
-          all={all}
-          setAll={setAll}
-        />
-        <ActionButton
-          label={t("gateway.issue")}
-          theme={theme}
-          icon="Plus"
-          variant="primary"
-          disabled={disabled}
-          onPress={issue}
-        />
-      </View>
+      <KeyForm {...props} cancel={cancel} />
     </>
   );
 }
@@ -959,16 +1228,37 @@ function Status({
 
 function Secret({ panel, value, hide }: { panel: Panel; value: string; hide: () => void }) {
   const { css, t, theme, copy } = panel;
-  const reveal = useCallback(() => void copy(value, "API Key"), [value, copy]);
+  const [visible, setVisible] = useState(false);
+  const toggle = useCallback(() => setVisible((old) => !old), []);
+  const copyKey = useCallback(() => void copy(value, "API Key"), [value, copy]);
+  useEffect(() => {
+    const timer = setTimeout(hide, bounds.pages.secretSeconds * 1000);
+    return () => clearTimeout(timer);
+  }, [hide]);
   return (
     <View style={css.highlight}>
-      <Text style={css.title}>{t("gateway.once")}</Text>
-      <Text selectable style={css.hint}>
-        {value}
-      </Text>
+      <Text style={css.title}>{t("gateway.secureCopy", { n: bounds.pages.secretSeconds })}</Text>
+      {visible && (
+        <Text selectable style={css.example}>
+          {value}
+        </Text>
+      )}
       <View style={styles.row}>
-        <ActionButton label={t("gateway.copy")} icon="Copy" theme={theme} onPress={reveal} />
-        <ActionButton label={t("guide.close")} theme={theme} variant="outline" onPress={hide} />
+        <ActionButton
+          label={t("gateway.copyKey")}
+          icon="Copy"
+          theme={theme}
+          variant="primary"
+          onPress={copyKey}
+        />
+        <ActionButton
+          label={visible ? t("gateway.hideKey") : t("gateway.showKey")}
+          icon={visible ? "EyeOff" : "Eye"}
+          theme={theme}
+          variant="outline"
+          onPress={toggle}
+        />
+        <ActionButton label={t("guide.close")} theme={theme} variant="ghost" onPress={hide} />
       </View>
     </View>
   );
@@ -1122,7 +1412,8 @@ export function GatewayModal({
   const [form, setForm] = useState<Form>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const panel = usePanel(theme, busy, hostId, state?.profile);
+  const clearError = useCallback(() => setError(""), []);
+  const panel = usePanel(theme, busy, hostId, clearError, state?.profile);
   const { css, t } = panel;
   const change = useCallback((patch: Partial<Form>) => {
     setError("");
@@ -1139,25 +1430,51 @@ export function GatewayModal({
     },
     [busy, onClose],
   );
-  const send = useCallback(
-    async (command: GatewayCommand) => {
+  const inFlight = useRef(false);
+  const { copy } = panel;
+  const send = useCallback<Send>(
+    async (command) => {
+      if (inFlight.current) return;
+      inFlight.current = true;
       setBusy(true);
       setError("");
       try {
-        const result = await rpc(command);
-        setState(result);
+        const { secret, keyError, ...result } = await rpc(command);
         const saved = command.action === "save" && result.problem !== "port";
         setForm((old) => (!old || saved ? draft(result.settings) : old));
-        if (saved) toast.show(t("gateway.saved"), { variant: "success" });
-        return true;
+        if (keyError) {
+          setState(result);
+          const message = {
+            stale: t("gateway.keyStale"),
+            mismatch: t("gateway.keyMismatch"),
+            unavailable: t("gateway.keyUnavailable"),
+            storage: t("gateway.keyStorage"),
+            policy: t("gateway.keyPolicy"),
+          }[keyError];
+          setError(message);
+          return keyError;
+        }
+        if (command.action === "reveal") {
+          if (!secret) throw Error("Missing key");
+          const copied = await copy(secret, "API Key");
+          // Clipboard permission may require a second user gesture on the web.
+          setState(copied ? result : { ...result, secret });
+        } else {
+          setState(secret ? { ...result, secret } : result);
+        }
+        if (saved || command.action === "edit")
+          toast.show(t("gateway.saved"), { variant: "success" });
+        if (command.action === "restore") toast.show(t("gateway.bound"), { variant: "success" });
+        return "ok";
       } catch {
         setError(t("gateway.failed"));
-        return false;
+        return undefined;
       } finally {
         setBusy(false);
+        inFlight.current = false;
       }
     },
-    [rpc, t, toast],
+    [rpc, t, toast, copy],
   );
   const refresh = useCallback(() => void send({ action: "status" }), [send]);
   const initial = useRef(send);

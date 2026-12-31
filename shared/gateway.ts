@@ -5,6 +5,7 @@ import {
   bounds,
   channels,
   integer,
+  lifetime,
   type AccessProfile,
   profileSchema,
   tuningSchema,
@@ -48,27 +49,51 @@ export const gatewaySettings = z.object({
   models: z.array(z.string().min(1).max(bounds.input.modelChars)).max(bounds.limits.models.max),
 });
 export type GatewaySettings = z.infer<typeof gatewaySettings>;
+const unique = (values: string[]) => new Set(values).size === values.length;
+const keyName = z.string().trim().min(1).max(bounds.input.nameChars);
+const keyId = z.string().min(1);
+const revision = z.number().int().nonnegative();
+const target = { id: keyId, revision };
 export const keyInfo = z.object({
-  id: z.string(),
+  id: keyId,
   name: z.string(),
   agents: z.boolean(),
   created: z.number(),
   channels: channelList.optional(),
+  localOnly: z.boolean().optional(),
   models: modelList.optional(),
   expiresAt: z.number().int().positive().optional(),
+  revision: revision.default(0),
 });
 const input = z.discriminatedUnion("action", [
   z.object({ action: z.literal("status"), cached: z.boolean().optional() }),
   z.object({ action: z.literal("save"), settings: gatewaySettings }),
   z.object({
     action: z.literal("issue"),
-    name: z.string().trim().min(1).max(bounds.input.nameChars),
+    name: keyName,
     agents: z.boolean(),
-    channels: channelList.optional(),
-    models: modelList.optional(),
-    days: z.number().int().min(1).max(bounds.input.keyDays).optional(),
+    channels: channelList.refine(unique).optional(),
+    models: modelList.refine(unique).optional(),
+    days: lifetime.min(1).optional(),
   }),
-  z.object({ action: z.literal("revoke"), id: z.string().min(1) }),
+  z.object({
+    action: z.literal("edit"),
+    ...target,
+    name: keyName,
+    agents: z.boolean(),
+    channels: channelList.refine(unique),
+    // Only an explicit null grants all models. Omitted days preserve the exact expiry.
+    models: modelList.refine(unique).nullable(),
+    days: lifetime.optional(),
+  }),
+  z.object({ action: z.literal("reveal"), ...target }),
+  z.object({
+    action: z.literal("restore"),
+    ...target,
+    secret: z.string().trim().min(1).max(bounds.input.keyChars),
+  }),
+  z.object({ action: z.literal("rotate"), ...target }),
+  z.object({ action: z.literal("revoke"), id: keyId, revision: revision.optional() }),
 ]);
 const output = z.object({
   settings: gatewaySettings,
@@ -78,7 +103,14 @@ const output = z.object({
   publicUrl: z.string().optional(),
   proxyMode: z.boolean().optional(),
   problem: z.enum(["port", "storage", "catalog"]).nullable(),
-  keys: z.array(keyInfo.extend({ calls: z.number().optional(), lastUsed: z.number().optional() })),
+  keys: z.array(
+    keyInfo.extend({
+      copyable: z.boolean(),
+      calls: z.number().optional(),
+      lastUsed: z.number().optional(),
+    }),
+  ),
+  keyError: z.enum(["stale", "mismatch", "unavailable", "storage", "policy"]).optional(),
   secret: z.string().optional(),
   routes: z.array(
     z.object({

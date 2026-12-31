@@ -203,6 +203,36 @@ test("a tighter deployment cap stops a legacy listener until a valid save, retai
   await expect(gateway.manage({ ...issue, days: 2 })).rejects.toThrow();
 });
 
+test("editing at the key cap honors lifetime policy without extending existing grants by default", async () => {
+  const { start, policy } = await fixture();
+  await policy({ limits: { keys: 1 }, keyDays: [2] });
+  const gateway = await start();
+  const created = await gateway.manage({ ...issue, days: 2 });
+  const [{ id, revision, expiresAt }] = created.keys;
+  const edit = {
+    action: "edit" as const,
+    id,
+    revision,
+    name: "updated",
+    agents: false,
+    models: null,
+    channels: ["api" as const],
+  };
+  for (const days of [0, 7]) {
+    expect((await gateway.manage({ ...edit, days })).keyError).toBe("policy");
+  }
+  const saved = await gateway.manage(edit);
+  expect(saved.keys[0]).toMatchObject({ id, name: "updated", expiresAt });
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3 * 86400000);
+  try {
+    const renew = await gateway.manage({ ...edit, revision: saved.keys[0].revision, days: 2 });
+    expect(renew.keys[0].expiresAt).toBe(Date.now() + 2 * 86400000);
+    expect(renew.keys[0].id).toBe(id);
+  } finally {
+    now.mockRestore();
+  }
+});
+
 test("server honors custom body, preflight, discovery and cache controls on live requests", async () => {
   const { start, policy, catalog, peers } = await fixture();
   const port = await unusedPort();

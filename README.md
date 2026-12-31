@@ -33,8 +33,10 @@ The manager uses the available panel width. Large panels show accounts in two co
 Open **Access hub** in **Accounts**. The gateway starts disabled with no models, peers or keys enabled.
 
 1. In **Service**, enable the listener. In **Models**, select individual models. Apply your changes. If models are missing, check the login and the account's model selection, then refresh.
-2. In **Connect**, choose a client and copy the address. Choose **Create access** to open **Access**. Pick the channel, expiration and specific models. Copy the new key immediately into the client's secret store. Grant Agent access only to trusted clients.
-3. Verify model discovery from the client before sending a prompt. Use the complete model ID. Keys created before 1.6 remain limited to the local API. Replace them to use remote Agents or other channels.
+2. In **Connect**, choose a client and copy the address. Choose **Create access** to open **Access**. Pick the channel, expiration and specific models. Copy the key into the client's secret store. Grant Agent access only to trusted clients.
+3. Verify model discovery from the client before sending a prompt. Use the complete model ID. Keys created before channel controls remain limited to local Agents. Create a new key to use remote Agents.
+
+Under **Access**, use **Edit** to change an existing name, channels, Agent permission, models or expiration. The original key and expiry stay in effect unless you explicitly choose a new term. The new term starts when you save. **Copy key** reads one encrypted copy. Older entries have a verification digest only. Paste the original into the manager and choose **Verify and save** to enable copying without changing any clients. If the original is lost, **Reset** issues a replacement with the same permissions and expiry. The old key stops working immediately. Update every affected client.
 
 | Client | Entry relative to the gateway root | Setup |
 | --- | --- | --- |
@@ -120,11 +122,18 @@ Keep the gateway port private, preserve Authorization, disable buffering for SSE
 Keep shared keys on the website backend. For browser calls to direct models, allow the exact HTTPS
 origin, local development origin or Chrome extension origin.
 
-The gateway stores settings and key digests in
-`$PASEO_HOME/plugin-data/provider-accounts/gateway.json`, outside the plugin installation.
-Revocation interrupts active calls for that key. To rotate, create a replacement, update
-the client and revoke the old key. Refresh the panel for process-local counts and last
-request duration. The gateway does not log prompts or responses.
+The gateway stores settings, verification digests and encrypted copies in
+`$PASEO_HOME/plugin-data/provider-accounts/gateway.json`. A separate host file,
+`$PASEO_HOME/secrets/provider-accounts/gateway.key`, protects those copies. Set
+`PASEO_ACCOUNTS_KEY_FILE` to an absolute path to use a private persistent location.
+Keep the files separate, restrict access and exclude both from source control.
+A missing host file prevents copying existing encrypted keys. Authentication still works.
+Restore the matching file or verify the original key again. Only grant management access
+to people you trust with these keys.
+
+Reset and revocation interrupt active calls for that key. For uninterrupted rotation,
+create a separate key, migrate clients, then revoke the old one. Refresh the panel
+for process-local counts and last request duration. The gateway does not log prompts or responses.
 
 | HTTP status | Check |
 | --- | --- |

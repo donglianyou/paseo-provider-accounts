@@ -102,6 +102,8 @@ export default function contribute(server: PluginServerContext) {
       if (!gatewayPaseo) throw Error("Host unavailable");
       return peerCatalog(gatewayPaseo, hosts, options);
     },
+    process.env.PASEO_ACCOUNTS_KEY_FILE?.trim() ||
+      join(home, "secrets", "provider-accounts", "gateway.key"),
   );
   void gateway.start();
   server.handle(gatewayRpc, (input, { paseo }) => {
@@ -156,13 +158,9 @@ export default function contribute(server: PluginServerContext) {
       const { config } = await paseo.config.get();
       const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
       void ensureAntigravityCommandHealed(paseo, rawProviders).catch(() => undefined);
-      const rawTier =
-        typeof request.config.providerOptions?.service_tier === "string"
-          ? request.config.providerOptions.service_tier
-          : typeof request.config.featureValues?.service_tier === "string"
-            ? request.config.featureValues.service_tier
-            : null;
-      const needsFlexCheck = Boolean(rawTier && rawTier.trim().toLowerCase() === "flex");
+      const tier = request.config.providerOptions?.service_tier;
+      const rawTier = typeof tier === "string" ? tier : request.config.featureValues?.service_tier;
+      const needsFlexCheck = typeof rawTier === "string" && rawTier.trim().toLowerCase() === "flex";
       const needsThinkingCheck = Boolean(
         typeof request.config.thinkingOptionId === "string" &&
           request.config.thinkingOptionId.trim(),
