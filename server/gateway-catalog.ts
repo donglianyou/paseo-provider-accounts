@@ -10,6 +10,7 @@ import { catalogDefaults, type CatalogConfig } from "./access-config";
 import { asModels, modelProviderIds, modelUrls, modelEndpoint } from "../shared/model-catalog";
 import { asStringRecord, buildManagedAccount, readAccountProviders } from "./accounts";
 import { GatewayError, type GatewayRoute } from "./gateway-routes";
+import { toolSystem } from "./gateway-tool-decision";
 
 type Paseo = PluginHandlerContext["paseo"];
 
@@ -17,21 +18,35 @@ function agentRunner(
   paseo: Paseo,
   provider: string,
   timeoutMs: number,
-  modeId?: string,
+  profile: SessionProfile,
 ): Extract<GatewayRoute, { kind: "agent" }>["run"] {
-  return async (prompt, signal, emit) => {
+  return async (prompt, signal, emit, outputSchema) => {
     const cwd = await mkdtemp(join(tmpdir(), "paseo-chat-"));
+    let workspace: Workspace | undefined;
     try {
+      if (signal.aborted) throw new GatewayError(503, "request_cancelled");
+      if (outputSchema) {
+        // Paseo needs the initial prompt to apply a schema. Create its workspace
+        // separately so a title generator never receives the conversation.
+        workspace = await paseo.workspaces.create({
+          source: { kind: "directory", path: cwd },
+          background: true,
+          title: "API",
+        });
+      }
       return await runAgent(
-        (options) => paseo.agents.create({ ...options, cwd }),
+        (options) =>
+          workspace ? workspace.agents.create(options) : paseo.agents.create({ ...options, cwd }),
         provider,
-        modeId,
+        profile,
         timeoutMs,
         prompt,
         signal,
         emit,
+        outputSchema,
       );
     } finally {
+      if (workspace) await paseo.workspaces.archive(workspace).catch(() => undefined);
       // Never recursively remove a directory an external agent has used.
       await rmdir(cwd).catch(() => undefined);
     }
@@ -47,7 +62,17 @@ const direct = z
   })
   .strict();
 const builtins = new Map(Object.entries(z.record(z.string(), direct).parse(adapters.direct)));
-const modes = new Map(Object.entries(adapters.agentModes));
+type SessionProfile = Pick<
+  Parameters<Paseo["agents"]["create"]>[0]["config"],
+  "modeId" | "options"
+>;
+const profiles = new Map<string, SessionProfile>(Object.entries(adapters.agentSessions));
+
+// Paseo validates the selected mode against the provider catalog. For Codex,
+// read-only is a sandbox option and is absent from the public list of modes.
+function sessionProfile(provider: string): SessionProfile {
+  return profiles.get(provider) ?? profiles.get(provider.split("-")[0]) ?? {};
+}
 
 function binding(
   account: Account,
@@ -135,14 +160,14 @@ export async function gatewayCatalog(
       if (!account || !account.enabled || account.authState === "logged_out") return [];
 
       const routes = directRoutes(account, credential, asStringRecord(cfg.env), options);
-      const modeId = modes.get(account.kind.split("-")[0]);
+      const profile = sessionProfile(account.kind);
       if (entry?.status === "ready") {
         for (const { id: model } of account.models) {
           const provider = id + "/" + model;
           routes.push({
             kind: "agent",
             id: "agent/" + provider,
-            run: agentRunner(paseo, provider, options.agentTimeoutMs, modeId),
+            run: agentRunner(paseo, provider, options.agentTimeoutMs, profile),
           });
         }
       }
@@ -156,22 +181,25 @@ type Workspace = ReturnType<Paseo["workspaces"]["ref"]>;
 async function runAgent(
   create: Workspace["agents"]["create"],
   provider: string,
-  modeId: string | undefined,
+  profile: SessionProfile,
   timeoutMs: number,
   prompt: string,
   signal: AbortSignal,
   emit?: (text: string) => void,
+  outputSchema?: Record<string, unknown>,
 ) {
   if (signal.aborted) throw new GatewayError(503, "request_cancelled");
   const agent = await create({
     config: {
+      ...profile,
       provider,
-      modeId,
       toolPolicy: { preapproved: [], unmatched: "deny" },
       mcpServers: {},
-      systemPrompt:
-        "Answer the supplied conversation with text only. Do not use tools, run commands or access files.",
+      systemPrompt: outputSchema
+        ? toolSystem
+        : "Answer the supplied conversation with text only. Do not use tools, run commands or access files.",
     },
+    ...(outputSchema ? { prompt, outputSchema } : {}),
     background: true,
     title: "API",
     autoArchive: true,
@@ -192,11 +220,14 @@ async function runAgent(
       await subscription.ready;
     }
     if (signal.aborted) throw new GatewayError(503, "request_cancelled");
-    const result = await agent.run(prompt, { timeoutMs });
+    const result = outputSchema
+      ? await agent.waitForFinish(timeoutMs)
+      : await agent.run(prompt, { timeoutMs });
     if (result.status === "permission") throw new GatewayError(403, "agent_permission_required");
     if (result.status !== "idle" || !result.lastMessage)
       throw new GatewayError(502, "agent_failed");
-    return result.lastMessage;
+    const usage = result.final?.lastUsage;
+    return usage ? { text: result.lastMessage, usage } : result.lastMessage;
   } finally {
     subscription?.();
     signal.removeEventListener("abort", archive);
@@ -255,7 +286,7 @@ async function inspectPeer(
           id: "agent/remote~" + tag + "/" + provider,
           kind: "agent",
           hostId: serverId,
-          run: async (prompt, signal, emit) => {
+          run: async (prompt, signal, emit, outputSchema) => {
             const target = await paseo.hosts.client(serverId);
             try {
               const workspace = target.workspaces.ref(workspaceId);
@@ -264,11 +295,12 @@ async function inspectPeer(
               return await runAgent(
                 (input) => workspace.agents.create(input),
                 provider,
-                modes.get(entry.provider),
+                sessionProfile(entry.provider),
                 options.agentTimeoutMs,
                 prompt,
                 signal,
                 emit,
+                outputSchema,
               );
             } finally {
               await target.dispose().catch(() => undefined);

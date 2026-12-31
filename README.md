@@ -68,14 +68,33 @@ curl -N http://127.0.0.1:8787/v1/chat/completions \
 | --- | --- | --- |
 | OpenAI-compatible API key | `/chat/completions`, `/responses` | Native JSON or SSE. Supported features depend on the configured upstream. |
 | Claude API key | `/messages`, `/chat/completions` | Native Messages or text chat converted to Messages. |
-| `agent/<provider>/<model>` | `/chat/completions`, `/responses`, `/messages` | Text conversation in a fresh background Paseo session. Requires a ready provider, selectable model and an Agent-enabled key. |
+| `agent/<provider>/<model>` | `/chat/completions`, `/responses`, `/messages` | Text and client function calls in a fresh background Paseo session. Requires a ready provider, selectable model and an Agent-enabled key. |
 
 Direct routes reuse supported Codex and Claude API-key accounts. Hosts may also opt in compatible custom accounts with matching endpoint and key variables. Accounts with a configured
 proxy use the Agent route to preserve their network settings. A direct route never falls
-back to an Agent. Send the conversation history on each Agent request. The adapter flattens
-text roles into a prompt. It does not implement client tool calls, files, saved response IDs,
-sampling controls or exact token limits. Stream granularity depends on the provider. Token
-usage is unavailable for Agent requests. Where Messages requires counts, zero means unknown.
+back to an Agent. Send the full conversation on each Agent request. Files, saved response
+IDs, sampling controls and exact token limits are unsupported. The gateway returns token counts
+when the provider reports them for the turn. For Chat streams, request `stream_options.include_usage`
+and accept a final chunk with an empty `choices` array. Missing counts, or placeholder zeros
+where Messages requires counts, mean unknown. These counts can include instructions and tool schemas.
+
+### Client tools in DBX, Motty and other apps
+
+Use **OpenAI Compatible → Chat Completions** with the API Base URL from the hub, the gateway
+key and the full model ID. A public Base URL might look like `https://workbench.example.com/ai/v1`.
+If discovery works but chat fails with `400 text_only`, update the plugin on the serving host
+to 1.8.0 or later and start a fresh chat. Even a simple question can include tool definitions.
+
+Agent routes support client-defined functions via Chat Completions, Responses and Messages.
+Send the call and its matching result in the next request. The host asks the provider for a
+structured reply. It checks the offered names, choice, call count and basic argument shape
+before sending JSON or SSE. This can delay the first event on tool-enabled turns. A malformed
+decision returns `502 invalid_client_tool_call` without releasing partial calls. Use a provider
+that supports structured output. Plain text streaming still uses the provider's timeline.
+
+The client must validate all arguments and approve each operation. Client functions are never
+installed on the Paseo host. Review SQL and shell commands locally. Tool descriptions, conversation
+history and returned results reach the selected provider, so minimize and redact them.
 
 **Keep Agent keys private.** Treat them as host access. The plugin requests tool denial,
 uses an empty temporary directory locally or the named workspace on a peer, and archives the session afterwards. Providers may still

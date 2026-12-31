@@ -1,3 +1,4 @@
+import { clientTools as limits } from "../shared/access-defaults.json";
 import { createGateway } from "../connect/sdk.mjs";
 import { gatewayDeployment } from "./gateway-access";
 import { gatewaySettings } from "../shared/gateway";
@@ -344,7 +345,12 @@ test("catalog uses enabled selectable models and keeps keys, credentials and pro
       background: true,
       config: expect.objectContaining({
         provider: "demo/model",
-        modeId: "read-only",
+        modeId: "auto",
+        options: {
+          sandbox_mode: "read-only",
+          approval_policy: "on-request",
+          web_search: "disabled",
+        },
         toolPolicy: { preapproved: [], unmatched: "deny" },
       }),
     }),
@@ -835,4 +841,578 @@ test("the ACP stdio adapter negotiates a text session, streams an answer and clo
   expect(await receive()).toMatchObject({ id: 4, result: {} });
   child.stdin.end();
   expect(await closed).toBe(0);
+});
+
+const inventoryTool = {
+  type: "function",
+  function: {
+    name: "lookup_stock",
+    description: "Read stock from the client inventory",
+    parameters: {
+      type: "object",
+      properties: { sku: { type: "string" }, limit: { type: "integer" } },
+      required: ["sku"],
+      additionalProperties: false,
+    },
+  },
+};
+const stock = { sku: "茶叶", limit: 1 };
+const decision = JSON.stringify({
+  content: "",
+  calls: [{ name: inventoryTool.function.name, arguments: JSON.stringify(stock) }],
+});
+const answer = JSON.stringify({ content: "库存 12 件", calls: [] });
+const events = (value: string) =>
+  value
+    .split("\n")
+    .filter((line) => line.startsWith("data: {"))
+    .map((line) => JSON.parse(line.slice(6)));
+
+test("DBX Chat streams a client tool request, accepts its result and returns only the answer", async () => {
+  const { routes, gateway, settings, base, headers } = await fixture();
+  const prompts: string[] = [];
+  routes[0] = {
+    id: "demo/text",
+    kind: "agent",
+    run: async (prompt, _signal, emit) => {
+      expect(emit).toBeUndefined();
+      prompts.push(prompt);
+      return prompts.length === 1 ? decision : answer;
+    },
+  };
+  await gateway.manage({ action: "save", settings });
+  const messages = [
+    { role: "system", content: "Use the client's stock data" },
+    { role: "user", content: "How many tea packs?" },
+  ];
+  const params = {
+    stream: true,
+    tools: [inventoryTool],
+    tool_choice: "auto",
+    stream_options: { include_usage: true },
+    messages,
+  };
+  const first = await post(base, headers, params);
+  expect(first.status).toBe(200);
+  const body = await first.text();
+  expect(body).toContain("data: [DONE]");
+  expect(body).not.toContain('"calls":');
+  const chunks = events(body).map((e) => e.choices[0]);
+  expect(chunks.at(-1)?.finish_reason).toBe("tool_calls");
+  const deltas = chunks.flatMap((c) => c.delta.tool_calls ?? []);
+  const start = deltas.find((d) => d.id);
+  expect(start).toMatchObject({ index: 0, type: "function", function: { name: "lookup_stock" } });
+  expect(start.id).toMatch(/^call_/);
+  const args = deltas.map((d) => d.function.arguments ?? "").join("");
+  expect(JSON.parse(args)).toEqual(stock);
+  expect(prompts[0]).toContain(inventoryTool.function.description);
+  const second = await post(base, headers, {
+    ...params,
+    messages: [
+      ...messages,
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          {
+            id: start.id,
+            type: "function",
+            function: { name: start.function.name, arguments: args },
+          },
+        ],
+      },
+      { role: "tool", tool_call_id: start.id, content: "Stock available: 12" },
+    ],
+  });
+  expect(second.status).toBe(200);
+  const final = events(await second.text());
+  expect(final.map((e) => e.choices[0].delta.content ?? "").join("")).toBe("库存 12 件");
+  expect(final.at(-1)?.choices[0].finish_reason).toBe("stop");
+  expect(prompts[1]).toContain(start.id);
+  expect(prompts[1]).toContain("Stock available: 12");
+  expect(prompts).toHaveLength(2);
+});
+
+const toolParams = { tools: [inventoryTool] };
+const callTurn = {
+  role: "assistant",
+  content: null,
+  tool_calls: [
+    {
+      id: "a",
+      type: "function",
+      function: { name: "lookup_stock", arguments: JSON.stringify(stock) },
+    },
+  ],
+};
+const toolResult = { role: "tool", tool_call_id: "a", content: "Stock available: 12" };
+
+test("reports available provider token counts in the client's protocol, including the final Chat usage chunk", async () => {
+  const { gateway, settings, headers, base, routes } = await fixture();
+  const usage = { inputTokens: 141, outputTokens: 23, cachedInputTokens: 60 };
+  const chat = {
+    prompt_tokens: 141,
+    completion_tokens: 23,
+    total_tokens: 164,
+    prompt_tokens_details: { cached_tokens: 60 },
+  };
+  const responses = {
+    input_tokens: 141,
+    output_tokens: 23,
+    total_tokens: 164,
+    input_tokens_details: { cached_tokens: 60 },
+  };
+  const messages = { input_tokens: 81, output_tokens: 23, cache_read_input_tokens: 60 };
+  routes[0] = {
+    id: "demo/text",
+    kind: "agent",
+    run: async (_prompt, _signal, _emit, schema) => ({ text: schema ? decision : "ok", usage }),
+  };
+  await gateway.manage({ action: "save", settings });
+  for (const params of [{}, toolParams]) {
+    expect((await (await post(base, headers, params)).json()).usage).toEqual(chat);
+    const stream = events(
+      await (
+        await post(base, headers, {
+          ...params,
+          stream: true,
+          stream_options: { include_usage: true },
+        })
+      ).text(),
+    );
+    expect(stream.at(-1)).toMatchObject({ choices: [], usage: chat });
+    expect(stream.at(-1).id).toBe(stream[0].id);
+    const usual = events(await (await post(base, headers, { ...params, stream: true })).text());
+    expect(usual.at(-1).choices[0].finish_reason).toBe(
+      params === toolParams ? "tool_calls" : "stop",
+    );
+  }
+  const nativeTools = [{ type: "function", ...inventoryTool.function }];
+  for (const tools of [[], nativeTools]) {
+    const frames = events(
+      await (
+        await post(base, headers, { tools, stream: true, input: "test" }, "/responses")
+      ).text(),
+    );
+    expect(frames.at(-1).response.usage).toEqual(responses);
+    const claude = tools.map((t) => ({ name: t.name, input_schema: t.parameters }));
+    const nativeMessage = await (await post(base, headers, { tools: claude }, "/messages")).json();
+    expect(nativeMessage.usage).toEqual(messages);
+    const message = events(
+      await (await post(base, headers, { tools: claude, stream: true }, "/messages")).text(),
+    );
+    expect(message.at(-2).usage).toEqual(messages);
+  }
+  for (const report of [
+    { inputTokens: 2 },
+    { ...usage, inputTokens: NaN },
+    { ...usage, outputTokens: -1 },
+  ]) {
+    routes[0] = {
+      id: "demo/text",
+      kind: "agent",
+      run: async () => ({ text: "ok", usage: report }),
+    };
+    await gateway.manage({ action: "save", settings });
+    const reply = await (await post(base, headers)).json();
+    expect(reply.usage).toBeUndefined();
+    expect(reply.choices[0].message.content).toBe("ok");
+  }
+});
+
+test("a Motty Ask request can advertise a function without requesting a tool", async () => {
+  const { routes, gateway, settings, base, headers } = await fixture();
+  const run = vi.fn(async () => JSON.stringify({ content: "I am a test assistant.", calls: [] }));
+  routes[0] = { id: "demo/text", kind: "agent", run };
+  await gateway.manage({ action: "save", settings });
+  const result = await post(base, headers, {
+    stream: true,
+    stream_options: { include_usage: true },
+    model: "demo/text",
+    messages: [
+      { role: "system", content: "Only answer. Ask before switching modes." },
+      { role: "user", content: "Which model?" },
+    ],
+    tools: [
+      {
+        type: "function",
+        function: { name: "request_agent_mode", parameters: { type: "object" } },
+      },
+    ],
+  });
+  expect(result.status).toBe(200);
+  const stream = await result.text();
+  expect(
+    events(stream)
+      .map((e) => e.choices[0].delta.content ?? "")
+      .join(""),
+  ).toBe("I am a test assistant.");
+  expect(stream).not.toContain("tool_calls");
+  expect(stream).not.toContain("request_agent_mode");
+  expect(run).toHaveBeenCalledWith(
+    expect.stringContaining("request_agent_mode"),
+    expect.anything(),
+    undefined,
+    expect.objectContaining({ type: "object", additionalProperties: false }),
+  );
+});
+
+test("Chat accepts several client calls and reverse-order results with no additional tools", async () => {
+  const { routes, gateway, settings, base, headers } = await fixture();
+  const call = { name: "lookup_stock", arguments: JSON.stringify(stock) };
+  const run = vi
+    .fn()
+    .mockResolvedValueOnce(
+      JSON.stringify({ content: "", calls: [call, { ...call, arguments: '{"sku":"B"}' }] }),
+    )
+    .mockResolvedValueOnce(answer);
+  routes[0] = { id: "demo/text", kind: "agent", run };
+  await gateway.manage({ action: "save", settings });
+  const reply = await (
+    await post(base, headers, { ...toolParams, tool_choice: "required" })
+  ).json();
+  const assistant = reply.choices[0].message;
+  expect(assistant.content).toBeNull();
+  expect(assistant.tool_calls).toHaveLength(2);
+  const [a, b] = assistant.tool_calls;
+  expect(a.id).not.toEqual(b.id);
+  expect(JSON.parse(a.function.arguments)).toEqual(stock);
+  const follow = await post(base, headers, {
+    messages: [
+      { role: "user", content: "Compare stock" },
+      assistant,
+      { ...toolResult, tool_call_id: b.id },
+      { ...toolResult, tool_call_id: a.id },
+    ],
+  });
+  expect((await follow.json()).choices[0].message.content).toBe("库存 12 件");
+  expect(run.mock.calls[1][0]).toContain('"choice":"none"');
+});
+
+test("does not accept an undeclared or malformed call, even as the last call of a stream", async () => {
+  const { routes, gateway, settings, base, headers } = await fixture();
+  const valid = { name: "lookup_stock", arguments: JSON.stringify(stock) };
+  const run = vi.fn();
+  routes[0] = { id: "demo/text", kind: "agent", run };
+  await gateway.manage({ action: "save", settings });
+  const bad = [
+    "not a decision",
+    JSON.stringify({ content: "", calls: [] }),
+    ...[
+      { ...valid, name: "not_offered" },
+      { ...valid, arguments: "not-json" },
+      { ...valid, arguments: "[]" },
+      { ...valid, arguments: '{"limit":1}' },
+      { ...valid, arguments: '{"sku":"x","limit":0.3}' },
+      { ...valid, arguments: '{"sku":"x","extra":"fixture-private"}' },
+    ].map((invalid) => JSON.stringify({ content: "fixture-private", calls: [valid, invalid] })),
+  ];
+  for (const raw of bad) {
+    run.mockResolvedValueOnce(raw);
+    const result = await post(base, headers, { ...toolParams, stream: true });
+    expect(result.status).toBe(502);
+    expect(result.headers.get("content-type")).toContain("application/json");
+    const body = await result.text();
+    expect(body).not.toContain("fixture-private");
+    expect(body).not.toContain("tool_calls");
+    expect(JSON.parse(body).error.code).toBe("invalid_client_tool_call");
+  }
+});
+
+test("limits client schemas, previous calls and arguments before sending them to the model or client", async () => {
+  const { routes, gateway, settings, base, headers } = await fixture();
+  const run = vi.fn();
+  routes[0] = { id: "demo/text", kind: "agent", run };
+  await gateway.manage({ action: "save", settings });
+  const deep = Array.from({ length: limits.schemaDepth + 1 }).reduce<object>(
+    (nested) => ({ nested }),
+    {},
+  );
+  const history = (args: unknown) => [
+    {
+      ...callTurn,
+      tool_calls: [
+        { id: "a", type: "function", function: { name: "lookup_stock", arguments: args } },
+      ],
+    },
+    toolResult,
+  ];
+  const offered = (parameters: object) => [
+    { type: "function", function: { name: "lookup_stock", parameters } },
+  ];
+  for (const params of [
+    { tools: offered(deep) },
+    { messages: history(JSON.stringify(deep)) },
+    { messages: history({ sku: "a".repeat(limits.argumentBytes) }) },
+    { messages: history('{"qty":1e400}') },
+    {
+      tools: Array.from({ length: limits.definitions + 1 }, (_, i) => ({
+        type: "function",
+        function: { name: "fn" + i },
+      })),
+    },
+  ]) {
+    expect((await post(base, headers, params)).status).toBe(400);
+  }
+  expect(run).not.toHaveBeenCalled();
+  for (const args of [
+    JSON.stringify(deep),
+    '{"qty":1e400}',
+    JSON.stringify({ sku: "a".repeat(limits.argumentBytes) }),
+  ]) {
+    run.mockResolvedValueOnce(
+      JSON.stringify({ content: "", calls: [{ name: "lookup_stock", arguments: args }] }),
+    );
+    const result = await post(base, headers, { tools: offered({}), stream: true });
+    expect(result.status).toBe(502);
+    expect((await result.json()).error.code).toBe("invalid_client_tool_call");
+  }
+});
+
+test("respects disabled, required, explicitly selected and serial tool choices", async () => {
+  const { routes, gateway, settings, base, headers } = await fixture();
+  const run = vi
+    .fn()
+    .mockResolvedValueOnce("plain text")
+    .mockResolvedValueOnce(answer)
+    .mockResolvedValueOnce(decision)
+    .mockResolvedValueOnce(
+      JSON.stringify({
+        content: "",
+        calls: [...JSON.parse(decision).calls, ...JSON.parse(decision).calls],
+      }),
+    );
+  routes[0] = { id: "demo/text", kind: "agent", run };
+  await gateway.manage({ action: "save", settings });
+  const plain = await post(base, headers, {
+    ...toolParams,
+    tool_choice: "none",
+    response_format: { type: "text" },
+  });
+  expect((await plain.json()).choices[0].message.content).toBe("plain text");
+  expect(run.mock.calls[0][0]).not.toContain("lookup_stock");
+  expect((await post(base, headers, { ...toolParams, tool_choice: "required" })).status).toBe(502);
+  const selected = await post(base, headers, {
+    ...toolParams,
+    tools: [inventoryTool, { type: "function", function: { name: "other" } }],
+    tool_choice: { type: "function", function: { name: "other" } },
+  });
+  expect(selected.status).toBe(502);
+  expect(run.mock.calls[2][0]).not.toContain("lookup_stock");
+  expect((await post(base, headers, { ...toolParams, parallel_tool_calls: false })).status).toBe(
+    502,
+  );
+});
+
+test("malformed history or schemas fail before creating a host agent", async () => {
+  const { routes, gateway, settings, base, headers } = await fixture();
+  const run = vi.fn();
+  routes[0] = { id: "demo/text", kind: "agent", run };
+  await gateway.manage({ action: "save", settings });
+  for (const input of [
+    { tools: [inventoryTool, inventoryTool] },
+    { tools: [{ type: "function", function: { name: "bad name" } }] },
+    { tools: [{ type: "function", function: { name: "invalid", parameters: { type: "array" } } }] },
+    { tool_choice: { type: "function", function: { name: "not_offered" } } },
+    { messages: [toolResult] },
+    { messages: [callTurn] },
+    { messages: [callTurn, { ...toolResult, tool_call_id: "wrong" }] },
+    { messages: [callTurn, toolResult, toolResult] },
+    { messages: [callTurn, callTurn] },
+    {
+      messages: [
+        { role: "user", content: [{ type: "image_url", image_url: "https://example.org" }] },
+      ],
+    },
+    { previous_response_id: "other" },
+    { n: 2 },
+  ])
+    expect((await post(base, headers, { ...toolParams, ...input })).status).toBe(400);
+  expect(run).not.toHaveBeenCalled();
+});
+
+const stockQuestion = [{ role: "user", content: "Check stock" }];
+
+test("Responses emits function events and replays the call and its output", async () => {
+  const { routes, gateway, settings, base, headers } = await fixture();
+  const run = vi.fn().mockResolvedValueOnce(decision).mockResolvedValueOnce(answer);
+  routes[0] = { id: "demo/text", kind: "agent", run };
+  await gateway.manage({ action: "save", settings });
+  const tools = [{ type: "function", ...inventoryTool.function, strict: false }];
+  const input = [{ role: "developer", content: "Use the client" }, ...stockQuestion];
+  const first = await post(
+    base,
+    headers,
+    { tools, store: false, stream: true, input },
+    "/responses",
+  );
+  const frames = events(await first.text());
+  expect(frames.map((f) => f.sequence_number)).toEqual(frames.map((_, i) => i));
+  expect(frames.map((f) => f.type)).toEqual([
+    "response.created",
+    "response.in_progress",
+    "response.output_item.added",
+    "response.function_call_arguments.delta",
+    "response.function_call_arguments.done",
+    "response.output_item.done",
+    "response.completed",
+  ]);
+  const call = frames.at(-1).response.output[0];
+  expect(call).toMatchObject({
+    type: "function_call",
+    status: "completed",
+    name: inventoryTool.function.name,
+  });
+  expect(frames[3].item_id).toBe(call.id);
+  expect(JSON.parse(frames[3].delta)).toEqual(stock);
+  const after = await post(
+    base,
+    headers,
+    {
+      tools,
+      input: [
+        ...input,
+        call,
+        { type: "function_call_output", call_id: call.call_id, output: toolResult.content },
+      ],
+    },
+    "/responses",
+  );
+  expect((await after.json()).output[0].content[0].text).toBe("库存 12 件");
+  expect(run.mock.calls[1][0]).toContain(toolResult.content);
+});
+
+test("Messages maps tool_use and tool_result and does not emit reasoning or invalid tool fragments", async () => {
+  const { routes, gateway, settings, base, headers } = await fixture();
+  const run = vi
+    .fn()
+    .mockResolvedValueOnce(decision)
+    .mockResolvedValueOnce(decision)
+    .mockResolvedValueOnce(answer);
+  routes[0] = { id: "demo/text", kind: "agent", run };
+  await gateway.manage({ action: "save", settings });
+  const tools = [
+    { name: inventoryTool.function.name, input_schema: inventoryTool.function.parameters },
+  ];
+  const params = {
+    system: [{ type: "text", text: "Client functions only" }],
+    tools,
+    messages: stockQuestion,
+    tool_choice: { type: "auto" },
+  };
+  const result = await post(base, headers, { ...params, stream: true }, "/messages");
+  const frames = events(await result.text());
+  expect(frames[1].content_block).toMatchObject({
+    type: "tool_use",
+    name: "lookup_stock",
+    input: {},
+  });
+  expect(JSON.parse(frames[2].delta.partial_json)).toEqual(stock);
+  expect(frames.at(-2).delta.stop_reason).toBe("tool_use");
+  expect(frames.at(-1).type).toBe("message_stop");
+  const full = await (await post(base, headers, params, "/messages")).json();
+  expect(full.content[0].input).toEqual(stock);
+  const messages = [
+    ...stockQuestion,
+    { role: "assistant", content: full.content },
+    {
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: full.content[0].id,
+          content: [{ type: "text", text: toolResult.content }],
+        },
+      ],
+    },
+  ];
+  const after = await post(base, headers, { ...params, messages }, "/messages");
+  expect((await after.json()).content[0].text).toBe("库存 12 件");
+  expect(run.mock.calls[2][0]).toContain(toolResult.content);
+});
+
+test("revoking the key before the decision finishes cannot release a client function", async () => {
+  const { routes, gateway, settings, base, headers, issued } = await fixture();
+  let release = () => {};
+  const run = vi.fn(
+    () =>
+      new Promise<string>((resolve) => {
+        release = () => resolve(decision);
+      }),
+  );
+  routes[0] = { id: "demo/text", kind: "agent", run };
+  await gateway.manage({ action: "save", settings });
+  const response = post(base, headers, { ...toolParams, stream: true });
+  await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+  await gateway.manage({ action: "revoke", id: issued.keys[0].id });
+  release();
+  const res = await response;
+  expect(res.status).toBe(503);
+  expect(await res.text()).not.toContain("lookup_stock");
+});
+
+test("a client function never becomes a Paseo host tool or overrides a permission refusal", async () => {
+  const { gateway, settings, base, headers, routes } = await fixture();
+  const config = {
+    providers: {
+      demo: {
+        extends: "codex",
+        env: { OPENAI_BASE_URL: "https://example.org/v1", OPENAI_API_KEY: "fixture" },
+      },
+    },
+  };
+  const entries = [{ provider: "demo", status: "ready", models: [{ id: "chat" }] }];
+  const archive = vi.fn(async () => undefined);
+  const waitForFinish = vi
+    .fn()
+    .mockResolvedValueOnce({ status: "permission" })
+    .mockResolvedValueOnce({ status: "idle", lastMessage: answer });
+  const create = vi.fn(async () => ({ archive, waitForFinish }));
+  const unscoped = vi.fn();
+  const workspace = { agents: { create } };
+  const workspaces = {
+    create: vi.fn(async () => workspace),
+    archive: vi.fn(async () => undefined),
+  };
+  const catalog = await gatewayCatalog({
+    config: { get: async () => ({ config }) },
+    providers: { snapshot: async () => ({ entries }) },
+    agents: { create: unscoped },
+    workspaces,
+  } as unknown as Parameters<typeof gatewayCatalog>[0]);
+  const agent = catalog.find((r) => r.kind === "agent");
+  if (!agent || agent.kind !== "agent") throw Error("test model unavailable");
+  routes[0] = { ...agent, id: "demo/text" };
+  await gateway.manage({ action: "save", settings });
+  const blocked = await post(base, headers, toolParams);
+  expect(blocked.status).toBe(403);
+  expect((await blocked.json()).error.code).toBe("agent_permission_required");
+  expect((await post(base, headers, toolParams)).status).toBe(200);
+  expect(create).toHaveBeenCalledWith(
+    expect.objectContaining({
+      prompt: expect.stringContaining(inventoryTool.function.name),
+      outputSchema: expect.objectContaining({ type: "object", additionalProperties: false }),
+      config: expect.objectContaining({
+        toolPolicy: { preapproved: [], unmatched: "deny" },
+        mcpServers: {},
+        modeId: "auto",
+        options: {
+          sandbox_mode: "read-only",
+          approval_policy: "on-request",
+          web_search: "disabled",
+        },
+      }),
+    }),
+  );
+  expect(archive).toHaveBeenCalledTimes(2);
+  // Creating a workspace with a prompt can also send it to Paseo's title generator.
+  expect(unscoped).not.toHaveBeenCalled();
+  expect(workspaces.create).toHaveBeenCalledTimes(2);
+  expect(workspaces.create).toHaveBeenCalledWith({
+    source: { kind: "directory", path: expect.any(String) },
+    background: true,
+    title: "API",
+  });
+  expect(workspaces.archive).toHaveBeenCalledTimes(2);
+  expect(workspaces.archive).toHaveBeenCalledWith(workspace);
 });

@@ -80,9 +80,40 @@ curl -N "$ROOT/v1/chat/completions" \
 | --- | --- | --- |
 | OpenAI 兼容直连 | `/v1/chat/completions`、`/v1/responses` | 原生转发，功能以实际服务为准 |
 | Claude 直连 | `/v1/messages`、`/v1/chat/completions` | 原生 Messages 或文本对话转换 |
-| Agent | 上述三条路径 | 文本对话与流式输出，每次新建后台会话 |
+| Agent | 上述三条路径 | 文本对话、客户端工具调用和流式输出，每次新建后台会话 |
 
-直连需要可用的 API 密钥。自定义代理账号、仅 CLI 登录的账号可检查是否有对应的 Agent 路径。不会在直连失败后自动改用 Agent。Agent 请求请携带对话历史，不支持附件、客户端工具、持久化响应 ID 或精确用量统计。上游只提供 Responses 时，使用 API 通道直接请求该端点。其他配套客户端需要文本 Chat Completions 能力。
+直连需要可用的 API 密钥。自定义代理账号、仅 CLI 登录的账号可检查是否有对应的 Agent 路径。不会在直连失败后自动改用 Agent。Agent 请求请携带对话历史，不支持附件或持久化响应 ID。上游提供本轮用量时，网关会返回输入与输出 token 数，可能包含工具定义和提示词。Chat 流式请求请启用 `stream_options.include_usage` 并兼容最后一个 `choices` 为空数组的用量事件。上游未报告时，计数缺失或 Messages 中的占位零值表示用量未知。上游只提供 Responses 时，使用 API 通道直接请求该端点。其他配套客户端需要文本 Chat Completions 能力。
+
+### Windows 上的 DBX 和 Motty
+
+在运行网关的工作台上手动升级账号管理插件至 1.8.0 或更高版本。已有可用密钥、模型授权和公网地址可以沿用。更新后新开一次对话，避免带入旧的失败记录。
+
+| 设置 | DBX | Motty |
+| --- | --- | --- |
+| 服务商 | OpenAI Compatible | OpenAI 兼容接口 |
+| 接口类型 | `/chat/completions` | Chat Completions |
+| Base URL | 复制接入中心的 API 地址，示例 `https://workbench.example.com/ai/v1` | 同左 |
+| API Key | 授予 API 通道的网关密钥 | 建议单独签发一把，便于撤销 |
+| 模型 | 获取模型列表后选择完整 ID，保留 `agent/` 前缀 | 同左 |
+
+地址中只保留一个 `/v1`。两个客户端都会补全请求路径，使用 API Key 时无需再添加 Authorization 请求头。使用 `agent/…` 需要在密钥上开启 **允许调用 Agent**，并授权对应模型。
+
+1. 先用 Motty 的“仅问答”或 DBX 的问答模式发送“只回复 OK”，验证普通回复。即使在问答模式，应用也可能随请求声明工具。
+2. 在隔离的测试库里切换到 DBX Agent，要求它生成并预览一条只读查询。检查目标连接、SQL 和审批选项后再执行。Motty 的终端操作同样应先核对连接和命令。
+3. 工具描述、对话和客户端回传的结果会发给所选模型。只发送必要的脱敏数据，保留客户端的权限检查，避免自动执行写入、删除或终端命令。
+
+| 现象 | 处理方式 |
+| --- | --- |
+| 能列出模型，对话报 `400 text_only` | 检查实际转发到的插件主机和版本。旧版网关会拒绝带工具的 Agent 请求。 |
+| `400 missing_tool_result` 或 `unexpected_tool_result` | 新建会话。自研客户端需按调用 ID 回传每个工具的结果，并附完整历史。 |
+| `502 invalid_client_tool_call` | 模型没有按约定返回有效结果。尝试支持结构化输出的模型，检查工具定义和参数。网关不会转发未通过校验的调用。 |
+| HTTP 200 返回网页或提示 401 | 网页通常表示反向代理没有匹配 API 路由。401 请检查密钥、有效期和请求头。 |
+
+### Agent 工具调用范围
+
+Chat Completions 支持 `tools`、`tool_calls` 和 `role: tool`，Responses 使用 `function_call` 和 `function_call_output`，Messages 使用 `tool_use` 和 `tool_result`。函数由客户端提供、授权和执行。网关不会把这些函数注册为主机工具。普通文本请求可以直接流式返回。携带工具的请求会等模型本轮输出通过校验后再返回 JSON 或 SSE，首段内容可能稍晚。
+
+网关核对本轮可用的函数名、调用数量、参数结构及常用类型、必填项、枚举和额外属性限制。客户端仍需按完整业务规则检查参数并决定是否执行。工具结果属于外部输入。不要仅凭模型建议授予新的操作权限。
 
 ## MCP
 

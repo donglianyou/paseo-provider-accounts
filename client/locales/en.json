@@ -50,7 +50,7 @@
     "configure": "Create access",
     "files": "Copy client download link",
     "proxy": "Reverse proxy enabled. Keep the internal port private.",
-    "apiHelp": "Use the Base URL, API key and full model ID in an OpenAI-compatible app.",
+    "apiHelp": "Choose OpenAI compatible. Enter the Base URL, key and full model ID. Use Chat Completions for DBX or Motty. Review tool calls in the client.",
     "mcpHelp": "Choose Streamable HTTP, add a Bearer header and enable list_models and ask_model.",
     "acpHelp": "Run the Node.js stdio adapter in your IDE. Set the gateway URL and key in its environment.",
     "sdkHelp": "Use the JavaScript SDK on your website backend. Keep the key out of frontend code.",

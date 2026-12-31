@@ -50,7 +50,7 @@
     "configure": "キーを発行",
     "files": "配布先をコピー",
     "proxy": "プロキシ有効。内部ポートは公開しないでください。",
-    "apiHelp": "OpenAI 互換アプリに URL、キー、モデル ID を入力します。",
+    "apiHelp": "OpenAI 互換を選び、ベース URL、キー、完全なモデル ID を入力します。DBX と Motty では Chat Completions を選び、クライアントでツール呼び出しを確認してください。",
     "mcpHelp": "Streamable HTTP と Bearer 認証を設定し、list_models と ask_model を有効にします。",
     "acpHelp": "IDE から Node.js の stdio アダプターを起動し、環境変数に URL とキーを設定します。",
     "sdkHelp": "サイトのサーバーで JavaScript SDK を使用し、キーは環境変数に保存します。",

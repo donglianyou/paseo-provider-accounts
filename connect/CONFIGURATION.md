@@ -3,6 +3,7 @@
 ## 升级前先看
 
 - 手动升级插件即可保留原来的网关开关、模型、来源和已发密钥。安装目录之外的 `gateway.json` 存储网关设置和密钥摘要，请保留原文件。
+- 从 1.7.0 升级后，支持客户端工具的 Agent 请求可沿用原有 API 地址和授权。请在 DBX 和 Motty 新建会话测试，详见 [Windows 客户端设置](README.md#windows-上的-dbx-和-motty)。
 - 网关直连上游须使用 HTTPS。仅回环主机可用 HTTP。升级前将局域网明文上游换成 HTTPS，否则对应直连模型不会出现在可用目录中。
 - 首次安装默认关闭。启用服务、选择可用模型、签发密钥都在工作台进行。修改配置文件不会自动授权新的模型。
 - 桌面端、浏览器扩展、ACP 和 SDK 如需新配置功能，请同步更新完整的 `connect` 目录。浏览器扩展更新后在扩展管理页重新加载。旧通道地址仍可用。
@@ -90,9 +91,10 @@
 
 | 配置源 | 内容 |
 | --- | --- |
+| [access-defaults.json](../shared/access-defaults.json) | 网关默认性能、容量及客户端工具定义数、参数字节数、嵌套深度和调用数量上限 |
 | [access.json](../shared/access.json) | 通道、地址、快捷键和配套客户端默认值 |
 | [provider-presets.json](../shared/provider-presets.json) 与 [model-profiles.json](../shared/model-profiles.json) | ACP 预设、默认模型、推理选项和匹配顺序 |
-| [provider-adapters.json](../shared/provider-adapters.json) 与 [vendor-endpoints.json](../shared/vendor-endpoints.json) | 协议、凭据配对及受信任的服务商地址 |
+| [provider-adapters.json](../shared/provider-adapters.json) 与 [vendor-endpoints.json](../shared/vendor-endpoints.json) | 协议、凭据配对、Agent 启动模式、沙箱选项和受信任的服务商地址 |
 | [operations.json](../shared/operations.json) 与 [launcher-config.json](../shared/launcher-config.json) | 定时任务、依赖包、独立启动与便携登录版本 |
 | [package.json](../package.json) | 插件版本及源码仓库 |
 

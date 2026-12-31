@@ -7,21 +7,25 @@ import { z } from "zod";
 import { stream as streamLimits } from "../shared/access-defaults.json";
 import { anthropic } from "../shared/provider-adapters.json";
 
-export class GatewayError extends Error {
-  constructor(
-    readonly status: number,
-    code: string,
-  ) {
-    super(code);
-  }
-}
+import { GatewayError, text, validateTurn, type Input } from "./gateway-message";
+import { toolRequest } from "./gateway-tool-request";
+import { clientTurn, parseDecision } from "./gateway-tool-decision";
+import { writeClientCalls } from "./gateway-tool-output";
+import { unpack, wireUsage, type AgentAnswer } from "./gateway-usage";
+
+export { GatewayError };
 
 export type GatewayRoute =
   | {
       id: string;
       kind: "agent";
       hostId?: string;
-      run: (prompt: string, signal: AbortSignal, emit?: (text: string) => void) => Promise<string>;
+      run: (
+        prompt: string,
+        signal: AbortSignal,
+        emit?: (text: string) => void,
+        outputSchema?: Record<string, unknown>,
+      ) => Promise<AgentAnswer>;
     }
   | {
       id: string;
@@ -32,27 +36,11 @@ export type GatewayRoute =
       bearer: boolean;
     };
 
-const text = z.union([
-  z.string(),
-  z
-    .array(z.object({ type: z.enum(["text", "input_text", "output_text"]), text: z.string() }))
-    .min(1)
-    .transform((parts) => parts.map((p) => p.text).join("")),
-]);
 const messages = z
   .array(z.object({ role: z.enum(["developer", "system", "user", "assistant"]), content: text }))
   .min(1);
 
-type Input = Record<string, unknown>;
 function conversation(input: Input, responses: boolean) {
-  if (
-    (input.tools && (!Array.isArray(input.tools) || input.tools.length)) ||
-    (input.tool_choice && input.tool_choice !== "none" && input.tool_choice !== "auto") ||
-    input.response_format ||
-    input.previous_response_id ||
-    (input.n !== undefined && input.n !== 1)
-  )
-    throw new GatewayError(400, "text_only");
   let data = responses ? input.input : input.messages;
   if (responses && typeof data === "string") data = [{ role: "user", content: data }];
   const parsed = messages.safeParse(data);
@@ -64,6 +52,12 @@ function conversation(input: Input, responses: boolean) {
 }
 
 function anthropicBody(input: Input) {
+  validateTurn(input);
+  if (
+    (input.tools && (!Array.isArray(input.tools) || input.tools.length)) ||
+    (input.tool_choice && input.tool_choice !== "none" && input.tool_choice !== "auto")
+  )
+    throw new GatewayError(400, "use_native_messages_for_tools");
   const rows = conversation(input, false);
   const system = rows
     .filter((r) => r.role === "system" || r.role === "developer")
@@ -116,7 +110,7 @@ async function upstream(
 }
 
 export async function completeText(route: GatewayRoute, prompt: string, signal: AbortSignal) {
-  if (route.kind === "agent") return route.run("user: " + prompt, signal);
+  if (route.kind === "agent") return unpack(await route.run("user: " + prompt, signal)).text;
   const input = { messages: [{ role: "user", content: prompt }] };
   const claude = route.kind === "anthropic";
   const response = await upstream(
@@ -168,10 +162,16 @@ function chatOutput(model: string, res: ServerResponse) {
       }
       chunk({ content });
     },
-    finish(content: string, stream: boolean, reason = "stop") {
+    finish(content: string, stream: boolean, usage?: Input, reason = "stop") {
       if (stream) {
         if (!res.headersSent) this.emit(content);
         chunk({}, reason);
+        if (usage)
+          res.write(
+            "data: " +
+              JSON.stringify({ ...base, object: "chat.completion.chunk", choices: [], usage }) +
+              "\n\n",
+          );
         res.end("data: [DONE]\n\n");
       } else {
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -179,6 +179,7 @@ function chatOutput(model: string, res: ServerResponse) {
           JSON.stringify({
             ...base,
             object: "chat.completion",
+            usage,
             choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: reason }],
           }),
         );
@@ -216,7 +217,7 @@ function agentOutput(model: string, res: ServerResponse, claude: boolean) {
         "\n\n",
     );
   }
-  function emit(value: string) {
+  function emit(value: string, reported?: Input) {
     if (!res.headersSent) {
       streamHeaders(res);
       if (claude) {
@@ -227,7 +228,7 @@ function agentOutput(model: string, res: ServerResponse, claude: boolean) {
             content: [],
             stop_reason: null,
             stop_sequence: null,
-            usage,
+            usage: reported ? { ...reported, output_tokens: 0 } : usage,
           },
         });
         event("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
@@ -243,7 +244,7 @@ function agentOutput(model: string, res: ServerResponse, claude: boolean) {
       event("content_block_delta", { index: 0, delta: { type: "text_delta", text: value } });
     else event("response.output_text.delta", { ...offset, delta: value });
   }
-  function finish(value: string, stream: boolean) {
+  function finish(value: string, stream: boolean, reported?: Input) {
     const part = { ...block, text: value };
     const completed = { ...item, status: "completed", content: [part] };
     const result = claude
@@ -251,22 +252,22 @@ function agentOutput(model: string, res: ServerResponse, claude: boolean) {
           ...message,
           model,
           content: [{ type: "text", text: value }],
-          usage,
+          usage: reported ?? usage,
           stop_reason: "end_turn",
           stop_sequence: null,
         }
-      : { ...response, output: [completed], status: "completed" };
+      : { ...response, output: [completed], status: "completed", usage: reported };
     if (!stream) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(result));
       return;
     }
-    if (!res.headersSent) emit(value);
+    if (!res.headersSent) emit(value, reported);
     if (claude) {
       event("content_block_stop", { index: 0 });
       event("message_delta", {
         delta: { stop_reason: "end_turn", stop_sequence: null },
-        usage: { output_tokens: 0 },
+        usage: reported ?? { output_tokens: 0 },
       });
       event("message_stop", {});
     } else {
@@ -300,6 +301,7 @@ async function translateAnthropic(
         .map((block) => block.text)
         .join(""),
       false,
+      undefined,
       finish(result.stop_reason),
     );
     return;
@@ -322,13 +324,48 @@ async function translateAnthropic(
       }
       if (event.type === "message_delta") reason = finish(event.delta.stop_reason);
       if (event.type === "message_stop") {
-        output.finish("", true, reason);
+        output.finish("", true, undefined, reason);
         return;
       }
     }
     if (pending.length > streamLimits.pendingChars) throw new GatewayError(502, "upstream_failed");
   }
   throw new GatewayError(502, "incomplete_stream");
+}
+
+function toolProtocol(path: string) {
+  if (path === "/v1/messages") return "anthropic";
+  if (path === "/v1/responses") return "responses";
+  return "chat";
+}
+
+async function clientFunctionTurn(
+  route: Extract<GatewayRoute, { kind: "agent" }>,
+  path: string,
+  input: Input,
+  res: ServerResponse,
+  signal: AbortSignal,
+) {
+  const wire = toolProtocol(path);
+  const request = toolRequest(wire, input);
+  if (!request) return false;
+  const { prompt, outputSchema } = clientTurn(request);
+  // A timeline can contain intermediate text, including a partial decision.
+  // Wait for the final message and verify all calls before sending any part.
+  const answer = unpack(await route.run(prompt, signal, undefined, outputSchema));
+  if (signal.aborted) throw new GatewayError(503, "request_cancelled");
+  const { content, calls } = parseDecision(answer.text, request);
+  const usage = wireUsage(wire, input, answer.usage);
+  if (calls.length) {
+    await writeClientCalls(wire, res, route.id, calls, !!input.stream, signal, usage);
+  } else {
+    const output =
+      wire === "chat"
+        ? chatOutput(route.id, res)
+        : agentOutput(route.id, res, wire === "anthropic");
+    output.finish(content, !!input.stream, usage);
+  }
+  return true;
 }
 
 export async function dispatch(
@@ -340,6 +377,8 @@ export async function dispatch(
 ) {
   const chat = path === "/v1/chat/completions";
   if (route.kind === "agent") {
+    validateTurn(input);
+    if (await clientFunctionTurn(route, path, input, res, signal)) return;
     const rows = conversation(input, path === "/v1/responses");
     if (path === "/v1/messages" && input.system !== undefined) {
       const system = text.safeParse(input.system);
@@ -353,9 +392,13 @@ export async function dispatch(
     const output = chat
       ? chatOutput(route.id, res)
       : agentOutput(route.id, res, path === "/v1/messages");
-    const result = await route.run(prompt, signal, input.stream ? output.emit : undefined);
+    const result = unpack(await route.run(prompt, signal, input.stream ? output.emit : undefined));
     if (signal.aborted) throw new GatewayError(503, "request_cancelled");
-    output.finish(result, Boolean(input.stream));
+    output.finish(
+      result.text,
+      Boolean(input.stream),
+      wireUsage(toolProtocol(path), input, result.usage),
+    );
     return;
   }
   const translate = chat && route.kind === "anthropic";

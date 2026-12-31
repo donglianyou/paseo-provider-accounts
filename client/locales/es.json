@@ -50,7 +50,7 @@
     "configure": "Autorizar",
     "files": "Copiar enlace del código",
     "proxy": "Proxy activo. Mantén privado el puerto interno.",
-    "apiHelp": "Configura URL, clave e ID del modelo en tu aplicación OpenAI.",
+    "apiHelp": "Elige un proveedor compatible con OpenAI e indica la URL base, la clave y el ID completo del modelo. Usa Chat Completions en DBX o Motty y revisa las llamadas a herramientas en el cliente.",
     "mcpHelp": "Usa Streamable HTTP y Bearer. Activa list_models y ask_model.",
     "acpHelp": "Ejecuta el adaptador stdio de Node.js con URL y clave en el entorno del IDE.",
     "sdkHelp": "Usa el SDK JavaScript en tu servidor y guarda la clave en el entorno.",

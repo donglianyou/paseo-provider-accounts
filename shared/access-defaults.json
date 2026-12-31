@@ -123,6 +123,14 @@
     "min": 1024,
     "max": 65535
   },
+  "clientTools": {
+    "definitions": 128,
+    "calls": 16,
+    "nameChars": 128,
+    "idChars": 256,
+    "argumentBytes": 65536,
+    "schemaDepth": 32
+  },
   "stream": {
     "pendingChars": 1048576,
     "highWaterBytes": 1048576

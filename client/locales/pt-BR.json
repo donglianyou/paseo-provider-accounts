@@ -50,7 +50,7 @@
     "configure": "Autorizar",
     "files": "Copiar link do código",
     "proxy": "Proxy ativo. Proteja a porta interna.",
-    "apiHelp": "Informe URL, chave e ID no aplicativo compatível com OpenAI.",
+    "apiHelp": "Escolha um provedor compatível com OpenAI e informe a URL base, a chave e o ID completo do modelo. No DBX ou Motty, use Chat Completions e revise as chamadas de ferramentas no cliente.",
     "mcpHelp": "Use Streamable HTTP com Bearer e ative as duas ferramentas.",
     "acpHelp": "Execute o adaptador stdio Node.js com URL e chave no ambiente da IDE.",
     "sdkHelp": "Use o SDK JavaScript no servidor e a chave no ambiente.",

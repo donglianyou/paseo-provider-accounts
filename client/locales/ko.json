@@ -50,7 +50,7 @@
     "configure": "권한 설정",
     "files": "소스 주소 복사",
     "proxy": "프록시 사용 중. 내부 포트를 공개하지 마세요.",
-    "apiHelp": "OpenAI 호환 앱에 URL, 키, 모델 ID를 입력하세요.",
+    "apiHelp": "OpenAI 호환을 선택하고 기본 URL, 키, 전체 모델 ID를 입력하세요. DBX와 Motty에서는 Chat Completions를 선택하고 클라이언트에서 도구 호출을 확인하세요.",
     "mcpHelp": "Streamable HTTP와 Bearer 인증을 설정하고 두 도구를 켜세요.",
     "acpHelp": "IDE에서 Node.js stdio 어댑터를 실행하고 URL과 키를 환경 변수로 설정하세요.",
     "sdkHelp": "웹 서버에서 JavaScript SDK를 사용하고 키는 환경 변수에 보관하세요.",

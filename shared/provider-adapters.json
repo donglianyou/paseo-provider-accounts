@@ -19,9 +19,18 @@
       "auth": "anthropic"
     }
   },
-  "agentModes": {
-    "codex": "read-only",
-    "claude": "plan"
+  "agentSessions": {
+    "codex": {
+      "modeId": "auto",
+      "options": {
+        "sandbox_mode": "read-only",
+        "approval_policy": "on-request",
+        "web_search": "disabled"
+      }
+    },
+    "claude": {
+      "modeId": "plan"
+    }
   },
   "endpoints": [
     [
