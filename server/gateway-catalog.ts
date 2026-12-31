@@ -149,17 +149,26 @@ export async function gatewayCatalog(
       const entry = snapshotMap.get(id);
       if (cfg.enabled === false || entry?.enabled === false) return [];
       let credential = "";
+      let loginDeadline: number | undefined;
       const account = await buildManagedAccount(id, cfg, entry, {
         quick: true,
         readQoderStatus: false,
         refreshCodexSubscription: false,
+        onLoginDeadline: (deadline) => {
+          loginDeadline = deadline;
+        },
         onApiKey: (key) => {
           credential = key.trim();
         },
       }).catch(() => null);
-      if (!account || !account.enabled || account.authState === "logged_out") return [];
+      if (!account || !account.enabled) return [];
+      if (account.authState === "logged_out" && !loginDeadline) return [];
 
-      const routes = directRoutes(account, credential, asStringRecord(cfg.env), options);
+      // Keep expired model IDs for stale, authorized clients. The gateway omits them
+      // from discovery and reports a login error before dispatching a request.
+      const routes = loginDeadline
+        ? []
+        : directRoutes(account, credential, asStringRecord(cfg.env), options);
       const profile = sessionProfile(account.kind);
       if (entry?.status === "ready") {
         for (const { id: model } of account.models) {
@@ -167,6 +176,7 @@ export async function gatewayCatalog(
           routes.push({
             kind: "agent",
             id: "agent/" + provider,
+            loginDeadline,
             run: agentRunner(paseo, provider, options.agentTimeoutMs, profile),
           });
         }

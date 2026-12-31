@@ -188,6 +188,12 @@ for await (const text of ai.stream(model, messages)) process.stdout.write(text);
 
 普通请求使用 `await ai.chat(model, messages)`。三个方法都接受末尾选项 `{ signal }`，可将网站请求断开的信号传入。HTTP 错误可读取 `error.status`。密钥只留在后端，网站仍需为自己的用户鉴权和限流。
 
+### WorkBuddy 登录过期
+
+从 1.9.6 起，账号管理会检查下发的 WorkBuddy 会话。访问凭据过期但仍可续期时，继续由 CLI 尝试续期。确定无法续期时，网关保留授权配置，并从可用列表中移除对应模型。旧客户端继续请求已选模型会收到 HTTP 424（`upstream_login_expired`）。
+
+请在来源主机重新登录并下发该账号，或在目标主机编辑该账号并填写有效的上游 API Key。刷新接入中心和客户端的模型列表后重试。无需重置桌面端密钥。已独立安装的桌面端和浏览器扩展要同步更新 connect 目录才能显示新提示。
+
 ## 桌面端
 
 从插件 Git 仓库下载完整源码，在本机安装 Node.js 与 npm，进入源码根目录执行以下命令。首次运行需要下载 Electron。

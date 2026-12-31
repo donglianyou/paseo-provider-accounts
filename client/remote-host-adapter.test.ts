@@ -1017,7 +1017,10 @@ test.each(["minimax-code", "zcode"] as const)("deploys a %s model key even witho
   expect(deployModelKey).toHaveBeenCalledExactlyOnceWith(id);
 });
 
-test("deploys workbuddy to Windows using node.exe and hydrates synced session snapshot", async () => {
+test.each([
+  ["node", "--input-type=module", "-e", "old domestic-launcher.mjs", "workbuddy"],
+  ["node", "--import=data:text/javascript;base64,bGVnYWN5", "-e", "0", "workbuddy"],
+].map(command => ({ command })))("deploys workbuddy to Windows and replaces a stale launcher ($command)", async ({ command }) => {
   host.config.get.mockResolvedValue({
     config: {
       pluginsEnabled: true,
@@ -1030,11 +1033,12 @@ test("deploys workbuddy to Windows using node.exe and hydrates synced session sn
       providers: {
         workbuddy: {
           extends: "acp",
-          command: ["node", "--input-type=module", "-e", "old domestic-launcher.mjs", "workbuddy"],
+          command,
           env: {
             PASEO_ACP_PRESET: "workbuddy",
             CODEBUDDY_CONFIG_DIR: "C:\\Users\\developer\\.workbuddy",
             CODEBUDDY_API_KEY: "stale-key",
+            PASEO_ACCOUNT_LOGIN: "old-session",
           },
         },
       },
@@ -1101,6 +1105,7 @@ test("deploys workbuddy to Windows using node.exe and hydrates synced session sn
   );
   expect(finalSave.providers.workbuddy.env.CODEBUDDY_CREDENTIALS_IN_MEMORY).toBe("1");
   expect(finalSave.providers.workbuddy.env.CODEBUDDY_API_KEY).toBeUndefined();
+  expect(finalSave.providers.workbuddy.env.PASEO_ACCOUNT_LOGIN).toBeUndefined();
 });
 
 test("falls back to terminal hydration when WorkBuddy one-shot ACP sync fails", async () => {
@@ -1633,4 +1638,27 @@ test.each(["loading", "missing", "disabled"])("Claude deploy reports %s status i
     apiKey: "test-key", enabled: true, isBuiltinEdit: true,
   }, deploy);
   expect(saved.warning).toMatch(/not verified/i);
+});
+
+test("a new WorkBuddy key replaces the copied session launcher instead of being ignored", async () => {
+  const command = ["node", "--import=data:text/javascript;base64,bGVnYWN5", "-e", "0", "workbuddy"];
+  host.config.get.mockResolvedValue({ config: {providers:{workbuddy:{
+    extends: "acp", command, env: {
+      PASEO_ACP_PRESET: "workbuddy", KEEP_SETTING: "yes",
+      PASEO_ACCOUNT_LOGIN: JSON.stringify({session: {auth: {accessToken: "expired", expiresAt: 1700000000}}}),
+    },
+  }}}});
+  host.providers.snapshot.mockResolvedValue({entries:[{provider:"workbuddy",status:"ready"}]});
+  const list = await listAccountsViaPaseoClient("target");
+  expect(list.accounts.find(a => a.id === "workbuddy")).toMatchObject({
+    authState: "logged_out", providerStatus: "error",
+  });
+  await saveAccountViaPaseoClient("target", {
+    ...input, id:"workbuddy", domesticPreset:"workbuddy", apiKey:"new-key",
+    customCommand:formatCommandString(command),
+  });
+  const saved = host.config.patch.mock.lastCall?.[0].providers.workbuddy;
+  expect(saved.env).toMatchObject({CODEBUDDY_API_KEY:"new-key",KEEP_SETTING:"yes"});
+  expect(saved.env).not.toHaveProperty("PASEO_ACCOUNT_LOGIN");
+  expect(saved.command).toEqual(domesticLaunchCommand(["codebuddy","--acp"],"workbuddy"));
 });

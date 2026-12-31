@@ -682,6 +682,7 @@
     "officialGoogleCliReady": "Official Google CLI ready",
     "officialGoogleCliSingleAccountInSystem": "Official Google CLI (single account in system credential store)",
     "accountCredentialConfigured": "{{title}} · Account credential configured",
+    "workBuddyLoginExpired": "WorkBuddy login expired. Sign in again on the source host and resend the account, or enter a new API key.",
     "acpConnectedCliSignInIsUnverified": "ACP connected. CLI sign-in is unverified.",
     "acpReady": "{{title}} · ACP ready",
     "switchToThisHostToSignIn": "{{title}} · Switch to this host to sign in locally",

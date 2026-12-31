@@ -1959,11 +1959,18 @@ export function domesticActionCommand(
 }
 
 export function usesCopiedMiniMaxLogin(command: readonly string[] | undefined): boolean {
+  return usesCopiedLogin(command, "minimax-code");
+}
+
+export function usesCopiedLogin(
+  command: readonly string[] | undefined,
+  preset: "minimax-code" | "workbuddy",
+): boolean {
   if (
     command?.length !== 5 ||
     canonicalAcpProgram(command[0]) !== "node" ||
     command[2] !== "-e" ||
-    command[4] !== "minimax-code"
+    command[4] !== preset
   ) return false;
 
   return command[1] === "--input-type=module"

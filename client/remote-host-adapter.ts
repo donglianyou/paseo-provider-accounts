@@ -1,3 +1,4 @@
+import { workBuddyDeadline, workBuddyExpired } from "../shared/workbuddy-session";
 import { asModels, mergeCatalog, modelProviderIds } from "../shared/model-catalog";
 import { CLAUDE_AUTH_EXPORT_SCRIPT, CLAUDE_AUTH_HYDRATE_SCRIPT } from "../shared/claude-auth-scripts";
 import { ClaudeSyncedAuthSchema, type ClaudeSyncedAuth } from "../shared/contracts";
@@ -36,6 +37,7 @@ import {
   codexSourceAuth,
   miniMaxLoginCommand,
   usesCopiedMiniMaxLogin,
+  usesCopiedLogin,
   deriveCodeBuddyRegion,
   enrichModelsWithThinkingOptions,
   formatCommandString,
@@ -948,6 +950,15 @@ export async function listAccountsViaPaseoClient(
         providerStatus === "ready"
           ? "Ready"
           : entry?.error || (enabled ? "Configuration or sign-in required" : "Disabled");
+    }
+
+    if (domesticPreset === "workbuddy" && usesCopiedLogin(cfg.command, "workbuddy")) {
+      const deadline = workBuddyDeadline(env.PASEO_ACCOUNT_LOGIN);
+      if (deadline && deadline <= Date.now()) {
+        authState = "logged_out";
+        if (enabled) providerStatus = "error";
+        authSummary = workBuddyExpired;
+      }
     }
 
     const configuredModels = asModels(cfg.models);
@@ -3887,9 +3898,14 @@ export async function saveAccountViaPaseoClient(
     const copiedMiniMaxLogin =
       effectiveDomesticPreset === "minimax-code" &&
       usesCopiedMiniMaxLogin(previous.command);
+    const replaceWorkBuddyLogin =
+      effectiveDomesticPreset === "workbuddy" &&
+      Boolean(input.apiKey?.trim() || options.workbuddyAuth || options.deployModelKey);
+    const discardLauncher = copiedMiniMaxLogin ||
+      (replaceWorkBuddyLogin && usesCopiedLogin(previous.command, "workbuddy"));
     const customCmdTokens =
-      effectiveDomesticPreset === "minimax-code" &&
-      usesCopiedMiniMaxLogin(requestedCommand)
+      (replaceWorkBuddyLogin && usesCopiedLogin(requestedCommand, "workbuddy")) ||
+      (effectiveDomesticPreset === "minimax-code" && usesCopiedMiniMaxLogin(requestedCommand))
         ? [...presetMeta.defaultCommand]
         : requestedCommand;
     const command =
@@ -3897,7 +3913,7 @@ export async function saveAccountViaPaseoClient(
         ? options.crossHostDeploy
           ? deploymentCommand(
               customCmdTokens,
-              copiedMiniMaxLogin ? undefined : previous.command,
+              discardLauncher ? undefined : previous.command,
               effectiveDomesticPreset,
             )
           : isQoderPreset(effectiveDomesticPreset) && isLegacyNpxQoderCommand(customCmdTokens)
@@ -3906,7 +3922,7 @@ export async function saveAccountViaPaseoClient(
         : Array.isArray(previous.command) &&
             previous.command.length > 0 &&
             effectiveMode === "edit" &&
-            !copiedMiniMaxLogin &&
+            !discardLauncher &&
             !(isQoderPreset(effectiveDomesticPreset) && isLegacyNpxQoderCommand(previous.command))
           ? previous.command
           : [...presetMeta.defaultCommand];
@@ -3997,7 +4013,7 @@ export async function saveAccountViaPaseoClient(
       delete nextEnv.CODEBUDDY_AUTH_SNAPSHOT_PATH;
       delete nextEnv.CODEBUDDY_CREDENTIALS_IN_MEMORY;
     }
-    if (copiedMiniMaxLogin || (options.crossHostDeploy && hasDeployedAcpKey))
+    if (copiedMiniMaxLogin || replaceWorkBuddyLogin || (options.crossHostDeploy && hasDeployedAcpKey))
       delete nextEnv.PASEO_ACCOUNT_LOGIN;
     if (options.minimaxAuth && !input.apiKey?.trim() && isMiniMaxPreset(effectiveDomesticPreset)) {
       delete nextEnv.MINIMAX_API_KEY;

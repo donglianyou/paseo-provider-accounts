@@ -1,3 +1,4 @@
+import { workBuddyDeadline } from "../shared/workbuddy-session";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { accountListOptions, accountLoadErrorKey, type LoadReason } from "./account-loading";
 import { exportClaudeAuthRpc, importClaudeAuthRpc, type ClaudeSyncedAuth } from "../shared/contracts";
@@ -1141,6 +1142,9 @@ export function AccountsManagerView({
         if (typeof login !== "string" || !login) {
           throw new Error("The source sign-in has changed. Reopen the account and retry.");
         }
+        if (id === "workbuddy" && (workBuddyDeadline(login) ?? Infinity) <= Date.now()) {
+          throw new Error(t("diagnostics.workBuddyLoginExpired"));
+        }
         const results = await Promise.allSettled(
           deployTargets.map(async (targetId) => {
             const targetLabel = hostEntries.find((h) => h.serverId === targetId)?.label ?? targetId;
@@ -1419,6 +1423,10 @@ export function AccountsManagerView({
           : exportedWorkBuddyAuth?.kind === "auth-token"
             ? { kind: "auth-token", token: exportedWorkBuddyAuth.token }
             : undefined;
+      if (workbuddyAuth?.kind === "session" &&
+          (workBuddyDeadline(workbuddyAuth.sessionJson) ?? Infinity) <= Date.now()) {
+        throw new Error(t("diagnostics.workBuddyLoginExpired"));
+      }
       const syncedWorkBuddyApiKey =
         exportedWorkBuddyAuth?.kind === "api-key" ? exportedWorkBuddyAuth.token : undefined;
 

@@ -20,6 +20,7 @@ export type GatewayRoute =
       id: string;
       kind: "agent";
       hostId?: string;
+      loginDeadline?: number;
       run: (
         prompt: string,
         signal: AbortSignal,

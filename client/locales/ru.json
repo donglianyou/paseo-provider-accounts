@@ -655,6 +655,7 @@
     "officialGoogleCliReady": "Официальный Google CLI готов",
     "officialGoogleCliSingleAccountInSystem": "Официальный Google CLI (единый счет в хранилище системных аккредитаций)",
     "accountCredentialConfigured": "{{title}} · Конфигурированные учетные данные",
+    "workBuddyLoginExpired": "Сеанс WorkBuddy истёк. Войдите снова на исходном хосте и повторно отправьте аккаунт или укажите новый ключ API.",
     "acpConnectedCliSignInIsUnverified": "ACP подключён. Вход в CLI не подтверждён.",
     "acpReady": "{{title}} · ACP готов",
     "switchToThisHostToSignIn": "{{title}} · Перейти на хост для локального входа",

@@ -1,3 +1,5 @@
+import { buildManagedAccount } from "./accounts";
+import { workBuddyDeadline } from "../shared/workbuddy-session";
 import { clientTools as limits } from "../shared/access-defaults.json";
 import { createGateway } from "../connect/sdk.mjs";
 import { gatewayDeployment } from "./gateway-access";
@@ -1767,4 +1769,95 @@ test("a client function never becomes a Paseo host tool or overrides a permissio
   });
   expect(workspaces.archive).toHaveBeenCalledTimes(2);
   expect(workspaces.archive).toHaveBeenCalledWith(workspace);
+});
+
+test("WorkBuddy only expires after both access and refresh have ended", () => {
+  const session = (auth: object) => JSON.stringify({session:{auth:{accessToken:"fixture", ...auth}}});
+  expect(workBuddyDeadline(session({expiresAt: 1700000000}))).toBe(1700000000000);
+  expect(workBuddyDeadline(session({expiresAt: 1700000000123, refreshToken:"fixture"}))).toBeUndefined();
+  expect(workBuddyDeadline(session({expiresAt: 1700000000123, refreshExpiresAt: 1700086400123,
+    refreshToken: "fixture"}))).toBe(1700086400123);
+  expect(workBuddyDeadline(session({}))).toBeUndefined();
+  expect(workBuddyDeadline("invalid json")).toBeUndefined();
+});
+
+test("a ready WorkBuddy ACP session cannot expose an expired login or start an agent", async () => {
+  const { gateway, settings, base, headers, routes } = await fixture();
+  const provider = "workbuddy";
+  const model = "agent/workbuddy/hy4.1-flash";
+  const env = {
+    PASEO_ACP_PRESET: provider,
+    PASEO_ACCOUNT_LOGIN: JSON.stringify({provider, version: 1, session: {auth: {
+      accessToken: "access-fixture", expiresAt: Date.now() - 3000,
+      refreshToken: "refresh-fixture", refreshExpiresAt: Date.now() - 1000,
+    }}}),
+  };
+  const cfg = {
+    extends: "acp",
+    command: ["node", "--import=data:text/javascript;base64,bGVnYWN5", "-e", "0", provider],
+    env,
+  };
+  const entry = { provider, status: "ready" as const, models: [{id:"hy4.1-flash", label:"Flash"}] };
+  const account = await buildManagedAccount(provider, cfg, entry, {quick:true});
+  expect(account).toMatchObject({ authState:"logged_out", providerStatus:"error" });
+  expect(account.authSummary).toContain("WorkBuddy login expired");
+  const create = vi.fn();
+  const catalog = await gatewayCatalog({
+    config: {get: async () => ({config: {providers: {workbuddy: cfg}}})},
+    providers: {snapshot: async () => ({entries:[entry]})},
+    agents: {create},
+  } as unknown as Parameters<typeof gatewayCatalog>[0]);
+  expect(catalog.map(r => r.id)).toEqual([model]);
+  routes.push(...catalog);
+  const status = await gateway.manage({
+    action: "save", settings: { ...settings, models: [...settings.models, model] },
+  });
+  expect(status.routes.map(r => r.id)).toEqual(["demo/text"]);
+  expect(status.settings.models).toContain(model);
+  const list = await (await fetch(base + "/models", {headers})).json();
+  expect(list.data.map((item: {id:string}) => item.id)).toEqual(["demo/text"]);
+  const response = await post(base, headers, {model, stream:true});
+  expect(response.status).toBe(424);
+  expect((await response.json()).error.code).toBe("upstream_login_expired");
+  expect(create).not.toHaveBeenCalled();
+  expect((await post(base, headers)).status).toBe(200);
+});
+
+test("WorkBuddy checks its own snapshot while leaving API keys and renewable sessions usable", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "wb-expiry-"));
+  cleanup.push(() => rm(dir, {recursive:true,force:true}));
+  const file = join(dir, "paseo-auth-snapshot.json");
+  const env = {PASEO_ACP_PRESET:"workbuddy", CODEBUDDY_CONFIG_DIR:dir};
+  const cfg = {extends:"acp",command:["codebuddy","--acp"],env};
+  const entry = {provider:"workbuddy",status:"ready" as const, models:[]};
+  const auth = {accessToken:"fixture",expiresAt:Date.now()-500,refreshToken:"refresh",refreshExpiresAt:Date.now()-100};
+  await writeFile(file, JSON.stringify({session:{auth}}));
+  expect((await buildManagedAccount("workbuddy",cfg,entry)).authState).toBe("logged_out");
+  const keyed = {...cfg,env:{...env,CODEBUDDY_API_KEY:"fresh-key"}};
+  expect((await buildManagedAccount("workbuddy",keyed,entry)).authState).toBe("api_key");
+  auth.refreshExpiresAt = Date.now()+60000;
+  await writeFile(file, JSON.stringify({session:{auth}}));
+  expect((await buildManagedAccount("workbuddy",cfg,entry)).authState).toBe("logged_in");
+});
+
+test("a cached route stops accepting requests at login expiry and recovers after renewal", async () => {
+  const { gateway, settings, base, headers, routes } = await fixture();
+  const run = vi.fn(async () => "ok");
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    routes[0] = { id: "demo/text", kind: "agent", loginDeadline: now + 500, run };
+    await gateway.manage({ action: "save", settings });
+    expect((await post(base, headers)).status).toBe(200);
+    clock.mockReturnValue(now + 500);
+    expect((await (await fetch(base + "/models", { headers })).json()).data).toEqual([]);
+    expect((await post(base, headers)).status).toBe(424);
+    expect(run).toHaveBeenCalledOnce();
+    routes[0] = { id: "demo/text", kind: "agent", run };
+    await gateway.manage({ action: "status" });
+    expect((await post(base, headers)).status).toBe(200);
+    expect(run).toHaveBeenCalledTimes(2);
+  } finally {
+    clock.mockRestore();
+  }
 });

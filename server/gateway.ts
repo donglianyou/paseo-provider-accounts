@@ -35,6 +35,10 @@ const savedState = z.object({
 type Saved = z.infer<typeof savedState>;
 type Directory = Map<string, GatewayRoute>;
 
+function loginExpired(route: GatewayRoute) {
+  return route.kind === "agent" && route.loginDeadline !== undefined && route.loginDeadline <= Date.now();
+}
+
 function indexRoutes(routes: GatewayRoute[]): Directory {
   const directory: Directory = new Map();
   for (const route of routes) {
@@ -343,7 +347,7 @@ export class Gateway {
         }),
         this.remoteRoutes(),
       ]);
-      routes = [...local.values(), ...remote.values()].map((route) => ({
+      routes = [...local.values(), ...remote.values()].filter((r) => !loginExpired(r)).map((route) => ({
         id: route.id,
         kind: route.kind,
         hostId: route.kind === "agent" ? route.hostId : undefined,
@@ -488,6 +492,11 @@ export class Gateway {
       const directory = await (remote ? this.remoteRoutes() : this.routes());
       if (signal.aborted) throw new GatewayError(503, "request_cancelled");
       const route = directory.get(model);
+      if (route && agents && loginExpired(route)) {
+        // A caller may still have this model selected from a previous list.
+        this.invalidate();
+        throw new GatewayError(424, "upstream_login_expired");
+      }
       return route && (agents || route.kind !== "agent") ? [route] : [];
     }
     return this.listPermitted(allowed, agents, peers, signal);
@@ -505,6 +514,7 @@ export class Gateway {
     if (signal.aborted) throw new GatewayError(503, "request_cancelled");
     const routes: GatewayRoute[] = [];
     for (const entry of local.values()) {
+      if (loginExpired(entry)) continue;
       if (allowed.has(entry.id) && (agents || entry.kind !== "agent")) routes.push(entry);
     }
     if (remote)

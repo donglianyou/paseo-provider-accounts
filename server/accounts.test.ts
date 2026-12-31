@@ -2898,3 +2898,51 @@ process.exit(0);
     }
   });
 });
+
+test("a local WorkBuddy edit preserves the copied login until a replacement key is provided", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "wb-key-edit-"));
+  const command = ["node", "--import=data:text/javascript;base64,bGVnYWN5", "-e", "0", "workbuddy"];
+  const providers: Record<string, RawProviderConfig> = {
+    workbuddy: {
+      extends: "acp",
+      command,
+      env: {
+        PASEO_ACP_PRESET: "workbuddy",
+        PASEO_ACCOUNT_LOGIN: JSON.stringify({
+          session: { auth: { accessToken: "stale", expiresAt: 1700000000 } },
+        }),
+      },
+    },
+  };
+  const paseo = {
+    config: {
+      get: async () => ({ config: { providers } }),
+      patch: async (patch: { removeProviders?: string[]; providers?: Record<string, RawProviderConfig> }) => {
+        for (const id of patch.removeProviders ?? []) delete providers[id];
+        Object.assign(providers, patch.providers);
+      },
+    },
+    providers: {
+      snapshot: async () => ({ entries: [{ provider: "workbuddy", status: "ready" }] }),
+      refresh: async () => {},
+    },
+  } as unknown as PluginHandlerContext["paseo"];
+  try {
+    const input = {
+      mode: "edit" as const, kind: "domestic-acp" as const, domesticPreset: "workbuddy" as const,
+      label: "WorkBuddy", id: "workbuddy", isolatedDir: dir,
+    };
+    const before = await saveAccount(paseo, input);
+    expect(before.account).toMatchObject({ authState: "logged_out", terminalLoginCommand: null });
+    expect(providers.workbuddy.command).toEqual(command);
+    const after = await saveAccount(paseo, { ...input, apiKey: "new-test-key" });
+    expect(after.account.authState).toBe("api_key");
+    expect(providers.workbuddy.env).not.toHaveProperty("PASEO_ACCOUNT_LOGIN");
+    expect(providers.workbuddy.env?.CODEBUDDY_API_KEY).toBe("new-test-key");
+    expect(providers.workbuddy.command).toEqual(domesticLaunchCommand(
+      ["codebuddy", "--acp"], "workbuddy", { isWindows: process.platform === "win32" },
+    ));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

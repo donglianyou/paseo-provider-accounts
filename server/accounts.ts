@@ -1,3 +1,4 @@
+import { workBuddyDeadline, workBuddyExpired } from "../shared/workbuddy-session";
 import { packageSpec } from "../shared/launcher-bootstrap";
 import vendorEndpoints from "../shared/vendor-endpoints.json";
 import { matchModelEndpoint, asModels, mergeCatalog, modelProviderIds, modelUrls } from "../shared/model-catalog";
@@ -44,6 +45,7 @@ import {
   codexSourceAuth,
   miniMaxLoginCommand,
   usesCopiedMiniMaxLogin,
+  usesCopiedLogin,
   deriveCodeBuddyRegion,
   enrichModelsWithThinkingOptions,
   formatCommandString,
@@ -2189,6 +2191,7 @@ export async function buildManagedAccount(
   inspection: {
     quick?: boolean;
     onApiKey?: (apiKey: string) => void;
+    onLoginDeadline?: (deadline: number) => void;
     onExpiryFingerprint?: (fingerprint: string) => void;
     readQoderStatus?: boolean;
     refreshCodexSubscription?: boolean;
@@ -2481,7 +2484,26 @@ export async function buildManagedAccount(
       ? null
       : buildTerminalLoginCommand(domesticPreset, restoredCommand, rawDir ? isolatedDir : null);
 
-    if (isQoderPreset(domesticPreset)) {
+    let deadline: number | undefined;
+    if (domesticPreset === "workbuddy") {
+      if (usesCopiedLogin(cfg.command, "workbuddy")) {
+        // The copied launcher uses only its snapshot. Its executable is Node, not a login CLI.
+        terminalLoginCommand = null;
+        deadline = workBuddyDeadline(env.PASEO_ACCOUNT_LOGIN);
+      } else if (!rawKey && !env.CODEBUDDY_AUTH_TOKEN && isolatedDir) {
+        const snapshot = env.CODEBUDDY_AUTH_SNAPSHOT_PATH?.trim();
+        const file = snapshot
+          ? expandUserPath(snapshot)
+          : path.join(isolatedDir, "paseo-auth-snapshot.json");
+        deadline = workBuddyDeadline(await readFile(file, "utf8").catch(() => undefined));
+      }
+      if (deadline) inspection.onLoginDeadline?.(deadline);
+    }
+    if (deadline && deadline <= Date.now()) {
+      authState = "logged_out";
+      if (enabled) providerStatus = "error";
+      authSummary = workBuddyExpired;
+    } else if (isQoderPreset(domesticPreset)) {
       const isCn = domesticPreset === "qoder-cn";
       const dirEnvKey = isCn ? "QODERCN_CONFIG_DIR" : "QODER_CONFIG_DIR";
       const tokenEnvKey = isCn ? "QODERCN_PERSONAL_ACCESS_TOKEN" : "QODER_PERSONAL_ACCESS_TOKEN";
@@ -3418,6 +3440,9 @@ export async function saveAccount(
     const copiedMiniMaxLogin =
       effectiveDomesticPreset === "minimax-code" &&
       usesCopiedMiniMaxLogin(previous.command);
+    const replaceWorkBuddyLogin =
+      effectiveDomesticPreset === "workbuddy" &&
+      Boolean(input.apiKey?.trim());
     const rawCommand =
       customCmdTokens.length > 0
         ? customCmdTokens
@@ -3429,7 +3454,8 @@ export async function saveAccount(
           ? previous.command
           : defaultCommand;
     const command =
-      effectiveDomesticPreset === "minimax-code" && usesCopiedMiniMaxLogin(rawCommand)
+      (replaceWorkBuddyLogin && usesCopiedLogin(rawCommand, "workbuddy")) ||
+      (effectiveDomesticPreset === "minimax-code" && usesCopiedMiniMaxLogin(rawCommand))
         ? [...presetMeta.defaultCommand]
         : isQoderPreset(effectiveDomesticPreset) && isLegacyNpxQoderCommand(rawCommand)
           ? normalizePortableAcpCommand(rawCommand, effectiveDomesticPreset)
@@ -3467,7 +3493,7 @@ export async function saveAccount(
     };
     applyProxyEnv(nextEnv, proxyUrl, input.noProxy ?? previousEnv.NO_PROXY, input.baseUrl);
 
-    if (copiedMiniMaxLogin) delete nextEnv.PASEO_ACCOUNT_LOGIN;
+    if (copiedMiniMaxLogin || replaceWorkBuddyLogin) delete nextEnv.PASEO_ACCOUNT_LOGIN;
     if (effectiveDomesticPreset === "minimax-code" && input.apiKey?.trim()) {
       delete nextEnv[MINIMAX_AUTH_SOURCE_SERVER_ENV];
       delete nextEnv[MINIMAX_AUTH_SOURCE_DIR_ENV];
