@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { messages } from "./messages";
 import { ActionButton, StatusPill, type PillTone } from "./ui-kit";
@@ -241,6 +241,10 @@ export function HelpGuideModal({
 }: HelpGuideModalProps) {
   const { t, locale } = useTranslation(messages);
   const [activeTab, setActiveTab] = useState<HelpGuideTab>(initialTab);
+  const centerBadge = useMemo(
+    () => ({ label: t("guide.centerBadge"), tone: "accent" as const }),
+    [t],
+  );
 
   useEffect(() => {
     if (open) setActiveTab(initialTab);
@@ -303,13 +307,13 @@ export function HelpGuideModal({
             <View style={styles.section}>
               <GuideCard
                 icon="Activity"
-                iconColor={isLocalPluginHost ? theme.colors.statusSuccess : theme.colors.statusWarning}
+                iconColor={isLocalPluginHost ? theme.colors.statusSuccess : theme.colors.accent}
                 title={t("guide.currentSessionTitle")}
                 badge={{
                   label: isLocalPluginHost ? t("guide.modeLocal") : t("guide.modeRemote"),
-                  tone: isLocalPluginHost ? "success" : "warning",
+                  tone: isLocalPluginHost ? "success" : "accent",
                 }}
-                borderColor={isLocalPluginHost ? theme.colors.border : theme.colors.statusWarning}
+                borderColor={theme.colors.border}
                 theme={theme}
                 locale={locale}
               >
@@ -350,16 +354,16 @@ export function HelpGuideModal({
               <GuideCard
                 icon="Server"
                 iconColor={theme.colors.accent}
-                title={t("guide.topRightTitle")}
-                badge={{ label: t("guide.topRightBadge"), tone: "accent" }}
+                title={t("guide.centerTitle")}
+                badge={centerBadge}
                 theme={theme}
                 locale={locale}
               >
                 <BulletList
                   items={[
-                    t("guide.topRightPoint1"),
-                    t("guide.topRightPoint2"),
-                    t("guide.topRightPoint3"),
+                    t("guide.centerPoint1"),
+                    t("guide.centerPoint2"),
+                    t("guide.centerPoint3"),
                   ]}
                   dotColor={theme.colors.accent}
                   textColor={theme.colors.foregroundMuted}

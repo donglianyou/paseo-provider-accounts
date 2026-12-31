@@ -56,6 +56,18 @@ describe("plugin translations", () => {
     expect(manifest).not.toHaveProperty("media", []);
   });
 
+  test("translates the remote Codex status and preserves the account identity", () => {
+    const t = vi.fn<Translate>().mockReturnValue("localized");
+    const message =
+      "Work · Model requests use Center (codex). Files and commands run on this host.";
+    expect(translateDiagnostic(t, message, "Work")).toBe("Work · localized");
+    expect(t).toHaveBeenCalledWith("diagnostics.modelRequestsUseFilesAndCommandsRun", {
+      hostLabel: "Center",
+      providerId: "codex",
+    });
+    expect(translateDiagnostic(t, "Work · Personal", "Work")).toBe("Work · Personal");
+  });
+
   test("names the Paseo bridge host and localizes connection failures", () => {
     expect(placeholders(messages.resources.en.manager.codexPaseoVia)).toEqual(["host"]);
     const t = vi.fn<Translate>().mockReturnValue("localized");

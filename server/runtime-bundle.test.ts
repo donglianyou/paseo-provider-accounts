@@ -31,6 +31,8 @@ describe("buildRuntimeBundle", () => {
     expect(second).toEqual(first);
     expect(RUNTIME_LAUNCHER_FILES).toContain("domestic-launcher.mjs");
     expect(RUNTIME_LAUNCHER_FILES).toContain("codex-paseo-target.mjs");
+    expect(RUNTIME_LAUNCHER_FILES).toContain("codex-paseo-direct.mjs");
+    expect(RUNTIME_LAUNCHER_FILES).toContain("local-endpoint.mjs");
     expect(RUNTIME_LAUNCHER_FILES).not.toContain("codex-paseo-coordinator.mjs");
 
     const decoded = JSON.parse(

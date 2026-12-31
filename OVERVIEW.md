@@ -2,7 +2,15 @@
 
 Manage built-in and isolated coding agent accounts from Paseo. Switch between official services and compatible third-party relays, check quotas, and manage sign-ins and proxy settings on connected hosts.
 
-Open **Access hub** on the plugin host. Enable **Service**, select individual **Models** and apply. Under **Connect**, choose API, MCP, ACP, JavaScript SDK, desktop or browser extension. Issue a dedicated key with an expiry and the minimum required models. Use the complete model ID. By default, only the local machine can reach the listener. For other devices, configure an HTTPS reverse proxy. Reserve Agent access for trusted callers because providers can use host tools and retain conversations. Agent routes can return client function calls for Chat Completions, Responses and Messages. The calling application must review, authorize and run them. See the [setup guide](README.md#access-hub) for clients, remote hosts and deployment.
+### Manage all hosts from one installation
+
+Install on one always-on management host. Choose **This host only**. Add your other hosts in Paseo. Select a target in **Accounts**, sign in and select **Manage models**. The target needs management permissions, Node.js and the appropriate CLI. You can use its agents without installing the plugin there. A target going offline leaves your selection in place.
+
+When migrating, back up settings privately and test each target’s standalone commands and links before withdrawing replicas. The app removes distributed copies after it connects to the source and target. Remove independent copies separately. Keep the target's plugin data directory for the launchers.
+
+### Access hub
+
+Open **Access hub** from any target to manage the central gateway. Enable **Service**, select individual **Models** and apply. Under **Connect**, choose API, MCP, ACP, JavaScript SDK, desktop or browser extension. Issue a dedicated key with an expiry and the minimum required models. Use the complete model ID. By default, only the local machine can reach the listener. For other devices, configure an HTTPS reverse proxy. Reserve Agent access for trusted callers because providers can use host tools and retain conversations. Agent routes can return client function calls for Chat Completions, Responses and Messages. The calling application must review, authorize and run them. See the [setup guide](README.md#access-hub) for clients, remote hosts and deployment.
 
 Under **Service → Performance and capacity**, adjust cache lifetimes, timeouts and request size. Hosts can also set the dedicated workspace name, port and key durations. Check remote API endpoints for HTTPS before upgrading. See [configuration and upgrades](README.md#configuration-and-upgrades).
 
@@ -36,13 +44,13 @@ Choose **Claim points** or **Retry** on the fleet row to use an online host with
 
 ### Use Codex across hosts
 
-Install and enable Provider Accounts 1.4.0 or later on the source and target, and on the connecting host if you use one. Install a compatible Codex CLI on the source. On the target, Provider Accounts 1.4.2 and later can use its own Codex CLI for workspace execution if the default `codex` command is missing. If you configured a specific executable path, keep it available. Sign in with ChatGPT on the source, choose **Send to other hosts** on that account, and select the target where your workspace lives.
+Use the management host as the sign-in source. Install a compatible Codex CLI on the source and execution host. Sign in with ChatGPT on the source, choose **Send to other hosts**, and select the host with the workspace.
 
 Keep the source signed in. The target checks the source login before each new turn. If the account changes, verify it and send the account again. When a model is at capacity, new turns on that target can use another compatible model in the same family on the same account for 10 minutes. The active turn is never replayed. You can disable temporary switching when sending the account. This does not reset quota or change accounts.
 
-On a new host, select that host in Paseo and open **Settings → Plugins**. Paste `https://github.com/donglianyou/paseo-provider-accounts.git` into **Plugin source**, then install and enable the plugin. Return to the deployment window and select **Check again**. The bridge checks both endpoints before pairing. If either installation is missing or disabled, the target does not save a new connection or password.
+A pluginless target connects directly to the source through its own Paseo daemon. Grant management access only to trusted hosts. A source-to-target connection alone cannot serve this route. See the [setup guide](README.md#use-codex-on-another-host) for CLI discovery, offline recovery and troubleshooting.
 
-New links prefer an existing Paseo connection. Either daemon can have the other registered, or a third daemon can have both registered. For example, a MacBook with connections to both servers can carry the session between them. Each connection needs `daemon.manage` permission. Saving both hosts in the app alone does not register them with a daemon.
+The app's hosts and the daemon's registrations are separate. Each Paseo bridge connection needs `daemon.manage`. Legacy installations at both ends can still use a shared coordinator. Migrate those links to a target-to-source route before removing the other installations.
 
 Selecting deployment targets checks existing Paseo connections without pairing. If a connection is missing, verify that you trust the selected targets, enter the **source Paseo password** if required and choose **Pair and deploy**. To use an existing SSH route without pairing, turn off **Pair targets with the source if needed**. For a self-hosted source, check the suggested HTTPS address before entering a password. The plugin suggests the source’s HTTPS app origin only if the hostname is explicitly allowed by that daemon and the relay is disabled or the app lacks automatic pairing. Editing the address clears the password. Supported apps can still request the source relay link using your current session and `access.manage` permission. If the relay is off, the app can use its current direct HTTPS connection. On older apps or if automatic lookup fails, enter the source HTTPS origin (for example, `https://source.example`, after verifying the domain) or paste the link from **Pair device** on the source.
 
@@ -50,7 +58,7 @@ If bridge setup is interrupted, the plugin rechecks the connection before retryi
 
 You need `tunnel.manage` on the target. A paired target saves the connection and any password and can manage the source even after you unlink Codex. To revoke this access, run `paseo host ls` on the target and remove the matching registration with `paseo host rm <registrationId>`.
 
-Keep the source, target, and any connecting host online throughout the session. You can close the Accounts page. If the connection fails, check the plugin version, permissions, and connection status on each host before retrying. An established Paseo link does not switch to SSH on failure.
+Keep participating daemons online. You can close the Accounts page. Check the source plugin, target launcher, permissions and connection if anything fails. A failed Paseo session will not switch to SSH or replay an active request.
 
 Existing working SSH links keep their configuration. If no eligible Paseo connection is available for a new link, the plugin can use a verified SSH route. That route requires SSH access from the target and the source Docker container and volume details.
 

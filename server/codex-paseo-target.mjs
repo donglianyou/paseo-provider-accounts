@@ -2,7 +2,11 @@ import { readFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
+import { callbackify } from "node:util";
 
+import { launcherConfig } from "./runtime-config.generated.mjs";
+
+const { startupTimeoutMs, quotaTimeoutMs, maxExecutors } = launcherConfig.codexBridge;
 const MAX_BYTES = 32 * 1024;
 const MAX_LINE = 45 * 1024;
 const validPort = (value) => Number.isInteger(value) && value > 0 && value <= 65535;
@@ -10,7 +14,10 @@ const validId = (value) => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_
 
 function write(stream, data) {
   return new Promise((resolve, reject) => {
-    stream.write(data, (error) => (error ? reject(error) : resolve()));
+    stream.write(data, (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
   });
 }
 
@@ -50,7 +57,8 @@ export async function connectPaseoCodexTarget({
   mode,
   executorPort,
   signal,
-  timeoutMs = mode === "quota" ? 22_000 : 15_000,
+  probe = false,
+  timeoutMs = mode === "quota" ? quotaTimeoutMs : startupTimeoutMs,
 }) {
   if (
     ![sourceId, targetId, providerId, coordinatorId].every(validId) ||
@@ -60,10 +68,16 @@ export async function connectPaseoCodexTarget({
   ) {
     throw new Error("Invalid Paseo Codex source or execution host configuration.");
   }
-  const { port, token } = await readEndpoint(home, targetId);
   signal?.throwIfAborted();
-  const wire = createConnection({ host: "127.0.0.1", port });
-  wire.setNoDelay(true);
+  const link = { sourceId, targetId, providerId, coordinatorId };
+  const direct = coordinatorId === targetId ? await import("./codex-paseo-direct.mjs") : null;
+  const standalone = direct && (await direct.checkDirectTarget(home, link, mode, probe));
+  const endpoint = standalone ? null : await readEndpoint(home, targetId);
+  signal?.throwIfAborted();
+  const wire = endpoint ? createConnection({ host: "127.0.0.1", port: endpoint.port }) : null;
+  wire?.setNoDelay(true);
+  const lifetime = new AbortController();
+  let channel;
   const executors = new Map();
   const stdout = new PassThrough();
   let settle;
@@ -84,7 +98,8 @@ export async function connectPaseoCodexTarget({
   const abort = () => stop(new Error("Paseo Codex bridge cancelled."));
   signal?.addEventListener("abort", abort, { once: true });
 
-  const send = (message) => write(wire, JSON.stringify(message) + "\n");
+  const send = (message) =>
+    wire ? write(wire, JSON.stringify(message) + "\n") : channel.send(message);
   async function sendData(stream, bytes) {
     for (let offset = 0; offset < bytes.length; offset += MAX_BYTES) {
       const data = bytes.subarray(offset, offset + MAX_BYTES).toString("base64");
@@ -92,12 +107,8 @@ export async function connectPaseoCodexTarget({
     }
   }
   const stdin = new Writable({
-    write(chunk, _encoding, done) {
-      sendData(0, chunk).then(() => done(), done);
-    },
-    final(done) {
-      send({ type: "end", stream: 0 }).then(() => done(), done);
-    },
+    write: callbackify((chunk, _encoding) => sendData(0, chunk)),
+    final: callbackify(() => send({ type: "end", stream: 0 })),
   });
   stdin.on("error", stop);
 
@@ -111,10 +122,13 @@ export async function connectPaseoCodexTarget({
     executors.clear();
     stdin.destroy();
     stdout.end();
-    if (peerClosed || !wire.writable || wire.connecting) wire.destroy();
-    else {
-      wire.end('{"type":"close"}\n');
-      wire.destroySoon();
+    lifetime.abort();
+    if (wire) {
+      if (peerClosed || !wire.writable || wire.connecting) wire.destroy();
+      else {
+        wire.end('{"type":"close"}\n');
+        wire.destroySoon();
+      }
     }
     settle(error);
   }
@@ -133,13 +147,7 @@ export async function connectPaseoCodexTarget({
     }
   }
 
-  async function receive(line) {
-    let frame;
-    try {
-      frame = JSON.parse(line);
-    } catch {
-      throw new Error("Malformed Paseo Codex frame.");
-    }
+  async function receive(frame) {
     if (frame?.type === "close") {
       stop(frame.error ? new Error(String(frame.error)) : undefined, true);
       return;
@@ -153,11 +161,19 @@ export async function connectPaseoCodexTarget({
       resolveReady({ stdin, stdout, bridgePort: frame.port, finished, kill: () => stop() });
       return;
     }
-    const { type, stream, data } = frame ?? {};
+    await receiveStream(frame ?? {});
+  }
+
+  async function receiveStream({ type, stream, data }) {
     if (!Number.isSafeInteger(stream) || stream < 0 || (stream > 0 && mode !== "app")) {
       throw new Error("Invalid Paseo Codex stream.");
     }
-    if (type === "connect" && stream > 0 && !executors.has(stream) && executors.size < 64) {
+    if (
+      type === "connect" &&
+      stream > 0 &&
+      !executors.has(stream) &&
+      executors.size < maxExecutors
+    ) {
       void openExecutor(stream).catch(stop);
       return;
     }
@@ -171,6 +187,10 @@ export async function connectPaseoCodexTarget({
       }
       return;
     }
+    await receiveData(type, stream, data);
+  }
+
+  async function receiveData(type, stream, data) {
     const sink = stream === 0 ? stdout : executors.get(stream);
     if (type !== "data" || !sink || typeof data !== "string")
       throw new Error("Invalid Paseo Codex frame.");
@@ -189,7 +209,13 @@ export async function connectPaseoCodexTarget({
       let end;
       while ((end = buffer.indexOf("\n")) !== -1) {
         if (end > MAX_LINE) throw new Error("Oversized Paseo Codex frame.");
-        await receive(buffer.slice(0, end));
+        let frame;
+        try {
+          frame = JSON.parse(buffer.slice(0, end));
+        } catch {
+          throw new Error("Malformed Paseo Codex frame.");
+        }
+        await receive(frame);
         if (stopped) return;
         buffer = buffer.slice(end + 1);
       }
@@ -198,8 +224,25 @@ export async function connectPaseoCodexTarget({
     if (!stopped) throw new Error("Disconnected from the Paseo Codex bridge.");
   }
 
-  wire.on("error", stop);
-  void readFrames().catch(stop);
-  void send({ token, sourceId, targetId, providerId, coordinatorId, mode }).catch(stop);
+  if (wire) {
+    wire.on("error", stop);
+    void readFrames().catch(stop);
+    void send({ token: endpoint.token, ...link, mode }).catch(stop);
+  } else {
+    void direct
+      .openDirectSource({
+        home,
+        link,
+        signal: lifetime.signal,
+        receive,
+        onLost: stop,
+      })
+      .then((connection) => {
+        if (stopped) return connection.close();
+        channel = connection;
+        return send({ type: "open", mode });
+      })
+      .catch(stop);
+  }
   return connected;
 }

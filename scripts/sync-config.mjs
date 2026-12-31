@@ -90,6 +90,96 @@ if (
   launcher.install.timeoutMs >= launcher.install.staleLockMs
 )
   throw Error("Invalid launcher timeouts");
+const layout = read("client/manager-layout.json");
+const { padding, accounts, sections } = layout;
+if (
+  [
+    layout.maxWidth,
+    layout.compactBelow,
+    padding.horizontal,
+    padding.vertical,
+    padding.compact,
+    sections.gap,
+    sections.compactGap,
+    accounts.minWidth,
+    accounts.columnGap,
+    accounts.rowGap,
+  ].some((value) => !Number.isSafeInteger(value) || value < 1) ||
+  layout.compactBelow >= layout.maxWidth ||
+  accounts.minWidth + 2 * padding.horizontal > layout.maxWidth
+) {
+  throw Error("Invalid account manager layout settings");
+}
+
+const { executorCache, ...limits } = launcher.codexBridge;
+if (
+  !["offline", "disabled"].includes(executorCache) ||
+  [
+    limits.connectTimeoutMs,
+    limits.startupTimeoutMs,
+    limits.quotaTimeoutMs,
+    limits.maxPendingBytes,
+    limits.maxExecutors,
+    limits.executorPrepareMs,
+  ].some((value) => !Number.isSafeInteger(value) || value < 1) ||
+  limits.connectTimeoutMs >= Math.min(limits.startupTimeoutMs, limits.quotaTimeoutMs)
+) {
+  throw Error("Invalid Codex bridge settings");
+}
+
+// The standalone executor can be reconstructed from an existing, verified npm cache.
+// Ship only lock metadata for the pinned CLI and its platform binaries.
+const codexName = "@openai/codex";
+const locked = read("package-lock.json");
+const codex = locked.packages["node_modules/" + codexName];
+if (
+  codex.version !== read("package.json").dependencies[codexName] ||
+  !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(codex.version) ||
+  !codex.bin?.codex?.split("/").every((part) => /^[\w-][\w.-]*$/.test(part))
+) {
+  throw Error("The Codex executor must be pinned in package-lock.json");
+}
+const entries = [codexName, ...Object.keys(codex.optionalDependencies)];
+const packages = {};
+for (const name of entries) {
+  const id = "node_modules/" + name;
+  const item = locked.packages[id];
+  const url = new URL(item.resolved);
+  if (
+    !/^@openai\/codex(?:-[a-z0-9-]+)?$/.test(name) ||
+    url.origin !== "https://registry.npmjs.org" ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    item.hasInstallScript ||
+    !/^sha512-[a-zA-Z0-9+/]+={0,2}$/.test(item.integrity)
+  ) {
+    throw Error("Invalid Codex executor dependency");
+  }
+  packages[id] = item;
+}
+const executorManifest = {
+  name: "paseo-codex-executor",
+  private: true,
+  version: codex.version,
+  dependencies: { [codexName]: codex.version },
+};
+const executor = {
+  entry: codexName + "/" + codex.bin.codex,
+  manifest: executorManifest,
+  lock: {
+    lockfileVersion: locked.lockfileVersion,
+    requires: true,
+    packages: { "": executorManifest, ...packages },
+  },
+};
+syncSource(
+  "server/codex-executor-lock.generated.mjs",
+  "// Generated from package-lock.json by npm run config:sync.\nexport default " +
+    JSON.stringify(executor, null, 2) +
+    ";\n",
+);
 const resolver = readFileSync(new URL("shared/billing-registry.mjs", root), "utf8")
   .replace(/\r\n/g, "\n")
   .trim();

@@ -11,7 +11,7 @@ import {
   type SshSourceRoute,
 } from "../shared/contracts";
 import { asStringRecord, type RawProviderConfig } from "./accounts";
-import { listSshRoutes } from "./ssh-routes";
+import { listSshRoutes, missingAuthRoute } from "./ssh-routes";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -611,9 +611,7 @@ export async function exportMiniMaxAuth(
   const { routes } = await (deps?.listRoutes ?? listSshRoutes)();
   const route = routes.find((r) => r.serverId === requestedSource);
   if (!route) {
-    throw new Error(
-      "To sync the source host's MiniMax Code sign-in, switch to the source host in the top-right selector before deploying (or configure an SSH route for that source host, or enter a MINIMAX_API_KEY).",
-    );
+    throw missingAuthRoute("MiniMax Code", "MINIMAX_API_KEY");
   }
   return readRemoteMiniMaxAuthViaSsh(route, remoteEnv.MINIMAX_DATA_DIR?.trim() ?? "", deps);
 }

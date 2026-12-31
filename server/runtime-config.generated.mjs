@@ -47,6 +47,15 @@ export const launcherConfig = {
     "lockRetryMs": 250,
     "configureMs": 30000
   },
+  "codexBridge": {
+    "connectTimeoutMs": 5500,
+    "startupTimeoutMs": 15000,
+    "quotaTimeoutMs": 22000,
+    "maxPendingBytes": 50331648,
+    "maxExecutors": 64,
+    "executorCache": "offline",
+    "executorPrepareMs": 20000
+  },
   "managedPresets": [
     "trae",
     "workbuddy",

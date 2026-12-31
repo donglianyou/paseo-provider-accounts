@@ -14,13 +14,23 @@ Use Paseo 0.21.4 or later and install the relevant CLI on each host that runs it
 paseo plugin add github:donglianyou/paseo-provider-accounts
 ```
 
-Open **Accounts** from the Paseo sidebar or **Provider accounts and relays** from the Command Center. Select a host to inspect its providers and login status. Use **Add account** for an isolated account, or edit a built-in provider to change its endpoint or proxy.
+## One installation for all hosts
+
+Choose an always-on management host. Set **Settings → Plugins → This host only** there. Open **Accounts** in the sidebar. The bar inside the page lists all hosts known to the app, including offline hosts and hosts without the plugin. The server icon marks the installation. The extra header selector disappears when only one installation provides this screen.
+
+1. Add and connect the target in Paseo. Select it in the bar. Sign in, review quotas and choose **Manage models**. Keep Node.js and the relevant CLI available on that host. Some operations also require an open workspace and management permissions.
+2. Open the target workspace to use its agents. Authentication and model configuration stay on the target. Switching targets leaves accounts in place. A disconnected target cannot redirect a write to the management host.
+3. Open **Access hub** from any target to manage one gateway. Publishing a remote agent requires a separate authorized daemon connection, a dedicated workspace and explicit access grants. A host appearing in the bar does not publish its models.
+
+The manager uses the available panel width. Large panels show accounts in two columns. Narrow windows and phones use one column. Adjust the width limit, spacing and minimum card width in `client/manager-layout.json`.
+
+**Moving from several installations.** Back up each host’s plugin settings, account configuration and `$PASEO_HOME/plugin-data/provider-accounts/` privately. Verify local launchers and Codex connections first. Changing the source to **This host only** withdraws managed replicas as the app reconnects to both hosts. Remove any independent installations separately. Keep the data and standalone launchers. Do not uninstall Paseo. Update the plugin only on the management host.
 
 ## Access hub
 
 [中文接入指南与部署示例](connect/README.md) · [配置与升级说明](connect/CONFIGURATION.md) · [Client source](connect/) · [Optional Traefik overlay](connect/deploy/compose.gateway.yaml)
 
-Select the plugin host in **Accounts** and open **Access hub**. Each instance starts disabled with no models, peers or keys enabled.
+Open **Access hub** in **Accounts**. The gateway starts disabled with no models, peers or keys enabled.
 
 1. In **Service**, enable the listener. In **Models**, select individual models. Apply your changes. If models are missing, check the login and the account's model selection, then refresh.
 2. In **Connect**, choose a client and copy the address. Choose **Create access** to open **Access**. Pick the channel, expiration and specific models. Copy the new key immediately into the client's secret store. Grant Agent access only to trusted clients.
@@ -199,7 +209,11 @@ Select a host to see the latest account result.
 
 ## Use Codex on another host
 
-Sign in to Codex on the source host, choose **Send to other hosts**, and select the host where you want commands to run. New links prefer an existing Paseo connection between the two daemons or a common host with connections to both. Each connection needs `daemon.manage` permission. Install and enable Provider Accounts 1.4.0 or later on the source, target, and any common host. Use 1.4.2 or later on targets without a local `codex` command. The plugin includes the official Codex CLI for workspace execution.
+For shared sign-in, sign in on the management host and choose **Send to other hosts**. A target without this plugin needs its own Paseo daemon connection to that source with `daemon.manage`, or a verified SSH route. Confirm pairing only for trusted targets. A management grant remains active after unlinking an account. Review the target’s saved connections to revoke the grant.
+
+The standalone launcher uses the target's existing Paseo CLI and sends session traffic on demand. It does not run a service or copy the source login. For a custom CLI installation, set `PASEO_CODEX_CLIENT_ROOT` on the target to the absolute installation directory that contains `node_modules/@getpaseo/client`.
+
+Install a compatible Codex CLI on each execution host. If the default command is missing, the launcher tries its bundled CLI, then an offline restore from npm’s existing cache. It uses the pinned lockfile, skips package scripts, and stages under `$PASEO_HOME/plugin-data/provider-accounts/executors/`. Set `PASEO_CODEX_EXECUTOR_CACHE=disabled` to disable recovery. An explicitly configured binary still takes precedence. Bridge timeouts and queue limits are in `shared/launcher-config.json`. Run `npm run config:sync` after editing.
 
 Keep all participating daemons online while using Codex. You can close the Accounts page. The source handles model requests and retains the sign-in files. Commands and file operations use the target workspace. Existing working SSH routes stay in place.
 

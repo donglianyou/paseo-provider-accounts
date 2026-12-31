@@ -298,6 +298,101 @@ test("missing custom executor paths fail without substituting the plugin CLI", a
   ).toMatchObject({ code: 1, stderr: expect.stringContaining(custom) });
 });
 
+test("standalone targets require an exact enabled binding except for an explicit version probe", async () => {
+  const { checkDirectTarget } = await import("./codex-paseo-direct.mjs");
+  const { home } = await fixture();
+  const link = { ...ids, coordinatorId: ids.targetId };
+  const config = (data) => writeFile(path.join(home, "config.json"), JSON.stringify(data));
+  await config({ pluginsEnabled: false });
+  await expect(checkDirectTarget(home, link, "version", true)).resolves.toBe(true);
+  for (const mode of ["app", "quota", "version"]) {
+    await expect(checkDirectTarget(home, link, mode, false)).rejects.toThrow();
+  }
+  await expect(checkDirectTarget(home, link, "app", true)).rejects.toThrow();
+  const env = {
+    PASEO_CODEX_SOURCE_TRANSPORT: "paseo",
+    PASEO_CODEX_SOURCE_SERVER: link.sourceId,
+    PASEO_CODEX_SOURCE_PROVIDER: link.providerId,
+    PASEO_CODEX_SOURCE_COORDINATOR: link.targetId,
+  };
+  for (const override of [
+    { enabled: false },
+    { extends: "acp" },
+    ...Object.keys(env).map((key) => ({ env: { ...env, [key]: "another" } })),
+  ]) {
+    await config({ agents: { providers: { shared: { extends: "codex", env, ...override } } } });
+    await expect(checkDirectTarget(home, link, "quota")).rejects.toThrow();
+  }
+  await config({ agents: { providers: { shared: { extends: "codex", env } } } });
+  await expect(checkDirectTarget(home, link, "quota")).resolves.toBe(true);
+  await expect(checkDirectTarget(home, link, "app")).resolves.toBe(true);
+  await expect(checkDirectTarget(home, ids, "version", true)).rejects.toThrow();
+  await expect(
+    checkDirectTarget(
+      home,
+      { ...link, targetId: "other", coordinatorId: "other" },
+      "version",
+      true,
+    ),
+  ).rejects.toThrow();
+  await config({ plugins: { "provider-accounts": { path: home, enabled: false } } });
+  await expect(checkDirectTarget(home, link, "version", true)).rejects.toThrow();
+  await config({ plugins: { "provider-accounts": { path: home, enabled: true } } });
+  await expect(checkDirectTarget(home, link, "version", true)).resolves.toBe(false);
+});
+
+test("a standalone target never looks for the SDK in an untrusted relative path", async () => {
+  const { loadPaseoClient } = await import("./codex-paseo-direct.mjs");
+  const { home } = await fixture();
+  for (const root of [".", "workspace", path.join(home, "absent")]) {
+    await expect(loadPaseoClient(home, { PASEO_CODEX_CLIENT_ROOT: root })).rejects.toThrow(
+      /PASEO_CODEX_CLIENT_ROOT/,
+    );
+  }
+  const sdk = await loadPaseoClient(home, {
+    PASEO_CODEX_CLIENT_ROOT: path.dirname(path.dirname(runtime)),
+  });
+  expect(typeof sdk.createHostClient).toBe("function");
+  expect(typeof sdk.createHostChannelTransport).toBe("function");
+});
+
+test("missing executor recovery is optional, pinned, abortable and scoped to the current platform", async () => {
+  const { restoreCachedExecutor } = await import("./codex-executor.mjs");
+  const { default: metadata } = await import("./codex-executor-lock.generated.mjs");
+  const { home } = await fixture();
+  const previous = process.env.PASEO_CODEX_EXECUTOR_CACHE;
+  try {
+    const expected = JSON.parse(
+      await readFile(path.join(path.dirname(runtime), "..", "package-lock.json"), "utf8"),
+    );
+    for (const [id, pkg] of Object.entries(metadata.lock.packages)) {
+      if (!id) continue;
+      expect(pkg).toEqual(expected.packages[id]);
+      expect(pkg.integrity).toMatch(/^sha512-/);
+    }
+    const tool = path.join(
+      home,
+      "plugin-data",
+      "provider-accounts",
+      "executors",
+      [metadata.manifest.version, process.platform, process.arch].join("-"),
+      "node_modules",
+      metadata.entry,
+    );
+    await mkdir(path.dirname(tool), { recursive: true });
+    await writeFile(tool, "");
+    process.env.PASEO_CODEX_EXECUTOR_CACHE = "disabled";
+    expect(await restoreCachedExecutor(home)).toBeNull();
+    process.env.PASEO_CODEX_EXECUTOR_CACHE = "offline";
+    expect(await restoreCachedExecutor(home)).toBe(tool);
+    expect(await restoreCachedExecutor(".")).toBeNull();
+    await expect(restoreCachedExecutor(home, AbortSignal.abort())).rejects.toThrow();
+  } finally {
+    if (previous === undefined) delete process.env.PASEO_CODEX_EXECUTOR_CACHE;
+    else process.env.PASEO_CODEX_EXECUTOR_CACHE = previous;
+  }
+});
+
 test("standalone targets without either CLI explain where to install Codex", async () => {
   const { home } = await fixture();
   const dir = path.join(home, "runtime");

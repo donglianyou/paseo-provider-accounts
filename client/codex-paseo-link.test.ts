@@ -257,19 +257,79 @@ test("does not pass untrusted directory failures or passwords into diagnostics",
   expect(clients.target.hosts.add).not.toHaveBeenCalled();
 });
 
-test("a fresh host needs the plugin before it can receive pairing details", async () => {
+test("a target without this plugin checks its own daemon route and stages once before the probe", async () => {
+  const target = (clients.target = fixture("target", [peer("source")]));
+  target.config.get.mockResolvedValue({ config: { pluginsEnabled: false, plugins: {} } });
+  clients.source = fixture("source", [peer("target")]);
+  clients.mac = fixture("mac", [peer("source"), peer("target")]);
+  const stage = vi.fn(async () => {
+    expect(target.config.patch).not.toHaveBeenCalled();
+  });
+  const [needsPairing, issues] = await Promise.all([
+    checkCodexPairing("source", ["target"], ["mac"]),
+    checkCodexBridgePlugins("source", ["target"]),
+  ]);
+  expect(needsPairing).toBe(false);
+  expect(issues).toEqual([]);
+  expect(target.config.get).toHaveBeenCalledOnce();
+  await expect(prepareCodexPaseoLink(input, hosts, undefined, stage)).resolves.toEqual({
+    coordinatorId: "target",
+    label: "Target",
+  });
+  expect(stage).toHaveBeenCalledOnce();
+  expect(clients.mac.hosts.list).not.toHaveBeenCalled();
+  expect(clients.source.hosts.list).not.toHaveBeenCalled();
+  expect(target.providers.snapshot).toHaveBeenCalledOnce();
+  expect(clients.mac.config.patch).not.toHaveBeenCalled();
+  expect(target.hosts.add).not.toHaveBeenCalled();
+  const [probe] = Object.values(target.config.patch.mock.calls[0][0].providers!);
+  expect(probe.command.join(" ")).toContain("codex-paseo-target.mjs");
+  expect(JSON.parse(Buffer.from(probe.env.PASEO_LINK_IDS, "base64").toString())).toEqual({
+    ...input,
+    coordinatorId: "target",
+  });
+});
+
+test("a reverse-only registration cannot serve a standalone target or trigger silent pairing", async () => {
+  clients.source = fixture("source", [peer("target")]);
+  clients.target.config.get.mockResolvedValue({ config: { plugins: {} } });
+  const stage = vi.fn(async () => {});
+  expect(await checkCodexPairing("source", ["target"], [])).toBe(true);
+  await expect(prepareCodexPaseoLink(input, hosts, undefined, stage)).resolves.toBeNull();
+  expect(stage).not.toHaveBeenCalled();
+  expect(clients.source.config.patch).not.toHaveBeenCalled();
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+
+  clients.target.hosts.add.mockResolvedValue(peer("source", { registrationId: "confirmed" }));
+  await expect(prepareCodexPaseoLink(input, hosts, pairing, stage)).resolves.toMatchObject({
+    coordinatorId: "target",
+  });
+  expect(stage).toHaveBeenCalledOnce();
+  expect(clients.target.hosts.add).toHaveBeenCalledOnce();
+});
+
+test("a failed runtime transfer never requests or saves a new pairing", async () => {
+  clients.target.config.get.mockResolvedValue({ config: { plugins: {} } });
+  await expect(
+    prepareCodexPaseoLink(input, hosts, pairing, async () => {
+      throw new Error("runtime unavailable");
+    }),
+  ).rejects.toThrow("runtime unavailable");
+  expect(clients.source.hosts.pairingInfo).not.toHaveBeenCalled();
+  expect(clients.target.hosts.add).not.toHaveBeenCalled();
+});
+
+test("a fresh host needs a staged runtime before it can receive pairing details", async () => {
   const target = clients.target;
   target.config.get.mockResolvedValue({ config: { pluginsEnabled: false, plugins: {} } });
   await expect(
     checkCodexBridgePlugins(input.sourceId, [input.targetId, input.targetId]),
-  ).resolves.toEqual([
-    { id: "target", problem: "missing", message: expect.stringContaining("target host") },
-  ]);
+  ).resolves.toEqual([]);
   expect(target.config.get).toHaveBeenCalledOnce();
   for (const link of ["", "https://source.example", pairing.link]) {
     await expect(
       prepareCodexPaseoLink(input, hosts, { link, password: pairing.password }),
-    ).rejects.toThrow(/Install Provider Accounts on the target/);
+    ).rejects.toThrow(/target could not open/);
   }
   expect(clients.source.hosts.pairingInfo).not.toHaveBeenCalled();
   expect(target.hosts.add).not.toHaveBeenCalled();
@@ -581,7 +641,7 @@ test("bounds failed attempts and preserves a pre-existing connection", async () 
     }),
   );
   const checked = expect(prepareCodexPaseoLink(input, hosts, pairing)).rejects.toThrow(
-    /target did not accept/,
+    /target could not open/,
   );
   await vi.advanceTimersByTimeAsync(20_000);
   await checked;

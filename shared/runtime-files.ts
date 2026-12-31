@@ -1,8 +1,12 @@
 export const RUNTIME_LAUNCHER_FILES = [
   "runtime-config.generated.mjs",
   "codex-source.mjs",
+  "codex-executor.mjs",
+  "codex-executor-lock.generated.mjs",
   "codex-source-input.mjs",
   "codex-paseo-target.mjs",
+  "codex-paseo-direct.mjs",
+  "local-endpoint.mjs",
   "codex-source-bridge.cjs",
   "antigravity-storage.mjs",
   "ssh-proxy-launcher.mjs",

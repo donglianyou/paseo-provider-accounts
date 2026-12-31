@@ -7,12 +7,9 @@ import {
   resolveDisplayPlanExpiration,
 } from "../shared/contracts";
 import { isEmptyQoderCatalog, quotaRows, safeUsageUrl } from "./quota-display";
-import { openBrowserHostAccounts } from "./web";
+import { managementHosts, managementTarget, detectRemoteBrowserAccess } from "./web";
 import en from "./locales/en.json";
 
-const { config, openURL } = vi.hoisted(() => ({ config: vi.fn(), openURL: vi.fn() }));
-vi.mock("@getpaseo/plugin/client", () => ({ getPaseoClient: () => ({ config: { get: config } }) }));
-vi.mock("react-native", () => ({ Linking: { openURL } }));
 const t = (key: string, args?: Record<string, unknown>) => {
   const text = en.account[key.slice("account.".length) as keyof typeof en.account];
   return text.replace(/{{(\w+)}}/g, (_, name: string) => String(args?.[name]));
@@ -85,25 +82,38 @@ it("allows HTTPS usage pages without embedded login information", () => {
   }
 });
 
-it("routes the requested account to the selected installation and does not route to a missing installation", async () => {
-  const assign = vi.fn();
-  vi.stubGlobal("location", { assign });
-  config.mockResolvedValue({
-    config: { pluginsEnabled: true, plugins: { "provider-accounts": { enabled: true } } },
+it("selects every linked host by id while the entry stays on the installation", () => {
+  const center = { id: "center", label: "Workbench" };
+  const remote = { serverId: "work", label: "Notebook", status: "online" } as const;
+  const targets = managementHosts(center, [
+    remote,
+    remote,
+    { ...remote, serverId: "spare", status: "offline" },
+  ]);
+  expect(targets.map((host) => host.serverId)).toEqual(["center", "work", "spare"]);
+  expect(managementTarget(targets, "work")).toEqual(remote);
+  expect(managementTarget(targets, "spare").status).toBe("offline");
+  expect(managementTarget(managementHosts(center, []), "work")).toMatchObject({
+    serverId: "work",
+    status: "offline",
   });
-  expect(await openBrowserHostAccounts("host B", "relay/A")).toBe(true);
-  expect(assign).toHaveBeenCalledWith(
-    "/h/host%20B/plugin/provider-accounts/surface/accounts?param.quotaProvider=relay%2FA",
-  );
-  expect(openURL).not.toHaveBeenCalled();
-  vi.stubGlobal("location", undefined);
-  expect(await openBrowserHostAccounts("target", "qoder")).toBe(true);
-  expect(openURL).toHaveBeenCalledWith(
-    "paseo:///h/target/plugin/provider-accounts/surface/accounts?param.quotaProvider=qoder",
-  );
-  config.mockResolvedValue({ config: { pluginsEnabled: true, plugins: {} } });
-  expect(await openBrowserHostAccounts("target", "qoder")).toBe(false);
-  expect(openURL).toHaveBeenCalledTimes(1);
+  expect(
+    managementHosts(center, [{ ...remote, serverId: center.id, status: "connecting" }])[0]?.status,
+  ).toBe("connecting");
+});
+
+it("detects remote browsers without probing a daemon or redirecting the page", () => {
+  const fetch = vi.fn();
+  const assign = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  for (const hostname of ["localhost", "::1", "[::1]", "127.0.0.1", ""]) {
+    vi.stubGlobal("location", { hostname, assign });
+    expect(detectRemoteBrowserAccess()).toBe(false);
+  }
+  vi.stubGlobal("location", { hostname: "workbench.example", assign });
+  expect(detectRemoteBrowserAccess()).toBe(true);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(assign).not.toHaveBeenCalled();
 });
 
 it("parses, formats (with hours and minutes), classifies, and displays paid plan expiration", () => {

@@ -1200,13 +1200,11 @@ export function GatewayLauncher({
   theme,
   host,
   hostId,
-  local,
   disabled,
 }: {
   theme: PluginTheme;
   host: string;
   hostId: string;
-  local: boolean;
   disabled: boolean;
 }) {
   const { t } = useTranslation(messages);
@@ -1214,9 +1212,8 @@ export function GatewayLauncher({
   const open = useCallback(() => setVisible(true), []);
   const close = useCallback(() => setVisible(false), []);
   useEffect(() => {
-    if (!local) setVisible(false);
-  }, [local]);
-  if (!local) return null;
+    if (disabled) setVisible(false);
+  }, [disabled]);
   return (
     <>
       <ActionButton

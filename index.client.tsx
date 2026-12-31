@@ -7,7 +7,6 @@ import {
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useRef } from "react";
-import { findBrowserHost, openBrowserHostAccounts } from "./client/web";
 import { messages } from "./client/messages";
 import { AccountsScreen, AccountsSettingsScreen } from "./client/manager-screen";
 
@@ -21,10 +20,9 @@ import {
 import { runScheduledRemoteCheckin } from "./client/remote-checkin";
 import { stageRuntimeBundleViaPaseoClient } from "./client/remote-exec";
 
-function AccountsSidebarItem({ currentScreen, host, layout, openScreen }: PluginSidebarItemProps) {
+function AccountsSidebarItem({ currentScreen, host, openScreen }: PluginSidebarItemProps) {
   const { t } = useTranslation(messages);
   const hosts = useHosts();
-  const opening = useRef(false);
   const beginFleetRun = useRpc(beginFleetRunRpc);
   const endFleetRun = useRpc(endFleetRunRpc);
   const reserve = useRpc(reserveRemoteCheckinRpc);
@@ -75,22 +73,9 @@ function AccountsSidebarItem({ currentScreen, host, layout, openScreen }: Plugin
     };
   }, [host.id, host.label, reserve, save, getBundle, beginFleetRun, endFleetRun]);
 
-  const openAccounts = useCallback(async () => {
-    if (opening.current) return;
-    opening.current = true;
-    try {
-      const serverId = await findBrowserHost(layout.platform, hosts);
-      if (serverId && serverId !== host.id && (await openBrowserHostAccounts(serverId))) return;
-      openScreen({
-        screenId: "accounts",
-        ...(serverId && serverId !== host.id
-          ? { params: { sourceHostId: host.id, targetHostId: serverId } }
-          : {}),
-      });
-    } finally {
-      opening.current = false;
-    }
-  }, [host.id, hosts, layout.platform, openScreen]);
+  const openAccounts = useCallback(() => {
+    openScreen({ screenId: "accounts" });
+  }, [openScreen]);
 
   return (
     <SidebarRow

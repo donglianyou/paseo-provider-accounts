@@ -11,7 +11,7 @@ import {
   type WorkBuddySyncedAuth,
 } from "../shared/contracts";
 import { asStringRecord, type RawProviderConfig } from "./accounts";
-import { listSshRoutes } from "./ssh-routes";
+import { listSshRoutes, missingAuthRoute } from "./ssh-routes";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -394,9 +394,7 @@ export async function exportWorkBuddyAuth(
   const { routes } = await (deps?.listRoutes ?? listSshRoutes)();
   const route = routes.find((r) => r.serverId === requestedSource);
   if (!route) {
-    throw new Error(
-      "To sync the source host's WorkBuddy sign-in, switch to the source host in the top-right selector before deploying (or configure an SSH route for that source host, or enter a CODEBUDDY_API_KEY).",
-    );
+    throw missingAuthRoute("WorkBuddy", "CODEBUDDY_API_KEY");
   }
   return readRemoteWorkBuddyAuthViaSsh(
     route,

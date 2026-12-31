@@ -4,6 +4,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { createContext, useContext, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
+import type { StyleProp, ViewStyle } from "react-native";
 
 // Compact sheets can render outside the screen provider through a native portal.
 export const CompactLayout = createContext(true);
@@ -350,14 +351,17 @@ export function FilterTabs<Value extends string>({
 export function SurfaceCard({
   children,
   theme,
+  style,
 }: {
   children: ReactNode;
   theme: PluginTheme;
+  style?: StyleProp<ViewStyle>;
 }) {
   return (
     <View
       style={[
         uiStyles.card,
+        style,
         {
           backgroundColor: theme.colors.surface1,
           borderColor: theme.colors.border,

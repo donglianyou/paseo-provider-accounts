@@ -185,7 +185,8 @@ interface RemoteConfigLike {
   providers?: Record<string, Record<string, unknown>>;
 }
 
-const stagedRuntimeCache = new Set<string>();
+const stagedRuntimeCache = new Map<string, string>();
+const pendingStages = new Map<string, { version: string; result: Promise<void> }>();
 
 function looksLikeWindowsPath(value: string): boolean {
   const trimmed = value.trim();
@@ -574,9 +575,36 @@ export async function stageRuntimeBundle(
   options?: { forceWhenPluginEnabled?: boolean; retryDelaysMs?: readonly number[] },
 ): Promise<void> {
   const forceWhenPluginEnabled = Boolean(options?.forceWhenPluginEnabled);
-  const cacheKey = `${serverId}:${bundle.version}:${forceWhenPluginEnabled ? "force" : "auto"}`;
-  if (stagedRuntimeCache.has(cacheKey)) return;
+  // The runtime directory is shared by all versions on a host. Serialize
+  // replacements there, but let different machines prepare in parallel.
+  for (;;) {
+    const pending = pendingStages.get(serverId);
+    if (!pending) break;
+    if (pending.version !== bundle.version) {
+      // A different version can be retried independently of a failed transfer.
+      await pending.result.catch(() => {});
+      continue;
+    }
+    await pending.result;
+    // An automatic check can skip a target with an enabled plugin. A forced
+    // request still needs a standalone copy if that happened.
+    if (!forceWhenPluginEnabled) return;
+  }
+  if (stagedRuntimeCache.get(serverId) === bundle.version) return;
+  const result = stageOnce(getPaseoClient, serverId, bundle, options).finally(() => {
+    pendingStages.delete(serverId);
+  });
+  pendingStages.set(serverId, { version: bundle.version, result });
+  return result;
+}
 
+async function stageOnce(
+  getPaseoClient: ResolveHost,
+  serverId: string,
+  bundle: RuntimeBundleOutput,
+  options?: { forceWhenPluginEnabled?: boolean; retryDelaysMs?: readonly number[] },
+): Promise<void> {
+  const forceWhenPluginEnabled = Boolean(options?.forceWhenPluginEnabled);
   const retryOpts = options?.retryDelaysMs ? { delaysMs: options.retryDelaysMs } : undefined;
   const cleanupIds = new Set<string>();
   const getFresh = () => getPaseoClient(serverId);
@@ -599,10 +627,9 @@ export async function stageRuntimeBundle(
     },
     retryOpts,
   );
-  if (initial.skip) {
-    stagedRuntimeCache.add(cacheKey);
-    return;
-  }
+  // Never cache an installation as proof that the standalone files exist.
+  if (initial.skip) return;
+  stagedRuntimeCache.delete(serverId);
 
   const isWindows = initial.isWindows;
   const nonce = randomNonce();
@@ -646,7 +673,7 @@ export async function stageRuntimeBundle(
           }),
         retryOpts,
       );
-      stagedRuntimeCache.add(cacheKey);
+      stagedRuntimeCache.set(serverId, bundle.version);
       return;
     } catch (checkErr) {
       if (isTransientHostError(checkErr)) {
@@ -680,14 +707,14 @@ export async function stageRuntimeBundle(
           retryOpts,
         );
       }
-      stagedRuntimeCache.add(cacheKey);
+      stagedRuntimeCache.set(serverId, bundle.version);
       return;
     } catch (chunkErr) {
       if (isTransientHostError(chunkErr)) {
         throw chunkErr;
       }
       await stageViaTerminalFallback(chunkErr);
-      stagedRuntimeCache.add(cacheKey);
+      stagedRuntimeCache.set(serverId, bundle.version);
       return;
     }
   }
@@ -717,14 +744,14 @@ export async function stageRuntimeBundle(
         }),
       retryOpts,
     );
-    stagedRuntimeCache.add(cacheKey);
+    stagedRuntimeCache.set(serverId, bundle.version);
     return;
   } catch (oneShotErr) {
     if (isTransientHostError(oneShotErr)) {
       throw oneShotErr;
     }
     await stageViaTerminalFallback(oneShotErr);
-    stagedRuntimeCache.add(cacheKey);
+    stagedRuntimeCache.set(serverId, bundle.version);
   }
 }
 

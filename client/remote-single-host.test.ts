@@ -719,6 +719,89 @@ describe("single-host remote pluginless operations", () => {
     expect(isWindowsRemoteConfig({}, list.map((w) => w.cwd))).toBe(true);
   });
 
+  test("preparing an installed host does not cache a missing runtime across removal, and concurrent requests share one staging job", async () => {
+    clearStagedRuntimeCache();
+    const server = "standalone-migration";
+    const bundle = { version: "release", gzipBase64: "H4sIAAAAAAAA/w==" };
+    mockClient.config.get.mockResolvedValueOnce({
+      config: {
+        pluginsEnabled: true,
+        plugins: { "provider-accounts": { enabled: true, path: "/fixture" } },
+      },
+    });
+    await stageRuntimeBundleViaPaseoClient(server, bundle);
+    expect(mockClient.config.patch).not.toHaveBeenCalled();
+    let provider = "";
+    let nonce = "";
+    mockClient.config.patch.mockImplementation(async (patch: Record<string, unknown>) => {
+      const providers = patch.providers as
+        | Record<string, { env?: Record<string, string> }>
+        | undefined;
+      if (providers) {
+        provider = Object.keys(providers)[0] ?? "";
+        nonce = providers[provider]?.env?.PASEO_RT_NONCE ?? "";
+      }
+      return { config: {} };
+    });
+    mockClient.providers.snapshot.mockImplementation(async () => ({
+      entries: [{ provider, status: "error", error: `PASEO_RT_OK:${nonce}` }],
+    }));
+    await Promise.all([
+      stageRuntimeBundleViaPaseoClient(server, bundle),
+      stageRuntimeBundleViaPaseoClient(server, bundle, { forceWhenPluginEnabled: true }),
+      stageRuntimeBundleViaPaseoClient(server, bundle),
+    ]);
+    expect(mockClient.providers.snapshot).toHaveBeenCalledOnce();
+    expect(mockClient.config.patch).toHaveBeenCalledWith({ removeProviders: [provider] });
+  });
+
+  test("overlapping checks respect a forced transfer and a failure never prevents retry", async () => {
+    const server = "runtime-retry";
+    const bundle = { version: "test", gzipBase64: "H4sIAAAAAAAA/w==" };
+    const installed = {
+      config: { pluginsEnabled: true, plugins: { "provider-accounts": { path: "/fixture" } } },
+    };
+    mockClient.config.get
+      .mockResolvedValueOnce(installed)
+      .mockRejectedValueOnce(new Error("transfer blocked"));
+    const optOut = stageRuntimeBundleViaPaseoClient(server, bundle);
+    const forced = stageRuntimeBundleViaPaseoClient(server, bundle, {
+      forceWhenPluginEnabled: true,
+    });
+    await expect(optOut).resolves.toBeUndefined();
+    await expect(forced).rejects.toThrow("transfer blocked");
+    mockClient.config.get.mockResolvedValueOnce(installed);
+    await expect(stageRuntimeBundleViaPaseoClient(server, bundle)).resolves.toBeUndefined();
+    expect(mockClient.config.get).toHaveBeenCalledTimes(3);
+    expect(mockClient.config.patch).not.toHaveBeenCalled();
+  });
+
+  test("different runtime versions serialize per host and other hosts proceed independently", async () => {
+    const prepare = (server: string, version: string) =>
+      stageRuntimeBundleViaPaseoClient(server, { version, gzipBase64: "H4sIAAAAAAAA/w==" });
+    const installed = {
+      config: { pluginsEnabled: true, plugins: { "provider-accounts": { path: "/fixture" } } },
+    };
+    let unblock!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      unblock = resolve;
+    });
+    mockClient.config.get
+      .mockImplementationOnce(async () => {
+        await paused;
+        return installed;
+      })
+      .mockResolvedValueOnce(installed)
+      .mockResolvedValueOnce(installed);
+    const first = prepare("target-a", "old");
+    const second = prepare("target-a", "new");
+    await prepare("target-b", "new");
+    expect(mockClient.config.get).toHaveBeenCalledTimes(2);
+    unblock();
+    await Promise.all([first, second]);
+    expect(mockClient.config.get).toHaveBeenCalledTimes(3);
+  });
+
   test("stageRuntimeBundleViaPaseoClient prefers one-shot provider even when workspaces exist", async () => {
     mockClient.workspaces.list.mockResolvedValue({
       entries: [{ id: "wks_mac", workspaceDirectory: "/Users/dong/app" }],

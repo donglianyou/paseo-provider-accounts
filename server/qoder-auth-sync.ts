@@ -12,7 +12,7 @@ import {
   type SshSourceRoute,
 } from "../shared/contracts";
 import { asStringRecord, type RawProviderConfig } from "./accounts";
-import { listSshRoutes } from "./ssh-routes";
+import { listSshRoutes, missingAuthRoute } from "./ssh-routes";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -312,9 +312,7 @@ export async function exportQoderAuth(
   const route = routes.find((r) => r.serverId === requestedSource);
   if (!route) {
     const label = DOMESTIC_ACP_PRESETS[preset].defaultLabel;
-    throw new Error(
-      `To sync the source host's ${label} browser session, switch to the source host in the top-right selector before deploying (or configure an SSH route for that source host, or enter a PAT).`,
-    );
+    throw missingAuthRoute(label, "PAT");
   }
 
   const remoteConfigDir = remoteEnv[dirEnv]?.trim() ?? "";

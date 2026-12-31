@@ -2,6 +2,7 @@ import { checkinNotice } from "./checkin-summary";
 import { needsConfirmation } from "../shared/checkin-schedule";
 import { ResetControls } from "./reset-controls";
 import { translateDiagnostic } from "./diagnostics";
+import sizing from "./manager-layout.json";
 import { messages, type Translate } from "./messages";
 import { openExternalUrl, useTranslation } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -34,11 +35,23 @@ import {
 } from "./ui-kit";
 
 const cardStyles = StyleSheet.create({
+  // Flex wrapping preserves card state and keyboard order across resizes.
+  tile: {
+    flexBasis: sizing.accounts.minWidth,
+    flexGrow: 1,
+    flexShrink: 1,
+    minWidth: 0,
+    maxWidth: "100%",
+  },
+  fullRow: {
+    width: "100%",
+  },
   compactGroup: {
     width: "100%",
     alignItems: "stretch",
   },
   body: {
+    flexGrow: 1,
     padding: 16,
     gap: 12,
   },
@@ -560,7 +573,7 @@ export function AccountCard({
   );
   const summary = emptyCatalog
     ? [account.accountEmail, account.planType].filter(Boolean).join(" · ")
-    : translateDiagnostic(t, account.authSummary);
+    : translateDiagnostic(t, account.authSummary, account.accountEmail);
   let diagnostic = account.providerError ? translateDiagnostic(t, account.providerError) : null;
   if (emptyCatalog && eligible) {
     diagnostic = null;
@@ -628,7 +641,7 @@ export function AccountCard({
   };
 
   return (
-    <SurfaceCard theme={theme}>
+    <SurfaceCard theme={theme} style={compact ? cardStyles.fullRow : cardStyles.tile}>
       <View style={[cardStyles.body, compact && { padding: 12 }]}>
         <View style={cardStyles.topRow}>
           <View style={cardStyles.identity}>

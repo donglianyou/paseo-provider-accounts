@@ -2,6 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import type { ReactElement, ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import zhCN from "./locales/zh-CN.json";
+import { pluginSource } from "../shared/project";
 
 const {
   hookState,
@@ -720,41 +721,27 @@ describe("EditAccountModal save state and selection stability", () => {
     return { props, modal: renderModal(props), add, pairingInfo };
   }
 
-  it("shows the plugin source before asking for a password and rechecks the selected host", async () => {
-    let ready = false;
+  it("offers pairing to a target without requiring a plugin installation or preemptively saving a connection", async () => {
     const { props, modal, add, pairingInfo } = await windowsDeployment(
       false,
       "https://source.example",
-      () => ready,
+      () => false,
     );
-    const primary = (tree: typeof modal) =>
-      findAll(tree, (el) => el.type === ActionButton && el.props.variant === "primary")[0]!;
-    expect(collectText(modal)).toContain(lookupZh("diagnostics.codexTargetPluginMissing"));
-    expect(collectText(modal)).toContain(
-      "https://github.com/donglianyou/paseo-provider-accounts.git",
+    const [submit] = findAll(
+      modal,
+      (el) => el.type === ActionButton && el.props.variant === "primary",
     );
+    expect(collectText(modal)).not.toContain(lookupZh("diagnostics.codexTargetPluginMissing"));
+    expect(collectText(modal)).not.toContain(pluginSource);
     expect(
       findAll(
         modal,
         (el) =>
           el.type === TextInput && el.props.placeholder === lookupZh("editor.codexPairPassword"),
       ),
-    ).toHaveLength(0);
-    expect(primary(modal).props.disabled).toBe(true);
-    (primary(modal).props.onPress as () => void)();
-    expect(props.onSubmit).not.toHaveBeenCalled();
-    ready = true;
-    const [recheck] = findAll(
-      modal,
-      (el) => el.type === ActionButton && el.props.label === lookupZh("editor.codexPluginRecheck"),
-    );
-    (recheck!.props.onPress as () => void)();
-    renderModal(props);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const retry = renderModal(props);
-    expect(collectText(retry)).not.toContain(lookupZh("diagnostics.codexTargetPluginMissing"));
-    expect(primary(retry).props.disabled).toBe(false);
-    expect(primary(retry).props.label).toBe(lookupZh("editor.codexPairSubmit", { count: 1 }));
+    ).toHaveLength(1);
+    expect(submit!.props.disabled).toBe(false);
+    expect(submit!.props.label).toBe(lookupZh("editor.codexPairSubmit", { count: 1 }));
     expect(add).not.toHaveBeenCalled();
     expect(pairingInfo).not.toHaveBeenCalled();
     expect(props.onSubmit).not.toHaveBeenCalled();

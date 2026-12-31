@@ -288,6 +288,7 @@ describe("minimax-auth-sync", () => {
         env: {
           ...process.env,
           HOME: tmpHome,
+          USERPROFILE: tmpHome,
           MINIMAX_DATA_DIR: customTarget,
           PASEO_MINIMAX_SYNC_PAYLOAD_B64: payloadB64,
           PASEO_MINIMAX_SYNC_NONCE: "nonce42",
@@ -329,6 +330,7 @@ describe("minimax-auth-sync", () => {
         env: {
           ...process.env,
           HOME: srcHome,
+          USERPROFILE: srcHome,
           SCRIPT: MINIMAX_AUTH_EXPORT_SCRIPT,
           PAYLOAD: JSON.stringify({ dataDir: "" }),
         },
@@ -349,6 +351,7 @@ describe("minimax-auth-sync", () => {
         env: {
           ...process.env,
           HOME: dstHome,
+          USERPROFILE: dstHome,
           SCRIPT: MINIMAX_AUTH_HYDRATE_TERMINAL_SCRIPT,
           PAYLOAD: JSON.stringify({
             configDir: dstDataDir,

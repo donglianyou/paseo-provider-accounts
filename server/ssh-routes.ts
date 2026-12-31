@@ -123,6 +123,12 @@ function toPublicRoute(serverId: string, raw: RawRouteRecord): SshSourceRoute {
   };
 }
 
+export function missingAuthRoute(label: string, credential: string) {
+  return new Error(
+    `To sync the ${label} sign-in, deploy from the management host, configure SSH for the source or enter ${credential} on the target.`,
+  );
+}
+
 export async function listSshRoutes(): Promise<{ filePath: string; routes: SshSourceRoute[] }> {
   const filePath = getSshRoutesFilePath();
   const map = await readRawRoutesMap();

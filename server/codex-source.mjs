@@ -415,19 +415,23 @@ if (!usePaseo && shouldPassthroughToLocalCodex()) {
       const lines = createInterface({ input: executor.stdout });
       return waitForLine(lines, executor, "ws://127.0.0.1:");
     }
-    const port = await startExecutor(localExecutor).catch((error) => {
+    const port = await startExecutor(localExecutor).catch(async (error) => {
       if (error.code !== "ENOENT" || localExecutor !== "codex") throw error;
       // A staged launcher can run without the plugin or its npm dependencies.
       const cli = fileURLToPath(
         new URL("../node_modules/@openai/codex/bin/codex.js", import.meta.url),
       );
-      if (!existsSync(cli)) {
-        throw new Error(
-          "Codex CLI is missing on the target host. Update Provider Accounts there or install Codex CLI.",
-          { cause: error },
-        );
+      if (existsSync(cli)) return startExecutor(process.execPath, [cli]);
+      const helper = new URL("./codex-executor.mjs", import.meta.url);
+      if (existsSync(helper)) {
+        const { restoreCachedExecutor } = await import(helper.href);
+        const restored = await restoreCachedExecutor(home, lifetime.signal);
+        if (restored) return startExecutor(process.execPath, [restored]);
       }
-      return startExecutor(process.execPath, [cli]);
+      throw new Error(
+        "Codex CLI is missing on the target host. Install Codex CLI on the target and retry.",
+        { cause: error },
+      );
     });
     if (!/^\d+$/.test(port)) throw new Error("Codex executor did not return a valid port.");
     async function startBridgeConnection(retry) {

@@ -2,17 +2,18 @@ import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { accountListOptions, accountLoadErrorKey, type LoadReason } from "./account-loading";
 import { exportClaudeAuthRpc, importClaudeAuthRpc, type ClaudeSyncedAuth } from "../shared/contracts";
 import { portableLoginEntry } from "../shared/portable-login.mjs";
-import { detectRemoteBrowserAccess } from "./web";
+import { detectRemoteBrowserAccess, managementHosts, managementTarget } from "./web";
 import { codexSyncFeedback, translateDiagnostic } from "./diagnostics";
 import { CodexPairingRequired, prepareCodexPaseoLink } from "./codex-paseo-link";
 import { messages, type Translate } from "./messages";
 import { GatewayLauncher } from "./gateway-modal";
+import sizing from "./manager-layout.json";
 import { useTranslation } from "@getpaseo/plugin/client";
 import type { PluginScreenProps, PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useHosts, useRpc, useSettings } from "@getpaseo/plugin/client";
 import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from "react-native";
 import {
   ACCOUNT_EMAIL_ENV,
   ACCOUNT_PLAN_ENV,
@@ -169,12 +170,12 @@ const screenStyles = StyleSheet.create({
   },
   column: {
     width: "100%",
-    maxWidth: 780,
-    gap: 16,
+    maxWidth: sizing.maxWidth,
+    gap: sizing.sections.gap,
   },
   embeddedColumn: {
     width: "100%",
-    gap: 16,
+    gap: sizing.sections.gap,
   },
   hostBarCard: {
     borderRadius: 12,
@@ -354,7 +355,10 @@ const screenStyles = StyleSheet.create({
     gap: 6,
   },
   section: {
-    gap: 10,
+    flexDirection: "row",
+    flexWrap: "wrap",
+    columnGap: sizing.accounts.columnGap,
+    rowGap: sizing.accounts.rowGap,
   },
   tipCard: {
     borderRadius: 10,
@@ -527,6 +531,8 @@ export function AccountsManagerView({
     setGuideTab(tab);
     setGuideOpen(true);
   }, []);
+  const openHostGuide = useCallback(() => openGuide("hosts"), [openGuide]);
+  const openQuickStart = useCallback(() => openGuide("workflow"), [openGuide]);
   const [applyingLanProxy, setApplyingLanProxy] = useState(false);
   const [localProfileOverride, setLocalProfileOverride] = useState<LanProxyProfile | null>(null);
 
@@ -548,27 +554,40 @@ export function AccountsManagerView({
     return DEFAULT_LAN_PROXY_PROFILE;
   }, [localProfileOverride, lanProxySettingsState]);
 
-  const hostEntries = useMemo(() => {
-    if (allHosts.length === 0) {
-      return [{ serverId: host.id, label: host.label, status: "online" as const }];
-    }
-    const exists = allHosts.some((h) => h.serverId === host.id);
-    return exists
-      ? allHosts
-      : [{ serverId: host.id, label: host.label, status: "online" as const }, ...allHosts];
-  }, [allHosts, host.id, host.label]);
+  const hostEntries = useMemo(
+    () => managementHosts({ id: host.id, label: host.label }, allHosts),
+    [allHosts, host.id, host.label],
+  );
 
   const onlineHosts = useMemo(
     () => hostEntries.filter((h) => h.status === "online"),
     [hostEntries],
   );
 
-  const activeHost = hostEntries.find((entry) => entry.serverId === selectedServerId) ?? {
-    serverId: selectedServerId,
-    label: selectedServerId,
-    status: "offline" as const,
-  };
+  const activeHost = managementTarget(hostEntries, selectedServerId);
+  const switchingLocked =
+    saving || applyingLanProxy || busyAccounts.size > 0 || loginJob?.status === "running";
+  const selectHost = useCallback(
+    (serverId: string) => {
+      if (switchingLocked || serverId === selectedServerId) return;
+      setLoginJob(null);
+      setLoginTarget(null);
+      setModelTarget(null);
+      setModalOpen(false);
+      setEditing(null);
+      setLanModalOpen(false);
+      setSshRouteModalOpen(false);
+      setPendingQuotaProvider(undefined);
+      setFilter("all");
+      setSelectedServerId(serverId);
+    },
+    [switchingLocked, selectedServerId],
+  );
 
+  const hostActions = useMemo(
+    () => new Map(hostEntries.map(({ serverId }) => [serverId, () => selectHost(serverId)])),
+    [hostEntries, selectHost],
+  );
   const accountKey = useCallback(
     (id: string) => JSON.stringify([activeHost.serverId, id]),
     [activeHost.serverId],
@@ -588,14 +607,21 @@ export function AccountsManagerView({
   const isTargetOnline = activeHost.status === "online";
   const canDeployToOtherHosts = onlineHosts.some((h) => h.serverId !== activeHost.serverId);
 
-  const runtimeBundleRef = useRef<RuntimeBundleOutput | null>(null);
+  const runtimeBundleRef = useRef<Promise<RuntimeBundleOutput> | null>(null);
   const ensureRemoteRuntime = useCallback(
     async (targetServerId: string, options?: { forceWhenPluginEnabled?: boolean }) => {
       if (targetServerId === host.id) return;
       if (!runtimeBundleRef.current) {
-        runtimeBundleRef.current = await getRuntimeBundle({});
+        runtimeBundleRef.current = getRuntimeBundle({}).catch((error) => {
+          runtimeBundleRef.current = null;
+          throw error;
+        });
       }
-      await stageRuntimeBundleViaPaseoClient(targetServerId, runtimeBundleRef.current, options);
+      await stageRuntimeBundleViaPaseoClient(
+        targetServerId,
+        await runtimeBundleRef.current,
+        options,
+      );
     },
     [host.id, getRuntimeBundle],
   );
@@ -1584,7 +1610,10 @@ export function AccountsManagerView({
             input,
             {
               targetLabel: hostEntries.find((entry) => entry.serverId === target)?.label,
-              preparePaseoLink: (link) => prepareCodexPaseoLink(link, hostEntries, options.codexPairing),
+              preparePaseoLink: (link) =>
+                prepareCodexPaseoLink(link, hostEntries, options.codexPairing, () =>
+                  ensureRemoteRuntime(target),
+                ),
               ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }),
             },
           );
@@ -1672,7 +1701,10 @@ export function AccountsManagerView({
             {
               ensureRuntime: () => ensureRemoteRuntime(target, { forceWhenPluginEnabled: true }),
               targetLabel: hostEntries.find((entry) => entry.serverId === target)?.label,
-              preparePaseoLink: (link) => prepareCodexPaseoLink(link, hostEntries, options.codexPairing),
+              preparePaseoLink: (link) =>
+                prepareCodexPaseoLink(link, hostEntries, options.codexPairing, () =>
+                  ensureRemoteRuntime(target),
+                ),
               skipRefresh: skipPreLoginRefresh,
             },
           );
@@ -2700,6 +2732,9 @@ export function AccountsManagerView({
             : "codex-official";
 
   const [narrow, setNarrow] = useState(false);
+  const measurePanel = useCallback(({ nativeEvent }: LayoutChangeEvent) => {
+    setNarrow(nativeEvent.layout.width < sizing.compactBelow);
+  }, []);
   const compact = layout.compact || narrow;
   let notice;
   if (data && loadError) {
@@ -2730,14 +2765,14 @@ export function AccountsManagerView({
   const empty = data && data.remoteCapability !== "config-only" && visibleAccounts.length === 0;
   const content = (
     <View
-      onLayout={({ nativeEvent }) => setNarrow(nativeEvent.layout.width < 500)}
+      onLayout={measurePanel}
       style={[
         embeddedInSettings ? screenStyles.embeddedColumn : screenStyles.column,
-        compact && { gap: 12 },
+        compact && { gap: sizing.sections.compactGap },
         !embeddedInSettings
           ? {
-              paddingHorizontal: compact ? 10 : 24,
-              paddingVertical: compact ? 10 : 20,
+              paddingHorizontal: compact ? sizing.padding.compact : sizing.padding.horizontal,
+              paddingVertical: compact ? sizing.padding.compact : sizing.padding.vertical,
             }
           : null,
       ]}
@@ -2772,7 +2807,7 @@ export function AccountsManagerView({
               </Text>
               <Pressable
                 accessibilityRole="button"
-                onPress={() => openGuide("hosts")}
+                onPress={openHostGuide}
                 style={({ pressed }) => [
                   screenStyles.hostBarHelpButton,
                   compact && screenStyles.touchTarget,
@@ -2800,7 +2835,8 @@ export function AccountsManagerView({
                   key={item.serverId}
                   accessibilityRole="button"
                   accessibilityState={selected ? SELECTED_HOST_STATE : undefined}
-                  onPress={() => setSelectedServerId(item.serverId)}
+                  disabled={switchingLocked}
+                  onPress={hostActions.get(item.serverId)}
                   style={({ pressed }) => [
                     screenStyles.hostPill,
                     compact && screenStyles.touchTarget,
@@ -2821,6 +2857,9 @@ export function AccountsManagerView({
                       },
                     ]}
                   />
+                  {item.serverId === host.id ? (
+                    <Icon name="Server" size={12} color={theme.colors.foregroundMuted} />
+                  ) : null}
                   <Text
                     style={[
                       screenStyles.hostPillText,
@@ -2835,7 +2874,9 @@ export function AccountsManagerView({
             })}
           </View>
           <Text style={[screenStyles.hostBarHint, { color: theme.colors.foregroundMuted }]}>
-            {t("manager.hostBarHint")}
+            {switchingLocked
+              ? t("manager.finishBeforeSwitching")
+              : t("manager.hostBarHint", { label: host.label })}
           </Text>
         </View>
       ) : null}
@@ -2863,7 +2904,7 @@ export function AccountsManagerView({
                     ? t("manager.targetHost", { label: activeHost.label })
                     : t("manager.managingRemotely", { label: activeHost.label })
                 }
-                tone={isLocalPluginHost ? "accent" : "warning"}
+                tone="accent"
                 theme={theme}
               />
             </View>
@@ -2890,7 +2931,7 @@ export function AccountsManagerView({
               variant="outline"
               size="md"
               theme={theme}
-              onPress={() => openGuide(hostEntries.length > 1 ? "hosts" : "workflow")}
+              onPress={openQuickStart}
             />
             <ActionButton
               grid
@@ -2905,9 +2946,8 @@ export function AccountsManagerView({
             <GatewayLauncher
               hostId={host.id}
               theme={theme}
-              host={activeHost.label}
-              local={isLocalPluginHost}
-              disabled={!isTargetOnline}
+              host={host.label}
+              disabled={!onlineHosts.some((entry) => entry.serverId === host.id)}
             />
             <ActionButton
               grid
@@ -3085,23 +3125,6 @@ export function AccountsManagerView({
         </Text>
       </View>
 
-      {!isLocalPluginHost && isTargetOnline ? (
-        <View
-          style={[
-            screenStyles.noticeCard,
-            {
-              backgroundColor: theme.colors.surface1,
-              borderColor: theme.colors.statusWarning,
-            },
-          ]}
-        >
-          <Icon name="Sparkles" size={15} color={theme.colors.statusWarning} />
-          <Text style={[screenStyles.tipText, { color: theme.colors.foregroundMuted }]}>
-            {t("manager.youAreViewingSendACodexAccount", { label: activeHost.label, label2: host.label, label3: host.label, label4: activeHost.label })}
-          </Text>
-        </View>
-      ) : null}
-
       {checkinQuery.isError ? (
         <LoadNotice
           theme={theme}
@@ -3134,7 +3157,7 @@ export function AccountsManagerView({
           onRunFleetAll={() => void handleRunFleetCheckin("claim")}
           runningAccount={Object.keys(runningCheckinIds).length > 0}
           onClaim={claimFromFleet}
-          onSelectHost={(serverId) => setSelectedServerId(serverId)}
+          onSelectHost={selectHost}
         />
       ) : null}
 

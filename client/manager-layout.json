@@ -1,0 +1,18 @@
+{
+  "maxWidth": 1536,
+  "compactBelow": 500,
+  "padding": {
+    "horizontal": 24,
+    "vertical": 20,
+    "compact": 10
+  },
+  "sections": {
+    "gap": 16,
+    "compactGap": 12
+  },
+  "accounts": {
+    "minWidth": 664,
+    "columnGap": 16,
+    "rowGap": 12
+  }
+}

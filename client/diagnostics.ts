@@ -71,7 +71,13 @@ for (const resource of [messages.resources.en, messages.resources["zh-CN"]] as c
 patterns.sort((a, b) => b.literalLength - a.literalLength);
 
 /** Localizes recognized plugin messages carried in existing RPC string fields. */
-export function translateDiagnostic(t: Translate, text: string): string {
+export function translateDiagnostic(t: Translate, text: string, identity?: string | null): string {
+  // Remote account summaries may include a display identity ahead of the
+  // diagnostic. Keep that value out of the translation and match only the suffix.
+  const prefix = identity && `${identity} · `;
+  if (prefix && text.startsWith(prefix)) {
+    return prefix + translateDiagnostic(t, text.slice(prefix.length));
+  }
   const key = exact.get(text);
   if (key) return t(key);
 

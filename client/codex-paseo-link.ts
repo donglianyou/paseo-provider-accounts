@@ -56,7 +56,21 @@ const pluginErrors = {
 
 type PluginProblem = keyof typeof pluginErrors.target;
 
-async function checkCodexPlugin(serverId: string): Promise<PluginProblem | null> {
+// The editor checks routes and installation state together. Share only the
+// pending read. Submitting later must recheck the target's current settings.
+const checking = new Map<string, Promise<PluginProblem | null>>();
+
+function checkCodexPlugin(serverId: string) {
+  const current = checking.get(serverId);
+  if (current) return current;
+  const pending = readCodexPlugin(serverId).finally(() => {
+    checking.delete(serverId);
+  });
+  checking.set(serverId, pending);
+  return pending;
+}
+
+async function readCodexPlugin(serverId: string): Promise<PluginProblem | null> {
   try {
     const { config } = await bounded(
       withFreshPaseoClient(serverId, (client) => client.config.get(), { delaysMs: [350, 700] }),
@@ -70,11 +84,12 @@ async function checkCodexPlugin(serverId: string): Promise<PluginProblem | null>
 }
 
 export async function checkCodexBridgePlugins(sourceId: string, targetIds: readonly string[]) {
-  // Both endpoints serve plugin RPCs even when a third host coordinates the bridge.
+  // Only the source must expose the subscription. An uninstalled target
+  // can use its own daemon route. An explicitly disabled plugin stays disabled.
   const checks = await Promise.all(
     [...new Set([sourceId, ...targetIds])].map(async (id) => {
       const problem = await checkCodexPlugin(id);
-      if (!problem) return null;
+      if (!problem || (id !== sourceId && problem === "missing")) return null;
       const role = id === sourceId ? "source" : "target";
       return { id, problem, message: pluginErrors[role][problem] };
     }),
@@ -227,12 +242,23 @@ export async function checkCodexPairing(
   targetIds: readonly string[],
   onlineIds: readonly string[],
 ): Promise<boolean> {
-  const ids = new Set([sourceId, ...targetIds, ...onlineIds]);
+  const states = await Promise.all(targetIds.map(checkCodexPlugin));
+  // Standalone targets can only initiate their own route. Do not contact an
+  // unrelated workstation or wait on its retries when all targets are standalone.
+  const ids = states.every((state) => state === "missing")
+    ? new Set(targetIds)
+    : new Set([sourceId, ...targetIds, ...onlineIds]);
   const directories = await Promise.all(
     [...ids].map((id) => readDirectory(id, id !== sourceId && !targetIds.includes(id))),
   );
-  return targetIds.some((targetId) =>
-    !directories.some((directory) => directory && routeStatus(directory, sourceId, targetId)),
+  return targetIds.some(
+    (targetId, index) =>
+      !directories.some(
+        (directory) =>
+          directory &&
+          (states[index] !== "missing" || directory.self.serverId === targetId) &&
+          routeStatus(directory, sourceId, targetId),
+      ),
   );
 }
 
@@ -242,8 +268,9 @@ async function findCoordinators(
   { sourceId, targetId }: CodexPaseoLinkInput,
   hosts: readonly PluginHostSummary[],
   pairingConfirmed: boolean,
+  standalone: boolean,
 ) {
-  const ids = new Set([
+  const ids = standalone ? new Set([targetId]) : new Set([
     targetId,
     sourceId,
     ...hosts.filter((h) => h.status === "online").map((h) => h.serverId),
@@ -305,7 +332,7 @@ const setupErrors = {
   source:
     "The source did not accept the Codex bridge. Check Provider Accounts and management permissions on the source.",
   target:
-    "The target did not accept the Codex bridge. Check Provider Accounts and management permissions on the target.",
+    "The target could not open the Codex bridge. Check its Paseo CLI, Node.js and direct connection to the source.",
   version:
     "The source Codex version check failed. Check the selected account and Codex executable on the source.",
 } as const;
@@ -341,10 +368,20 @@ try {
   const home = process.env.PASEO_HOME || join(homedir(), '.paseo');
   const config = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'));
   const plugin = config.plugins?.['provider-accounts'];
+  const input = JSON.parse(Buffer.from(process.env.PASEO_LINK_IDS, 'base64').toString('utf8'));
+  if (!plugin && input.targetId === input.coordinatorId) {
+    try {
+      const entry = join(home, 'plugin-data', 'provider-accounts', 'runtime', 'codex-paseo-target.mjs');
+      const { connectPaseoCodexTarget } = await import(pathToFileURL(entry).href);
+      const probe = await connectPaseoCodexTarget({ ...input, home, mode: 'version', probe: true });
+      let bytes = 0;
+      for await (const chunk of probe.stdout) bytes += chunk.length;
+      finish(bytes > 0 && !(await probe.finished), 'version');
+    } catch { finish(false, 'target'); }
+  }
   if (config.pluginsEnabled === false || !plugin?.path || plugin.enabled === false) finish(false, 'coordinator');
   const path = join(plugin.path, 'server', 'codex-paseo-setup.mjs');
   const { preparePaseoLink } = await import(pathToFileURL(path).href);
-  const input = JSON.parse(Buffer.from(process.env.PASEO_LINK_IDS, 'base64').toString('utf8'));
   const result = await preparePaseoLink(input);
   finish(result?.ok === true, result?.stage || 'coordinator');
 } catch { finish(false, 'coordinator'); }
@@ -358,14 +395,26 @@ export async function prepareCodexPaseoLink(
   input: CodexPaseoLinkInput,
   hosts: readonly PluginHostSummary[],
   pairing?: CodexPairing,
+  stageTarget?: () => Promise<void>,
 ): ReturnType<PreparePaseoLink> {
-  const coordinators = await findCoordinators(input, hosts, Boolean(pairing));
+  const state = stageTarget ? await checkCodexPlugin(input.targetId) : undefined;
+  const coordinators = await findCoordinators(input, hosts, Boolean(pairing), state === "missing");
   if (!coordinators.length && !pairing) return null;
 
   // Recheck on submit before requesting an offer or saving a host password.
-  const [issue] = await checkCodexBridgePlugins(input.sourceId, [input.targetId]);
-  if (issue) throw new Error(issue.message);
-  if (coordinators.length) return setupExistingRoute(input, coordinators);
+  const [source, target] = await Promise.all([
+    checkCodexPlugin(input.sourceId),
+    state === undefined ? checkCodexPlugin(input.targetId) : state,
+  ]);
+  if (source) throw new Error(pluginErrors.source[source]);
+  if (target && target !== "missing") throw new Error(pluginErrors.target[target]);
+  if (target === "missing") {
+    const direct = coordinators.filter((route) => route.coordinatorId === input.targetId);
+    if (!direct.length && !pairing) return null;
+    if (!stageTarget) throw new Error(setupErrors.target);
+    await stageTarget();
+    if (direct.length) return setupExistingRoute(input, direct);
+  } else if (coordinators.length) return setupExistingRoute(input, coordinators);
   return pairing ? pairAndSetup(input, hosts, pairing) : null;
 }
 
@@ -537,7 +586,12 @@ async function setup(
   try {
     const client = getClient();
     const { config } = await bounded(client.config.get(), 5_000);
-    if (!hasEnabledLocalPlugin(config)) throw new BridgeSetupError("coordinator", false);
+    if (
+      !hasEnabledLocalPlugin(config) &&
+      (coordinatorId !== targetId || config.plugins?.["provider-accounts"])
+    ) {
+      throw new BridgeSetupError("coordinator", false);
+    }
     const isWindows = await bounded(detectRemoteIsWindows(client, config), 5_000);
     const nonce = randomNonce();
     const result = await bounded(
