@@ -1,6 +1,6 @@
 # Provider accounts and relay manager
 
-Manage built-in and isolated coding agent accounts from Paseo. Switch between official services and compatible third-party relays, check quotas, and manage sign-ins and proxy settings on connected hosts.
+Manage accounts and models across hosts, switch between official and relay endpoints, share Codex logins, check quotas and balances, and schedule daily check-ins. Configure SSH routes, HTTP/SOCKS5 proxies and API, MCP or ACP access.
 
 ### Manage all hosts from one installation
 

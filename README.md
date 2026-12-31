@@ -1,6 +1,6 @@
 # Provider Accounts & Relay Manager
 
-Manage built-in and isolated agent accounts, switch endpoints, and use a signed-in Codex account from another Paseo host.
+Manage accounts and models across hosts, switch between official and relay endpoints, share Codex logins, check quotas and balances, and schedule daily check-ins. Configure SSH routes, HTTP/SOCKS5 proxies and API, MCP or ACP access.
 
 The UI follows Paseo's app language across all 9 supported languages (`en`, `zh-CN`, `ja`, `ko`, `es`, `fr`, `pt-BR`, `ru`, `ar`).
 
@@ -240,3 +240,9 @@ npm test
 ```
 
 [MIT license](LICENSE)
+
+## Publishing to the self-hosted Paseo directory
+
+Push to `main` with a new stable package version and run `npm run config:sync` when changing it locally. If a push reuses the last published version, the release workflow increments the patch number and commits the synchronized files. Pull the resulting main branch before making the next change. The workflow publishes the commit and its version tag atomically, then checks both public registry documents. Rerun the workflow to retry verification without creating a duplicate release.
+
+Maintain the short descriptions in `paseo-plugin.json` and the full descriptions in the two overview files. The self-hosted listing links each version to its exact Git commit. Installed plugins remain under the user's update settings. The public upstream Paseo review process is independent.

@@ -1,39 +1,39 @@
 {
   "id": "provider-accounts",
   "name": "Provider Accounts & Relay Manager",
-  "description": "Manage agent accounts, switch between official and relay endpoints, and use a signed-in Codex account across Paseo hosts.",
+  "description": "Manage accounts and models across hosts, switch between official and relay endpoints, share Codex logins, check quotas and balances, and schedule daily check-ins. Configure SSH routes, HTTP/SOCKS5 proxies and API, MCP or ACP access.",
   "translations": {
     "zh-CN": {
       "name": "账号与中转管理",
-      "description": "管理助手账号，切换官方与中转服务，跨 Paseo 主机复用已登录的 Codex 账号。"
+      "description": "一处管理多台主机的账号和模型，切换官方服务与中转站，跨主机复用 Codex 登录。可查额度、余额和积分，设置每日自动签到，配置 SSH 跨机链路和 HTTP/SOCKS5 代理，并通过接入中心管理 API、MCP、ACP 等接入方式和密钥授权。"
     },
     "ja": {
       "name": "プロバイダーアカウントと中継管理",
-      "description": "エージェントのアカウント管理、公式と中継エンドポイントの切り替え、ログイン済みの Codex アカウントの複数の Paseo ホストでの利用ができます。"
+      "description": "複数ホストのアカウントとモデルを管理し、公式サービスと中継先を切り替え、Codex のログインを共有できます。利用枠や残高の確認、毎日の自動チェックイン、SSH 経路、HTTP/SOCKS5 プロキシ、API・MCP・ACP のアクセス管理に対応します。"
     },
     "ko": {
       "name": "프로바이더 계정 및 릴레이 관리",
-      "description": "에이전트 계정을 관리하고 공식 엔드포인트와 릴레이 간에 전환하며 여러 Paseo 호스트에서 로그인한 Codex 계정을 사용하세요."
+      "description": "여러 호스트의 계정과 모델을 관리하고 공식 서비스와 릴레이를 전환하며 Codex 로그인을 공유하세요. 할당량과 잔액 확인, 일일 자동 출석, SSH 경로, HTTP/SOCKS5 프록시 및 API, MCP, ACP 접근 권한 설정을 지원합니다."
     },
     "es": {
       "name": "Gestor de cuentas y relays de proveedores",
-      "description": "Gestiona cuentas de agentes, alterna entre servicios oficiales y relés y usa una sesión de Codex en varios hosts de Paseo."
+      "description": "Gestiona cuentas y modelos en varios hosts, alterna entre servicios oficiales y relés y comparte sesiones de Codex. Consulta cuotas y saldos, automatiza el registro diario y configura rutas SSH, proxies HTTP/SOCKS5 y acceso por API, MCP o ACP."
     },
     "fr": {
       "name": "Gestionnaire de comptes et relais de fournisseurs",
-      "description": "Gérez les comptes des agents, passez des services officiels aux relais et utilisez une session Codex sur plusieurs hôtes Paseo."
+      "description": "Gérez les comptes et modèles de plusieurs hôtes, basculez entre services officiels et relais et partagez une session Codex. Consultez quotas et soldes, automatisez le pointage quotidien et gérez les routes SSH, les proxys HTTP/SOCKS5 et les accès API, MCP ou ACP."
     },
     "pt-BR": {
       "name": "Gerenciador de contas e relays de provedores",
-      "description": "Gerencie contas de agentes, alterne entre serviços oficiais e relays e use uma sessão do Codex em vários hosts do Paseo."
+      "description": "Gerencie contas e modelos em vários hosts, alterne entre serviços oficiais e relés e compartilhe sessões do Codex. Consulte cotas e saldos, automatize o check-in diário e configure rotas SSH, proxies HTTP/SOCKS5 e acesso por API, MCP ou ACP."
     },
     "ru": {
       "name": "Управление аккаунтами и релеями провайдеров",
-      "description": "Управляйте аккаунтами агентов, переключайтесь между официальными сервисами и ретрансляторами и используйте один сеанс Codex на нескольких хостах Paseo."
+      "description": "Управляйте аккаунтами и моделями на нескольких хостах, переключайтесь между официальными сервисами и ретрансляторами и используйте общую сессию Codex. Проверяйте лимиты и баланс, настраивайте ежедневные отметки, маршруты SSH, прокси HTTP/SOCKS5 и доступ по API, MCP и ACP."
     },
     "ar": {
       "name": "مدير حسابات المزودين والوسيط",
-      "description": "أدِر حسابات الوكلاء وتبدّل بين الخدمات الرسمية والوسطاء واستخدم جلسة Codex عبر عدة مضيفين في Paseo."
+      "description": "أدِر الحسابات والنماذج على عدة أجهزة وبدّل بين الخدمات الرسمية والوسطاء وشارك جلسة Codex. تحقّق من الحصص والأرصدة وفعّل تسجيل الحضور اليومي التلقائي واضبط مسارات SSH ووكلاء HTTP/SOCKS5 وصلاحيات الوصول عبر API وMCP وACP."
     }
   },
   "requirements": {
