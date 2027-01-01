@@ -10,6 +10,11 @@ import {
   miniMaxConfirmation,
   prioritizeManualDesktop,
   runScheduledRemoteCheckin,
+  runFleetCheckin,
+  buildDedupSeedFromState,
+  checkinAccounts,
+  readRemoteCheckinAccounts,
+  runRemoteHostCheckinViaPaseoClient,
   windowsLoginCandidates,
 } from "../shared/remote-checkin";
 import { stageRuntimeBundle } from "../shared/remote-exec";
@@ -38,6 +43,8 @@ import {
   type CheckinMode,
   type CheckinStateOutput,
   type FleetHostCheckinSnapshot,
+  type FleetJobInput,
+  type FleetJobResult,
   type ListAccountsOutput,
 } from "../shared/contracts";
 import { listAccounts, type RawProviderConfig } from "./accounts";
@@ -294,16 +301,24 @@ async function readReplicaSource(home: string): Promise<string | undefined> {
   return z.string().min(1).parse(owner.sourceServerId);
 }
 
-function includeWindowsLogins(
+function localCheckinAccounts(
   listed: ListAccountsOutput,
   providers: Record<string, RawProviderConfig>,
   deps: CheckinProviderDeps | undefined,
   disabled: readonly string[],
 ): CheckinExecutionContext["account"][] {
-  if ((deps?.platform ?? listed.platform) !== "win32") return listed.accounts;
-  const candidates = windowsLoginCandidates(providers, listed.accounts);
+  // Quick listings may time out before the provider snapshot arrives. A built-in
+  // login can have only an environment or an enabled flag in config.json.
+  const accounts = listed.accounts.filter((account) => providers[account.id]?.enabled !== false);
+  const seen = new Set(accounts.map((account) => account.id));
+  const missing = checkinAccounts(providers, null).filter((account) => !seen.has(account.id));
+  const candidates =
+    (deps?.platform ?? listed.platform) === "win32"
+      ? windowsLoginCandidates(providers, listed.accounts)
+      : [];
   return [
-    ...listed.accounts,
+    ...accounts,
+    ...missing,
     ...candidates.filter((account) => !nativeLoginPaused(account, disabled)),
   ];
 }
@@ -318,7 +333,11 @@ export class CheckinManager {
   private readonly activeSweeps = new Map<CheckinMode | "manualFleet", Promise<AccountCheckinRecord[]>>();
   private sweepQueue: Promise<void> = Promise.resolve();
   private deferredTick = false;
-  private clientRun?: { id: string; expiresAt: number };
+  private clientRun?: {
+    id: string;
+    expiresAt: number;
+    jobs: Map<string, Promise<FleetJobResult>>;
+  };
   private remoteSweep?: Promise<void>;
   private readonly remoteReservations = new Map<string, number>();
   private started = false;
@@ -486,7 +505,7 @@ export class CheckinManager {
       (this.clientRun && this.clientRun.expiresAt > now)
     )
       return null;
-    this.clientRun = { id: randomUUID(), expiresAt: now + 10 * 60_000 };
+    this.clientRun = { id: randomUUID(), jobs: new Map(), expiresAt: now + 10 * 60_000 };
     return this.clientRun.id;
   }
 
@@ -496,6 +515,100 @@ export class CheckinManager {
     if (this.deferredTick && this.started) {
       this.deferredTick = false;
       void this.runScheduledTick().catch(() => undefined);
+    }
+  }
+
+  async connectedHosts(paseo: PaseoApi) {
+    if (!paseo.hosts?.list) return [];
+    const directory = await paseo.hosts.list();
+    return directory.hosts.flatMap((host) => {
+      const serverId = host.serverId;
+      if (!serverId || !host.enabled || serverId === directory.self.serverId) return [];
+      const status = host.status === "online" ? ("online" as const) : ("offline" as const);
+      return [{ serverId, label: host.label || serverId, status }];
+    });
+  }
+
+  // An RPC can expire before a desktop starts or a long list of accounts finishes.
+  // Keep the work on the daemon and return the same result to repeat polls.
+  async pollFleetJob(paseo: PaseoApi, input: FleetJobInput): Promise<FleetJobResult | null> {
+    const run = this.clientRun;
+    if (!run || run.id !== input.runId || this.disposed) throw Error("Check-in run expired.");
+    run.expiresAt = this.now().getTime() + 10 * 60_000;
+    const key = JSON.stringify([input.serverId, input.mode, input.provider, input.skipDesktop]);
+    let job = run.jobs.get(key);
+    if (!job) {
+      job = this.executeFleetJob(paseo, input);
+      run.jobs.set(key, job);
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        job,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), 2000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async executeFleetJob(paseo: PaseoApi, input: FleetJobInput): Promise<FleetJobResult> {
+    const { serverId, provider, mode, skipDesktop } = input;
+    if (!serverId) {
+      const { results } = await this.runCheckin(paseo, {
+        provider,
+        mode,
+        skipDesktop,
+        force: true,
+      });
+      return { results };
+    }
+    const directory = await paseo.hosts.list();
+    const target = directory.hosts.find((h) => h.serverId === serverId);
+    if (!target?.enabled || target.status !== "online" || serverId === directory.self.serverId)
+      throw Error("Connected host unavailable.");
+    const state = await this.getState();
+    const client = await paseo.hosts.client(serverId);
+    const resolve = () => client;
+    const ensureRuntime = async () =>
+      stageRuntimeBundle(resolve, serverId, await buildRuntimeBundle(paseo), {
+        forceWhenPluginEnabled: true,
+      });
+    const label = target.label || serverId;
+    const { serverId: pluginHostId, label: pluginHostLabel } = directory.self;
+    try {
+      if (provider) {
+        const results = await runRemoteHostCheckinViaPaseoClient(resolve, {
+          serverId,
+          hostLabel: label,
+          providerId: provider,
+          mode,
+          ensureRuntime,
+          accounts: await readRemoteCheckinAccounts(resolve, serverId),
+          dayKey: state.todayKey,
+          timezone: state.timezone,
+          completedByDedupKey: buildDedupSeedFromState(state, pluginHostId, pluginHostLabel),
+        });
+        return { results };
+      }
+      const fleet = await runFleetCheckin(resolve, {
+        hosts: [{ serverId, label, status: "online" }],
+        pluginHostId,
+        pluginHostLabel,
+        mode,
+        currentState: state,
+        activeHostId: pluginHostId,
+        activeHostAccounts: [],
+        ensureRuntime,
+        listLocalAccounts: () => listAccounts(paseo, { quick: true }),
+        runLocalCheckin: (options) => this.runCheckin(paseo, options),
+      });
+      await this.saveFleetSnapshot(fleet);
+      return { results: fleet.allResults, snapshot: fleet.hosts[0] };
+    } finally {
+      await client.dispose();
     }
   }
 
@@ -575,10 +688,14 @@ export class CheckinManager {
             { serverId: id, label: host.label || id, status: host.status },
             { id: directory.self.serverId, label: directory.self.label },
             state,
-            async () => stageRuntimeBundle(() => client, id, await buildRuntimeBundle(paseo)),
+            async () =>
+              stageRuntimeBundle(() => client, id, await buildRuntimeBundle(paseo), {
+                forceWhenPluginEnabled: true,
+              }),
           );
-          if (snapshot)
-            await this.saveFleetSnapshot({ hosts: [snapshot], checkedAt: snapshot.checkedAt });
+          if (!snapshot) continue;
+          await this.saveFleetSnapshot({ hosts: [snapshot], checkedAt: snapshot.checkedAt });
+          if (snapshot.status !== "ok") this.remoteReservations.delete(id);
         } finally {
           await client.dispose();
         }
@@ -702,7 +819,7 @@ export class CheckinManager {
       }
 
       const deps = this.deps.providerDeps;
-      const accounts = includeWindowsLogins(
+      const accounts = localCheckinAccounts(
         listed,
         rawProviders,
         deps,
@@ -841,6 +958,7 @@ export class CheckinManager {
     await Promise.allSettled([
       this.remoteSweep,
       ...this.activeSweeps.values(),
+      ...(this.clientRun?.jobs.values() ?? []),
       this.sweepQueue,
       this.saveChain,
     ]);

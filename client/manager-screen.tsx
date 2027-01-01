@@ -35,8 +35,10 @@ import {
   exportQoderAuthRpc,
   exportWorkBuddyAuthRpc,
   formatAntigravityPlanType,
-  getAccountCheckinCapability,
   getCheckinStateRpc,
+  connectedCheckinHostsRpc,
+  pollFleetJobRpc,
+  type FleetJobInput,
   beginFleetRunRpc,
   endFleetRunRpc,
   getRuntimeBundleRpc,
@@ -46,7 +48,6 @@ import {
   importWorkBuddyAuthRpc,
   isMiniMaxPreset,
   isQoderPreset,
-  isRelayAccountKind,
   isWorkBuddyPreset,
   isManagedBuiltinId,
   isManagedDomesticPreset,
@@ -127,6 +128,7 @@ import {
   isHostLivenessTimeout,
   stageRuntimeBundleViaPaseoClient,
   withFreshPaseoClient,
+  withTransientHostRetry,
 } from "./remote-exec";
 import {
   cancelRemoteLogin,
@@ -141,6 +143,7 @@ import {
   type DesktopProgress,
   buildDedupSeedFromState,
   discoverFleetCheckinCatalog,
+  fleetCheckinHosts,
   extractHostCheckinCatalogFromAccounts,
   mergeHostCheckinRecords,
   readRemoteCheckinAccounts,
@@ -462,6 +465,17 @@ export function AccountsManagerView({
   const beginFleetRun = useRpc(beginFleetRunRpc);
   const endFleetRun = useRpc(endFleetRunRpc);
   const getCheckinState = useRpc(getCheckinStateRpc);
+  const connectedCheckinHosts = useRpc(connectedCheckinHostsRpc);
+  const pollFleetJob = useRpc(pollFleetJobRpc);
+  const runFleetJob = useCallback(
+    async (job: FleetJobInput) => {
+      for (;;) {
+        const result = await withTransientHostRetry(() => pollFleetJob(job));
+        if (result) return result;
+      }
+    },
+    [pollFleetJob],
+  );
   const updateCheckinSettings = useRpc(updateCheckinSettingsRpc);
   const runCheckin = useRpc(runCheckinRpc);
   const saveFleetCheckin = useRpc(saveFleetCheckinRpc);
@@ -664,6 +678,16 @@ export function AccountsManagerView({
     refetchOnWindowFocus: false,
   });
   const checkinState = checkinQuery.data ?? null;
+  const { data: savedCheckinHosts, refetch: refreshConnected } = useQuery({
+    queryKey: ["checkin-hosts", host.id],
+    queryFn: () => connectedCheckinHosts({}),
+    refetchInterval: 60_000,
+    retry: false,
+  });
+  const checkinHosts = useMemo(
+    () => fleetCheckinHosts(hostEntries, savedCheckinHosts ?? [], host.id),
+    [hostEntries, savedCheckinHosts, host.id],
+  );
   const setCheckinState = useCallback(
     (next: CheckinStateOutput) => {
       void queryClient.cancelQueries({ queryKey: checkinKey });
@@ -884,6 +908,7 @@ export function AccountsManagerView({
     })),
   });
   const fleetCatalog = hostEntries.flatMap((entry, index) => {
+    if (checkinHosts[index]?.viaDaemon) return [];
     if (entry.serverId === activeHost.serverId && data) {
       return [
         extractHostCheckinCatalogFromAccounts(
@@ -898,15 +923,8 @@ export function AccountsManagerView({
     return catalog ? [{ ...catalog, hostLabel: entry.label }] : [];
   });
 
-  const showCheckinPanel = useMemo(
-    () =>
-      accounts.some(
-        (account) => getAccountCheckinCapability(account).supported || isRelayAccountKind(account),
-      ) ||
-      fleetCatalog.some((h) => h.agents.length > 0 || h.relayUnconfiguredCount > 0) ||
-      Object.keys(checkinState?.fleetHosts ?? {}).length > 0,
-    [accounts, fleetCatalog, checkinState?.fleetHosts],
-  );
+  // Standalone logins have no catalog entry until the first check-in.
+  const showCheckinPanel = checkinHosts.length > 0;
 
   const activeHostRecords = useMemo<Record<string, FleetAccountCheckinEntry>>(() => {
     const out: Record<string, FleetAccountCheckinEntry> = {};
@@ -2491,8 +2509,13 @@ export function AccountsManagerView({
           const saved = await saveFleetCheckin({ checkedAt: snapshot.checkedAt, hosts: [snapshot] });
           setCheckinState(saved);
         };
+        const fleetRunId = runId;
+        const directory = await refreshConnected();
+        if (directory.isError)
+          toast.show(t("manager.configUnavailable", { label: host.label }), { variant: "warning" });
         const fleet = await runFleetCheckin({
-          hosts: hostEntries,
+          hosts: fleetCheckinHosts(hostEntries, directory.data ?? [], host.id),
+          runConnectedHost: (serverId) => runFleetJob({ runId: fleetRunId, serverId, mode }),
           pluginHostId: host.id,
           pluginHostLabel: host.label,
           activeHostId: activeHost.serverId,
@@ -2504,7 +2527,10 @@ export function AccountsManagerView({
           },
           onDesktopComplete: saveHost,
           onHostComplete: saveHost,
-          runLocalCheckin: runCheckin,
+          runLocalCheckin: async ({ skipDesktop }) => {
+            const { results } = await runFleetJob({ runId: fleetRunId, mode, skipDesktop });
+            return { results, state: await getCheckinState({}) };
+          },
           listLocalAccounts: () => listAccounts({ quick: true }),
           ensureRuntime: (serverId) =>
             ensureRemoteRuntime(serverId, { forceWhenPluginEnabled: true }),
@@ -2583,7 +2609,8 @@ export function AccountsManagerView({
       accounts,
       getCheckinState,
       setCheckinState,
-      runCheckin,
+      runFleetJob,
+      refreshConnected,
       listAccounts,
       ensureRemoteRuntime,
       saveFleetCheckin,
@@ -2594,7 +2621,9 @@ export function AccountsManagerView({
 
   const handleRunAccountCheckin = useCallback(
     async (account: Pick<ManagedAccount, "id" | "label">, serverId = activeHost.serverId) => {
-      const target = onlineHosts.find((entry) => entry.serverId === serverId);
+      const target = checkinHosts.find(
+        (entry) => entry.serverId === serverId && entry.status === "online",
+      );
       if (!target || Object.keys(runningCheckinIds).length > 0) return;
       const key = JSON.stringify([serverId, account.id]);
       setRunningCheckinIds({ [key]: true });
@@ -2618,7 +2647,9 @@ export function AccountsManagerView({
           const latest = await getCheckinState({});
           const timezone = latest.timezone;
           const dayKey = latest.todayKey;
-          const remoteResults = await runRemoteHostCheckinViaPaseoClient({
+          const remoteResults = target.viaDaemon
+            ? (await runFleetJob({ runId, serverId, mode: "claim", provider: account.id })).results
+            : await runRemoteHostCheckinViaPaseoClient({
             serverId,
             hostLabel: target.label,
             accounts: await readRemoteCheckinAccounts(serverId),
@@ -2720,7 +2751,8 @@ export function AccountsManagerView({
     [
       beginFleetRun,
       endFleetRun,
-      onlineHosts,
+      checkinHosts,
+      runFleetJob,
       host.id,
       host.label,
       getCheckinState,
@@ -3162,7 +3194,7 @@ export function AccountsManagerView({
       ) : null}
       {showCheckinPanel ? (
         <CheckinPanel
-          hosts={hostEntries}
+          hosts={checkinHosts}
           fleetCatalog={fleetCatalog}
           state={checkinState}
           pluginHostId={host.id}

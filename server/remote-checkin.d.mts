@@ -27,6 +27,12 @@ export interface RemoteCheckinDeps {
   desktopExec?: DesktopExec;
 }
 
+export function miniMaxProfileAuth(
+  json: Record<string, unknown>,
+  dir: string,
+  sub: string,
+): Record<string, unknown>;
+
 export function runMiniMaxSignIn(
   ctx: import("./checkin-utils").CheckinExecutionContext,
   dedupKey: string,

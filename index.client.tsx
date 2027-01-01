@@ -48,7 +48,9 @@ function AccountsSidebarItem({ currentScreen, host, openScreen }: PluginSidebarI
             state,
             async () => {
               bundle ??= await getBundle({});
-              await stageRuntimeBundleViaPaseoClient(target.serverId, bundle);
+              await stageRuntimeBundleViaPaseoClient(target.serverId, bundle, {
+                forceWhenPluginEnabled: true,
+              });
             },
           );
           if (result) await save({ hosts: [result], checkedAt: result.checkedAt });

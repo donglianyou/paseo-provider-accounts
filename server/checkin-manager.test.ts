@@ -80,6 +80,45 @@ function makeListed(accounts: ManagedAccount[]): ListAccountsOutput {
 }
 
 describe("CheckinManager", () => {
+  test.each(["manual", "scheduled"])(
+    "%s checks configured accounts even while snapshots are incomplete",
+    async (mode) => {
+      const home = await makeTempHome();
+      const paseo = makeFakePaseo({
+        "codebuddy-code": {},
+        "qoder-cn": { enabled: true },
+        "minimax-code": { enabled: false },
+      });
+      const manager = new CheckinManager({
+        paseoHome: () => home,
+        now: () => new Date("2027-01-01T03:00:00Z"),
+        staggerMaxMs: 0,
+        listAccounts: async () =>
+          makeListed([
+            makeAccount("qoder-cn", { domesticPreset: "qoder-cn" }),
+            makeAccount("minimax-code", { domesticPreset: "minimax-code" }),
+          ]),
+        executeCheckin: async ({ account, dayKey }) => ({
+          providerId: account.id,
+          providerKind: null,
+          status: "claimed",
+          dayKey,
+          checkedAt: new Date().toISOString(),
+        }),
+      });
+      manager.attachPaseo(paseo);
+      try {
+        const records =
+          mode === "manual"
+            ? (await manager.runCheckin(paseo, { force: true })).results
+            : await manager.runScheduledTick();
+        expect(records.map((r) => r.providerId).sort()).toEqual(["codebuddy-code", "qoder-cn"]);
+      } finally {
+        await manager.dispose();
+      }
+    },
+  );
+
   test("Windows standalone logins work without configured providers, including scheduled and individual claims", async () => {
     const home = await makeTempHome();
     const now = () => new Date("2026-12-06T03:00:00Z");
@@ -607,6 +646,82 @@ describe("CheckinManager", () => {
     await mgr.updateSettings({ enabled: false });
     expect(await mgr.reserveRemoteCheckin("linux")).toBeNull();
     await mgr.dispose();
+  });
+
+  test("manual host jobs survive repeat polls, skip disabled hosts and release each client", async () => {
+    const home = await makeTempHome();
+    const dispose = vi.fn(async () => {});
+    const get = vi.fn(async () => ({ config: { providers: {} } }));
+    const client = vi.fn(async () => ({ config: { get }, dispose }));
+    const paseo = {
+      ...makeFakePaseo(),
+      hosts: {
+        client,
+        list: async () => ({
+          self: { serverId: "home", label: "Home" },
+          hosts: ["home", "saved", "paused", "down"].map((serverId) => ({
+            serverId,
+            enabled: serverId !== "paused",
+            status: serverId === "down" ? "offline" : "online",
+          })),
+        }),
+      },
+    } as unknown as PaseoApi;
+    const mgr = new CheckinManager({ paseoHome: () => home });
+    const runId = mgr.beginFleetRun()!;
+    const job = { runId, serverId: "saved", mode: "claim" as const };
+    try {
+      expect((await mgr.connectedHosts(paseo)).map((h) => h.serverId)).toEqual(["saved", "down"]);
+      await expect(mgr.pollFleetJob(paseo, { ...job, serverId: "paused" })).rejects.toThrow();
+      await expect(mgr.pollFleetJob(paseo, { ...job, serverId: "down" })).rejects.toThrow();
+      const [one, two] = await Promise.all([
+        mgr.pollFleetJob(paseo, job),
+        mgr.pollFleetJob(paseo, job),
+      ]);
+      expect(one).toMatchObject({ snapshot: { serverId: "saved", status: "ok" } });
+      expect(two).toEqual(one);
+      expect(client).toHaveBeenCalledOnce();
+      expect(dispose).toHaveBeenCalledOnce();
+      mgr.endFleetRun(runId);
+      await expect(mgr.pollFleetJob(paseo, job)).rejects.toThrow();
+    } finally {
+      await mgr.dispose();
+    }
+  });
+
+  test("a failed scheduled discovery releases the host to an independent app connection", async () => {
+    const home = await makeTempHome();
+    const mgr = new CheckinManager({
+      paseoHome: () => home,
+      now: () => new Date("2026-12-06T03:00:00Z"),
+      listAccounts: async () => makeListed([]),
+    });
+    const dispose = vi.fn(async () => {});
+    const paseo = {
+      ...makeFakePaseo(),
+      hosts: {
+        list: async () => ({
+          self: { serverId: "home", label: "Home" },
+          hosts: [{ serverId: "mac", enabled: true, status: "online" }],
+        }),
+        client: async () => ({
+          config: {
+            get: async () => {
+              throw Error("connection lost");
+            },
+          },
+          dispose,
+        }),
+      },
+    } as unknown as PaseoApi;
+    mgr.attachPaseo(paseo);
+    try {
+      await mgr.runScheduledTick();
+      expect(dispose).toHaveBeenCalledOnce();
+      expect(await mgr.reserveRemoteCheckin("mac")).toBeTruthy();
+    } finally {
+      await mgr.dispose();
+    }
   });
 
   test("sweeps saved hosts without a client, isolates failures and releases remote clients", async () => {

@@ -1362,6 +1362,38 @@ export const beginFleetRunRpc = defineRpc({
   output: z.string().nullable(),
 });
 
+export const connectedCheckinHostsRpc = defineRpc({
+  name: "accounts.checkin.hosts",
+  input: z.object({}),
+  output: z.array(
+    z.object({
+      serverId: z.string().min(1),
+      label: z.string(),
+      status: z.enum(["online", "offline"]),
+    }),
+  ),
+});
+
+const FleetJobInputSchema = z.object({
+  runId: z.string().min(1),
+  mode: CheckinModeSchema,
+  serverId: z.string().min(1).optional(),
+  provider: z.string().regex(PROVIDER_ID_REGEX).optional(),
+  skipDesktop: z.boolean().optional(),
+});
+const FleetJobResultSchema = z.object({
+  results: z.array(FleetAccountCheckinEntrySchema),
+  snapshot: FleetHostCheckinSnapshotSchema.optional(),
+});
+export type FleetJobInput = z.infer<typeof FleetJobInputSchema>;
+export type FleetJobResult = z.infer<typeof FleetJobResultSchema>;
+
+export const pollFleetJobRpc = defineRpc({
+  name: "accounts.checkin.fleet.poll",
+  input: FleetJobInputSchema,
+  output: FleetJobResultSchema.nullable(),
+});
+
 export const endFleetRunRpc = defineRpc({
   name: "accounts.checkin.fleet.end",
   input: z.object({ runId: z.string().min(1) }),

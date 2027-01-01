@@ -19,6 +19,8 @@ import {
   getCheckinStateRpc,
   reserveRemoteCheckinRpc,
   beginFleetRunRpc,
+  connectedCheckinHostsRpc,
+  pollFleetJobRpc,
   endFleetRunRpc,
   getRuntimeBundleRpc,
   importAntigravityAuthRpc,
@@ -299,6 +301,8 @@ export default function contribute(server: PluginServerContext) {
     return checkinManager.getState();
   });
 
+  server.handle(connectedCheckinHostsRpc, (_, { paseo }) => checkinManager.connectedHosts(paseo));
+  server.handle(pollFleetJobRpc, (input, { paseo }) => checkinManager.pollFleetJob(paseo, input));
   server.handle(beginFleetRunRpc, () => checkinManager.beginFleetRun());
   server.handle(endFleetRunRpc, ({ runId }) => {
     checkinManager.endFleetRun(runId);

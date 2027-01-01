@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
-import { runMiniMaxSignIn } from "./remote-checkin.mjs";
+import { miniMaxProfileAuth, runMiniMaxSignIn } from "./remote-checkin.mjs";
 import { parseSimpleYaml } from "./simple-yaml";
 import type { AccountCheckinRecord } from "../shared/contracts";
 import { asStringRecord } from "./accounts";
@@ -215,7 +215,11 @@ async function resolveMiniMaxCredentials(
       const filePath = path.join(dir, "auth", "prod", sub, "mcode-public", "auth.json");
       const json = await readJsonFile(filePath);
       if (json) {
-        const creds = extractFromAuthJson(json, reg, configuredRegion);
+        const creds = extractFromAuthJson(
+          miniMaxProfileAuth(json, dir, sub),
+          reg,
+          configuredRegion,
+        );
         if (creds) return { creds, hasApiKeyOnly: false };
       }
     }

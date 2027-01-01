@@ -23,14 +23,21 @@ interface Snapshot {
 }
 
 // One-shot sync providers can appear in a snapshot until the next daemon refresh.
-function isSyncHelper(id: string, cfg?: Provider, snapshotLabel?: string) {
+export function isSyncHelper(
+  id: string,
+  cfg?: { label?: unknown; extends?: unknown; command?: unknown },
+  snapshotLabel?: string,
+) {
   const label = cfg?.label ?? snapshotLabel;
   if (label === "Qoder Auth Sync") return id.startsWith("qoder-auth-sync-");
   if (label === "WorkBuddy Auth Sync") return id.startsWith("workbuddy-auth-sync-");
   if (label !== "Temporary Provider Accounts sync") return false;
   return (
     !cfg ||
-    (cfg.extends === "acp" && cfg.command?.[1] === "--input-type=module" && cfg.command[2] === "-e")
+    (cfg.extends === "acp" &&
+      Array.isArray(cfg.command) &&
+      cfg.command[1] === "--input-type=module" &&
+      cfg.command[2] === "-e")
   );
 }
 

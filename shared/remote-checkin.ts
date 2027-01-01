@@ -7,6 +7,7 @@ import {
   shouldSkipCheckin,
   windowsLogins,
 } from "./checkin-schedule";
+import { isSyncHelper } from "./model-catalog";
 import type { ResolveHost } from "./remote-exec";
 import { z } from "zod";
 import {
@@ -66,6 +67,22 @@ export interface FleetHostEntryLike {
   serverId: string;
   label: string;
   status: string;
+  viaDaemon?: boolean;
+}
+
+export function fleetCheckinHosts(
+  app: readonly FleetHostEntryLike[],
+  connected: readonly FleetHostEntryLike[],
+  centerId: string,
+): FleetHostEntryLike[] {
+  const entries = new Map(app.map((host) => [host.serverId, host]));
+  for (const host of connected) {
+    const direct = entries.get(host.serverId);
+    if (host.serverId === centerId || direct?.status === "online") continue;
+    if (!direct || host.status === "online")
+      entries.set(host.serverId, { ...host, viaDaemon: true });
+  }
+  return [...entries.values()];
 }
 
 export interface FleetCheckinAgentSummary {
@@ -214,6 +231,7 @@ export async function discoverFleetCheckinCatalog(getPaseoClient: ResolveHost, o
         for (const id of allIds) {
           const cfg = rawProviders[id] ?? {};
           const snapEntry = snapById.get(id);
+          if (isSyncHelper(id, cfg, snapEntry?.label)) continue;
           const enabled =
             typeof cfg.enabled === "boolean"
               ? cfg.enabled
@@ -498,7 +516,14 @@ export async function readRemoteCheckinAccounts(
     // Older SDKs only expose the directory path. The on-host runner checks
     // the actual sourceServerId before touching any account.
     if (replicaOf && !inst) return [];
-    if (
+    const owner = z
+      .object({
+        distribution: z.object({ kind: z.literal("replica"), sourceServerId: z.string() }),
+      })
+      .safeParse(inst);
+    if (owner.success) {
+      if (owner.data.distribution.sourceServerId !== (replicaOf ?? scheduledBy)) return [];
+    } else if (
       inst &&
       serverId !== replicaOf &&
       !/[\\/]plugin-distribution[\\/]replicas[\\/]provider-accounts[\\/]/.test(inst.path)
@@ -508,7 +533,7 @@ export async function readRemoteCheckinAccounts(
   const rawProviders = ((config as { providers?: Record<string, Record<string, unknown>> })
     ?.providers ?? {}) as Record<string, Record<string, unknown>>;
   const accounts = checkinAccounts(rawProviders, snapshot);
-  if (await shouldProbeWindowsLogins(client, config, accounts.length)) {
+  if (await shouldProbeWindowsLogins(client, config, rawProviders)) {
     accounts.push(
       ...windowsLoginCandidates(rawProviders, extractProviderSnapshotEntries(snapshot)),
     );
@@ -519,13 +544,39 @@ export async function readRemoteCheckinAccounts(
 async function shouldProbeWindowsLogins(
   client: ReturnType<ResolveHost>,
   config: Awaited<ReturnType<typeof client.config.get>>["config"],
-  accountCount: number,
+  providers: Record<string, Record<string, unknown>>,
 ) {
-  const hints = config as Parameters<typeof isWindowsRemoteConfig>[0];
+  const hints = {
+    ...config,
+    // A disabled command copied from another OS is not evidence of a Windows login.
+    providers: Object.fromEntries(
+      Object.entries(providers).filter(
+        ([id, provider]) => provider.enabled !== false && !isSyncHelper(id, provider),
+      ),
+    ),
+  } as Parameters<typeof isWindowsRemoteConfig>[0];
   const plugin = config.plugins?.["provider-accounts"];
-  if (config.pluginsEnabled === false || plugin?.enabled === false || (!plugin && !accountCount))
-    return false;
+  if (config.pluginsEnabled === false || plugin?.enabled === false) return false;
   return isWindowsRemoteConfig(hints) || detectRemoteIsWindows(client, hints);
+}
+
+function reserveConfiguredProfiles(
+  providers: Record<string, Record<string, unknown>>,
+  reserved: Set<string>,
+) {
+  for (const [id, config] of Object.entries(providers)) {
+    if (isSyncHelper(id, config)) continue;
+    const preset = checkinConnection(id, config).meta.domesticPreset ?? id;
+    // A copied login or a separate data directory does not cover the default profile.
+    const env = asStringMap(config.env);
+    const separate =
+      preset === "workbuddy"
+        ? env.CODEBUDDY_CONFIG_DIR || env.CODEBUDDY_AUTH_SNAPSHOT_PATH || env.PASEO_ACCOUNT_LOGIN
+        : preset === "minimax-code" && (env.MINIMAX_DATA_DIR || env.PASEO_ACCOUNT_LOGIN);
+    if (!separate || config.enabled === false) reserved.add(preset);
+    if (windowsLogins.has(id)) reserved.add(id);
+    if (id === "codebuddy-code" && config.enabled === false) reserved.add("workbuddy");
+  }
 }
 
 // Probes are never saved as providers. Only the target can verify the login.
@@ -540,14 +591,10 @@ export function windowsLoginCandidates(
   }[],
 ): MinimalCheckinAccount[] {
   const reserved = new Set<string>();
-  for (const [id, config] of Object.entries(providers)) {
-    reserved.add(id);
-    const preset = checkinConnection(id, config).meta.domesticPreset;
-    if (preset) reserved.add(preset);
-    if (id === "codebuddy-code" && config.enabled === false) reserved.add("workbuddy");
-  }
+  reserveConfiguredProfiles(providers, reserved);
   for (const entry of entries) {
     const id = entry.provider ?? entry.id;
+    if (id && Object.hasOwn(providers, id) && entry.enabled !== false) continue;
     if (id) reserved.add(id);
     if (entry.domesticPreset) reserved.add(entry.domesticPreset);
     if (id === "codebuddy-code" && entry.enabled === false) reserved.add("workbuddy");
@@ -635,7 +682,7 @@ function checkinConnection(id: string, cfg: Record<string, unknown>) {
   return { meta, baseUrl, route, isolatedDir };
 }
 
-function checkinAccounts(
+export function checkinAccounts(
   rawProviders: Record<string, Record<string, unknown>>,
   snapshot: unknown,
 ): MinimalCheckinAccount[] {
@@ -656,6 +703,7 @@ function checkinAccounts(
   for (const id of allIds) {
     const cfg = rawProviders[id] ?? {};
     const snapEntry = snapById.get(id);
+    if (isSyncHelper(id, cfg, snapEntry?.label)) continue;
     const enabled = typeof cfg.enabled === "boolean" ? cfg.enabled : snapEntry?.enabled !== false;
     if (!enabled) continue;
     const { meta, baseUrl, route, isolatedDir } = checkinConnection(id, cfg);
@@ -823,25 +871,27 @@ function manualDesktopSweep(
     !opts.scheduledBy && targets.some((account) => account.id === "desktop-trae-cn");
 }
 
+interface RemoteCheckinOptions {
+  serverId: string;
+  hostLabel: string;
+  accounts: readonly (ManagedAccount | MinimalCheckinAccount)[];
+  providerId?: string;
+  scheduledBy?: string;
+  manualFleet?: boolean;
+  replicaOf?: string;
+  mode?: CheckinMode;
+  dayKey: string;
+  timezone: string;
+  completedByDedupKey?: Record<string, CheckinDedupSeedEntry>;
+  desktopProbe?: DesktopPreparation;
+  desktopRequestId?: string;
+  deferRuntime?: boolean;
+  ensureRuntime?: () => Promise<void>;
+}
+
 export async function runRemoteHostCheckinViaPaseoClient(
   getPaseoClient: ResolveHost,
-  opts: {
-    serverId: string;
-    hostLabel: string;
-    accounts: readonly (ManagedAccount | MinimalCheckinAccount)[];
-    providerId?: string;
-    scheduledBy?: string;
-    manualFleet?: boolean;
-    replicaOf?: string;
-    mode?: CheckinMode;
-    dayKey: string;
-    timezone: string;
-    completedByDedupKey?: Record<string, CheckinDedupSeedEntry>;
-    desktopProbe?: DesktopPreparation;
-    desktopRequestId?: string;
-    deferRuntime?: boolean;
-    ensureRuntime?: () => Promise<void>;
-  },
+  opts: RemoteCheckinOptions,
 ): Promise<FleetAccountCheckinEntry[]> {
   const mode: CheckinMode = opts.replicaOf ? "inspect" : (opts.mode ?? "claim");
   const targets = opts.providerId
@@ -849,13 +899,73 @@ export async function runRemoteHostCheckinViaPaseoClient(
     : opts.accounts.filter((a) => a.enabled && getAccountCheckinCapability(a).supported);
   if (targets.length === 0) return [];
 
+  prioritizeManualDesktop(targets, manualDesktopSweep(opts, mode, targets));
+  const client = getPaseoClient(opts.serverId);
+  if (targets.length === 1 || opts.replicaOf) return sendCheckinBatch(client, targets, mode, opts);
+  let staged: Promise<void> | undefined;
+  const stage = opts.ensureRuntime;
+  const ensureRuntime = stage ? () => (staged ??= stage()) : undefined;
+  const request = { ...opts, ensureRuntime };
+  return sendCheckinBatch(client, targets, mode, request, () =>
+    sendIndividualCheckins(getPaseoClient, targets, mode, request),
+  );
+}
+
+// A one-shot provider has a single probe deadline and a limited error frame.
+// Give each account its own probe, including after a terminal fails.
+async function sendIndividualCheckins(
+  getPaseoClient: ResolveHost,
+  targets: RemoteCheckinOptions["accounts"],
+  mode: CheckinMode,
+  opts: RemoteCheckinOptions,
+): Promise<FleetAccountCheckinEntry[]> {
+  const results: FleetAccountCheckinEntry[] = [];
+  const seed = { ...opts.completedByDedupKey };
+  for (const account of targets) {
+    try {
+      const rows = await sendCheckinBatch(
+        getPaseoClient(opts.serverId),
+        [account],
+        mode,
+        {
+          ...opts,
+          completedByDedupKey: seed,
+        },
+        "only",
+      );
+      results.push(...rows);
+      if (mode === "inspect") continue;
+      for (const row of rows) addSeed(seed, row, opts.hostLabel, opts.dayKey, true);
+    } catch (error) {
+      // A reconnect may retry the host. Only do so before receiving any receipt.
+      if (!results.length && isDisconnectedHostError(error)) throw error;
+      results.push({
+        providerId: account.id,
+        label: account.label,
+        providerKind: getAccountCheckinCapability(account).kind,
+        checkedAt: new Date().toISOString(),
+        dayKey: opts.dayKey,
+        status: "error",
+        message: "Could not confirm this account on the target host. Refresh its check-in status.",
+      });
+    }
+  }
+  return results;
+}
+
+type OneShotCheckin = "only" | (() => Promise<FleetAccountCheckinEntry[]>);
+
+async function sendCheckinBatch(
+  client: ReturnType<ResolveHost>,
+  targets: RemoteCheckinOptions["accounts"],
+  mode: CheckinMode,
+  opts: RemoteCheckinOptions,
+  oneShot?: OneShotCheckin,
+) {
   const manualFleet = manualDesktopSweep(opts, mode, targets);
   const desktopProbe = manualFleet ? opts.desktopProbe : undefined;
-  prioritizeManualDesktop(targets, manualFleet);
   const stage = opts.replicaOf || desktopProbe ? undefined : opts.ensureRuntime;
-
-  const client = getPaseoClient(opts.serverId);
-  const defaultTimeout = opts.providerId ? 35_000 : 65_000;
+  const defaultTimeout = opts.providerId ? 35_000 : Math.min(300_000, 65_000 * targets.length);
   const payload = {
     ...(manualFleet ? {
       manualFleet: true, desktopProbe, desktopRequestId: opts.desktopRequestId ?? "claim-" + randomNonce(),
@@ -878,7 +988,8 @@ export async function runRemoteHostCheckinViaPaseoClient(
   };
 
   return runWithCurrentCheckinRuntime(
-    (error) => sendRemoteCheckin(client, payload, manualFleet ? 300_000 : defaultTimeout, error),
+    (error) =>
+      sendRemoteCheckin(client, payload, manualFleet ? 300_000 : defaultTimeout, error, oneShot),
     stage,
     opts.deferRuntime,
   );
@@ -921,9 +1032,11 @@ async function sendRemoteCheckin(
   },
   timeoutMs: number,
   stageError?: unknown,
+  oneShot?: OneShotCheckin,
 ): Promise<unknown> {
   const { manualFleet, prepareOnly, installOnly, desktopProbe } = payload;
   const runViaOneShot = async () => {
+    if (typeof oneShot === "function") return oneShot();
     const isWindows = installOnly || prepareOnly || !!desktopProbe || await detectRemoteIsWindows(
       client,
       (await client.config.get()).config as Parameters<typeof detectRemoteIsWindows>[1],
@@ -959,7 +1072,7 @@ async function sendRemoteCheckin(
 
   const canOneShot =
     typeof client.config?.patch === "function" && typeof client.providers?.refresh === "function";
-  const workspaceId = await pickRemoteWorkspaceId(client);
+  const workspaceId = oneShot === "only" ? null : await pickRemoteWorkspaceId(client);
   let rawResult: unknown;
 
   try {
@@ -1182,7 +1295,7 @@ function* planFleetCheckin(resolve: ResolveHost, opts: FleetSetup, sweep: Deskto
   const preparation = new Map<string, Promise<FleetAccountCheckinEntry | undefined>>();
   if (opts.mode === "claim") {
     for (const host of local ? [local, ...remaining] : remaining) {
-      if (host.status !== "online") continue;
+      if (host.status !== "online" || host.viaDaemon) continue;
       const previous = opts.currentState?.fleetHosts?.[host.serverId];
       if (previous?.desktopAttempt) desktops.add(host.serverId);
       const started = runFleetDesktop(resolve, host, desktops, opts, sweep).catch(() => {
@@ -1210,6 +1323,10 @@ interface FleetRunOptions extends FleetSetup {
     skipDesktop?: boolean;
   }) => Promise<{ results: AccountCheckinRecord[]; state: CheckinStateOutput }>;
   listLocalAccounts: () => Promise<{ accounts: ManagedAccount[] }>;
+  runConnectedHost?: (serverId: string) => Promise<{
+    results: FleetAccountCheckinEntry[];
+    snapshot?: FleetHostCheckinSnapshot;
+  }>;
   onHostComplete?: (snapshot: FleetHostCheckinSnapshot) => Promise<void>;
   retryDelayMs?: number;
 }
@@ -1285,10 +1402,30 @@ async function runRemoteFleetAccounts(
   }
 }
 
+async function remoteResult(
+  host: FleetHostEntryLike,
+  opts: FleetRunOptions,
+  direct: () => Promise<FleetAccountCheckinEntry[]>,
+) {
+  if (!host.viaDaemon) return { results: await direct(), snapshot: undefined };
+  const job = await opts.runConnectedHost?.(host.serverId);
+  if (!job?.snapshot || job.snapshot.serverId !== host.serverId)
+    throw new Error("Missing check-in result from the connected host.");
+  return job;
+}
+
 function hostFailure(err: unknown, remote: boolean) {
   if (remote && isDisconnectedHostError(err)) return { status: "offline" as const };
   const message = err instanceof Error ? err.message : String(err);
   return { status: "error" as const, error: message.slice(0, 200) };
+}
+
+function fleetDate(state: CheckinStateOutput | null, checkedAt: string) {
+  const timezone = state?.timezone || DEFAULT_CHECKIN_TIMEZONE;
+  return {
+    timezone,
+    todayKey: state?.todayKey || formatLocalDayKey(new Date(checkedAt), timezone),
+  };
 }
 
 export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: FleetRunOptions): Promise<{
@@ -1298,8 +1435,8 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: FleetRu
   latestLocalState: CheckinStateOutput | null;
 }> {
   const checkedAt = new Date().toISOString();
-  const timezone = opts.currentState?.timezone || DEFAULT_CHECKIN_TIMEZONE;
-  let dayKey = opts.currentState?.todayKey || formatLocalDayKey(new Date(checkedAt), timezone);
+  const { timezone, todayKey } = fleetDate(opts.currentState, checkedAt);
+  let dayKey = todayKey;
   let latestLocalState = opts.currentState;
   let dedupSeed =
     opts.mode === "claim"
@@ -1353,13 +1490,27 @@ export async function runFleetCheckin(getPaseoClient: ResolveHost, opts: FleetRu
         continue;
       }
 
-      const runResults = await runRemoteFleetAccounts(
-        getPaseoClient, opts, hostItem, desktop, dayKey, timezone, dedupSeed,
+      const { results, snapshot } = await remoteResult(hostItem, opts, () =>
+        runRemoteFleetAccounts(
+          getPaseoClient,
+          opts,
+          hostItem,
+          desktop,
+          dayKey,
+          timezone,
+          dedupSeed,
+        ),
       );
-      const merged = mergeHostCheckinRecords(existingRecords, runResults, dayKey, opts.mode);
-      for (const rec of runResults) registerCompleted(rec, hostItem.label);
-      allResults.push(...runResults);
-      await save({ ...host, status: "ok", dayKey, records: merged });
+      for (const rec of results) registerCompleted(rec, hostItem.label);
+      allResults.push(...results);
+      await save(
+        snapshot ?? {
+          ...host,
+          status: "ok",
+          dayKey,
+          records: mergeHostCheckinRecords(existingRecords, results, dayKey, opts.mode),
+        },
+      );
     } catch (err) {
       await save({ ...host, ...hostFailure(err, remote), dayKey, records: existingRecords });
     }

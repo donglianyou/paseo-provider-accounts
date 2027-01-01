@@ -2,7 +2,7 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import { execFileSync } from "node:child_process";
 import { withDesktopSetup, installTraeDesktop, prepareTraeProbe, runRemoteCheckin, runRemoteCheckinOnHost, type RemoteCheckinDeps } from "./remote-checkin.mjs";
-import { createCipheriv, randomUUID } from "node:crypto";
+import { createCipheriv, createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -299,6 +299,44 @@ describe("executeAccountCheckin", () => {
     });
     expect(apiKeyOnly.status).toBe("unsupported");
   });
+
+  test.each(["local", "remote"])(
+    "MiniMax %s selects the current profile instead of a stale copied record",
+    async (where) => {
+      const home = await makeTempDir("mm-profile-");
+      const auth = path.join(home, ".minimax", "auth");
+      const dir = path.join(auth, "prod", "cn", "mcode-public");
+      await mkdir(dir, { recursive: true });
+      const key = createHash("sha256")
+        .update(auth + "\0mcode-public")
+        .digest("base64url");
+      await writeFile(
+        path.join(dir, "auth.json"),
+        JSON.stringify({
+          records: {
+            stale: { accessToken: "stale", expiresAtMs: 1700000000000 },
+            ["com.minimax.mcode.oauth.prod.cn\0" + key]: { accessToken: "current" },
+          },
+        }),
+      );
+      const used = new Set<string | undefined>();
+      const deps = {
+        homedir: () => home,
+        httpRequest: async (req: Pick<CheckinHttpRequest, "headers">) => {
+          used.add(req.headers?.Authorization);
+          return okJson({ data: { days: [{ is_today: true, status: 2, points: 100 }] } });
+        },
+      };
+      const account = makeAccount({ id: "minimax-code", domesticPreset: "minimax-code" });
+      const input = { mode: "inspect" as const, dayKey: "2027-01-01", timezone: "Asia/Shanghai" };
+      const result =
+        where === "local"
+          ? await executeAccountCheckin({ ...input, account, config: {}, deps })
+          : (await runRemoteCheckin({ ...input, accounts: [account] }, deps))[0];
+      expect(result?.status).toBe("pending");
+      expect([...used]).toEqual(["Bearer current"]);
+    },
+  );
 
   test("MiniMax Code supports inspect, balance capture, global en region preference, and rejects API-key-only accounts", async () => {
     const home = await makeTempDir("paseo-mm-");

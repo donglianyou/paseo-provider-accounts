@@ -52,6 +52,7 @@ import {
 } from "./remote-exec";
 import {
   buildDedupSeedFromState,
+  fleetCheckinHosts,
   discoverFleetCheckinCatalog,
   mergeHostCheckinRecords,
   runFleetCheckin,
@@ -107,7 +108,8 @@ function makeAccount(overrides: Partial<ManagedAccount>): ManagedAccount {
 
 function onlyWindowsLogins(accounts?: { nativeLogin?: boolean; id: string }[]) {
   if (!accounts?.length || !accounts.every((account) => account.nativeLogin)) return false;
-  expect(accounts.map((account) => account.id)).toEqual(["desktop-workbuddy", "cli-minimax-code"]);
+  expect(accounts).toHaveLength(1);
+  expect(["desktop-workbuddy", "cli-minimax-code"]).toContain(accounts[0]?.id);
   return true;
 }
 
@@ -130,6 +132,207 @@ describe("remote check-in client & standalone runner", () => {
       const dir = tempDirs.pop()!;
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
+  });
+
+  test.each([undefined, "source"])(
+    "discovers standalone Windows logins without a plugin (%s)",
+    async (source) => {
+      mockClient.config.get.mockResolvedValue({ config: { providers: {} } });
+      mockClient.projects.list.mockResolvedValue({ projects: [{ rootPath: "C:/work" }] });
+      const accounts = await readRemoteCheckinAccounts("win", source);
+      expect(accounts.map((a) => a.id)).toEqual(["desktop-workbuddy", "cli-minimax-code"]);
+      expect(mockClient.config.patch).not.toHaveBeenCalled();
+    },
+  );
+
+  test("separates isolated profiles from default logins and ignores temporary helper providers", async () => {
+    const providers = {
+      workbuddy: {
+        extends: "acp",
+        env: { PASEO_ACP_PRESET: "workbuddy", PASEO_ACCOUNT_LOGIN: "copy" },
+      },
+      "minimax-code-2": {
+        extends: "acp",
+        env: { PASEO_ACP_PRESET: "minimax-code", MINIMAX_DATA_DIR: "C:/mm2" },
+      },
+      "paseo-checkin-temp": {
+        extends: "acp",
+        label: "Temporary Provider Accounts sync",
+        command: ["node.exe", "--input-type=module", "-e", "/* workbuddy */"],
+      },
+    };
+    mockClient.config.get.mockResolvedValue({ config: { providers } });
+    mockClient.providers.snapshot.mockResolvedValue({
+      entries: [{ provider: "workbuddy-auth-sync-x", label: "WorkBuddy Auth Sync" }],
+    });
+    const accounts = await readRemoteCheckinAccounts("win");
+    expect(accounts.map((a) => a.id)).toEqual([
+      "workbuddy",
+      "minimax-code-2",
+      "desktop-workbuddy",
+      "cli-minimax-code",
+    ]);
+    const home = await makeTempDir("isolated-profiles-");
+    const { hasNativeCheckinLogin } = await import("../server/remote-checkin.mjs");
+    const deps = { platform: "win32" as const, homedir: () => home, env: {} };
+    await mkdir(path.join(home, ".minimax"));
+    await writeFile(
+      path.join(home, ".minimax", "auth.json"),
+      JSON.stringify({ accessToken: "test" }),
+    );
+    await mkdir(path.join(home, ".workbuddy", "auth"), { recursive: true });
+    await writeFile(
+      path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info"),
+      JSON.stringify({ account: { uid: "one" }, auth: { accessToken: "test" } }),
+    );
+    for (const account of accounts.filter((a) => a.nativeLogin)) {
+      expect(await hasNativeCheckinLogin(account, deps, providers)).toBe(true);
+      expect(
+        await hasNativeCheckinLogin(account, deps, {
+          ...providers,
+          [account.domesticPreset!]: { enabled: false },
+        }),
+      ).toBe(false);
+    }
+  });
+
+  test("one click covers daemon-only and app-only hosts, preferring direct connections", async () => {
+    const host = (serverId: string, status = "online") => ({ serverId, status, label: serverId });
+    const hosts = fleetCheckinHosts(
+      [host("center"), host("both"), host("app"), host("fallback", "offline")],
+      [host("center"), host("both"), host("daemon"), host("fallback"), host("down", "offline")],
+      "center",
+    );
+    const runConnectedHost = vi.fn(async (serverId: string) => {
+      if (serverId === "fallback") throw Error("unavailable");
+      const record = {
+        providerId: "workbuddy",
+        providerKind: "codebuddy" as const,
+        dayKey: "2027-01-01",
+        checkedAt: new Date().toISOString(),
+        status: "claimed" as const,
+      };
+      return {
+        results: [record],
+        snapshot: {
+          serverId,
+          hostLabel: serverId,
+          dayKey: record.dayKey,
+          status: "ok" as const,
+          checkedAt: record.checkedAt,
+          records: [record],
+        },
+      };
+    });
+    const state = {
+      enabled: true,
+      scheduleTime: "10:05",
+      timezone: "Asia/Shanghai",
+      todayKey: "2027-01-01",
+      lastSweepAt: null,
+      nextRunAt: null,
+      records: {},
+      disabledAccountIds: [],
+    };
+    mockClient.config.get.mockResolvedValue({ config: {} });
+    const fleet = await runFleetCheckin({
+      hosts,
+      pluginHostId: "center",
+      pluginHostLabel: "center",
+      activeHostId: "center",
+      activeHostAccounts: [],
+      mode: "claim",
+      currentState: state,
+      runConnectedHost,
+      ensureRuntime: async () => {},
+      listLocalAccounts: async () => ({ accounts: [] }),
+      runLocalCheckin: async () => ({ state, results: [] }),
+    });
+    expect(fleet.hosts.map((h) => [h.serverId, h.status])).toEqual([
+      ["center", "ok"],
+      ["both", "ok"],
+      ["app", "ok"],
+      ["fallback", "error"],
+      ["daemon", "ok"],
+      ["down", "offline"],
+    ]);
+    expect(runConnectedHost.mock.calls.flat()).toEqual(["fallback", "daemon"]);
+    expect(fleet.allResults.map((r) => r.providerId)).toEqual(["workbuddy"]);
+    expect(getPaseoClientMock.mock.calls.flat()).not.toContain("daemon");
+  });
+
+  test.each([
+    { scheduledBy: undefined, terminal: false },
+    { scheduledBy: "source", terminal: false },
+    { scheduledBy: "source", terminal: true },
+  ])(
+    "keeps later accounts after a one-shot timeout ($scheduledBy, terminal $terminal)",
+    async ({ scheduledBy, terminal }) => {
+      if (terminal) {
+        mockClient.workspaces.list.mockResolvedValue({
+          entries: [{ id: "w1", workspaceDirectory: "/work" }],
+        });
+        mockClient.terminals.create.mockRejectedValue(Error("Terminal unavailable"));
+      }
+      const dayKey = "2027-01-01";
+      const seen: string[] = [];
+      const ensureRuntime = vi.fn(async () => {});
+      let response: { provider: string; error: string } | undefined;
+      mockClient.config.get.mockResolvedValue({ config: {} });
+      mockClient.config.patch.mockImplementation(async ({ providers }) => {
+        for (const [provider, { env }] of Object.entries<{ env: Record<string, string> }>(
+          providers ?? {},
+        )) {
+          const input = JSON.parse(Buffer.from(env.PASEO_CK_DATA!, "base64").toString());
+          const ids: string[] = [];
+          for (const account of input.accounts) ids.push(account.id);
+          seen.push(...ids);
+          if (ids.includes("workbuddy-b")) throw Error("Provider timed out");
+          const result = [
+            {
+              providerId: ids[0],
+              providerKind: "codebuddy",
+              dayKey,
+              checkedAt: new Date().toISOString(),
+              status: "claimed",
+            },
+          ];
+          response = {
+            provider,
+            error: env.PASEO_CK_B + utf8ToBase64(JSON.stringify(result)) + env.PASEO_CK_E,
+          };
+        }
+      });
+      mockClient.providers.snapshot.mockImplementation(async () => ({
+        entries: response ? [response] : [],
+      }));
+      const results = await runRemoteHostCheckinViaPaseoClient({
+        serverId: "empty",
+        hostLabel: "Empty",
+        dayKey,
+        timezone: "Asia/Shanghai",
+        accounts: ["workbuddy-a", "workbuddy-b", "workbuddy-c"].map((id) => makeAccount({ id })),
+        scheduledBy,
+        ensureRuntime,
+      });
+      expect(seen).toEqual(["workbuddy-a", "workbuddy-b", "workbuddy-c"]);
+      expect(results.map((r) => r.status)).toEqual(["claimed", "error", "claimed"]);
+      expect(ensureRuntime).toHaveBeenCalledOnce();
+    },
+  );
+
+  test("scheduled discovery follows replica ownership even for a custom installation path", async () => {
+    const distribution = { kind: "replica", sourceServerId: "owner" };
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        plugins: { "provider-accounts": { distribution, path: "/custom/accounts" } },
+        providers: { workbuddy: { enabled: true } },
+      },
+    });
+    expect(await readRemoteCheckinAccounts("mac", "owner")).toMatchObject([{ id: "workbuddy" }]);
+    expect(await readRemoteCheckinAccounts("mac", "other")).toEqual([]);
+    distribution.sourceServerId = "other";
+    expect(await readRemoteCheckinAccounts("mac", "owner")).toEqual([]);
   });
 
   test("Windows without providers discovers real desktop and CLI logins only on the target", async () => {
@@ -1065,6 +1268,7 @@ describe("remote check-in client & standalone runner", () => {
       "receipt-low",
       "local",
       "saved-high",
+      "sweep",
       "sweep",
       "saved-low",
       "saved-slow",

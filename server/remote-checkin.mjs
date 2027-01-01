@@ -680,18 +680,32 @@ export function nativeLoginPaused(account, disabledIds) {
   );
 }
 
-export async function hasNativeCheckinLogin(account, deps, providers = {}) {
-  if (Object.hasOwn(providers, account.id) || Object.hasOwn(providers, account.domesticPreset))
-    return false;
-  if (
-    Object.values(providers).some(
-      (provider) => provider?.env?.PASEO_ACP_PRESET === account.domesticPreset,
+function defaultLoginAvailable(account, providers) {
+  if (Object.hasOwn(providers, account.id)) return false;
+  for (const [id, provider] of Object.entries(providers)) {
+    const env = provider?.env ?? {};
+    if (id !== account.domesticPreset && env.PASEO_ACP_PRESET !== account.domesticPreset) continue;
+    if (provider?.enabled === false) return false;
+    if (env.PASEO_ACCOUNT_LOGIN) continue;
+    if (
+      account.domesticPreset === "workbuddy"
+        ? env.CODEBUDDY_CONFIG_DIR || env.CODEBUDDY_AUTH_SNAPSHOT_PATH
+        : env.MINIMAX_DATA_DIR
     )
-  )
+      continue;
     return false;
+  }
   if (account.id === "desktop-workbuddy" && providers["codebuddy-code"]?.enabled === false)
     return false;
-  if ((deps?.platform ?? process.platform) !== "win32") return false;
+  return true;
+}
+
+export async function hasNativeCheckinLogin(account, deps, providers = {}) {
+  if (
+    (deps?.platform ?? process.platform) !== "win32" ||
+    !defaultLoginAvailable(account, providers)
+  )
+    return false;
   const ctx = { account, deps };
   if (account.id === "desktop-workbuddy" && account.domesticPreset === "workbuddy") {
     return Boolean(await resolveCodeBuddySession(ctx, {}));
@@ -1061,6 +1075,17 @@ function extractMiniMaxTokenEntry(row, fallbackRegion) {
   return { accessToken, refreshToken, expiresAtMs, region };
 }
 
+// Copied auth files can retain other profile keys. Follow the same namespace as mcode.
+export function miniMaxProfileAuth(json, dir, sub) {
+  const records = asRow(json.records);
+  const authHome = path.join(path.resolve(dir), "auth");
+  const account = createHash("sha256")
+    .update(authHome + "\0mcode-public")
+    .digest("base64url");
+  const key = "com.minimax.mcode.oauth.prod." + sub + "\0" + account;
+  return Object.hasOwn(records, key) ? asRow(records[key]) : json;
+}
+
 function extractMiniMaxFromAuthJson(json, pathRegion, defaultRegion) {
   const records = asRow(json.records);
   for (const [key, value] of Object.entries(records)) {
@@ -1156,7 +1181,11 @@ async function resolveMiniMaxCredentials(ctx, env) {
     for (const [sub, reg] of regionDirs) {
       const json = await readJsonFile(path.join(dir, "auth", "prod", sub, "mcode-public", "auth.json"));
       if (json) {
-        const creds = extractMiniMaxFromAuthJson(json, reg, configuredRegion);
+        const creds = extractMiniMaxFromAuthJson(
+          miniMaxProfileAuth(json, dir, sub),
+          reg,
+          configuredRegion,
+        );
         if (creds) return { creds, hasApiKeyOnly: false };
       }
     }
@@ -3768,6 +3797,7 @@ export async function runRemoteCheckin(payload, deps) {
   for (const account of targets) {
     if (account.nativeLogin && !(await hasNativeCheckinLogin(account, deps, providers))) continue;
     const providerCfg = asRow(providers[account.id]);
+    if (providerCfg.enabled === false) continue;
     const env = asStringRecord(providerCfg.env);
     const ctx = {
       account,
@@ -3873,13 +3903,14 @@ async function withHostLock(home, name, timeoutMs, run) {
 function scheduledTargets(config, state, payload, now) {
   const inst = config.plugins?.["provider-accounts"];
   if (config.pluginsEnabled === false || inst?.enabled === false) return [];
+  if (state.enabled === false) return [];
+  const disabled = state.disabledAccountIds ?? [];
   const allowed = (account) =>
-    !account.nativeLogin ||
-    (state.enabled !== false && !nativeLoginPaused(account, state.disabledAccountIds ?? []));
+    !disabled.includes(account.id) &&
+    (!account.nativeLogin || !nativeLoginPaused(account, disabled));
   if (!inst) return payload.accounts.filter(allowed);
   const owner = inst.distribution;
   if (owner?.kind !== "replica" || owner.sourceServerId !== payload.scheduledBy) return [];
-  if (state.enabled === false) return [];
   const timezone = state.timezone || checkinSchedule.timezone;
   const time = new Intl.DateTimeFormat("en-GB", {
     timeZone: timezone,
@@ -3889,9 +3920,7 @@ function scheduledTargets(config, state, payload, now) {
   }).format(now);
   if (time < (state.scheduleTime || checkinSchedule.schedule) || formatDayKey(now, timezone) !== payload.dayKey)
     return [];
-  return payload.accounts.filter(
-    (account) => !state.disabledAccountIds?.includes(account.id) && allowed(account),
-  );
+  return payload.accounts.filter(allowed);
 }
 
 // v1.4.23 could set verified from POST alone. Its aliases were saved as
