@@ -669,10 +669,15 @@ test("catalog uses enabled selectable models and keeps keys, credentials and pro
     timeline: { subscribe: () => unsubscribe },
     run: async () => ({ status: "idle", lastMessage: "answer" }),
   }));
+  const workspace = { agents: { create } };
+  const workspaces = {
+    create: vi.fn(async () => workspace),
+    archive: vi.fn(async () => undefined),
+  };
   const catalog = await gatewayCatalog({
     config: { get: async () => ({ config }) },
     providers: { snapshot: async () => ({ entries }) },
-    agents: { create },
+    workspaces,
   } as unknown as Parameters<typeof gatewayCatalog>[0]);
   expect(catalog.map((item) => item.id)).toEqual([
     "demo/model",
@@ -704,6 +709,19 @@ test("catalog uses enabled selectable models and keeps keys, credentials and pro
   );
   expect(archive).toHaveBeenCalledOnce();
   expect(unsubscribe).toHaveBeenCalledOnce();
+  expect(workspaces.create).toHaveBeenCalledWith({
+    source: { kind: "managed_directory" },
+    background: true,
+    title: "API",
+  });
+  expect(workspaces.archive).toHaveBeenCalledWith(workspace);
+  create.mockRejectedValueOnce(new Error("launch failed"));
+  await expect(agent.run("test", new AbortController().signal)).rejects.toThrow("launch failed");
+  expect(workspaces.archive).toHaveBeenCalledTimes(2);
+  const controller = new AbortController();
+  controller.abort();
+  await expect(agent.run("test", controller.signal)).rejects.toThrow();
+  expect(workspaces.create).toHaveBeenCalledTimes(2);
 });
 
 test("limits requests per key and rejects non JSON or oversized requests", async () => {
@@ -1764,7 +1782,7 @@ test("a client function never becomes a Paseo host tool or overrides a permissio
   expect(unscoped).not.toHaveBeenCalled();
   expect(workspaces.create).toHaveBeenCalledTimes(2);
   expect(workspaces.create).toHaveBeenCalledWith({
-    source: { kind: "directory", path: expect.any(String) },
+    source: { kind: "managed_directory" },
     background: true,
     title: "API",
   });
@@ -1806,7 +1824,7 @@ test("a ready WorkBuddy ACP session cannot expose an expired login or start an a
   const catalog = await gatewayCatalog({
     config: {get: async () => ({config: {providers: {workbuddy: cfg}}})},
     providers: {snapshot: async () => ({entries:[entry]})},
-    agents: {create},
+    workspaces: { create },
   } as unknown as Parameters<typeof gatewayCatalog>[0]);
   expect(catalog.map(r => r.id)).toEqual([model]);
   routes.push(...catalog);
@@ -1899,7 +1917,10 @@ test("a rejected workbuddy2 login fails as 424 before streaming, independent of 
   catalog.mockImplementation(() => gatewayCatalog({
     config: { get: async () => ({ config: { providers } }) },
     providers: { snapshot: async () => ({ entries }) },
-    agents: { create },
+    workspaces: {
+      create: async () => ({ agents: { create } }),
+      archive: async () => undefined,
+    },
   } as unknown as Parameters<typeof gatewayCatalog>[0]));
   const probe = vi.spyOn(quotaHttp, "getQuotaJson").mockResolvedValue({ status: 401, body: null });
   try {

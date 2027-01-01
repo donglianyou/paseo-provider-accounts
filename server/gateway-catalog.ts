@@ -1,8 +1,5 @@
 import { createHash } from "node:crypto";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { mkdtemp, rmdir } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { z } from "zod";
 import vendorEndpoints from "../shared/vendor-endpoints.json";
 import adapters from "../shared/provider-adapters.json";
@@ -23,22 +20,17 @@ function agentRunner(
   checkLogin?: () => Promise<boolean>,
 ): Extract<GatewayRoute, { kind: "agent" }>["run"] {
   return async (prompt, signal, emit, outputSchema) => {
-    const cwd = await mkdtemp(join(tmpdir(), "paseo-chat-"));
-    let workspace: Workspace | undefined;
+    if (signal.aborted) throw new GatewayError(503, "request_cancelled");
+    // A directory source registers a project even for background agents. Create
+    // the workspace separately so title generation never sees the prompt.
+    const workspace = await paseo.workspaces.create({
+      source: { kind: "managed_directory" },
+      background: true,
+      title: "API",
+    });
     try {
-      if (signal.aborted) throw new GatewayError(503, "request_cancelled");
-      if (outputSchema) {
-        // Paseo needs the initial prompt to apply a schema. Create its workspace
-        // separately so a title generator never receives the conversation.
-        workspace = await paseo.workspaces.create({
-          source: { kind: "directory", path: cwd },
-          background: true,
-          title: "API",
-        });
-      }
       return await runAgent(
-        (options) =>
-          workspace ? workspace.agents.create(options) : paseo.agents.create({ ...options, cwd }),
+        (options) => workspace.agents.create(options),
         provider,
         profile,
         timeoutMs,
@@ -58,9 +50,7 @@ function agentRunner(
       }
       throw error;
     } finally {
-      if (workspace) await paseo.workspaces.archive(workspace).catch(() => undefined);
-      // Never recursively remove a directory an external agent has used.
-      await rmdir(cwd).catch(() => undefined);
+      await paseo.workspaces.archive(workspace).catch(() => undefined);
     }
   };
 }
