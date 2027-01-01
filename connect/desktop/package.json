@@ -1,6 +1,6 @@
 {
   "name": "paseo-access-desktop",
-  "version": "1.9.14",
+  "version": "1.9.15",
   "private": true,
   "main": "main.cjs",
   "scripts": {
