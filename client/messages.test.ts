@@ -99,21 +99,15 @@ describe("plugin translations", () => {
     expect(manifest.requirements.paseo).toBe(">=0.21.4");
   });
 
-  test("offers the same four feature previews as public images in both gallery languages", () => {
+  test("publishes the four feature previews in order with absolute localized image links", () => {
     const features = ["screenshot", "checkin", "models", "gateway"];
-    for (const [suffix, media] of [
-      ["", manifest.media],
-      [".zh-CN", manifest.translations["zh-CN"].media],
-    ] as const) {
-      expect(media).toHaveLength(features.length);
-      expect(
-        media.map((source) => {
-          const url = new URL(source);
-          expect(url.protocol).toBe("https:");
-          return url.pathname.split("/").at(-1);
-        }),
-      ).toEqual(features.map((feature) => feature + suffix + ".png"));
-    }
+    expect(manifest.media).toEqual(features.map((name) => "assets/" + name + ".png"));
+    const chinese = manifest.translations["zh-CN"].media.map((source) => {
+      const url = new URL(source);
+      expect(url.protocol).toBe("https:");
+      return url.pathname.split("/").at(-1);
+    });
+    expect(chinese).toEqual(features.map((name) => name + ".zh-CN.png"));
   });
 
   test("translates the remote Codex status and preserves the account identity", () => {

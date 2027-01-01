@@ -7,10 +7,10 @@
       "name": "账号与中转管理",
       "description": "一处管理多台主机的账号和模型，切换官方服务与中转站，跨主机复用 Codex 登录。可查额度、余额和积分，设置每日自动签到，配置 SSH 跨机链路和 HTTP/SOCKS5 代理，并通过接入中心管理 API、MCP、ACP 等接入方式和密钥授权。",
       "media": [
-        "https://cdn.jsdelivr.net/gh/donglianyou/paseo-provider-accounts@v1.9.11/assets/screenshot.zh-CN.png",
-        "https://cdn.jsdelivr.net/gh/donglianyou/paseo-provider-accounts@v1.9.11/assets/checkin.zh-CN.png",
-        "https://cdn.jsdelivr.net/gh/donglianyou/paseo-provider-accounts@v1.9.11/assets/models.zh-CN.png",
-        "https://cdn.jsdelivr.net/gh/donglianyou/paseo-provider-accounts@v1.9.11/assets/gateway.zh-CN.png"
+        "https://gcore.jsdelivr.net/gh/donglianyou/paseo-provider-accounts@v1.9.11/assets/screenshot.zh-CN.png",
+        "https://gcore.jsdelivr.net/gh/donglianyou/paseo-provider-accounts@v1.9.11/assets/checkin.zh-CN.png",
+        "https://gcore.jsdelivr.net/gh/donglianyou/paseo-provider-accounts@v1.9.11/assets/models.zh-CN.png",
+        "https://gcore.jsdelivr.net/gh/donglianyou/paseo-provider-accounts@v1.9.11/assets/gateway.zh-CN.png"
       ]
     },
     "ja": {
@@ -47,9 +47,9 @@
   },
   "build": [["npm", "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"]],
   "media": [
-    "https://cdn.jsdelivr.net/gh/donglianyou/paseo-provider-accounts@v1.9.11/assets/screenshot.png",
-    "https://cdn.jsdelivr.net/gh/donglianyou/paseo-provider-accounts@v1.9.11/assets/checkin.png",
-    "https://cdn.jsdelivr.net/gh/donglianyou/paseo-provider-accounts@v1.9.11/assets/models.png",
-    "https://cdn.jsdelivr.net/gh/donglianyou/paseo-provider-accounts@v1.9.11/assets/gateway.png"
+    "assets/screenshot.png",
+    "assets/checkin.png",
+    "assets/models.png",
+    "assets/gateway.png"
   ]
 }

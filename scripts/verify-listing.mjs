@@ -8,6 +8,9 @@ const commit = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).
 const tag = "v" + JSON.parse(readFileSync("package.json")).version;
 const manifest = JSON.parse(readFileSync("paseo-plugin.json"));
 const id = "donglianyou/" + manifest.id;
+// The registry expands package paths for default media only. Localized URLs pass through.
+const source = "https://github.com/donglianyou/paseo-provider-accounts/raw/" + commit + "/";
+const media = manifest.media.map((file) => new URL(file, source).href);
 async function get(path) {
   const result = await fetch(base + path, { signal: AbortSignal.timeout(25000) });
   if (!result.ok) throw new Error(path + " returned " + result.status);
@@ -32,7 +35,7 @@ for (let attempt = 1; ; attempt++) {
     }
     for (const item of [detail, listing]) {
       if (
-        !isDeepStrictEqual(item.media, manifest.media) ||
+        !isDeepStrictEqual(item.media, media) ||
         !isDeepStrictEqual(item.translations["zh-CN"].media, manifest.translations["zh-CN"].media)
       ) {
         throw new Error("Waiting for the English and Chinese galleries for " + tag);
