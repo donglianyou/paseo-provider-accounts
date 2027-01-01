@@ -96,7 +96,11 @@ import { ModelModal } from "./model-modal";
 import { discoverOnHost } from "./model-management";
 import { AccountCard } from "./account-card";
 import { CheckinPanel } from "./checkin-panel";
-import { confirmationNotice, deduplicateCheckinResults } from "./checkin-summary";
+import {
+  confirmationNotice,
+  deduplicateCheckinResults,
+  withBuddyReceipts,
+} from "./checkin-summary";
 import {
   DeploymentError,
   EditAccountModal,
@@ -944,7 +948,7 @@ export function AccountsManagerView({
           }
         }
       }
-      return out;
+      return withBuddyReceipts(out, checkinState, activeHost.serverId);
     }
     const remoteSnap = checkinState.fleetHosts?.[activeHost.serverId];
     if (remoteSnap) {
@@ -952,7 +956,7 @@ export function AccountsManagerView({
         out[rec.providerId] = rec;
       }
     }
-    return out;
+    return withBuddyReceipts(out, checkinState, activeHost.serverId);
   }, [checkinState, isLocalPluginHost, host.id, activeHost.serverId]);
 
   const counts = useMemo(() => {

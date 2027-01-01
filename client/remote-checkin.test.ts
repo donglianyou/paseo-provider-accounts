@@ -1362,6 +1362,7 @@ describe("remote check-in client & standalone runner", () => {
     ["cli-minimax-code", "1.4.23"],
     ["cli-minimax-code", "1.4.22"],
     ["desktop-workbuddy", "1.4.22"],
+    ["desktop-workbuddy", "1.9.10"],
     ["cli-minimax-code", "1.4.15"],
     ["desktop-workbuddy", "1.4.15"],
   ])(
@@ -1398,7 +1399,9 @@ describe("remote check-in client & standalone runner", () => {
           "export function prepareTraeProbe() { return { waitingForTrae: false }; }",
           version !== "1.4.15" ? "export function hasNativeCheckinLogin() {}" : "",
           version !== "1.4.15" ? "export const supportsMiniMaxManualRetry = true;" : "",
-          version === "1.4.23" ? "export const supportsWindowsCheckinReceipts = true;" : "",
+          version === "1.4.23" || version === "1.9.10"
+            ? "export const supportsWindowsCheckinReceipts = true;"
+            : "",
           "export function runRemoteCheckinOnHost(_, payload) {",
           " if (payload.accounts.some(a => a.nativeLogin)) throw Error('legacy runner');",
           " return [{ providerId: 'desktop-trae-cn', status: 'claimed', dayKey: payload.dayKey,",
@@ -1434,6 +1437,7 @@ describe("remote check-in client & standalone runner", () => {
           runner,
           [
             "export const supportsWindowsCheckinReceipts = true, supportsMiniMaxStatusCheck = true;",
+            "export const supportsWorkBuddySessionRecovery = true;",
             "export function hasNativeCheckinLogin() {}",
             "export function runRemoteCheckinOnHost(_, payload) {",
             " if (payload.manualFleet || payload.scheduledBy || payload.mode !== 'claim') throw Error('wrong mode');",

@@ -2020,3 +2020,309 @@ test.each(["local", "remote"])(
     expect(claims).toEqual(["Bearer desktop", "Bearer matching", "Bearer matching", "Bearer own"]);
   },
 );
+
+function buddyLogin(uid: string, token: unknown, domain = "www.codebuddy.cn") {
+  return {
+    account: { uid, type: "personal" },
+    auth: { domain, accessToken: token, expiresAt: 2_000_000_000 },
+  };
+}
+
+function workBuddyStatusLog(uid: string, timestamp: string, checked: boolean) {
+  const result = { today_checked_in: checked, streak_days: 2 };
+  return [
+    ["[Checkin] refreshStatus start", { accountUid: uid }],
+    ["[Checkin] fetchCheckinStatus start", {}],
+    ["[Checkin] fetchCheckinStatus success", { ...result, today_credit: 100 }],
+    ["[Checkin] refreshStatus -> active", { ...result, uiState: checked ? "claimed" : "pending" }],
+  ]
+    .map((message) => JSON.stringify({ timestamp, scope: "queue-diag", level: "info", message }))
+    .join("\n");
+}
+
+test.each(["local", "remote"])(
+  "%s recovers a revoked WorkBuddy login only before submission and only for the same CN user",
+  async (runner) => {
+    const home = await makeTempDir("wb-revoked-");
+    const dir = path.join(home, "AppData", "Local", "CodeBuddyExtension", "Data", "Public", "auth");
+    await mkdir(dir, { recursive: true });
+    const file = path.join(dir, "Tencent-Cloud.coding-copilot.info");
+    const account = makeAccount({ id: "workbuddy2" });
+    const dayKey = "2027-01-01";
+    const env = {
+      PASEO_ACP_PRESET: "workbuddy",
+      PASEO_ACCOUNT_LOGIN: JSON.stringify({
+        provider: "workbuddy",
+        version: 1,
+        session: buddyLogin("same", "stale"),
+      }),
+    };
+    const calls: string[] = [];
+    let rejected = okJson({}, 401);
+    let rejectClaim = false;
+    const deps = {
+      homedir: () => home,
+      platform: "win32" as const,
+      env: {},
+      now: () => new Date(dayKey + "T04:00:00Z"),
+      httpRequest: async ({ url, headers }: Pick<CheckinHttpRequest, "url" | "headers">) => {
+        const token = headers?.Authorization?.slice(7);
+        if (url.endsWith("get-user-resource-summary")) return okJson({});
+        const claim = url.endsWith("daily-checkin");
+        calls.push([new URL(url).hostname, token, claim ? "claim" : "status"].join(" "));
+        if (token === "stale" && claim === rejectClaim) return rejected;
+        if (claim) return okJson({ code: 0, data: { credit: 100 } });
+        return okJson({
+          code: 0,
+          data: { active: true, today_checked_in: false, daily_credit: 100 },
+        });
+      },
+    };
+    const run = async (mode: "claim" | "inspect" = "claim") => {
+      calls.length = 0;
+      if (runner === "local") {
+        return executeAccountCheckin({
+          account,
+          config: { env },
+          dayKey,
+          mode,
+          timezone: "Asia/Shanghai",
+          deps,
+        });
+      }
+      return (
+        await runRemoteCheckin(
+          { accounts: [account], providers: { [account.id]: { env } }, mode, dayKey },
+          deps,
+        )
+      )[0];
+    };
+
+    for (const other of [
+      buddyLogin("different", "wrong"),
+      buddyLogin("same", "overseas", "www.codebuddy.ai"),
+      {
+        ...buddyLogin("same", "org"),
+        account: { type: "personal", uid: "same", isCurrentOneIdEnterprise: true },
+      },
+      {
+        account: { type: "personal", uid: "same" },
+        auth: { domain: "www.codebuddy.cn", accessToken: "too-old", expiresAt: 1 },
+      },
+      buddyLogin("same", "stale"),
+    ]) {
+      await writeFile(file, JSON.stringify(other));
+      expect(await run()).toMatchObject({ status: "auth_expired" });
+      expect(calls).toEqual(["www.codebuddy.cn stale status"]);
+    }
+    await writeFile(file, JSON.stringify(buddyLogin("same", "fresh", "www.workbuddy.cn")));
+    expect(await run("inspect")).toMatchObject({ status: "pending" });
+    expect(calls).toEqual(["www.codebuddy.cn stale status", "www.workbuddy.cn fresh status"]);
+    const result = await run();
+    expect(result).toMatchObject({
+      status: "claimed",
+      dedupKey: "codebuddy:same",
+      rewardAmount: 100,
+    });
+    expect(calls).toEqual([
+      "www.codebuddy.cn stale status",
+      "www.workbuddy.cn fresh status",
+      "www.workbuddy.cn fresh claim",
+    ]);
+    expect(JSON.stringify(result)).not.toMatch(/stale|fresh|Bearer/);
+    rejected = okJson({ message: "Session expired" }, 403);
+    expect(await run("inspect")).toMatchObject({ status: "pending" });
+    expect(calls).toEqual(["www.codebuddy.cn stale status", "www.workbuddy.cn fresh status"]);
+    rejected = okJson({}, 401);
+    rejectClaim = true;
+    expect(await run()).toMatchObject({ status: "auth_expired" });
+    expect(calls).toEqual(["www.codebuddy.cn stale status", "www.codebuddy.cn stale claim"]);
+    rejected = okJson({ code: 0, data: { today_checked_in: false } });
+    expect(await run()).toMatchObject({ status: "error" });
+    expect(calls).toEqual(["www.codebuddy.cn stale status", "www.codebuddy.cn stale claim"]);
+    rejectClaim = false;
+    for (rejected of [
+      okJson({ code: 1002 }, 401),
+      okJson({ message: "risk control" }, 403),
+      { ...okJson({}, 401), isChallenge: true },
+    ]) {
+      expect(await run()).toMatchObject({ status: "blocked" });
+      expect(calls).toHaveLength(1);
+    }
+    for (rejected of [okJson({}, 500), okJson({}), okJson({ code: 0, data: {} })]) {
+      expect(await run()).toMatchObject({ status: "error" });
+      expect(calls).toHaveLength(1);
+    }
+    rejected = okJson({}, 401);
+    const digest = createHash("sha256")
+      .update(env.PASEO_ACCOUNT_LOGIN)
+      .digest("base64url")
+      .slice(0, 24);
+    const own = path.join(home, ".paseo-provider-accounts", "workbuddy", "account-" + digest);
+    await mkdir(own, { recursive: true });
+    await writeFile(
+      path.join(own, "snapshot.json"),
+      JSON.stringify({ session: buddyLogin("same", "updated") }),
+    );
+    expect(await run()).toMatchObject({ status: "claimed" });
+    expect(calls.slice(1)).toEqual([
+      "www.codebuddy.cn updated status",
+      "www.codebuddy.cn updated claim",
+    ]);
+  },
+);
+
+test("WorkBuddy desktop ignores stale snapshots and only accepts a complete status for today's active UID", async () => {
+  const home = await makeTempDir("wb-status-");
+  const dir = path.join(home, ".workbuddy");
+  await mkdir(path.join(dir, "logs"), { recursive: true });
+  await mkdir(path.join(dir, "auth"));
+  const profile = buddyLogin("active", { $wbEncrypted: true }, "www.workbuddy.cn");
+  profile.account.type = "";
+  await writeFile(path.join(dir, "auth", "workbuddy-desktop.info"), JSON.stringify(profile));
+  await writeFile(
+    path.join(dir, "paseo-auth-snapshot.json"),
+    JSON.stringify({ session: buddyLogin("old", "stale") }),
+  );
+  const file = path.join(dir, "logs", "main.log");
+  const now = () => new Date("2027-01-01T06:00:00Z");
+  const today = "2027-01-01T05:00:00Z";
+  const status = workBuddyStatusLog("active", today, true);
+  const account = { ...makeAccount({ id: "desktop-workbuddy" }), nativeLogin: true };
+  const deps = {
+    homedir: () => home,
+    platform: "win32" as const,
+    now,
+    env: {},
+    httpRequest: vi.fn(),
+    desktopExec: vi.fn(),
+  };
+  const run = async (lines: string) => {
+    await writeFile(file, lines);
+    const payload = { accounts: [account], mode: "inspect" as const, dayKey: "2027-01-01" };
+    return (await runRemoteCheckin(payload, deps))[0];
+  };
+  for (const lines of [
+    workBuddyStatusLog("other", today, true),
+    workBuddyStatusLog("active", "2026-12-31T15:58:00Z", true),
+    workBuddyStatusLog("active", "2027-01-01T15:58:00Z", true),
+    status.split("\n").slice(1).join("\n"),
+    status.split("\n").slice(0, -1).join("\n"),
+    status.replace('"today_checked_in":true', '"today_checked_in":false'),
+    status + "\n" + workBuddyStatusLog("other", today, true),
+    status.replaceAll("queue-diag", "assistant"),
+  ]) {
+    expect(await run(lines)).toMatchObject({
+      status: "auth_expired",
+      dedupKey: "codebuddy:active",
+    });
+  }
+  const receipt = await run("x".repeat(600_000) + "\n" + status);
+  expect(receipt).toMatchObject({
+    status: "already_checked_in",
+    dedupKey: "codebuddy:active",
+    rewardAmount: 100,
+    verified: true,
+  });
+  expect(deps.httpRequest).not.toHaveBeenCalled();
+  expect(deps.desktopExec).not.toHaveBeenCalled();
+});
+
+test.each(["local", "manual", "scheduled"])(
+  "WorkBuddy %s requires a fresh confirmation after a desktop claim",
+  async (runner) => {
+    const home = await makeTempDir("wb-desktop-");
+    const dir = path.join(home, ".workbuddy");
+    await mkdir(path.join(dir, "logs"), { recursive: true });
+    await mkdir(path.join(dir, "auth"));
+    const uid = "private-desktop-uid";
+    const session = buddyLogin(uid, { $wbEncrypted: "encrypted-profile" }, "www.workbuddy.cn");
+    const profile = path.join(dir, "auth", "workbuddy-desktop.info");
+    await writeFile(profile, JSON.stringify(session));
+    const now = () => new Date("2027-01-01T06:00:00Z");
+    const file = path.join(dir, "logs", "main.log");
+    const account = { ...makeAccount({ id: "desktop-workbuddy" }), nativeLogin: true };
+    const dayKey = "2027-01-01";
+    const pending = workBuddyStatusLog(uid, "2027-01-01T05:57:00Z", false);
+    const confirmed = workBuddyStatusLog(uid, "2027-01-01T05:59:59Z", true);
+    await writeFile(file, pending);
+    const desktopExec = vi.fn(async (_exe: string, args: string[]) => {
+      expect(args.at(-1)).toContain(runner === "scheduled" ? "$manual=$false" : "$manual=$true");
+      expect(args.join(" ")).not.toMatch(/private-desktop-uid|encrypted-profile/);
+      await writeFile(file, pending + "\n" + confirmed);
+      return { stdout: "submitted" };
+    });
+    const deps = {
+      homedir: () => home,
+      platform: "win32" as const,
+      env: { SystemRoot: "C:\\Windows" },
+      now,
+      desktopExec,
+      httpRequest: vi.fn(),
+      sleep: vi.fn(),
+    };
+    const run = async (mode: "claim" | "inspect", prior?: AccountCheckinRecord) => {
+      const seed = prior ? { ["codebuddy:" + uid]: prior } : {};
+      if (runner === "local") {
+        return executeAccountCheckin({
+          account,
+          config: {},
+          mode,
+          dayKey,
+          timezone: "Asia/Shanghai",
+          manualClaim: true,
+          deps,
+          completedByDedupKey: new Map(Object.entries(seed)),
+        });
+      }
+      return (
+        await runRemoteCheckin(
+          {
+            accounts: [account],
+            mode,
+            dayKey,
+            completedByDedupKey: seed,
+            ...(runner === "scheduled" ? { scheduledBy: "source" } : { manualFleet: true }),
+          },
+          deps,
+        )
+      )[0]!;
+    };
+    expect(await run("inspect")).toMatchObject({ status: "pending" });
+    expect(desktopExec).not.toHaveBeenCalled();
+    expect(await run("claim")).toMatchObject({
+      status: "claimed",
+      verified: true,
+      rewardAmount: 100,
+      dedupKey: "codebuddy:" + uid,
+    });
+    expect(await run("claim")).toMatchObject({ status: "already_checked_in" });
+    expect(desktopExec).toHaveBeenCalledOnce();
+    await writeFile(file, pending);
+    desktopExec.mockResolvedValueOnce({ stdout: "unavailable" });
+    expect(await run("claim")).toMatchObject({ status: "auth_expired" });
+    desktopExec.mockRejectedValueOnce(new Error("no private desktop path in errors"));
+    const unknown = await run("claim");
+    expect(unknown).toMatchObject({ status: "error", awaitingConfirmation: true });
+    expect(unknown.message).not.toContain("private desktop path");
+    expect(unknown.rewardAmount).toBeUndefined();
+    expect(await run("claim", unknown)).toMatchObject({
+      status: "error",
+      awaitingConfirmation: true,
+    });
+    expect(desktopExec).toHaveBeenCalledTimes(3);
+    desktopExec.mockResolvedValueOnce({ stdout: "refresh" });
+    const later = { ...unknown, checkedAt: "2027-01-01T05:54:00Z" };
+    expect(await run("claim", later)).toMatchObject({
+      status: "error",
+      awaitingConfirmation: true,
+    });
+    expect(desktopExec.mock.calls.at(-1)?.[1].at(-1)).toContain("$refreshOnly=$true");
+    await writeFile(file, confirmed);
+    expect(await run("inspect", unknown)).toMatchObject({
+      status: "already_checked_in",
+      verified: true,
+    });
+    expect(deps.httpRequest).not.toHaveBeenCalled();
+  },
+);

@@ -1035,6 +1035,7 @@
     "running": "Check-in is running. Check the results shortly.",
     "awaitingConfirmation": "Submitted, awaiting confirmation",
     "busy": "Service busy",
+    "renewCodeBuddy": "Sign in to CodeBuddy CLI on this host with the same personal account using /login, then retry. For a copied login you can also sign in again at the source and resend the account.",
     "loginWorkBuddy": "WorkBuddy protects its desktop login. Sign in to the standalone CodeBuddy CLI on this PC with the same account, then retry.",
     "miniMaxRetry": "Retry checks today’s status and submits only if the reward is available.",
     "miniMaxRetryAfter": "You can retry manually after {{time}}.",

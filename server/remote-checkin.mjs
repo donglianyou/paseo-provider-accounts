@@ -4,11 +4,23 @@ import { createConnection } from "node:net";
 import { execFile } from "node:child_process";
 import { createDecipheriv, createHash, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rmdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  open,
+  rmdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { setTimeout as waitForReceipt } from "node:timers/promises";
 
 const execFileAsync = promisify(execFile);
 
@@ -17,15 +29,14 @@ const RELAY_CHECKIN_USER_ENV = "PASEO_RELAY_CHECKIN_USER";
 const RELAY_CHECKIN_PATH_ENV = "PASEO_RELAY_CHECKIN_PATH";
 const ONE_API_QUOTA_PER_USD = quotaUnitsPerUsd;
 
-const CODEBUDDY_ORIGIN = vendorEndpoints.codebuddy.origin;
-const CODEBUDDY_ACCEPTED_DOMAINS = new Set([
-  new URL(vendorEndpoints.codebuddy.origin).hostname,
-  vendorEndpoints.codebuddy.origin,
-  vendorEndpoints.codebuddy.origin + "/",
-  new URL(vendorEndpoints.codebuddy.workbuddy).hostname,
-  vendorEndpoints.codebuddy.workbuddy,
-  vendorEndpoints.codebuddy.workbuddy + "/",
-]);
+// Only send a login to its issuing CN service. Never build an endpoint from
+// profile data or use a WorkBuddy desktop login against the CLI origin.
+const BUDDY_ORIGINS = new Map();
+for (const origin of [vendorEndpoints.codebuddy.origin, vendorEndpoints.codebuddy.workbuddy]) {
+  for (const domain of [new URL(origin).hostname, origin, origin + "/"]) {
+    BUDDY_ORIGINS.set(domain, origin);
+  }
+}
 const CODEBUDDY_RISK_PATTERN = /risk|device|turing|风控|设备|风险/i;
 
 const QODER_ALREADY_PATTERN = /already\s*(?:claimed|checked|signed|completed)|已领取|已签到|重复领取/i;
@@ -543,7 +554,7 @@ function getCodeBuddyDesktopAuthDir(homeDir, platform, procEnv) {
 function desktopWorkBuddyLogin(session) {
   if (
     session?.account?.type === "" &&
-    session.auth?.domain === new URL(vendorEndpoints.codebuddy.workbuddy).hostname &&
+    BUDDY_ORIGINS.get(session.auth?.domain) === vendorEndpoints.codebuddy.workbuddy &&
     workBuddyUid(session)
   ) {
     return { ...session, account: { ...session.account, type: "personal" } };
@@ -592,8 +603,8 @@ async function desktopBuddySession(dir, authDir, isWorkBuddy, now) {
 }
 
 function workBuddyUid(session) {
-  const account = asRow(session.account);
-  if (!CODEBUDDY_ACCEPTED_DOMAINS.has(asString(session.auth?.domain))) return;
+  const account = asRow(session?.account);
+  if (!BUDDY_ORIGINS.has(asString(session?.auth?.domain))) return;
   if (
     account.enterpriseId ||
     account.enterprise_id ||
@@ -620,7 +631,7 @@ export function encryptedWorkBuddyReceipt(ctx, session) {
   );
 }
 
-export async function resolveCodeBuddySession(ctx, env) {
+function buddyProfile(ctx, env) {
   const homeDir = ctx.deps?.homedir ? ctx.deps.homedir() : os.homedir();
   const idLower = String(ctx.account.id || "").toLowerCase();
   const isWorkBuddy =
@@ -631,24 +642,41 @@ export async function resolveCodeBuddySession(ctx, env) {
   const configuredDir = env.CODEBUDDY_CONFIG_DIR || ctx.account.isolatedDir || defaultDir;
   const dir = path.resolve(expandHomeWithBase(configuredDir, homeDir));
 
+  const managed =
+    path.dirname(dir) === path.join(homeDir, ".paseo-provider-accounts", "workbuddy") &&
+    /^account-[\w-]{24}$/.test(path.basename(dir));
   const snapshotPath = env.CODEBUDDY_AUTH_SNAPSHOT_PATH
     ? expandHomeWithBase(env.CODEBUDDY_AUTH_SNAPSHOT_PATH, homeDir)
-    : path.join(dir, "paseo-auth-snapshot.json");
+    : path.join(dir, managed ? "snapshot.json" : "paseo-auth-snapshot.json");
+  return { homeDir, dir, defaultDir, snapshotPath, isWorkBuddy };
+}
+
+function buddyLogin(data) {
+  const session = data?.session ?? data;
+  return hasPlainCodeBuddyToken(session) ? session : null;
+}
+
+export async function resolveCodeBuddySession(ctx, env) {
+  const { homeDir, dir, defaultDir, snapshotPath, isWorkBuddy } = buddyProfile(ctx, env);
+  // A native probe represents the signed-in desktop even if a previous
+  // deployment left a snapshot for another user under ~/.workbuddy.
+  if (
+    ctx.account.id === "desktop-workbuddy" &&
+    !Object.hasOwn(env, "PASEO_ACCOUNT_LOGIN") &&
+    dir === defaultDir &&
+    !env.CODEBUDDY_AUTH_SNAPSHOT_PATH
+  ) {
+    const active = await defaultBuddySession(homeDir, dir, true, ctx.deps);
+    if (active) return active;
+  }
   // A copied WorkBuddy launcher uses its own login, never a different desktop user.
   const copied = env.PASEO_ACP_PRESET === "workbuddy" && Object.hasOwn(env, "PASEO_ACCOUNT_LOGIN");
-  const snapshot = copied ? null : await readJsonFile(snapshotPath);
-  if (snapshot) {
-    const nested = asRow(snapshot.session);
-    if (hasPlainCodeBuddyToken(nested)) return nested;
-    if (hasPlainCodeBuddyToken(snapshot)) return snapshot;
-  }
-
+  const snapshot = copied ? null : buddyLogin(await readJsonFile(snapshotPath));
+  if (snapshot) return snapshot;
   const portable = decodePortableLoginPayload(env.PASEO_ACCOUNT_LOGIN);
-  if (portable) {
-    const nested = asRow(portable.session);
-    if (hasPlainCodeBuddyToken(nested)) return nested;
-    if (hasPlainCodeBuddyToken(portable)) return portable;
-  }
+  if (copied && portable?.provider && portable.provider !== "workbuddy") return null;
+  const login = buddyLogin(portable);
+  if (login) return login;
 
   if (copied || env.CODEBUDDY_AUTH_SNAPSHOT_PATH) return null;
   if (dir !== defaultDir) return isWorkBuddy ? isolatedWorkBuddySession(dir) : null;
@@ -670,6 +698,57 @@ function defaultBuddySession(homeDir, dir, isWorkBuddy, deps) {
     deps?.env ?? process.env,
   );
   return desktopBuddySession(dir, authDir, isWorkBuddy, deps?.now?.().getTime() ?? Date.now());
+}
+
+// A previously valid copy can be revoked before expiresAt. Re-read only
+// this login's files and the host's current personal logins, never siblings.
+// This is a read-only recovery: no login is copied back or sent to a peer.
+async function matchingBuddyLogins(ctx, env, session) {
+  const uid = workBuddyUid(session);
+  if (!uid || session.account.type !== "personal") return [];
+  const { homeDir, dir, defaultDir, snapshotPath } = buddyProfile(ctx, env);
+  const candidates = [];
+  if (env.PASEO_ACP_PRESET === "workbuddy" && env.PASEO_ACCOUNT_LOGIN) {
+    const id = createHash("sha256")
+      .update(env.PASEO_ACCOUNT_LOGIN)
+      .digest("base64url")
+      .slice(0, 24);
+    const file = path.join(
+      homeDir,
+      ".paseo-provider-accounts",
+      "workbuddy",
+      "account-" + id,
+      "snapshot.json",
+    );
+    candidates.push(buddyLogin(await readJsonFile(file)));
+  } else {
+    candidates.push(buddyLogin(await readJsonFile(snapshotPath)));
+  }
+
+  if (dir !== defaultDir || env.CODEBUDDY_AUTH_SNAPSHOT_PATH) {
+    // An explicitly isolated profile may only renew from its own files.
+    candidates.push(await isolatedWorkBuddySession(dir));
+  } else {
+    const authDir = getCodeBuddyDesktopAuthDir(
+      homeDir,
+      ctx.deps?.platform ?? process.platform,
+      ctx.deps?.env ?? process.env,
+    );
+    candidates.push(
+      await readJsonFile(path.join(authDir, "Tencent-Cloud.coding-copilot.info")),
+      await isolatedWorkBuddySession(path.join(homeDir, ".workbuddy")),
+      desktopWorkBuddyLogin(await readJsonFile(path.join(authDir, "workbuddy-desktop.info"))),
+    );
+  }
+  const seen = new Set([asString(session.auth.accessToken)]);
+  const now = ctx.deps?.now?.().getTime() ?? Date.now();
+  return candidates.filter((candidate) => {
+    if (!usableBuddyToken(candidate, now) || candidate.account?.type !== "personal") return false;
+    const token = asString(candidate.auth.accessToken);
+    if (uid !== workBuddyUid(candidate) || seen.has(token)) return false;
+    seen.add(token);
+    return true;
+  });
 }
 
 export function nativeLoginPaused(account, disabledIds) {
@@ -716,11 +795,11 @@ export async function hasNativeCheckinLogin(account, deps, providers = {}) {
   return false;
 }
 
-async function fetchCodeBuddyCreditsBalance(ctx, accessToken, route) {
-  const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
+async function fetchCodeBuddyCreditsBalance(ctx, accessToken, route, origin) {
+  const httpRequest = ctx.buddyTransport ?? ctx.deps?.httpRequest ?? checkinHttpRequest;
   try {
     const res = await httpRequest({
-      url: `${CODEBUDDY_ORIGIN}/billing/meter/get-user-resource-summary`,
+      url: `${origin}/billing/meter/get-user-resource-summary`,
       method: "POST",
       headers: { Authorization: `Bearer ${accessToken}` },
       body: {},
@@ -746,19 +825,26 @@ async function fetchCodeBuddyCreditsBalance(ctx, accessToken, route) {
   }
 }
 
-async function postCodeBuddyWithFallback(ctx, accessToken, route, primaryPath, fallbackPath) {
-  const httpRequest = ctx.deps?.httpRequest ?? checkinHttpRequest;
+async function postCodeBuddyWithFallback(
+  ctx,
+  accessToken,
+  route,
+  origin,
+  primaryPath,
+  fallbackPath,
+) {
+  const httpRequest = ctx.buddyTransport ?? ctx.deps?.httpRequest ?? checkinHttpRequest;
   const headers = { Authorization: `Bearer ${accessToken}` };
   const primaryRes = await httpRequest({
-    url: `${CODEBUDDY_ORIGIN}${primaryPath}`,
+    url: `${origin}${primaryPath}`,
     method: "POST",
     headers,
     body: {},
     route,
   });
-  if (primaryRes.status !== 404) return primaryRes;
+  if (primaryRes.status !== 404 || primaryRes.isChallenge) return primaryRes;
   return httpRequest({
-    url: `${CODEBUDDY_ORIGIN}${fallbackPath}`,
+    url: `${origin}${fallbackPath}`,
     method: "POST",
     headers,
     body: {},
@@ -766,7 +852,322 @@ async function postCodeBuddyWithFallback(ctx, accessToken, route, primaryPath, f
   });
 }
 
-async function executeCodeBuddy(ctx, env) {
+// WorkBuddy encrypts the Windows login. Its own status refresh is still
+// observable without exporting credentials. A refresh is a sequence, not a
+// standalone "claimed" string: bind the reply to the initiating UID, the
+// active profile, today's date and the final UI state.
+async function workBuddyLogTail(homeDir) {
+  const log = await open(path.join(homeDir, ".workbuddy", "logs", "main.log"), "r");
+  try {
+    const { size } = await log.stat();
+    const buffer = Buffer.alloc(Math.min(size, 512 * 1024));
+    const { bytesRead } = await log.read(buffer, 0, buffer.length, size - buffer.length);
+    return buffer.toString("utf8", 0, bytesRead).split("\n");
+  } finally {
+    await log.close();
+  }
+}
+
+function workBuddyLogEvent(line) {
+  if (!line.includes("[Checkin]") || line.length > 8192) return;
+  try {
+    const entry = JSON.parse(line);
+    if (entry?.scope === "queue-diag" && entry.level === "info" && Array.isArray(entry.message))
+      return entry;
+  } catch {
+    // The first and last lines may be partial during rotation.
+  }
+}
+
+function lastWorkBuddyRefresh(lines, uid) {
+  let started;
+  let reply;
+  let confirmed;
+  for (const line of lines) {
+    const entry = workBuddyLogEvent(line);
+    if (!entry) continue;
+    const [event, data] = entry.message;
+    const time = Date.parse(entry.timestamp);
+    if (event === "[Checkin] refreshStatus start") {
+      started = data?.accountUid === uid ? time : undefined;
+      reply = undefined;
+      confirmed = undefined;
+    } else if (event === "[Checkin] fetchCheckinStatus success" && time >= started) {
+      reply = { data, time };
+    } else if (event === "[Checkin] refreshStatus -> active") {
+      if (
+        time >= reply?.time &&
+        time - started < 60_000 &&
+        typeof data?.today_checked_in === "boolean" &&
+        data.today_checked_in === reply.data?.today_checked_in &&
+        (data.uiState === "claimed") === data.today_checked_in
+      ) {
+        confirmed = { ...reply.data, started, time };
+      }
+      started = undefined;
+      reply = undefined;
+    }
+  }
+  return confirmed;
+}
+
+function todaysBuddyRefresh(ctx, refresh) {
+  const now = ctx.deps?.now?.() ?? new Date();
+  return (
+    refresh &&
+    refresh.time <= now.getTime() &&
+    formatDayKey(new Date(refresh.started), ctx.timezone) === ctx.dayKey &&
+    formatDayKey(new Date(refresh.time), ctx.timezone) === ctx.dayKey &&
+    formatDayKey(new Date(refresh.started), "Asia/Shanghai") === formatDayKey(now, "Asia/Shanghai")
+  );
+}
+
+async function workBuddyRefresh(ctx, uid) {
+  if (!uid || (ctx.deps?.platform ?? process.platform) !== "win32") return;
+  const { homeDir, dir, defaultDir } = buddyProfile(ctx, asStringRecord(ctx.config?.env));
+  if (dir !== defaultDir || ctx.config?.env?.CODEBUDDY_AUTH_SNAPSHOT_PATH) return;
+  try {
+    const lines = await workBuddyLogTail(homeDir);
+    const refresh = lastWorkBuddyRefresh(lines, uid);
+    if (!todaysBuddyRefresh(ctx, refresh)) return;
+    const profile = await isolatedWorkBuddySession(path.join(homeDir, ".workbuddy"));
+    if (workBuddyUid(profile) === uid && profile.account.type === "personal") return refresh;
+  } catch {
+    // Logging may be disabled, rotated or temporarily locked by the app.
+  }
+}
+
+function workBuddyReceipt(ctx, uid, refresh, status = "already_checked_in") {
+  const amount = asNumber(refresh.today_credit);
+  return makeRecord(ctx, "codebuddy", status, {
+    dedupKey: "codebuddy:" + uid,
+    verified: true,
+    ...(amount > 0 ? { rewardAmount: amount, rewardUnit: "credits" } : {}),
+    streakDays: asNonNegativeInt(refresh.streak_days),
+    message: "WorkBuddy confirmed today's check-in.",
+  });
+}
+
+function pendingBuddyClaim(ctx, key) {
+  const last = ctx.completedByDedupKey?.get(key);
+  if (last?.dayKey !== ctx.dayKey || !last.awaitingConfirmation) return;
+  return waitingForWorkBuddy(ctx, key, last.checkedAt);
+}
+
+function waitingForWorkBuddy(ctx, key, submittedAt) {
+  const record = makeRecord(ctx, "codebuddy", "error", {
+    dedupKey: key,
+    message: "Waiting for WorkBuddy to confirm the check-in. Refresh the account panel.",
+  });
+  return {
+    ...record,
+    ...(submittedAt ? { checkedAt: submittedAt } : {}),
+    awaitingConfirmation: true,
+  };
+}
+
+async function canUseWorkBuddyWindow(ctx, uid) {
+  if (
+    !uid ||
+    (ctx.deps?.platform ?? process.platform) !== "win32" ||
+    (ctx.deps?.httpRequest && !ctx.deps.desktopExec)
+  )
+    return false;
+  const env = asStringRecord(ctx.config?.env);
+  const { homeDir, dir, defaultDir, isWorkBuddy } = buddyProfile(ctx, env);
+  if (
+    !isWorkBuddy ||
+    dir !== defaultDir ||
+    env.CODEBUDDY_AUTH_SNAPSHOT_PATH ||
+    env.PASEO_ACCOUNT_LOGIN
+  ) {
+    return false;
+  }
+  const profile = await isolatedWorkBuddySession(path.join(homeDir, ".workbuddy"));
+  return workBuddyUid(profile) === uid && profile.account.type === "personal";
+}
+
+async function requestWorkBuddyCheckin(ctx, uid, refreshOnly) {
+  const { workBuddyPanel } = await import("./workbuddy-desktop.mjs");
+  const now = ctx.deps?.now?.() ?? new Date();
+  if (formatDayKey(now, ctx.timezone) !== ctx.dayKey) return "unavailable";
+  const digest = createHash("sha256").update(uid).digest("base64");
+  const script = workBuddyPanel(
+    digest,
+    formatDayKey(now, "Asia/Shanghai"),
+    ctx.manualClaim,
+    refreshOnly,
+  );
+  const run = ctx.deps?.desktopExec ?? execFileAsync;
+  const env = ctx.deps?.env ?? process.env;
+  try {
+    const { stdout } = await run(
+      desktopPowerShell(env),
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+      { windowsHide: true, timeout: 22_000 },
+    );
+    const outcome = stdout.trim();
+    return outcome === "refresh" || outcome === "unavailable" ? outcome : "submitted";
+  } catch {
+    // A timeout does not tell us whether the action already ran. Never
+    // include PowerShell arguments, file paths or profile fields in errors.
+    return "submitted";
+  }
+}
+
+function dueForBuddyRefresh(ctx, waiting) {
+  const now = ctx.deps?.now?.().getTime() ?? Date.now();
+  return now - Date.parse(waiting.checkedAt) >= checkinSchedule.confirmationMinutes * 60_000;
+}
+
+async function recoverWorkBuddyDesktop(ctx, session, failure) {
+  const uid = workBuddyUid(session);
+  const refresh = await workBuddyRefresh(ctx, uid);
+  if (refresh?.today_checked_in) return workBuddyReceipt(ctx, uid, refresh);
+  const waiting = pendingBuddyClaim(ctx, failure.dedupKey);
+  if (!(await canUseWorkBuddyWindow(ctx, uid))) return waiting ?? failure;
+  if (ctx.mode === "inspect") {
+    if (waiting) return waiting;
+    return refresh
+      ? makeRecord(ctx, "codebuddy", "pending", { dedupKey: failure.dedupKey })
+      : failure;
+  }
+
+  // An unacknowledged submission permits a later refresh, never another click.
+  if (waiting && !dueForBuddyRefresh(ctx, waiting)) return waiting;
+  const outcome = await requestWorkBuddyCheckin(ctx, uid, Boolean(waiting));
+  const submitted = !waiting && outcome === "submitted";
+  const receipt = await confirmWorkBuddyDesktop(ctx, uid, refresh, submitted);
+  if (receipt) return receipt;
+  if (waiting) return waiting;
+  return submitted ? waitingForWorkBuddy(ctx, failure.dedupKey) : failure;
+}
+
+async function confirmWorkBuddyDesktop(ctx, uid, refresh, submitted) {
+  for (let attempt = 0; attempt < (submitted ? 5 : 1); attempt++) {
+    if (attempt) await (ctx.deps?.sleep ?? waitForReceipt)(600);
+    const current = await workBuddyRefresh(ctx, uid);
+    if (current?.today_checked_in) {
+      return workBuddyReceipt(
+        ctx,
+        uid,
+        current,
+        submitted && refresh ? "claimed" : "already_checked_in",
+      );
+    }
+  }
+}
+
+export const supportsWorkBuddySessionRecovery = true;
+
+function buddyExpired(ctx, dedupKey) {
+  return makeRecord(ctx, "codebuddy", "auth_expired", {
+    dedupKey,
+    message:
+      "CodeBuddy session expired. Sign in to CodeBuddy CLI on this host with the same personal account, then retry.",
+  });
+}
+
+function buddyReward(data, amount) {
+  const reward = asNumber(amount);
+  return {
+    ...(reward !== undefined ? { rewardAmount: reward, rewardUnit: "credits" } : {}),
+    streakDays: asNonNegativeInt(data.streak_days),
+  };
+}
+
+function buddyResponse(res) {
+  const body = asRow(res.body);
+  const data = asRow(body.data);
+  const code = asNumber(body.code);
+  const message =
+    asString(body.message) || asString(body.msg) || asString(data.message) || asString(data.msg);
+  const ok = body === res.body && res.status >= 200 && res.status < 300;
+  return { ok, code, body, data, message, denied: buddyDenied(res, code, message) };
+}
+
+function buddyDenied(res, code, message = "") {
+  if (res.isChallenge || code === 1002 || CODEBUDDY_RISK_PATTERN.test(message)) return "blocked";
+  if (
+    res.status === 401 ||
+    code === 401 ||
+    RELAY_AUTH_EXPIRED_PATTERN.test(message) ||
+    /session (?:has )?expired|登录(?:状态|态)?(?:已)?失效/i.test(message)
+  )
+    return "expired";
+  if (res.status === 403 || code === 403) return "blocked";
+}
+
+function buddyResult(ctx, fields, reply, previous = {}) {
+  const { code, data, message, denied } = reply;
+  if (denied === "blocked") {
+    return makeRecord(ctx, "codebuddy", "blocked", {
+      ...fields,
+      message: "Check-in denied by server policy or verification challenge.",
+    });
+  }
+  if (code === 1003) {
+    return makeRecord(ctx, "codebuddy", "no_campaign", {
+      ...fields,
+      message: message ?? "No active check-in campaign.",
+    });
+  }
+  if (reply.ok && (code === 1001 || (!code && data.today_checked_in === true))) {
+    const reward =
+      data.today_credit ??
+      data.daily_credit ??
+      data.credit ??
+      previous.today_credit ??
+      previous.daily_credit;
+    return makeRecord(ctx, "codebuddy", "already_checked_in", {
+      ...fields,
+      ...buddyReward({ ...previous, ...data }, reward),
+      message: "Already checked in today.",
+    });
+  }
+  if (!reply.ok || code) {
+    return makeRecord(ctx, "codebuddy", "error", {
+      ...fields,
+      message: message ?? "Could not confirm the check-in status.",
+    });
+  }
+}
+
+function buddyKey(session) {
+  const uid =
+    asString(session.account?.uid) || asString(session.auth?.uid) || asString(session.user?.uid);
+  return "codebuddy:" + (uid || sha256Short(session.auth.accessToken));
+}
+
+function buddyUnsupported(ctx, session) {
+  const account = asRow(session.account);
+  const unsupported = (message) => makeRecord(ctx, "codebuddy", "unsupported", { message });
+  if (!hasPlainCodeBuddyToken(session)) {
+    return unsupported("CodeBuddy / WorkBuddy OAuth access token is missing.");
+  }
+  if (!BUDDY_ORIGINS.has(asString(session.auth.domain))) {
+    return unsupported(
+      "Daily check-in is only supported for CodeBuddy CN / WorkBuddy CN accounts.",
+    );
+  }
+  if (
+    account.type !== "personal" ||
+    account.enterpriseId ||
+    account.enterprise_id ||
+    account.isCurrentOneIdEnterprise ||
+    (account.accountType && account.accountType !== "personal")
+  ) {
+    return unsupported("Daily check-in is only supported for personal accounts.");
+  }
+}
+
+export async function executeCodeBuddy(
+  ctx,
+  env,
+  route = resolveRoute(ctx.account, env),
+  transport,
+) {
+  if (transport) ctx = { ...ctx, buddyTransport: transport };
   if (
     asString(env.CODEBUDDY_BASE_URL) ||
     asString(env.CODEBUDDY_API_KEY) ||
@@ -778,245 +1179,116 @@ async function executeCodeBuddy(ctx, env) {
       message: "Daily check-in requires a personal CodeBuddy CN / WorkBuddy OAuth session.",
     });
   }
-
   const session = await resolveCodeBuddySession(ctx, env);
   if (!session) {
     return makeRecord(ctx, "codebuddy", "unsupported", {
       message: "No CodeBuddy / WorkBuddy OAuth session found.",
     });
   }
-
-  const auth = asRow(session.auth);
-  const selectedAccount = asRow(session.account);
-  const user = asRow(session.user);
-  const accessToken = asString(auth.accessToken);
   const protectedReceipt = encryptedWorkBuddyReceipt(ctx, session);
-  if (protectedReceipt) return protectedReceipt;
-  if (!accessToken) {
-    return makeRecord(ctx, "codebuddy", "unsupported", {
-      message: "CodeBuddy / WorkBuddy OAuth access token is missing.",
-    });
+  if (protectedReceipt) {
+    return protectedReceipt.status === "auth_expired"
+      ? recoverWorkBuddyDesktop(ctx, session, protectedReceipt)
+      : protectedReceipt;
   }
-  const domain = asString(auth.domain);
-  if (!domain || !CODEBUDDY_ACCEPTED_DOMAINS.has(domain)) {
-    return makeRecord(ctx, "codebuddy", "unsupported", {
-      message: "Daily check-in is only supported for CodeBuddy CN / WorkBuddy CN accounts.",
-    });
-  }
-  const enterpriseId = asString(selectedAccount.enterpriseId) || asString(selectedAccount.enterprise_id);
-  if (asString(selectedAccount.type) !== "personal" || enterpriseId) {
-    return makeRecord(ctx, "codebuddy", "unsupported", {
-      message: "Daily check-in is only supported for personal accounts.",
-    });
-  }
-
-  const uid = asString(selectedAccount.uid) || asString(auth.uid) || asString(user.uid);
-  const dedupKey = `codebuddy:${uid || sha256Short(accessToken)}`;
-  const reused = reuseDedupRecord(ctx, "codebuddy", dedupKey);
+  const unsupported = buddyUnsupported(ctx, session);
+  if (unsupported) return unsupported;
+  const key = buddyKey(session);
+  const reused = reuseDedupRecord(ctx, "codebuddy", key);
   if (reused) return reused;
 
-  const route = resolveRoute(ctx.account, env);
-  const inspectOnly = ctx.mode === "inspect";
-  const extractMsg = (body, data, rawText) =>
-    asString(body.message) || asString(body.msg) || asString(data.message) || asString(data.msg) || asString(rawText);
+  // Only a rejected status query may select another login. Never replay
+  // a submitted claim or retry a challenge, outage or permission denial.
+  const first = await checkBuddySession(ctx, session, route, key);
+  if (first) return first;
+  for (const candidate of await matchingBuddyLogins(ctx, env, session)) {
+    const result = await checkBuddySession(ctx, candidate, route, key);
+    if (result) return result;
+  }
+  return recoverWorkBuddyDesktop(ctx, session, buddyExpired(ctx, key));
+}
 
-  try {
-    const [statusRes, balanceBefore] = await Promise.all([
-      postCodeBuddyWithFallback(
-        ctx,
-        accessToken,
-        route,
-        "/v2/billing/meter/checkin-activity-status",
-        "/billing/meter/checkin-activity-status",
-      ),
-      fetchCodeBuddyCreditsBalance(ctx, accessToken, route),
-    ]);
-    const balanceSameFields =
-      balanceBefore !== undefined ? { balanceBefore, balanceAfter: balanceBefore, balanceUnit: "credits" } : {};
-
-    if (statusRes.isChallenge) {
-      return makeRecord(ctx, "codebuddy", "blocked", {
-        dedupKey,
-        ...balanceSameFields,
-        message: "Check-in blocked by anti-bot challenge.",
-      });
-    }
-    if (statusRes.status === 401 || statusRes.status === 403) {
-      return makeRecord(ctx, "codebuddy", "auth_expired", {
-        dedupKey,
-        message: "CodeBuddy session expired. Please sign in again.",
-      });
-    }
-
-    const statusHasJson =
-      statusRes.body !== null && typeof statusRes.body === "object" && !Array.isArray(statusRes.body);
-    const statusBody = asRow(statusRes.body);
-    const statusData = asRow(statusBody.data);
-    const statusCode = asNumber(statusBody.code);
-    const statusMsg = extractMsg(statusBody, statusData, statusRes.rawText);
-
-    if (!statusHasJson || statusRes.status < 200 || statusRes.status >= 300) {
-      return makeRecord(ctx, "codebuddy", "error", {
-        dedupKey,
-        ...balanceSameFields,
-        message: sanitizeMessage(statusMsg) ?? `Status check failed (HTTP ${statusRes.status}).`,
-      });
-    }
-
-    if (statusCode === 0 || statusCode === undefined) {
-      if (statusData.active === false) {
-        return makeRecord(ctx, "codebuddy", "no_campaign", {
-          dedupKey,
-          ...balanceSameFields,
-          message: "No active check-in campaign.",
-        });
-      }
-      if (statusData.today_checked_in === true) {
-        const rewardAmount = asNumber(statusData.today_credit ?? statusData.daily_credit ?? statusData.credit);
-        const streakDays = asNonNegativeInt(statusData.streak_days);
-        return makeRecord(ctx, "codebuddy", "already_checked_in", {
-          dedupKey,
-          ...balanceSameFields,
-          ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
-          ...(streakDays !== undefined ? { streakDays } : {}),
-          message: "Already checked in today.",
-        });
-      }
-      if (inspectOnly) {
-        const rewardAmount = asNumber(statusData.daily_credit ?? statusData.today_credit);
-        const streakDays = asNonNegativeInt(statusData.streak_days);
-        return makeRecord(ctx, "codebuddy", "pending", {
-          dedupKey,
-          ...balanceSameFields,
-          ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
-          ...(streakDays !== undefined ? { streakDays } : {}),
-          message: "Ready to claim today's check-in.",
-        });
-      }
-    } else if (statusCode === 1003) {
-      return makeRecord(ctx, "codebuddy", "no_campaign", {
-        dedupKey,
-        ...balanceSameFields,
-        message: statusMsg ?? "No active check-in campaign.",
-      });
-    } else if (statusCode === 1002 || (statusMsg && CODEBUDDY_RISK_PATTERN.test(statusMsg))) {
-      return makeRecord(ctx, "codebuddy", "blocked", {
-        dedupKey,
-        ...balanceSameFields,
-        message: statusMsg ?? "Check-in blocked by risk control.",
-      });
-    } else if (statusCode === 1001) {
-      return makeRecord(ctx, "codebuddy", "already_checked_in", {
-        dedupKey,
-        ...balanceSameFields,
-        message: statusMsg ?? "Already checked in today.",
-      });
-    } else {
-      return makeRecord(ctx, "codebuddy", "error", {
-        dedupKey,
-        ...balanceSameFields,
-        message: statusMsg ?? `Unexpected status code (${statusCode}).`,
-      });
-    }
-
-    const claimRes = await postCodeBuddyWithFallback(
+async function checkBuddySession(ctx, session, route, dedupKey) {
+  const token = asString(session.auth.accessToken);
+  const origin = BUDDY_ORIGINS.get(asString(session.auth.domain));
+  const balance = () => fetchCodeBuddyCreditsBalance(ctx, token, route, origin);
+  const post = (action) =>
+    postCodeBuddyWithFallback(
       ctx,
-      accessToken,
+      token,
       route,
-      "/v2/billing/meter/daily-checkin",
-      "/billing/meter/daily-checkin",
+      origin,
+      "/v2/billing/meter/" + action,
+      "/billing/meter/" + action,
     );
-    if (claimRes.isChallenge) {
-      return makeRecord(ctx, "codebuddy", "blocked", {
-        dedupKey,
-        ...balanceSameFields,
-        message: "Check-in blocked by anti-bot challenge.",
-      });
-    }
-    if (claimRes.status === 401 || claimRes.status === 403) {
-      return makeRecord(ctx, "codebuddy", "auth_expired", {
-        dedupKey,
-        message: "CodeBuddy session expired. Please sign in again.",
-      });
-    }
-
-    const claimHasJson =
-      claimRes.body !== null && typeof claimRes.body === "object" && !Array.isArray(claimRes.body);
-    const claimBody = asRow(claimRes.body);
-    const claimData = asRow(claimBody.data);
-    const claimCode = asNumber(claimBody.code);
-    const claimMsg = extractMsg(claimBody, claimData, claimRes.rawText);
-
-    if (claimCode === 1001) {
-      const rewardAmount = asNumber(
-        claimData.credit ?? claimData.today_credit ?? statusData.today_credit ?? statusData.daily_credit,
-      );
-      const streakDays = asNonNegativeInt(claimData.streak_days ?? statusData.streak_days);
-      return makeRecord(ctx, "codebuddy", "already_checked_in", {
-        dedupKey,
-        ...balanceSameFields,
-        ...(rewardAmount !== undefined ? { rewardAmount, rewardUnit: "credits" } : {}),
-        ...(streakDays !== undefined ? { streakDays } : {}),
-        message: claimMsg ?? "Already checked in today.",
-      });
-    }
-    if (claimCode === 1002 || (claimMsg && CODEBUDDY_RISK_PATTERN.test(claimMsg))) {
-      return makeRecord(ctx, "codebuddy", "blocked", {
-        dedupKey,
-        ...balanceSameFields,
-        message: claimMsg ?? "Check-in blocked by risk control.",
-      });
-    }
-    if (claimCode === 1003) {
+  try {
+    const [response, before] = await Promise.all([post("checkin-activity-status"), balance()]);
+    const fields =
+      before === undefined
+        ? { dedupKey }
+        : { dedupKey, balanceBefore: before, balanceAfter: before, balanceUnit: "credits" };
+    const status = buddyResponse(response);
+    if (status.denied === "expired") return null;
+    const result = buddyResult(ctx, fields, status);
+    if (result) return result;
+    const { data } = status;
+    if (data.active === false) {
       return makeRecord(ctx, "codebuddy", "no_campaign", {
-        dedupKey,
-        ...balanceSameFields,
-        message: claimMsg ?? "No active check-in campaign.",
+        ...fields,
+        message: "No active check-in campaign.",
       });
     }
-
-    if (
-      claimHasJson &&
-      claimRes.status >= 200 &&
-      claimRes.status < 300 &&
-      (claimCode === 0 || claimCode === undefined)
-    ) {
-      const balanceAfter = await readBalanceAfterClaim(
-        () => fetchCodeBuddyCreditsBalance(ctx, accessToken, route),
-        balanceBefore,
-        ctx.deps,
-      );
-      const rawReward = asNumber(claimData.credit ?? claimData.today_credit ?? claimBody.credit);
-      const derivedReward =
-        rawReward ??
-        (balanceBefore !== undefined && balanceAfter !== undefined && balanceAfter > balanceBefore
-          ? roundBalance(balanceAfter - balanceBefore, 2)
-          : undefined);
-      const streakDays = asNonNegativeInt(claimData.streak_days ?? claimBody.streak_days);
-      return makeRecord(ctx, "codebuddy", "claimed", {
-        dedupKey,
-        ...(balanceBefore !== undefined ? { balanceBefore } : {}),
-        ...(balanceAfter !== undefined ? { balanceAfter } : {}),
-        ...(balanceBefore !== undefined || balanceAfter !== undefined ? { balanceUnit: "credits" } : {}),
-        ...(derivedReward !== undefined ? { rewardAmount: derivedReward, rewardUnit: "credits" } : {}),
-        ...(streakDays !== undefined ? { streakDays } : {}),
-        message: "Daily check-in claimed.",
+    if (data.today_checked_in !== false) {
+      return makeRecord(ctx, "codebuddy", "error", {
+        ...fields,
+        message: "Could not confirm today's check-in status.",
       });
     }
-
+    const waiting = pendingBuddyClaim(ctx, dedupKey);
+    if (waiting) return waiting;
+    if (ctx.mode === "inspect") {
+      return makeRecord(ctx, "codebuddy", "pending", {
+        ...fields,
+        ...buddyReward(data, data.daily_credit ?? data.today_credit),
+        message: "Ready to claim today's check-in.",
+      });
+    }
+    return await claimBuddyReward(ctx, fields, post, balance, data);
+  } catch {
     return makeRecord(ctx, "codebuddy", "error", {
       dedupKey,
-      ...balanceSameFields,
-      message:
-        sanitizeMessage(claimMsg) ??
-        `Check-in failed (HTTP ${claimRes.status}${claimCode !== undefined ? `, code ${claimCode}` : ""}).`,
-    });
-  } catch (err) {
-    return makeRecord(ctx, "codebuddy", "error", {
-      dedupKey,
-      message: err instanceof Error ? err.message : String(err),
+      message: "Could not reach the check-in service.",
     });
   }
+}
+
+async function claimBuddyReward(ctx, fields, post, balance, status) {
+  const { dedupKey, balanceBefore } = fields;
+  const res = await post("daily-checkin");
+  const claim = buddyResponse(res);
+  if (claim.denied === "expired") return buddyExpired(ctx, dedupKey);
+  const { data, code, body } = claim;
+  if (claim.denied || !claim.ok || code) return buddyResult(ctx, fields, claim, status);
+  if (data.today_checked_in === false || (code === undefined && data.today_checked_in !== true)) {
+    return makeRecord(ctx, "codebuddy", "error", {
+      ...fields,
+      message: "WorkBuddy did not confirm the claim.",
+    });
+  }
+  const balanceAfter = await readBalanceAfterClaim(balance, balanceBefore, ctx.deps);
+  const credit = asNumber(data.credit ?? data.today_credit ?? body.credit);
+  const increase =
+    balanceAfter > balanceBefore ? roundBalance(balanceAfter - balanceBefore, 2) : undefined;
+  return makeRecord(ctx, "codebuddy", "claimed", {
+    dedupKey,
+    balanceBefore,
+    balanceAfter,
+    ...(balanceBefore !== undefined || balanceAfter !== undefined
+      ? { balanceUnit: "credits" }
+      : {}),
+    ...buddyReward({ ...body, ...data }, credit ?? increase),
+    message: "Daily check-in claimed.",
+  });
 }
 
 // ---------- MiniMax Code ----------

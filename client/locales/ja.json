@@ -1035,6 +1035,7 @@
     "running": "チェックイン中です。しばらくしてから結果をご確認ください。",
     "awaitingConfirmation": "送信済み・確認待ち",
     "busy": "混雑中",
+    "renewCodeBuddy": "このホストの CodeBuddy CLI で /login を実行し、同じ個人アカウントにログインして再試行してください。コピーしたアカウントは、送信元で再ログインしてから再送することもできます。",
     "loginWorkBuddy": "WorkBuddy のデスクトップ認証情報は暗号化されています。この PC の単体版 CodeBuddy CLI に同じアカウントでログインし、再試行してください。",
     "miniMaxRetry": "再試行時に本日の状況を確認し、受け取り可能な場合のみ申請します。",
     "miniMaxRetryAfter": "{{time}} 以降に手動で再試行できます。",

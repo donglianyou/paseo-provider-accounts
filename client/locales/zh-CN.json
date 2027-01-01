@@ -1035,6 +1035,7 @@
     "running": "正在签到，请稍后查看结果。",
     "awaitingConfirmation": "已提交，待确认",
     "busy": "服务繁忙",
+    "renewCodeBuddy": "请在这台主机的 CodeBuddy 命令行输入 /login，登录同一个个人账号后重试。下发的账号也可在来源主机重新登录后再下发。",
     "loginWorkBuddy": "WorkBuddy 桌面登录已加密。请在此电脑的独立 CodeBuddy 命令行登录同一账号，再重试签到。",
     "miniMaxRetry": "重试时会先查询今日状态，仍可领取才会提交。",
     "miniMaxRetryAfter": "可在 {{time}} 后手动重试。",

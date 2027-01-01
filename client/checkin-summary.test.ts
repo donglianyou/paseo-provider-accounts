@@ -6,6 +6,7 @@ import {
   checkinNotice,
   deduplicateCheckinResults,
   desktopAttempt,
+  withBuddyReceipts,
 } from "./checkin-summary";
 import type { FleetCheckinHostCatalog, FleetHostEntryLike } from "./remote-checkin";
 
@@ -24,6 +25,73 @@ function makeState(overrides: Partial<CheckinStateOutput> = {}): CheckinStateOut
     ...overrides,
   };
 }
+
+test("an expired CodeBuddy copy shows the same-account sign-in steps", () => {
+  const t = vi.fn<Translate>().mockReturnValue("reconnect");
+  const notice = checkinNotice(
+    {
+      providerId: "workbuddy2",
+      providerKind: "codebuddy",
+      status: "auth_expired",
+      checkedAt: "2027-01-01T06:00:00Z",
+      dayKey: "2027-01-01",
+      message: "CodeBuddy session expired. Please sign in again.",
+    },
+    t,
+  );
+  expect(notice?.detail).toBe("reconnect");
+  expect(t).toHaveBeenCalledWith("checkin.renewCodeBuddy");
+});
+
+test("the WorkBuddy card sees a later same-UID receipt without changing login diagnostics", () => {
+  const dayKey = "2027-01-01";
+  const checkedAt = dayKey + "T03:10:00Z";
+  const copied: FleetAccountCheckinEntry = {
+    providerKind: "codebuddy",
+    providerId: "workbuddy2",
+    label: "WorkBuddy 2",
+    status: "auth_expired",
+    dedupKey: "codebuddy:second",
+    dayKey,
+    checkedAt,
+  };
+  const desktop = {
+    ...copied,
+    providerId: "desktop-workbuddy",
+    status: "claimed" as const,
+    rewardAmount: 100,
+  };
+  const state = makeState({
+    todayKey: dayKey,
+    fleetHosts: {
+      low: {
+        serverId: "low",
+        hostLabel: "Notebook",
+        dayKey,
+        checkedAt,
+        status: "ok",
+        records: [desktop],
+      },
+    },
+  });
+  const entries = {
+    workbuddy2: copied,
+    workbuddy: { ...copied, providerId: "workbuddy", dedupKey: "codebuddy:main" },
+    previous: { ...copied, providerId: "previous", dayKey: "2026-12-31" },
+  };
+  const cards = withBuddyReceipts(entries, state, "high");
+  expect(cards.workbuddy2).toMatchObject({
+    providerId: "workbuddy2",
+    label: "WorkBuddy 2",
+    status: "already_checked_in",
+    rewardAmount: 100,
+    sharedWithHostLabel: "Notebook",
+  });
+  expect(cards.workbuddy).toBe(entries.workbuddy);
+  expect(cards.previous).toBe(entries.previous);
+  expect(copied.status).toBe("auth_expired");
+  expect(withBuddyReceipts(entries, state, "low").workbuddy2?.sharedWithHostLabel).toBeUndefined();
+});
 
 describe("buildFleetCheckinOverview", () => {
   test("an unconfirmed Windows MiniMax login shows the reason and can retry on its online host", () => {

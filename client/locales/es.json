@@ -1035,6 +1035,7 @@
     "running": "Registro en curso. Consulta los resultados en un momento.",
     "awaitingConfirmation": "Solicitud enviada, pendiente de confirmación",
     "busy": "Servicio ocupado",
+    "renewCodeBuddy": "Usa /login en la CLI de CodeBuddy de este equipo para iniciar sesión con la misma cuenta personal y vuelve a intentarlo. Si copiaste la cuenta, también puedes volver a iniciar sesión en el equipo de origen y reenviarla.",
     "loginWorkBuddy": "El inicio de sesión de WorkBuddy está cifrado. Inicia sesión con la misma cuenta en la CLI independiente de CodeBuddy en este equipo y vuelve a intentarlo.",
     "miniMaxRetry": "Al reintentar se comprueba si la recompensa de hoy sigue disponible antes de solicitarla.",
     "miniMaxRetryAfter": "Puedes volver a intentarlo manualmente después de las {{time}}.",

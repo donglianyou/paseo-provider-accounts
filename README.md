@@ -185,11 +185,23 @@ only checks the status.
 WorkBuddy and CodeBuddy Code share one daily reward when both use the same
 Tencent account. The check-in panel lists both names on one row.
 
-If WorkBuddy protects the desktop login and there is no matching receipt for
-today, sign in once to the standalone CodeBuddy CLI on the same PC with
-the same personal account. The plugin checks the user ID before using it.
+A rejected login may still have a future expiry date. The manager checks
+for an updated personal login on that host with the same Tencent user ID.
 An isolated WorkBuddy profile uses its own login files.
-An explicitly configured account takes precedence over automatic discovery.
+
+On Windows the manager can also confirm a protected login from today's
+WorkBuddy status refresh. Manual and scheduled claims can show the running
+Tencent-signed app and use its Chinese account menu. Keep the same Windows
+desktop unlocked and the sidebar expanded. This requires Simplified Chinese
+OCR. Images are processed locally in memory. No screenshot or credential
+is sent to the management host. Scheduled interaction requires 30 seconds
+without keyboard or mouse input. The manager only counts a matching receipt
+and will only check the result after an uncertain desktop submission.
+
+For a locked desktop, a Windows service or an unavailable menu, use
+**/login** in the standalone CodeBuddy CLI with the same personal account.
+Then retry immediately or let the next scheduled check run after five minutes.
+For a copied account you can also sign in again on the source and resend it.
 
 ## TRAE CN desktop check-in
 

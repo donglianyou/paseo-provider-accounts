@@ -1035,6 +1035,7 @@
     "running": "Check-in em andamento. Consulte os resultados em instantes.",
     "awaitingConfirmation": "Enviado, aguardando confirmação",
     "busy": "Serviço ocupado",
+    "renewCodeBuddy": "Use /login na CLI do CodeBuddy neste host para entrar na mesma conta pessoal e tente de novo. Se a conta foi copiada, você também pode entrar novamente no host de origem e reenviá-la.",
     "loginWorkBuddy": "O login do WorkBuddy está criptografado. Entre com a mesma conta na CLI independente do CodeBuddy neste computador e tente novamente.",
     "miniMaxRetry": "Uma nova tentativa só solicita a recompensa de hoje se ela ainda estiver disponível.",
     "miniMaxRetryAfter": "Você pode tentar de novo manualmente após {{time}}.",

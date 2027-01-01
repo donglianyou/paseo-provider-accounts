@@ -106,6 +106,11 @@ export function shouldSkipCheckin(
 }
 
 function skipFailedCheckin(record: AccountCheckinRecord, age: number, scheduled: boolean): boolean {
+  // The user may have just signed back into the CLI. Re-read the host's
+  // login on the next normal tick instead of waiting a full hour.
+  if (record.providerKind === "codebuddy" && record.status === "auth_expired") {
+    return scheduled && age >= 0 && age < operations.checkin.confirmationMinutes * 60_000;
+  }
   // Older versions saved transient TRAE congestion as a device restriction.
   if (
     record.status === "blocked" &&

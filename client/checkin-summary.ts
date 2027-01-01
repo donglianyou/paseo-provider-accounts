@@ -124,6 +124,13 @@ export function checkinNotice(
         detail: t("checkin.loginWorkBuddy"),
       };
     }
+    if (record.providerKind === "codebuddy" && record.status === "auth_expired") {
+      return {
+        label: t("checkin.statusAuthExpired"),
+        tone: "warning",
+        detail: t("checkin.renewCodeBuddy"),
+      };
+    }
     if (
       record.providerKind === "minimax" &&
       (record.message === "No MiniMax OAuth credentials found." ||
@@ -136,6 +143,62 @@ export function checkinNotice(
     }
   }
   return null;
+}
+
+// A copied login can be rejected before a later host or the native app
+// confirms the same UID. Show that receipt on the account card too, while
+// keeping the original login diagnostic and the stored records unchanged.
+export function withBuddyReceipts(
+  records: Record<string, FleetAccountCheckinEntry>,
+  state: CheckinStateOutput,
+  serverId: string,
+): Record<string, FleetAccountCheckinEntry> {
+  const receipts = new Map<string, FleetAccountCheckinEntry>();
+  function collect(record: FleetAccountCheckinEntry, source?: FleetHostCheckinSnapshot) {
+    if (
+      record.providerKind !== "codebuddy" ||
+      !record.dedupKey ||
+      record.dayKey !== state.todayKey ||
+      (record.status !== "claimed" && record.status !== "already_checked_in")
+    )
+      return;
+    const prior = receipts.get(record.dedupKey);
+    if (prior && compareRecords(record, prior) <= 0) return;
+    const otherHost = source && source.serverId !== serverId ? source.hostLabel : undefined;
+    receipts.set(record.dedupKey, {
+      ...record,
+      sharedWithHostLabel: record.sharedWithHostLabel ?? otherHost,
+    });
+  }
+
+  for (const host of Object.values(state.fleetHosts ?? {})) {
+    if (host.dayKey === state.todayKey) for (const record of host.records) collect(record, host);
+  }
+  for (const record of Object.values(state.records)) collect(record);
+  const result = { ...records };
+  for (const [id, record] of Object.entries(records)) {
+    if (
+      record.providerKind !== "codebuddy" ||
+      !record.dedupKey ||
+      record.dayKey !== state.todayKey ||
+      !(
+        record.status === "auth_expired" ||
+        record.status === "pending" ||
+        record.awaitingConfirmation
+      )
+    )
+      continue;
+    const receipt = receipts.get(record.dedupKey);
+    if (receipt) {
+      result[id] = {
+        ...receipt,
+        providerId: id,
+        label: record.label,
+        status: "already_checked_in",
+      };
+    }
+  }
+  return result;
 }
 
 const STATUS_PRIORITY: Record<CheckinStatus, number> = {

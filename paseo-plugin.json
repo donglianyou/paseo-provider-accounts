@@ -5,7 +5,13 @@
   "translations": {
     "zh-CN": {
       "name": "账号与中转管理",
-      "description": "一处管理多台主机的账号和模型，切换官方服务与中转站，跨主机复用 Codex 登录。可查额度、余额和积分，设置每日自动签到，配置 SSH 跨机链路和 HTTP/SOCKS5 代理，并通过接入中心管理 API、MCP、ACP 等接入方式和密钥授权。"
+      "description": "一处管理多台主机的账号和模型，切换官方服务与中转站，跨主机复用 Codex 登录。可查额度、余额和积分，设置每日自动签到，配置 SSH 跨机链路和 HTTP/SOCKS5 代理，并通过接入中心管理 API、MCP、ACP 等接入方式和密钥授权。",
+      "media": [
+        "assets/screenshot.zh-CN.png",
+        "assets/checkin.zh-CN.png",
+        "assets/models.zh-CN.png",
+        "assets/gateway.zh-CN.png"
+      ]
     },
     "ja": {
       "name": "プロバイダーアカウントと中継管理",
@@ -41,6 +47,9 @@
   },
   "build": [["npm", "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"]],
   "media": [
-    "assets/screenshot.png"
+    "assets/screenshot.png",
+    "assets/checkin.png",
+    "assets/models.png",
+    "assets/gateway.png"
   ]
 }

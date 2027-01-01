@@ -1296,3 +1296,86 @@ test("a manual fleet claim checks the local TRAE desktop before other providers"
     await mgr.dispose();
   }
 });
+
+test.each(["manual", "scheduled"])(
+  "%s WorkBuddy recovers a new CLI login after expiry with one claim across aliases",
+  async (mode) => {
+    const home = await makeTempHome();
+    let at = Date.parse("2027-01-01T03:00:00Z");
+    const now = () => new Date(at);
+    const login = (accessToken: string) => ({
+      account: { type: "personal", uid: "low" },
+      auth: { domain: "www.codebuddy.cn", accessToken },
+    });
+    const dir = path.join(home, "AppData", "Local", "CodeBuddyExtension", "Data", "Public", "auth");
+    await mkdir(dir, { recursive: true });
+    const cli = path.join(dir, "Tencent-Cloud.coding-copilot.info");
+    await writeFile(cli, JSON.stringify(login("old")));
+    const paseo = makeFakePaseo({
+      workbuddy2: {
+        env: {
+          PASEO_ACP_PRESET: "workbuddy",
+          PASEO_ACCOUNT_LOGIN: JSON.stringify({
+            provider: "workbuddy",
+            version: 1,
+            session: login("old"),
+          }),
+        },
+      },
+      "codebuddy-code": { enabled: true },
+    });
+    const claims: string[] = [];
+    const manager = new CheckinManager({
+      paseoHome: () => home,
+      now,
+      staggerMaxMs: 0,
+      listAccounts: async () =>
+        makeListed([
+          makeAccount("workbuddy2"),
+          makeAccount("codebuddy-code", { domesticPreset: "codebuddy" }),
+        ]),
+      providerDeps: {
+        homedir: () => home,
+        platform: "win32",
+        env: {},
+        now,
+        httpRequest: async ({ url, headers }) => {
+          const token = headers?.Authorization;
+          if (url.endsWith("daily-checkin")) claims.push(token ?? "");
+          const status = token === "Bearer new" ? 200 : 401;
+          const data = url.endsWith("daily-checkin")
+            ? { credit: 100 }
+            : { active: true, today_checked_in: false, daily_credit: 100 };
+          return { status, isChallenge: false, rawText: "", body: { code: 0, data } };
+        },
+      },
+    });
+    manager.attachPaseo(paseo);
+    const sweep = async () =>
+      mode === "scheduled"
+        ? manager.runScheduledTick()
+        : (await manager.runCheckin(paseo, { force: true })).results;
+    try {
+      const before = await sweep();
+      expect(before.length).toBeGreaterThanOrEqual(2);
+      expect(before.every((record) => record.status === "auth_expired")).toBe(true);
+      await writeFile(cli, JSON.stringify(login("new")));
+      if (mode === "scheduled") {
+        at += 60_000;
+        expect(await sweep()).toEqual([]);
+        at += 4 * 60_000;
+      }
+      const after = await sweep();
+      expect(after.map((record) => record.status)).toContain("claimed");
+      expect(
+        after.every(
+          (record) => record.status === "claimed" || record.status === "already_checked_in",
+        ),
+      ).toBe(true);
+      await sweep();
+      expect(claims).toEqual(["Bearer new"]);
+    } finally {
+      await manager.dispose();
+    }
+  },
+);

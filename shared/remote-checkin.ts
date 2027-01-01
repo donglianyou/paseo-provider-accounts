@@ -352,7 +352,9 @@ let previous;
 const waitForDesktop = payload.prepareOnly || payload.desktopProbe?.prepared;
 const receiptAccounts = payload.accounts?.filter(a =>
   a.domesticPreset === 'minimax-code' || a.domesticPreset === 'workbuddy' ||
-  /^(cli-minimax-code|minimax-code|workbuddy)(-|$)/.test(a.id)) ?? [];
+  a.domesticPreset === 'codebuddy' || /^(cli-minimax-code|minimax-code|workbuddy|codebuddy)(-|$)/.test(a.id)) ?? [];
+const needsBuddy = receiptAccounts.some(a => a.domesticPreset === 'workbuddy' ||
+  a.domesticPreset === 'codebuddy' || /^(workbuddy|codebuddy)(-|$)/.test(a.id));
 const needsMiniMax = receiptAccounts.some(a => a.domesticPreset === 'minimax-code' ||
   /^(cli-)?minimax-code(-|$)/.test(a.id));
 for (const file of files) {
@@ -366,6 +368,7 @@ for (const file of files) {
   }
   // A cached 1.4.23 runner can return success from an uncommitted claim panel.
   if (receiptAccounts.length && (!mod.supportsWindowsCheckinReceipts ||
+      (needsBuddy && !mod.supportsWorkBuddySessionRecovery) ||
       (needsMiniMax && !mod.supportsMiniMaxStatusCheck)) && typeof mod.runRemoteCheckinOnHost === 'function') {
     if (!desktop || mod.supportsTraeDesktopWait) previous ??= mod;
     continue;
@@ -396,7 +399,7 @@ for (const file of files) {
 }
 // A desktop setup can succeed on an older runner. Request a current copy
 // before executing any account, so a retry cannot replay a submitted claim.
-if (!runner && receiptAccounts.length && (payload.mode === 'claim' || needsMiniMax)) {
+if (!runner && receiptAccounts.length && (payload.mode === 'claim' || needsMiniMax || needsBuddy)) {
   // Every Windows host receives discovery probes, including TRAE-only
   // machines. Pre-discovery runners can skip probes with no local profile.
   const profilePresent = a => a.domesticPreset === 'minimax-code'

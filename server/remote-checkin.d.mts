@@ -43,6 +43,13 @@ export function runMiniMaxSignIn(
 
 export const supportsMiniMaxManualRetry: true;
 export const supportsWindowsCheckinReceipts: true;
+export const supportsWorkBuddySessionRecovery: true;
+export function executeCodeBuddy(
+  ctx: import("./checkin-utils").CheckinExecutionContext,
+  env: Record<string, string>,
+  route?: import("./quota-http").AccountQuotaRoute,
+  transport?: typeof import("./checkin-http").checkinHttpRequest,
+): Promise<AccountCheckinRecord>;
 export function canUseCheckinReceipt(record: AccountCheckinRecord, mode: CheckinMode): boolean;
 
 export function miniMaxClaimWindow(

@@ -30,6 +30,7 @@ describe("buildRuntimeBundle", () => {
     expect(first.version).toMatch(/^[a-f0-9]{24}$/);
     expect(second).toEqual(first);
     expect(RUNTIME_LAUNCHER_FILES).toContain("domestic-launcher.mjs");
+    expect(RUNTIME_LAUNCHER_FILES).toContain("workbuddy-desktop.mjs");
     expect(RUNTIME_LAUNCHER_FILES).toContain("codex-paseo-target.mjs");
     expect(RUNTIME_LAUNCHER_FILES).toContain("codex-paseo-direct.mjs");
     expect(RUNTIME_LAUNCHER_FILES).toContain("local-endpoint.mjs");

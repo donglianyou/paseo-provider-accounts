@@ -1035,6 +1035,7 @@
     "running": "체크인 중입니다. 잠시 후 결과를 확인하세요.",
     "awaitingConfirmation": "제출됨, 확인 대기 중",
     "busy": "서비스 혼잡",
+    "renewCodeBuddy": "이 호스트의 CodeBuddy CLI에서 /login으로 동일한 개인 계정에 로그인한 뒤 다시 시도하세요. 복사한 계정은 원본 호스트에서 다시 로그인한 뒤 재전송할 수도 있습니다.",
     "loginWorkBuddy": "WorkBuddy 데스크톱 로그인이 암호화되어 있습니다. 이 PC에서 독립 실행형 CodeBuddy CLI에 같은 계정으로 로그인한 후 다시 시도하세요.",
     "miniMaxRetry": "다시 시도하면 오늘의 상태를 확인하고 보상을 받을 수 있을 때만 신청합니다.",
     "miniMaxRetryAfter": "{{time}} 이후에 직접 다시 시도할 수 있습니다.",
