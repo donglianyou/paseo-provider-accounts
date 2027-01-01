@@ -542,6 +542,7 @@
     "configDenied": "Vous n’avez pas accès aux paramètres de {{label}}. Vérifiez les autorisations sur l’hôte.",
     "configDisconnected": "La connexion à {{label}} a changé. Reconnectez-vous et réessayez.",
     "configUnavailable": "Vérifiez la connexion à {{label}} et réessayez.",
+    "localFallback": "Le module de gestion des comptes ne répond pas. Les paramètres de cet hôte sont en lecture seule. Réessayez après le rechargement du module.",
     "configOnly": "Paramètres chargés. L’état des fournisseurs et la liste des modèles sont indisponibles. Réessayez pour les actualiser.",
     "refreshFailed": "Échec de l’actualisation. Les derniers paramètres chargés pour {{label}} sont affichés.",
     "detailsPending": "Vérification de la connexion aux comptes et des abonnements…",

@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { QueryClient } from "@tanstack/react-query";
-import { accountListOptions, accountLoadErrorKey } from "./account-loading";
+import { accountListOptions, accountLoadErrorKey, accountPageNotice } from "./account-loading";
 import { createCipheriv } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -43,6 +43,7 @@ import {
   type CheckinStateOutput,
   type FleetAccountCheckinEntry,
   type ManagedAccount,
+  type ListAccountsOutput,
 } from "../shared/contracts";
 import { utf8ToBase64 } from "../shared/encoding";
 import { buildRuntimeBundle } from "../server/runtime-bundle";
@@ -422,6 +423,78 @@ describe("remote check-in client & standalone runner", () => {
     });
     expect(await readRemoteCheckinAccounts("low")).toEqual([]);
     expect(mockClient.config.patch).not.toHaveBeenCalled();
+  });
+
+  test("reads the same host without repairs while the upgraded plugin is unavailable, then retries RPC", async () => {
+    const cache = new QueryClient();
+    const listLocal = vi.fn().mockRejectedValueOnce(new Error("Plugin is not available: provider-accounts"));
+    const source = { pluginHostId: "home", serverId: "home", listLocal };
+    mockClient.config.get.mockResolvedValue({
+      config: { providers: { codex: { label: "Home", env: { CODEX_HOME: "/Users/test/.codex" } } } },
+    });
+    const page = await cache.fetchQuery(accountListOptions(source));
+    expect(accountPageNotice(page, false)).toBe("manager.localFallback");
+    expect(page.list.accounts[0]).toMatchObject({ id: "codex", label: "Home" });
+    expect(accountPageNotice({ ...page, localFallback: false, preview: true }, true)).toBe(
+      "manager.detailsPending",
+    );
+    expect(getPaseoClientMock.mock.calls).toEqual([["home"]]);
+    expect(mockClient.config.patch).not.toHaveBeenCalled();
+    expect(mockClient.providers.refresh).not.toHaveBeenCalled();
+    expect(mockClient.terminals.create).not.toHaveBeenCalled();
+    listLocal.mockResolvedValue({ ...page.list, hostHome: "/Users/recovered" });
+    const recovered = await cache.fetchQuery(accountListOptions(source, "retry"));
+    expect(accountPageNotice(recovered, false)).toBeNull();
+    expect(recovered.list.hostHome).toBe("/Users/recovered");
+    expect(listLocal.mock.calls).toEqual([[{ quick: true }], [{ quick: true }], [{}]]);
+    cache.clear();
+  });
+
+  test("a failed direct read reports host permissions and never falls back to another host", async () => {
+    const cache = new QueryClient();
+    const listLocal = vi.fn().mockRejectedValue(new Error("Plugin does not contribute RPC accounts.list"));
+    const options = accountListOptions({ pluginHostId: "home", serverId: "home", listLocal });
+    mockClient.config.get.mockRejectedValueOnce(new Error("403 Forbidden"));
+    expect(await cache.fetchQuery(options).catch(accountLoadErrorKey)).toBe("manager.configDenied");
+    expect(getPaseoClientMock.mock.calls).toEqual([["home"]]);
+    expect(cache.getQueryData(options.queryKey)).toBeUndefined();
+    cache.clear();
+  });
+
+  test("a stalled local preview falls back without letting the late RPC replace the result", async () => {
+    vi.useFakeTimers();
+    const cache = new QueryClient();
+    try {
+      let resolve!: (value: ListAccountsOutput) => void;
+      const listLocal = vi.fn(
+        () =>
+          new Promise<ListAccountsOutput>((done) => {
+            resolve = done;
+          }),
+      );
+      const options = accountListOptions({ pluginHostId: "home", serverId: "home", listLocal });
+      const pending = cache.fetchQuery(options);
+      await vi.advanceTimersByTimeAsync(12_000);
+      const page = await pending;
+      expect(page.localFallback).toBe(true);
+      resolve({ ...page.list, hostHome: "/late" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(cache.getQueryData(options.queryKey)).toEqual(page);
+      expect(listLocal).toHaveBeenCalledTimes(1);
+    } finally {
+      cache.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  test("permission errors take precedence over timeouts and never trigger a second read", async () => {
+    const cache = new QueryClient();
+    const error = new Error("Plugin RPC timed out", { cause: new Error("Missing daemon.read permission") });
+    const listLocal = vi.fn().mockRejectedValue(error);
+    const options = accountListOptions({ pluginHostId: "home", serverId: "home", listLocal });
+    expect(await cache.fetchQuery(options).catch(accountLoadErrorKey)).toBe("manager.configDenied");
+    expect(getPaseoClientMock).not.toHaveBeenCalled();
+    cache.clear();
   });
 
   test("shows a local preview while status is pending and retains it on a failed detail RPC", async () => {

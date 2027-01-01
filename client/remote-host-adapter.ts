@@ -758,6 +758,7 @@ export async function listAccountsViaPaseoClient(
 ): Promise<ListAccountsOutput> {
   const state = await withFreshPaseoClient(serverId, readRemoteAccounts, {
     delaysMs: [600, 1_200],
+    retryLiveness: true,
   });
   const { inferredHome } = state;
   let { config, snapshot } = state;

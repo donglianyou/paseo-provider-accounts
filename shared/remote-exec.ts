@@ -122,7 +122,7 @@ export function extractProviderSnapshotEntries<S>(snapshot: S): Array<SnapshotEn
   }) as Array<SnapshotEntryOf<S>>;
 }
 
-function errorTextWithCause(err: unknown): string {
+export function errorTextWithCause(err: unknown): string {
   const parts: string[] = [];
   let cur: unknown = err;
   for (let depth = 0; depth < 3 && cur !== undefined && cur !== null; depth += 1) {

@@ -87,6 +87,26 @@ test("opening a MacBook account list is read-only and uses the local plugin path
   expect(host.providers.refresh).not.toHaveBeenCalled();
 });
 
+test("remote configuration retries a liveness timeout after an upgrade without repeating writes", async () => {
+  vi.useFakeTimers();
+  try {
+    host.config.get
+      .mockRejectedValueOnce(new Error("Host liveness check timed out"))
+      .mockResolvedValueOnce({ config: { providers: { codex: { label: "Recovered" } } } });
+    const pending = expect(listAccountsViaPaseoClient("target")).resolves.toMatchObject({
+      accounts: expect.arrayContaining([expect.objectContaining({ id: "codex", label: "Recovered" })]),
+    });
+    await vi.advanceTimersByTimeAsync(600);
+    await pending;
+    expect(host.config.get).toHaveBeenCalledTimes(2);
+    expect(host.config.patch).not.toHaveBeenCalled();
+    expect(host.providers.refresh).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("slow provider and workspace requests leave the configured accounts usable", async () => {
   vi.useFakeTimers();
   try {

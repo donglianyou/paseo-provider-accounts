@@ -1,7 +1,7 @@
 import { prepareWorkBuddyDeploy } from "./workbuddy-deploy";
 import { workBuddyDeadline, workBuddyRejected } from "../shared/workbuddy-session";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { accountListOptions, accountLoadErrorKey, type LoadReason } from "./account-loading";
+import { accountListOptions, accountLoadErrorKey, accountPageNotice, type LoadReason } from "./account-loading";
 import { exportClaudeAuthRpc, importClaudeAuthRpc, type ClaudeSyncedAuth } from "../shared/contracts";
 import { portableDeploymentPreset, portableHostRetry, verifyPortableProvider } from "./portable-deploy";
 import { portableLoginEntry } from "../shared/portable-login.mjs";
@@ -670,6 +670,9 @@ export function AccountsManagerView({
   const refreshing = isTargetOnline && accountQuery.isFetching && !!data;
   const loadErrorKey =
     isTargetOnline && accountQuery.isError ? accountLoadErrorKey(accountQuery.error) : null;
+  const pageNotice = accountPageNotice(accountQuery.data, refreshing);
+  const accountsReadOnly = pageNotice === "manager.localFallback" || loadErrorKey === "manager.configDenied";
+  const disableHostActions = !isTargetOnline || accountsReadOnly;
   const loadError = loadErrorKey ? t(loadErrorKey, { label: activeHost.label }) : null;
 
   // Check-in settings belong to the installation, independent of the selected account host.
@@ -2804,28 +2807,19 @@ export function AccountsManagerView({
     const message = `${t("manager.refreshFailed", { label: activeHost.label })} ${loadError}`;
     const retry = loadErrorKey === "diagnostics.remoteRepairFailed" ? refresh : retryRead;
     notice = <LoadNotice theme={theme} message={message} pending={refreshing} retry={retry} />;
-  } else if (data && accountQuery.data?.preview && refreshing) {
-    notice = <LoadNotice theme={theme} message={t("manager.detailsPending")} />;
-  } else if (data?.remoteCapability === "config-only") {
+  } else if (data && pageNotice) {
+    const retry = pageNotice === "manager.modelsFailed" ? refresh : retryRead;
     notice = (
       <LoadNotice
         theme={theme}
-        message={t("manager.configOnly")}
+        message={t(pageNotice)}
         pending={refreshing}
-        retry={retryRead}
-      />
-    );
-  } else if (data && accountQuery.data?.modelsFailed) {
-    notice = (
-      <LoadNotice
-        theme={theme}
-        message={t("manager.modelsFailed")}
-        pending={refreshing}
-        retry={refresh}
+        retry={pageNotice === "manager.detailsPending" ? undefined : retry}
       />
     );
   }
-  const empty = data && data.remoteCapability !== "config-only" && visibleAccounts.length === 0;
+  const empty =
+    data && !accountsReadOnly && data.remoteCapability !== "config-only" && visibleAccounts.length === 0;
   const content = (
     <View
       onLayout={measurePanel}
@@ -3002,7 +2996,7 @@ export function AccountsManagerView({
               icon="Terminal"
               variant="secondary"
               size="md"
-              disabled={!isTargetOnline}
+              disabled={disableHostActions}
               theme={theme}
               onPress={() => setSshRouteModalOpen(true)}
             />
@@ -3018,7 +3012,7 @@ export function AccountsManagerView({
               icon="Network"
               variant="secondary"
               size="md"
-              disabled={!isTargetOnline}
+              disabled={disableHostActions}
               theme={theme}
               onPress={() => setLanModalOpen(true)}
             />
@@ -3028,7 +3022,7 @@ export function AccountsManagerView({
               icon="Plus"
               variant="primary"
               size="md"
-              disabled={!data || loading || loadErrorKey === "manager.configDenied"}
+              disabled={!data || loading || accountsReadOnly}
               theme={theme}
               onPress={() => openCreate(defaultCreateKindForFilter)}
             />
@@ -3155,6 +3149,7 @@ export function AccountsManagerView({
                   variant={lanProxyProfile.activeSlot === "primary" ? "secondary" : "outline"}
                   size="sm"
                   loading={applyingLanProxy}
+                  disabled={disableHostActions}
                   theme={theme}
                   onPress={() => void handleQuickSwitchLanSlot("primary")}
                 />
@@ -3164,6 +3159,7 @@ export function AccountsManagerView({
                   variant={lanProxyProfile.activeSlot === "backup" ? "secondary" : "outline"}
                   size="sm"
                   loading={applyingLanProxy}
+                  disabled={disableHostActions}
                   theme={theme}
                   onPress={() => void handleQuickSwitchLanSlot("backup")}
                 />
@@ -3175,7 +3171,7 @@ export function AccountsManagerView({
               icon="SlidersHorizontal"
               variant="outline"
               size="sm"
-              disabled={!isTargetOnline}
+              disabled={disableHostActions}
               theme={theme}
               onPress={() => setLanModalOpen(true)}
             />
@@ -3312,14 +3308,12 @@ export function AccountsManagerView({
               ensureRuntime={ensureHostRuntime}
               readQuota={readQuotaForActiveHost}
               openQuotaOnHost={undefined}
-              initialQuota={isLocalPluginHost && account.id === pendingQuotaProvider}
+              initialQuota={!accountsReadOnly && isLocalPluginHost && account.id === pendingQuotaProvider}
               onInitialQuotaStarted={clearPendingQuota}
               targetHostLabel={activeHost.label}
               preferDeviceLogin={isRemoteBrowser || hostEntries.length > 1}
               canDeployToOtherHosts={canDeployToOtherHosts}
-              busy={
-                busyAccounts.has(accountKey(account.id)) || loadErrorKey === "manager.configDenied"
-              }
+              busy={busyAccounts.has(accountKey(account.id)) || accountsReadOnly}
               theme={theme}
               checkinState={checkinState}
               checkinRecord={activeHostRecords[account.id] ?? null}

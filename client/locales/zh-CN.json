@@ -542,6 +542,7 @@
     "configDenied": "无权读取「{{label}}」的配置，请检查主机权限。",
     "configDisconnected": "与「{{label}}」的连接已变更，请重新连接后重试。",
     "configUnavailable": "请检查与「{{label}}」的连接后重试。",
+    "localFallback": "账号管理插件暂未响应，当前直接从本主机读取配置，仅供查看。插件重新加载后请重试。",
     "configOnly": "配置已加载，暂时无法获取服务商状态和模型列表。请重试。",
     "refreshFailed": "刷新失败，当前显示的是「{{label}}」上次加载的配置。",
     "detailsPending": "正在检查登录状态和订阅信息…",

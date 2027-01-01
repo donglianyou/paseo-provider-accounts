@@ -542,6 +542,7 @@
     "configDenied": "No tienes permiso para leer la configuración de {{label}}. Revisa los permisos del host.",
     "configDisconnected": "La conexión con {{label}} ha cambiado. Vuelve a conectarte e inténtalo de nuevo.",
     "configUnavailable": "Comprueba la conexión con {{label}} y vuelve a intentarlo.",
+    "localFallback": "El complemento de cuentas no respondió. Se muestran los ajustes de este host en modo de solo lectura. Vuelve a intentarlo cuando se recargue el complemento.",
     "configOnly": "Se ha cargado la configuración. No se han podido obtener el estado de los proveedores ni los modelos. Vuelve a intentarlo.",
     "refreshFailed": "No se pudo actualizar. Se muestra la última configuración cargada de {{label}}.",
     "detailsPending": "Comprobando el estado de la sesión y las suscripciones…",

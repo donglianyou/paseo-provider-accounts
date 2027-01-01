@@ -53,6 +53,7 @@ import {
   resolvePaseoExecutable,
   healMissingAccountDirs,
   listAccounts,
+  readAccountProviders,
   logoutAccount,
   normalizeAntigravityDirectCommand,
   parseDiscoveredModelsPayload,
@@ -154,6 +155,39 @@ describe("account model catalogs", () => {
     } finally {
       connect.mockRestore();
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("full account reads bound optional discovery and recover compact snapshots after reload", async () => {
+    const snapshot = vi.fn()
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce({
+        entries: [],
+        compactSnapshot: {
+          entries: [{ provider: "custom", status: "ready", models: [{ id: "sample" }] }],
+        },
+      });
+    const providers = { custom: { extends: "acp" } };
+    const paseo = {
+      config: { get: async () => ({ config: { providers } }) },
+      providers: { snapshot },
+    } as unknown as PluginHandlerContext["paseo"];
+    vi.useFakeTimers();
+    try {
+      const pending = readAccountProviders(paseo);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await Promise.race([pending, Promise.resolve("stalled")])).toMatchObject({
+        rawProviders: providers,
+        hasSnapshot: false,
+      });
+      const result = await readAccountProviders(paseo);
+      expect(result.snapshotMap.get("custom")).toMatchObject({
+        status: "ready",
+        models: [{ id: "sample", provider: "custom" }],
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
     }
   });
 

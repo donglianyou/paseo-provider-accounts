@@ -1,3 +1,4 @@
+import { extractProviderSnapshotEntries } from "../shared/remote-exec";
 import { workBuddyExpired, workBuddyRejected } from "../shared/workbuddy-session";
 import { copiedWorkBuddyLogin, inspectWorkBuddyLogin, type WorkBuddyLogin } from "./workbuddy-login";
 import { packageSpec } from "../shared/launcher-bootstrap";
@@ -1078,20 +1079,19 @@ export async function readAccountProviders(paseo: PaseoApi, options?: { quick?: 
     .then(() => paseo.providers.snapshot())
     .catch(() => null);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const optionalSnapshot = options?.quick
-    ? Promise.race([
-        pending,
-        new Promise<null>((resolve) => {
-          timer = setTimeout(() => resolve(null), 2_500);
-        }),
-      ])
-    : pending;
+  // Discovery can outlast the worker RPC deadline during a host upgrade.
+  const optionalSnapshot = Promise.race([
+    pending,
+    new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), options?.quick ? 2_500 : 5_000);
+    }),
+  ]);
   const [{ config }, snapshot] = await Promise.all([paseo.config.get(), optionalSnapshot]).finally(
     () => clearTimeout(timer),
   );
 
   const rawProviders = (config.providers ?? {}) as Record<string, RawProviderConfig>;
-  const entries = snapshot?.entries ?? [];
+  const entries = extractProviderSnapshotEntries(snapshot);
   const snapshotMap = new Map(entries.map((entry) => [entry.provider, entry] as const));
   return { rawProviders, snapshotMap, entries, hasSnapshot: snapshot !== null };
 }
@@ -2786,13 +2786,9 @@ export async function buildManagedAccount(
 }
 
 export async function inspectQuotaAccount(paseo: PaseoApi, id: string) {
-  const [{ config }, snapshot] = await Promise.all([
-    paseo.config.get(),
-    paseo.providers.snapshot().catch(() => ({ entries: [] })),
-  ]);
-  const providers = (config.providers ?? {}) as Record<string, RawProviderConfig>;
+  const { rawProviders: providers, snapshotMap } = await readAccountProviders(paseo, { quick: true });
   const cfg = Object.hasOwn(providers, id) ? providers[id] : undefined;
-  const entry = snapshot.entries.find(item => item.provider === id);
+  const entry = snapshotMap.get(id);
   if (isManagedBuiltinId(id) ? !cfg && !entry : !cfg?.extends) return null;
   let apiKey: string | undefined;
   let expiryFingerprint: string | undefined;

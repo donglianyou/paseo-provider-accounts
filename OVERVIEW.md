@@ -8,6 +8,10 @@ Install on one always-on management host. Choose **This host only**. Add your ot
 
 When migrating, back up settings privately and test each target’s standalone commands and links before withdrawing replicas. The app removes distributed copies after it connects to the source and target. Remove independent copies separately. Keep the target's plugin data directory for the launchers.
 
+### Recover account settings after an update
+
+If the management plugin is reloading, you may see a read-only list from the same host. Select **Retry** when the plugin is ready. If only provider status or models are missing, allow discovery to finish. For connection or permission errors, check the selected host. Keep your configuration and sign-in directories. See [troubleshooting](README.md#if-account-settings-do-not-load-after-an-update).
+
 ### Access hub
 
 Open **Access hub → Connect**, select a channel and pick the format your client accepts. Copy individual URLs, a sample or the full instructions. The guide uses your current gateway address and leaves out real keys. See [connection examples and checks](connect/GUIDE.md).

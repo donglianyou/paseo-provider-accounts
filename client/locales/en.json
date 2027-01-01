@@ -542,6 +542,7 @@
     "configDenied": "You don’t have permission to read settings on {{label}}. Check host permissions.",
     "configDisconnected": "The connection to {{label}} changed. Reconnect and retry.",
     "configUnavailable": "Check the connection to {{label}} and retry.",
+    "localFallback": "The account plugin didn’t respond. Showing read-only settings from this host. Retry after the plugin reloads.",
     "configOnly": "Settings loaded. Provider status and models are unavailable. Retry to update them.",
     "refreshFailed": "Refresh failed. Showing the last settings loaded for {{label}}.",
     "detailsPending": "Checking sign-in status and subscriptions…",

@@ -69,6 +69,16 @@ For deployment policy, put an [optional JSON file](connect/deploy/access-config.
 
 For maintainers, edit the source configuration in `shared/` and the version in `package.json`. Run `npm run config:sync` to refresh the standalone files and `npm run typecheck` to verify them. The sync tool reads only repository configuration.
 
+### If account settings do not load after an update
+
+Check the selected host in **Accounts**. The server icon marks the management host. A different target can be managed without its own plugin.
+
+- If the management plugin is restarting, Accounts can show a read-only list from that same host. Wait for the plugin to finish loading and select **Retry**. If the notice persists, check that Provider Accounts is enabled on the management host and reload the plugin there.
+- If provider status is unavailable, configured accounts can still appear. Retry when discovery finishes. A missing model list does not mean the account was deleted.
+- For a permissions error, check the selected host’s permissions. For a disconnected host, reconnect it in Paseo before retrying. Keep the existing configuration and credential directories in place.
+
+When reporting a failure, include the Paseo and plugin versions, whether the selected host is the management host, and the message under the heading. Omit credentials, configuration files and raw RPC payloads.
+
 ## API gateway
 
 The default Base URL on the plugin host is `http://127.0.0.1:8787/v1`.
