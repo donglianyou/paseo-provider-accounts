@@ -82,6 +82,38 @@ import { CodexModelMonitor } from "./codex-model-monitor";
 const execFileAsync = promisify(execFile);
 
 describe("account model catalogs", () => {
+  test("only preserves the local Codex launcher and home while editing the same endpoint", async ({ onTestFinished }) => {
+    const id = "local-model";
+    const home = await mkdtemp(path.join(os.tmpdir(), "paseo-local-home-"));
+    onTestFinished(() => rm(home, { recursive: true, force: true }));
+    const command = ["node", "/runtime/codex-local.mjs", "/bin/codex.js"];
+    const env = {
+      OPENAI_BASE_URL: "http://127.0.0.1:21438/v1",
+      OPENAI_API_KEY: "local-key",
+      CODEX_HOME: home,
+    };
+    const models = [{ id: "qwen4-35b-a3b-compact", label: "Qwen4", isDefault: true }];
+    const providers: Record<string, RawProviderConfig> = { [id]: { extends: "codex", command, env, models, label: "Strata" } };
+    const patch = vi.fn(async (update: { providers?: Record<string, RawProviderConfig>; removeProviders?: string[] }) => {
+      for (const key of update.removeProviders ?? []) delete providers[key];
+      Object.assign(providers, update.providers);
+    });
+    const paseo = {
+      config: { get: async () => ({ config: { providers } }), patch },
+      providers: { refresh: async () => ({}), snapshot: async () => ({ entries: [] }) },
+    } as unknown as PluginHandlerContext["paseo"];
+    const input = { id, mode: "edit" as const, kind: "codex-relay" as const, label: "Local Strata", models };
+    await saveAccount(paseo, { ...input, baseUrl: env.OPENAI_BASE_URL });
+    expect(patch).toHaveBeenCalledTimes(1);
+    expect(patch).toHaveBeenCalledWith({
+      providers: { [id]: expect.objectContaining({ command, env: expect.objectContaining(env) }) },
+    });
+    await saveAccount(paseo, { ...input, baseUrl: "https://relay.example/v1", apiKey: "remote-key" });
+    const relay = providers[id];
+    expect(relay.command).toBeUndefined();
+    expect(relay.env?.CODEX_HOME).toBeUndefined();
+  });
+
   test("quick listing reads relay settings and auth files without repairs, CLI checks, LAN or subscription probes", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paseo-quick-list-"));
     const missingDir = path.join(root, "uninitialized");

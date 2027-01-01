@@ -313,6 +313,26 @@ test("keeps absolute executables for edits on the same host", async () => {
   });
 });
 
+test("a remote edit keeps the target host's local Codex launcher and catalog together", async () => {
+  const command = ["node.exe", "D:\\runtime\\codex-local.mjs", "D:\\bin\\codex.js"];
+  const env = {
+    OPENAI_BASE_URL: "http://127.0.0.1:21439/v1",
+    OPENAI_API_KEY: "local-key",
+    CODEX_HOME: "D:\\accounts\\example-agent\\home",
+  };
+  const models = [{ id: "neutrino-2", label: "Neutrino-2", isDefault: true }];
+  host.config.get.mockResolvedValue({
+    config: { providers: { [id]: { extends: "codex", command, env, models } } },
+  });
+  await saveAccountViaPaseoClient("target", {
+    mode: "edit", id, label: "Fermion", kind: "codex-relay", baseUrl: env.OPENAI_BASE_URL, models,
+  });
+  expect(host.config.patch).toHaveBeenCalledTimes(1);
+  expect(host.config.patch).toHaveBeenCalledWith({
+    providers: { [id]: expect.objectContaining({ command, env: expect.objectContaining(env) }) },
+  });
+});
+
 test("reports an unavailable deployment and refresh failures", async () => {
   host.providers.snapshot.mockResolvedValue({ entries: [{ provider: id, status: "unavailable", error: "example was not found" }] });
   await expect(saveAccountViaPaseoClient("target", input, deploy)).rejects.toThrow("example was not found");

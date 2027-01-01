@@ -26,6 +26,41 @@ The manager uses the available panel width. Large panels show accounts in two co
 
 **Moving from several installations.** Back up each host’s plugin settings, account configuration and `$PASEO_HOME/plugin-data/provider-accounts/` privately. Verify local launchers and Codex connections first. Changing the source to **This host only** withdraws managed replicas as the app reconnects to both hosts. Remove any independent installations separately. Keep the data and standalone launchers. Do not uninstall Paseo. Update the plugin only on the management host.
 
+## Local models sharing a GPU
+
+Use this optional setup on the **execution host** for Codex relays backed by Ollama, Strata or a Fermion gateway. The host needs Node.js 22 or later, the npm Codex CLI, installed model weights and a working local Responses endpoint per account. The plugin never downloads weights. The local services stay on loopback. Sending a loopback URL to another computer would select that computer's own service.
+
+1. In **Accounts**, select the execution host and add a GPT / Codex relay for each service. Use its exact model ID, `http://127.0.0.1:<port>/v1` and a local API key. Give each provider its own `CODEX_HOME` at `$PASEO_HOME/provider-accounts/<id>/home`. Its Codex `config.toml` must select the matching model and endpoint, use the provider's `OPENAI_API_KEY` and set the real `model_context_window`. Keep the model's existing compaction and reasoning settings.
+2. In `$PASEO_HOME/provider-accounts/local-models.json`, list only the accounts allowed to share this GPU. Match the account IDs and endpoints exactly. For example, a Windows host with one NVIDIA GPU might use the following settings.
+
+```json
+{
+  "ollama-local": {
+    "engine": "ollama", "model": "qwen3.5:9b", "baseUrl": "http://127.0.0.1:11434/v1",
+    "vision": true, "startOnDemand": true, "ollamaPath": "C:/Ollama/ollama.exe"
+  },
+  "strata-local": {
+    "engine": "strata", "model": "qwen4-35b-a3b-compact", "baseUrl": "http://127.0.0.1:8081/v1",
+    "minVramMiB": 8192, "minRamMiB": 10240
+  },
+  "neutrino-local": {
+    "engine": "fermion", "model": "neutrino-2", "baseUrl": "http://127.0.0.1:8082/v1",
+    "minVramMiB": 7800, "minRamMiB": 6144
+  }
+}
+```
+
+3. Use the launchers in `$PASEO_HOME/plugin-data/provider-accounts/runtime`. A standalone target needs `codex-local.mjs`, `local-models.mjs` and `local-catalog.mjs` together from the same plugin version. For each account run `node <runtime>/local-catalog.mjs <id> <absolute-path-to-codex.js>` once. It reads the installed CLI's default instructions from a synthetic, read-only session in a fresh temporary home with a loopback stub. It backs up the account's TOML, preserves project settings and adds a private model catalog. Existing custom catalogs are left alone. Keep catalogs, backups and keys private.
+4. Set the account's provider command to `["node", "<runtime>/codex-local.mjs", "<absolute-path-to-codex.js>"]` with both paths expanded on that host. Open a new session. A label edit on the same relay preserves this command and its home.
+
+The launcher checks each new Codex turn. An active managed turn has priority. On a switch, the launcher asks Ollama to expire only the listed runner, checks Strata slots and waits for the servers to confirm idle unloads. Cold starts wait for the configured free memory, while a warm model can reuse its cache. GPU limits use `nvidia-smi` on GPU 0. Omit the memory fields where unavailable or adjust them to your model. The wait is bounded to 45 seconds. Generation requests and tool calls are never replayed.
+
+Strata needs authenticated `/health`, `/slots` and atomic `POST /unload`. Keep its offline profile and lazy loading. If Windows pages GPU memory during Qwen4 generation, use the reserve recommended by the engine log. For example, on a 12 GiB display GPU, adding `"--vram-reserve-mib", "1472"` to the profile's `args` left room for the desktop with the same weights, 32K context, high effort and MTP. Set `min_free_vram_mib` to the cold-start limit if other apps use Strata directly. Restart only an idle service after a profile change.
+
+If a model guesses its identity, you can supply the verified model ID in that single-model account's existing top-level `developer_instructions` in `config.toml`. For example, “The local inference model is qwen4-35b-a3b-compact (Qwen4-35B-A3B Compact), served by Strata. Codex is the coding agent. When asked which model is running, use this model ID.” Keep any other instructions and update the ID when switching weights.
+
+Fermion needs a gateway reporting `model`, `loaded`, `loading`, `releasing`, `active` and `idle_unload: true` on authenticated `/health`. Both gateways must atomically refuse `POST /unload` with HTTP 409 or 429 while busy and return `{"status":"unloaded"}` or `{"status":"not loaded"}` otherwise. A gateway serving older clients can also call `prepareLocalModel(await localPool(home, id), AbortSignal.timeout(45000))` from `local-models.mjs` before its own cold-start capacity check. For optional on-demand startup of Strata or Fermion, set `startOnDemand` only if the account already has a trusted `provider-accounts/<id>/launch.mjs` accepting `--serve-local`. Keep the allowlist and launchers writable only by the host owner.
+
 ## Access hub
 
 [Connection instructions and examples](connect/GUIDE.md) · [通用接入步骤与配置示例](connect/GUIDE.zh-CN.md)

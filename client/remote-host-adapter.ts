@@ -1,5 +1,5 @@
 import { workBuddyDeadline, workBuddyExpired } from "../shared/workbuddy-session";
-import { asModels, mergeCatalog, modelProviderIds } from "../shared/model-catalog";
+import { asModels, codexRelayRuntime, mergeCatalog, modelProviderIds } from "../shared/model-catalog";
 import { CLAUDE_AUTH_EXPORT_SCRIPT, CLAUDE_AUTH_HYDRATE_SCRIPT } from "../shared/claude-auth-scripts";
 import { ClaudeSyncedAuthSchema, type ClaudeSyncedAuth } from "../shared/contracts";
 import {
@@ -4249,7 +4249,7 @@ export async function saveAccountViaPaseoClient(
       label: input.label,
       description: input.description || `GPT / Codex relay (${extractHostLabel(baseUrl)})`,
       enabled,
-      env: nextEnv,
+      ...codexRelayRuntime(previous, nextEnv),
       models,
     };
   }

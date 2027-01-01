@@ -22,6 +22,25 @@ interface Snapshot {
   models?: readonly unknown[];
 }
 
+// A relay edit normally rebuilds the command and env from scratch. Keep a
+// matching target's local launcher and its isolated Codex model catalog together.
+export function codexRelayRuntime(
+  previous: { extends?: string; command?: string[]; env?: Record<string, string> },
+  nextEnv: Record<string, string>,
+) {
+  const { command, env } = previous;
+  const baseUrl = nextEnv.OPENAI_BASE_URL;
+  if (
+    previous.extends !== "codex" ||
+    !command?.[1] ||
+    !/(?:^|[\\/])codex-local\.mjs$/.test(command[1]) ||
+    !env?.CODEX_HOME ||
+    !/^http:\/\/127\.0\.0\.1:[1-9]\d{3,4}\/v1$/.test(baseUrl) ||
+    env.OPENAI_BASE_URL !== baseUrl
+  ) return { env: nextEnv };
+  return { command, env: { ...nextEnv, CODEX_HOME: env.CODEX_HOME } };
+}
+
 // One-shot sync providers can appear in a snapshot until the next daemon refresh.
 export function isSyncHelper(
   id: string,

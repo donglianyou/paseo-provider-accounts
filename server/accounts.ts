@@ -3,7 +3,7 @@ import { workBuddyExpired, workBuddyRejected } from "../shared/workbuddy-session
 import { copiedWorkBuddyLogin, inspectWorkBuddyLogin, type WorkBuddyLogin } from "./workbuddy-login";
 import { packageSpec } from "../shared/launcher-bootstrap";
 import vendorEndpoints from "../shared/vendor-endpoints.json";
-import { matchModelEndpoint, asModels, mergeCatalog, modelProviderIds, modelUrls } from "../shared/model-catalog";
+import { matchModelEndpoint, asModels, codexRelayRuntime, mergeCatalog, modelProviderIds, modelUrls } from "../shared/model-catalog";
 import { ANTIGRAVITY_SYNC_ENV_KEYS, clearAntigravitySnapshot, readLocalAntigravityAuth } from "./antigravity-auth-sync";
 import { clearAntigravityKeyring, ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
 import { inspectDeepSeekHarness } from "./deepseek-account";
@@ -3685,7 +3685,7 @@ export async function saveAccount(
       label: input.label,
       description: input.description || `GPT / Codex relay (${extractHostLabel(baseUrl)})`,
       enabled,
-      env: nextEnv,
+      ...codexRelayRuntime(previous, nextEnv),
       models,
     };
   }
