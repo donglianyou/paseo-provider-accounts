@@ -285,14 +285,18 @@ async function readInstallation(home: string) {
   return installation;
 }
 
-export async function requestCheckinContext(home: string): Promise<void> {
+export async function loadLocalPaseo(home: string) {
   const installation = await readInstallation(home);
   if (!installation?.path) return;
   // The daemon evaluates the plugin in memory. Resolve the Node SDK from
   // the installed directory, as with the Codex connection coordinator.
   const file = path.join(installation.path, "server", "local-paseo.mjs");
-  const runtime = await import(pathToFileURL(file).href);
-  await runtime.requestCheckinContext(home);
+  return import(pathToFileURL(file).href);
+}
+
+export async function requestCheckinContext(home: string): Promise<void> {
+  const runtime = await loadLocalPaseo(home);
+  await runtime?.requestCheckinContext(home);
 }
 
 async function readReplicaSource(home: string): Promise<string | undefined> {

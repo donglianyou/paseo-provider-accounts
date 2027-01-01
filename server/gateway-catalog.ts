@@ -12,8 +12,10 @@ import type { WorkBuddyLogin } from "./workbuddy-login";
 
 type Paseo = PluginHandlerContext["paseo"];
 
+type WithWorkspaces = <T>(run: (workspaces: Paseo["workspaces"]) => Promise<T>) => Promise<T>;
+
 function agentRunner(
-  paseo: Paseo,
+  withWorkspaces: WithWorkspaces,
   provider: string,
   timeoutMs: number,
   profile: SessionProfile,
@@ -21,37 +23,40 @@ function agentRunner(
 ): Extract<GatewayRoute, { kind: "agent" }>["run"] {
   return async (prompt, signal, emit, outputSchema) => {
     if (signal.aborted) throw new GatewayError(503, "request_cancelled");
-    // A directory source registers a project even for background agents. Create
-    // the workspace separately so title generation never sees the prompt.
-    const workspace = await paseo.workspaces.create({
-      source: { kind: "managed_directory" },
-      background: true,
-      title: "API",
-    });
-    try {
-      return await runAgent(
-        (options) => workspace.agents.create(options),
-        provider,
-        profile,
-        timeoutMs,
-        prompt,
-        signal,
-        emit,
-        outputSchema,
-      );
-    } catch (error) {
-      if (
-        checkLogin && !signal.aborted && error instanceof GatewayError &&
-        error.status === 502 && error.message === "agent_failed"
-      ) {
-        if (await checkLogin() && !signal.aborted) {
-          throw new GatewayError(424, "upstream_login_expired");
+    return withWorkspaces(async (workspaces) => {
+      if (signal.aborted) throw new GatewayError(503, "request_cancelled");
+      // A directory source registers a project even for background agents. Create
+      // the workspace separately so title generation never sees the prompt.
+      const workspace = await workspaces.create({
+        source: { kind: "managed_directory" },
+        background: true,
+        title: "API",
+      });
+      try {
+        return await runAgent(
+          (options) => workspace.agents.create(options),
+          provider,
+          profile,
+          timeoutMs,
+          prompt,
+          signal,
+          emit,
+          outputSchema,
+        );
+      } catch (error) {
+        if (
+          checkLogin && !signal.aborted && error instanceof GatewayError &&
+          error.status === 502 && error.message === "agent_failed"
+        ) {
+          if (await checkLogin() && !signal.aborted) {
+            throw new GatewayError(424, "upstream_login_expired");
+          }
         }
+        throw error;
+      } finally {
+        await workspaces.archive(workspace).catch(() => undefined);
       }
-      throw error;
-    } finally {
-      await paseo.workspaces.archive(workspace).catch(() => undefined);
-    }
+    });
   };
 }
 
@@ -140,6 +145,7 @@ export async function gatewayCatalog(
   paseo: Paseo,
   models?: string[],
   options: CatalogConfig = catalogDefaults,
+  withWorkspaces: WithWorkspaces = (run) => run(paseo.workspaces),
 ): Promise<GatewayRoute[]> {
   const selected = models && new Set(models.map((id) => id.replace(/^agent\//, "").split("/")[0]));
   if (selected?.size === 0) return [];
@@ -183,7 +189,7 @@ export async function gatewayCatalog(
             loginDeadline,
             loginRejected: login?.rejected,
             run: agentRunner(
-              paseo, provider, options.agentTimeoutMs, profile,
+              withWorkspaces, provider, options.agentTimeoutMs, profile,
               checkFailure && (() => checkFailure(account)),
             ),
           });

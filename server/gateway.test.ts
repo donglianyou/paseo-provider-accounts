@@ -677,8 +677,9 @@ test("catalog uses enabled selectable models and keeps keys, credentials and pro
   const catalog = await gatewayCatalog({
     config: { get: async () => ({ config }) },
     providers: { snapshot: async () => ({ entries }) },
-    workspaces,
-  } as unknown as Parameters<typeof gatewayCatalog>[0]);
+  } as unknown as Parameters<typeof gatewayCatalog>[0], undefined, undefined, async (run) => {
+    return run(workspaces as unknown as Parameters<typeof run>[0]);
+  });
   expect(catalog.map((item) => item.id)).toEqual([
     "demo/model",
     "agent/demo/model",

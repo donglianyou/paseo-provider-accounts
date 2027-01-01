@@ -67,7 +67,7 @@ import { runReset } from "./server/reset-cards.mjs";
 import { ResetMonitor } from "./server/reset-monitor";
 import { readAccountQuota } from "./server/account-quota";
 import { readApiBalance, readRelayAccountQuota } from "./server/api-balance";
-import { CheckinManager, requestCheckinContext } from "./server/checkin-manager";
+import { CheckinManager, loadLocalPaseo, requestCheckinContext } from "./server/checkin-manager";
 import { CodexModelMonitor } from "./server/codex-model-monitor";
 import { codexPoolMembers, readCodexQuota } from "./server/codex-quota";
 import { deployAcpKey } from "./server/deploy-acp-key";
@@ -97,7 +97,11 @@ export default function contribute(server: PluginServerContext) {
     async (models, options) => {
       if (!gatewayPaseo) await requestCheckinContext(home);
       if (!gatewayPaseo) throw Error("Host unavailable");
-      return gatewayCatalog(gatewayPaseo, models, options);
+      return gatewayCatalog(gatewayPaseo, models, options, async (run) => {
+        const runtime = await loadLocalPaseo(home);
+        if (!runtime) throw Error("Host unavailable");
+        return runtime.withChatWorkspaces(home, run);
+      });
     },
     async (hosts, options) => {
       if (!gatewayPaseo) await requestCheckinContext(home);
