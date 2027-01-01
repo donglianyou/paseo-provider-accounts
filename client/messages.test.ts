@@ -84,18 +84,36 @@ describe("plugin translations", () => {
     expect(messages.message("account.modelCount", { length: 2 })).toBeDefined();
   });
 
-  test("lists only translated names and descriptions in the manifest", () => {
+  test("lists translated names, descriptions and the Chinese gallery in the manifest", () => {
     expect(manifest.name.trim()).not.toBe("");
     expect(manifest.description.trim()).not.toBe("");
     expect(Object.keys(manifest.translations).sort()).toEqual(locales.slice(1).sort());
     for (const [locale, translation] of Object.entries(manifest.translations)) {
       expect(Intl.getCanonicalLocales(locale)).toEqual([locale]);
-      expect(Object.keys(translation).sort()).toEqual(["description", "name"]);
+      expect(Object.keys(translation).sort()).toEqual(
+        locale === "zh-CN" ? ["description", "media", "name"] : ["description", "name"],
+      );
       expect(translation.name.trim()).not.toBe("");
       expect(translation.description.trim()).not.toBe("");
     }
     expect(manifest.requirements.paseo).toBe(">=0.21.4");
-    expect(manifest).not.toHaveProperty("media", []);
+  });
+
+  test("offers the same four feature previews as public images in both gallery languages", () => {
+    const features = ["screenshot", "checkin", "models", "gateway"];
+    for (const [suffix, media] of [
+      ["", manifest.media],
+      [".zh-CN", manifest.translations["zh-CN"].media],
+    ] as const) {
+      expect(media).toHaveLength(features.length);
+      expect(
+        media.map((source) => {
+          const url = new URL(source);
+          expect(url.protocol).toBe("https:");
+          return url.pathname.split("/").at(-1);
+        }),
+      ).toEqual(features.map((feature) => feature + suffix + ".png"));
+    }
   });
 
   test("translates the remote Codex status and preserves the account identity", () => {
