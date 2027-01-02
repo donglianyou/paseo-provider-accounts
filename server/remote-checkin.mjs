@@ -1682,11 +1682,15 @@ async function readMiniMaxDay(signIn) {
 // Poll only the status endpoint. A rising balance or a successful claim reply
 // alone does not prove that today's check-in has been credited.
 async function confirmMiniMaxDay(signIn, deps) {
-  const first = await readMiniMaxDay(signIn);
-  if (first.status !== 2 || (deps?.httpRequest && !deps.sleep)) return first;
-  if (deps?.sleep) await deps.sleep(1500);
-  else await new Promise((resolve) => setTimeout(resolve, 1500));
-  return readMiniMaxDay(signIn);
+  let result = await readMiniMaxDay(signIn);
+  if (deps?.httpRequest && !deps.sleep) return result;
+  const sleep = deps?.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  for (const ms of [1500, 3000]) {
+    if (result.status !== 2) break;
+    await sleep(ms);
+    result = await readMiniMaxDay(signIn);
+  }
+  return result;
 }
 
 // A failed status refresh must not release a previous submission for another POST.
@@ -1708,6 +1712,7 @@ function preserveMiniMaxConfirmation(ctx, record) {
 export const supportsMiniMaxManualRetry = true;
 export const supportsWindowsCheckinReceipts = true;
 export const supportsMiniMaxStatusCheck = true;
+export const supportsDesktopCheckinRecovery = true;
 
 // Also used by the local manager. Only call after identifying today's claimable day.
 export function miniMaxClaimWindow(ctx, key) {
@@ -1832,6 +1837,7 @@ $ErrorActionPreference = 'Stop'
 $panel = {
 $expected = '__HASH__'
 $day = __DAY__
+$manual = __MANUAL__
 $ErrorActionPreference = 'Stop'
 function Get-CodeWindow {
   Get-Process 'MiniMax Code' -ErrorAction SilentlyContinue | Where-Object {
@@ -1865,6 +1871,13 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class CodeWindow {
+  [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref Input data);
+  [StructLayout(LayoutKind.Sequential)] public struct Input { public uint size,time; }
+  public static uint LastInput() {
+    Input data=new Input(); data.size=8;
+    if(!GetLastInputInfo(ref data)) throw new InvalidOperationException();
+    return data.time;
+  }
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(int flags,bool inherit,int access);
   [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr w);
@@ -1892,7 +1905,7 @@ Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing,Syste
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $windows = @(Get-CodeWindow)
 if (!$windows.Count) {
-  if (!(Start-CodeWindow)) { return 11 }
+  if (!$manual -or !(Start-CodeWindow)) { return 11 }
   for ($i=0; $i -lt 30 -and !$windows.Count; $i++) {
     Start-Sleep -Milliseconds 250
     $windows = @(Get-CodeWindow)
@@ -1900,6 +1913,13 @@ if (!$windows.Count) {
 }
 if ($windows.Count -ne 1) { return 11 }
 $proc = $windows[0]
+$inputAt = [CodeWindow]::LastInput()
+if (!$manual) {
+  if ((([Environment]::TickCount -band 0xffffffffL)-$inputAt) -lt 30000) { return 12 }
+  $sig = Get-AuthenticodeSignature -LiteralPath $proc.Path
+  if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName',$false) -ne '上海稀宇科技有限公司') { return 12 }
+}
+function Test-CodeIdle { return $manual -or [CodeWindow]::LastInput() -eq $inputAt }
 $wnd = $proc.MainWindowHandle
 $previous = [CodeWindow]::GetWindow($wnd,3)
 $top = [CodeWindow]::GetWindowLong($wnd,-20) -band 8
@@ -1918,8 +1938,41 @@ function Test-CodeUser($menu) {
   $digest = [Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
   return [Convert]::ToBase64String($digest) -ceq $expected
 }
+function Get-CodeCard {
+  $card = @($el.FindAll($scope,$all) | Where-Object { $_.Current.ClassName -match '\bsignin-card-container\b' })
+  if ($card.Count -ne 1) { return }
+  $card[0].FindAll($scope,$all)
+}
+function Wait-CodeButton {
+  # The loading skeleton has the same container as the interactive card.
+  # Re-read its descendants after every render, including a disabled button.
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  do {
+    Start-Sleep -Milliseconds 300
+    if (!(Test-CodeIdle)) { return 12 }
+    $btn = @()
+    try {
+      $items = @(Get-CodeCard)
+      if ($items | Where-Object { $_.Current.Name -match '^(今日已签到|checked in today)$' }) { return 10 }
+      $today = @($items | Where-Object {
+        $_.Current.ClassName -match '\bsignin-day\b' -and
+        $_.Current.Name -match "^(第\s*$day\s*天[，,]\s*今日可签到|Day\s+$day,\s*available today)([，,]|$)"
+      })
+      if ($today.Count -ne 1) { continue }
+      $btn = @($items | Where-Object {
+        $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
+        $_.Current.ClassName -match '\bsignin-claim-button\b' -and
+        $_.Current.Name -match '^(签到得|check in for)\s*[\d,]+' -and $_.Current.IsEnabled
+      })
+      if ($btn.Count -eq 1) { break }
+    } catch [Windows.Automation.ElementNotAvailableException] { $btn = @() }
+  } while ($timer.ElapsedMilliseconds -lt 8000)
+  if ($btn.Count -ne 1) { return 15 }
+  return $btn[0]
+}
 $opened = $false
 try {
+  if (!(Test-CodeIdle)) { return 12 }
   if ($minimized) { [void][CodeWindow]::ShowWindowAsync($wnd,4) }
   [void][CodeWindow]::SetWindowPos($wnd,[IntPtr](-1),0,0,0,0,19)
   [CodeWindow]::EnableAccessibility($wnd)
@@ -1937,54 +1990,52 @@ try {
   if ($profile.Count -ne 1) { return 13 }
   $menu = @(Get-CodeMenu)
   if (!$menu.Count) {
+    if (!(Test-CodeIdle)) { return 12 }
     $profile[0].GetCurrentPattern($invoke).Invoke()
     $opened = $true
-    Start-Sleep -Milliseconds 600
-    $menu = @(Get-CodeMenu)
+    for ($i=0; $i -lt 10; $i++) {
+      Start-Sleep -Milliseconds 250
+      $menu = @(Get-CodeMenu)
+      if ($menu.Count -eq 1 -and (Test-CodeUser $menu[0])) { break }
+    }
   }
   if ($menu.Count -ne 1) { return 13 }
   if (!(Test-CodeUser $menu[0])) { return 14 }
-  $daily = @($menu[0].FindAll($scope,$all) | Where-Object {
-    $_.Current.ControlType -eq [Windows.Automation.ControlType]::MenuItem -and
-      $_.Current.Name -match '^(每日签到|daily check[ -]?in)$'
-  })
+  # Wait for the menu animation to settle. Never hover a covered window.
+  $point = $null
+  for ($i=0; $i -lt 8; $i++) {
+    Start-Sleep -Milliseconds 150
+    $daily = @($menu[0].FindAll($scope,$all) | Where-Object {
+      $_.Current.ControlType -eq [Windows.Automation.ControlType]::MenuItem -and
+        $_.Current.Name -match '^(每日签到|daily check[ -]?in)$'
+    })
+    if ($daily.Count -ne 1) { continue }
+    $rect = $daily[0].Current.BoundingRectangle
+    if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
+    $next = [Drawing.Point]::new($rect.X+$rect.Width/2,$rect.Y+$rect.Height/2)
+    if ($next -ne $point) { $point = $next; continue }
+    $under = [Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($point.X,$point.Y))
+    if ($under.Current.ProcessId -eq $proc.Id) { break }
+  }
   if ($daily.Count -ne 1) { return 13 }
-  $rect = $daily[0].Current.BoundingRectangle
-  $point = [Drawing.Point]::new($rect.X+$rect.Width/2,$rect.Y+$rect.Height/2)
-  $under = [Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($point.X,$point.Y))
-  if ($under.Current.ProcessId -ne $proc.Id) { return 12 }
+  if ($i -eq 8 -or !(Test-CodeIdle)) { return 12 }
   $cursor = [Windows.Forms.Cursor]::Position
   [Windows.Forms.Cursor]::Position = $point
-  for ($i=0; $i -lt 8; $i++) {
-    Start-Sleep -Milliseconds 350
-    $card = @($el.FindAll($scope,$all) | Where-Object { $_.Current.ClassName -match '\bsignin-card-container\b' })
-    if ($card.Count -eq 1) { break }
-  }
-  if ($card.Count -ne 1) { return 15 }
-  $items = $card[0].FindAll($scope,$all)
-  if ($items | Where-Object { $_.Current.Name -match '^(今日已签到|checked in today)$' }) { return 10 }
-  $today = @($items | Where-Object {
-    $_.Current.ClassName -match '\bsignin-day\b' -and
-    $_.Current.Name -match "^第\s*$day\s*天[，,]\s*今日可签到"
-  })
-  $btn = @($items | Where-Object {
-    $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
-    $_.Current.ClassName -match '\bsignin-claim-button\b' -and
-    $_.Current.Name -match '^签到得\s*[\d,]+' -and $_.Current.IsEnabled
-  })
-  if ($today.Count -ne 1 -or $btn.Count -ne 1) { return 15 }
+  $button = Wait-CodeButton
+  if ($button -is [int]) { return $button }
   if (!(Test-CodeUser $menu[0])) { return 14 }
-  $btn[0].GetCurrentPattern($invoke).Invoke()
+  if (!(Test-CodeIdle)) { return 12 }
+  $button.GetCurrentPattern($invoke).Invoke()
   Start-Sleep -Milliseconds 1500
   return 9
 } finally {
   if ($cursor -and [Windows.Forms.Cursor]::Position -eq $point) { [Windows.Forms.Cursor]::Position = $cursor }
-  if ($opened) {
+  if ($opened -and (Test-CodeIdle)) {
     try { if (@(Get-CodeMenu).Count -eq 1) { $profile[0].GetCurrentPattern($invoke).Invoke() } } catch {}
   }
   if (!$top) { [void][CodeWindow]::SetWindowPos($wnd,[IntPtr](-2),0,0,0,0,19) }
   [void][CodeWindow]::SetWindowPos($wnd,$previous,0,0,0,0,19)
-  if ($minimized) { [void][CodeWindow]::ShowWindowAsync($wnd,7) }
+  if ($minimized -and (Test-CodeIdle)) { [void][CodeWindow]::ShowWindowAsync($wnd,7) }
 }
 }
 if ([Diagnostics.Process]::GetCurrentProcess().SessionId -gt 0) {
@@ -2042,8 +2093,11 @@ const miniMaxDesktopReasons = {
 function miniMaxDesktopScript(ctx, key, userId, today) {
   const deps = ctx.deps;
   const day = asNumber(today.day_no);
+  const prior = ctx.completedByDedupKey?.get(key);
+  // Only the existing, rate-limited retry may use a running desktop unattended.
+  const retry = ctx.scheduled && prior?.dayKey === ctx.dayKey && prior?.awaitingConfirmation;
   if (
-    !ctx.manualClaim ||
+    (!ctx.manualClaim && !retry) ||
     (deps?.platform ?? process.platform) !== "win32" ||
     key !== "minimax:cn:" + userId ||
     !/^[0-9]+$/.test(userId) ||
@@ -2055,7 +2109,10 @@ function miniMaxDesktopScript(ctx, key, userId, today) {
     return null;
 
   const digest = createHash("sha256").update(userId).digest("base64");
-  return miniMaxPanel.replace("__HASH__", digest).replace("__DAY__", String(day));
+  return miniMaxPanel
+    .replace("__HASH__", digest)
+    .replace("__DAY__", String(day))
+    .replace("__MANUAL__", ctx.manualClaim ? "$true" : "$false");
 }
 
 async function tryMiniMaxDesktop(ctx, key, userId, today) {
@@ -3310,8 +3367,9 @@ async function checkinViaTraeDesktop(localAppData, mode) {
   return null;
 }
 
-async function desktopReceipt(ctx, procEnv, mode) {
+async function desktopReceipt(ctx, procEnv, mode, confirmed) {
   const desktop = await checkinViaTraeDesktop(traeLocalAppData(procEnv), mode);
+  if (confirmed) return desktop;
   if (desktop || !ctx.manualFleet || ctx.mode !== "claim" || ctx.account.id !== "desktop-trae-cn")
     return desktop;
   if (ctx.desktopProbe) {
@@ -3320,15 +3378,19 @@ async function desktopReceipt(ctx, procEnv, mode) {
   return startDesktopCheckin(ctx, procEnv, mode);
 }
 
+function usesTraeBridge(id, env, platform, procEnv) {
+  return (
+    platform === "win32" &&
+    ["desktop-trae-cn", "trae-cn"].includes(id) &&
+    !env.TRAE_CN_STORAGE_PATH &&
+    !procEnv.TRAE_CN_STORAGE_PATH &&
+    !!traeLocalAppData(procEnv)
+  );
+}
+
 export async function executeTraeDesktop(ctx, env, platform, procEnv, accountKey, reused) {
+  if (!usesTraeBridge(ctx.account.id, env, platform, procEnv)) return null;
   const local = traeLocalAppData(procEnv);
-  if (
-    platform !== "win32" ||
-    !["desktop-trae-cn", "trae-cn"].includes(ctx.account.id) ||
-    env.TRAE_CN_STORAGE_PATH ||
-    procEnv.TRAE_CN_STORAGE_PATH ||
-    !local
-  ) return null;
 
   // The IDE can still be signed in when local storage has not yet been flushed.
   const localKey = "trae-cn:desktop:" + sha256Short(os.hostname() + local);
@@ -3337,7 +3399,11 @@ export async function executeTraeDesktop(ctx, env, platform, procEnv, accountKey
     (key) => ctx.completedByDedupKey?.get(key)?.awaitingConfirmation,
   );
   const mode = confirming || reused ? "inspect" : ctx.mode ?? "claim";
-  const desktop = await desktopReceipt(ctx, procEnv, mode);
+  // A second sweep can reach the PC after the user closed a confirmed IDE.
+  // Only reuse a same-day account receipt, never a machine-only fallback key.
+  const confirmed = !!accountKey && reused?.status === "already_checked_in" && !confirming;
+  const desktop = await desktopReceipt(ctx, procEnv, mode, confirmed);
+  if (confirmed && (!desktop || desktop.status === "error")) return reused;
   if (!desktop) return null;
   const { status, awaitingConfirmation, ...fields } = desktop;
   if (awaitingConfirmation || (confirming && status !== "already_checked_in")) {
@@ -4077,6 +4143,7 @@ export async function runRemoteCheckin(payload, deps) {
       desktopProbe: payload.desktopProbe,
       manualFleet: manualDesktopSweep(payload, mode, account, providers),
       manualClaim: isManualClaim(payload),
+      scheduled: Boolean(payload.scheduledBy),
       dayKey,
       timezone,
       mode,

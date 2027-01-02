@@ -366,16 +366,18 @@ for (const file of files) {
     if (typeof mod.runRemoteCheckinOnHost === 'function') previous ??= mod;
     continue;
   }
-  // A cached 1.4.23 runner can return success from an uncommitted claim panel.
+  // Older Windows runners can miss a loading card or lose a confirmed IDE receipt.
+  const oldDesktop = process.platform === 'win32' && !mod.supportsDesktopCheckinRecovery;
   if (receiptAccounts.length && (!mod.supportsWindowsCheckinReceipts ||
       (needsBuddy && !mod.supportsWorkBuddySessionRecovery) ||
-      (needsMiniMax && !mod.supportsMiniMaxStatusCheck)) && typeof mod.runRemoteCheckinOnHost === 'function') {
+      (needsMiniMax && (!mod.supportsMiniMaxStatusCheck || oldDesktop))) &&
+      typeof mod.runRemoteCheckinOnHost === 'function') {
     if (!desktop || mod.supportsTraeDesktopWait) previous ??= mod;
     continue;
   }
   // A 1.4.14 installation can launch the window, but cannot poll the
   // bridge locally. Prefer the updated runner throughout the same click.
-  if (waitForDesktop && !mod.supportsTraeDesktopWait) {
+  if (waitForDesktop && (!mod.supportsTraeDesktopWait || oldDesktop)) {
     if (mod.supportsTraeDesktopSession && typeof mod.prepareTraeProbe === 'function' &&
         typeof mod.runRemoteCheckinOnHost === 'function') previous ??= mod;
     continue;

@@ -52,6 +52,8 @@ On Windows, the plugin can confirm a protected WorkBuddy login against today’s
 
 If the login is still rejected, enter `/login` in the standalone CodeBuddy CLI on that host, sign in with the same personal account and choose **Retry**. Scheduled check-in can try again on the next tick after a five-minute cooldown. You can also sign in at the source and resend a copied account.
 
+On Windows, a scheduled MiniMax Code check starts with OAuth. If the reward remains available after five minutes, the single retry can use the signed app when it is already running with the same account on an unlocked desktop idle for at least 30 seconds. The plugin checks today's status independently before counting the reward.
+
 Fleet check-in and status refresh combine the app’s hosts with the plugin daemon’s enabled connections. Each host runs once. If the app shows a host as offline, an online daemon connection can still reach it. Without a workspace, accounts run individually so a timeout does not skip the next account. On Windows, separate WorkBuddy and MiniMax Code profiles can check in alongside default logins.
 
 For shared installations, the source coordinates online replicas and respects their local schedules and pauses. Replicas read each other’s saved daily results. Each waits up to ten minutes for the source before catching up locally. Independent installations follow their own schedules. App-only connections need an online client with the Accounts sidebar item loaded. Hosts without the plugin need Node.js.

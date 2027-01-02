@@ -214,7 +214,11 @@ MiniMax Code desktop app. Keep the desktop unlocked, the sidebar expanded,
 and the app signed in to the same account as the CLI. The plugin can open
 the signed app, briefly bring its window to the front and move the pointer
 over **每日签到**. It checks the account and current day before invoking the
-button. Scheduled checks use OAuth without interacting with the desktop.
+button. A scheduled check starts with OAuth. If the reward is still available
+after five minutes, the one automatic retry can use the signed MiniMax Code
+app if it is already running on an unlocked Windows desktop that has been
+idle for 30 seconds. It stops interacting if you resume typing or moving the
+mouse. It never starts the app for a scheduled check.
 
 Only a separate status query confirming today's check-in counts as success.
 The first check after upgrading rechecks older MiniMax receipts, including

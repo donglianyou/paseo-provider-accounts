@@ -889,6 +889,7 @@ export class CheckinManager {
             mode: opts.mode,
             manualFleet,
             manualClaim,
+            scheduled: opts.scheduled,
             completedByDedupKey,
             deps: this.deps.providerDeps ?? (this.deps.now ? { now: this.deps.now } : undefined),
           });

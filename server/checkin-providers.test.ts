@@ -1039,11 +1039,12 @@ test.each(["local", "remote"])(
     const account = makeAccount({ id: "minimax-code", domesticPreset: "minimax-code" });
     let submitted = 0;
     let settled = false;
+    let waits = 0;
     const deps = {
       homedir: () => home,
       platform: "win32" as const,
       sleep: async () => {
-        settled = true;
+        settled = ++waits === 2;
       },
       httpRequest: async ({ url }: { url: string }) => {
         if (url.includes("/user/info")) return okJson({ data: { userInfo: { realUserID: "42" } } });
@@ -1500,6 +1501,65 @@ test.each(["interactive", "background"])("%s desktop starts at the default locat
   }
 });
 
+test("TRAE keeps a confirmed receipt when the window closes, only for the same login and day", async () => {
+  const home = await makeTempDir("trae-confirmed-");
+  const storage = path.join(home, "Trae CN", "User", "globalStorage");
+  await mkdir(storage, { recursive: true });
+  const login = (userId: string) =>
+    writeFile(path.join(storage, "storage.json"), JSON.stringify({ userId, token: "test" }));
+  await login("42");
+  const account = makeAccount({ id: "desktop-trae-cn", domesticPreset: "custom-acp" });
+  const dayKey = "2027-01-02";
+  const prior = {
+    providerId: account.id,
+    providerKind: "trae-cn",
+    dayKey,
+    checkedAt: "2027-01-02T03:55:49Z",
+    status: "already_checked_in",
+    dedupKey: "trae-cn:42",
+    rewardAmount: 50,
+  } as const;
+  const deps = {
+    platform: "win32" as const,
+    env: { APPDATA: home, LOCALAPPDATA: home, SystemRoot: "C:\\Windows" },
+    httpRequest: vi.fn(),
+    desktopExec: vi.fn(async () => ({ stdout: "" })),
+  };
+  const payload = {
+    dayKey,
+    mode: "claim" as const,
+    manualFleet: true,
+    accounts: [account],
+    providers: { [account.id]: { enabled: true } },
+    desktopProbe: { prepared: true },
+    completedByDedupKey: { [prior.dedupKey]: prior },
+  };
+  expect((await runRemoteCheckin(payload, deps))[0]).toMatchObject({
+    status: "already_checked_in",
+    rewardAmount: 50,
+  });
+  const local = await executeAccountCheckin({
+    account,
+    config: {},
+    mode: "claim",
+    dayKey,
+    timezone: "Asia/Shanghai",
+    deps,
+    completedByDedupKey: new Map([[prior.dedupKey, prior]]),
+  });
+  expect(local.status).toBe("already_checked_in");
+  expect((await runRemoteCheckin({ ...payload, dayKey: "2027-01-03" }, deps))[0]?.status).toBe(
+    "error",
+  );
+  await login("43");
+  expect((await runRemoteCheckin(payload, deps))[0]).toMatchObject({
+    status: "error",
+    dedupKey: "trae-cn:43",
+  });
+  expect(deps.httpRequest).not.toHaveBeenCalled();
+  expect(deps.desktopExec).not.toHaveBeenCalled();
+});
+
 test("manual desktop failures are actionable and never fall back to a second HTTP claim", async () => {
   const home = await makeTempDir("trae-offline-");
   const account = makeAccount({ id: "desktop-trae-cn", domesticPreset: "custom-acp" });
@@ -1737,6 +1797,61 @@ test("a waiting probe connects locally without reopening the IDE and never claim
   }
 });
 
+// Execute only the panel readiness loop against synthetic UI Automation elements.
+function testMiniMaxPanel(script: string) {
+  const start = script.indexOf("function Wait-CodeButton");
+  const end = script.indexOf("$opened = $false", start);
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+  const wait = script.slice(start, end);
+  expect(wait).not.toContain(".Invoke()");
+  const output = execFileSync(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      [
+        "$ErrorActionPreference = 'Stop'",
+        "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes",
+        "$day = 4",
+        "function Start-Sleep {}",
+        "function Test-CodeIdle { $script:idle }",
+        "function Get-CodeCard {",
+        "  $script:reads++",
+        "  if ($script:reads -eq 1) { return }",
+        "  if ($script:already) { return @{ Current = @{ Name = '今日已签到' } } }",
+        "  $label = if ($script:reads -eq 2) { '第 3 天，今日可签到' } else { $script:label }",
+        "  @{ Current = @{ ClassName = 'signin-day'; Name = $label } }",
+        "  @{ Current = @{ ClassName = 'signin-claim-button'; Name = $script:button;",
+        "    ControlType = [Windows.Automation.ControlType]::Button; IsEnabled = $script:reads -ne 3 } }",
+        "}",
+        wait,
+        "$idle = $true",
+        "foreach ($pair in @(@('第 4 天，今日可签到，400 积分','签到得 400'),@('Day 4, available today, 400 Credits','Check in for 400 Credits'))) {",
+        "  $label,$button = $pair",
+        "  $reads = 0",
+        "  (Wait-CodeButton).Current.ClassName",
+        "  $reads",
+        "}",
+        "$already = $true",
+        "Wait-CodeButton",
+        "$idle = $false",
+        "Wait-CodeButton",
+      ].join("\n"),
+    ],
+    { windowsHide: true, encoding: "utf8", timeout: 5000 },
+  );
+  expect(output.trim().split(/\r?\n/)).toEqual([
+    "signin-claim-button",
+    "4",
+    "signin-claim-button",
+    "4",
+    "10",
+    "12",
+  ]);
+}
+
 test.each(["local", "remote"])(
   "MiniMax %s verifies a manual Windows desktop claim without a second submission",
   async (runner) => {
@@ -1757,6 +1872,7 @@ test.each(["local", "remote"])(
     let attempted = false;
     let script = "";
     const deps = {
+      now: () => new Date("2026-12-30T01:06:00Z"),
       homedir: () => home,
       env: { SystemRoot: "C:\\Windows" },
       platform: "win32" as const,
@@ -1788,7 +1904,17 @@ test.each(["local", "remote"])(
         return okJson({}, 404);
       },
     };
-    const run = async (mode: "claim" | "inspect" = "claim", scheduled = false) => {
+    const prior = {
+      dayKey,
+      providerKind: "minimax",
+      providerId: account.id,
+      status: "error",
+      checkedAt: "2026-12-30T01:00:00Z",
+      awaitingConfirmation: true,
+      miniMaxRetryAt: "2026-12-30T01:05:00Z",
+    } as const;
+    const key = "minimax:cn:" + uid;
+    const run = async (mode: "claim" | "inspect" = "claim", scheduled = false, retry = false) => {
       events.length = 0;
       attempted = false;
       if (runner === "local") {
@@ -1800,6 +1926,8 @@ test.each(["local", "remote"])(
           timezone: "Asia/Shanghai",
           deps,
           manualClaim: mode === "claim" && !scheduled,
+          scheduled,
+          completedByDedupKey: retry ? new Map([[key, prior]]) : undefined,
         });
       }
       return (
@@ -1809,6 +1937,7 @@ test.each(["local", "remote"])(
             dayKey,
             mode,
             scheduledBy: scheduled ? "source" : undefined,
+            completedByDedupKey: retry ? { [key]: prior } : undefined,
           },
           deps,
         )
@@ -1826,6 +1955,8 @@ test.each(["local", "remote"])(
     expect(script).not.toContain(uid);
     expect(script).not.toContain("private-oauth-token");
     expect(script).toContain("$day = 4");
+    expect(script).toContain("$manual = $true");
+    if (runner === "local" && process.platform === "win32") testMiniMaxPanel(script);
 
     status = 3;
     day = 5;
@@ -1865,6 +1996,12 @@ test.each(["local", "remote"])(
     expect(events).toEqual(["status", "desktop", "post", "status"]);
     expect((await run("claim", true)).status).toBe("claimed");
     expect(events).toEqual(["status", "post", "status"]);
+    exit = 9;
+    expect((await run("claim", true, true)).status).toBe("claimed");
+    expect(events).toEqual(["status", "desktop", "status"]);
+    expect(script).toContain("$manual = $false");
+    expect((await run("inspect", true, true)).status).toBe("error");
+    expect(events).toEqual(["status"]);
   },
 );
 

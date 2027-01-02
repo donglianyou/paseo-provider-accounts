@@ -39,6 +39,7 @@ export interface CheckinExecutionContext {
   mode?: CheckinMode;
   manualFleet?: boolean;
   manualClaim?: boolean;
+  scheduled?: boolean;
   completedByDedupKey?: ReadonlyMap<string, AccountCheckinRecord>;
   deps?: CheckinProviderDeps;
 }

@@ -117,6 +117,7 @@ type DesktopExec = (exe: string, args: string[], opts: {
 }) => Promise<{ stdout: string }>;
 
 export const supportsMiniMaxStatusCheck: true;
+export const supportsDesktopCheckinRecovery: true;
 export const supportsTraeColdStart: true;
 export const supportsTraeDesktopSession: true;
 export const supportsTraeDesktopWait: true;

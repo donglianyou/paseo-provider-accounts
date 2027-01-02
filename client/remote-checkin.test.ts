@@ -1058,6 +1058,7 @@ describe("remote check-in client & standalone runner", () => {
       "export const supportsTraeColdStart = true;",
       "export const supportsTraeDesktopSession = true;",
       "export const supportsTraeDesktopWait = true;",
+      "export const supportsDesktopCheckinRecovery = true;",
       "export function installTraeDesktop(_, activate) {",
       " if (activate !== false) throw Error('install-only must not open a window');",
       " log('install'); return {ok: true, version: '1.2.1'};",
@@ -1432,6 +1433,7 @@ describe("remote check-in client & standalone runner", () => {
   });
 
   test.each([
+    ["cli-minimax-code", "1.9.16"],
     ["cli-minimax-code", "1.4.23"],
     ["cli-minimax-code", "1.4.22"],
     ["desktop-workbuddy", "1.4.22"],
@@ -1469,10 +1471,12 @@ describe("remote check-in client & standalone runner", () => {
         runner,
         [
           "export const supportsTraeDesktopWait = true, supportsTraeDesktopSession = true;",
+          version === "1.9.16" ? "" : "export const supportsDesktopCheckinRecovery = true;",
           "export function prepareTraeProbe() { return { waitingForTrae: false }; }",
           version !== "1.4.15" ? "export function hasNativeCheckinLogin() {}" : "",
           version !== "1.4.15" ? "export const supportsMiniMaxManualRetry = true;" : "",
-          version === "1.4.23" || version === "1.9.10"
+          version === "1.9.16" ? "export const supportsMiniMaxStatusCheck = true;" : "",
+          ["1.4.23", "1.9.10", "1.9.16"].includes(version)
             ? "export const supportsWindowsCheckinReceipts = true;"
             : "",
           "export function runRemoteCheckinOnHost(_, payload) {",
@@ -1511,8 +1515,13 @@ describe("remote check-in client & standalone runner", () => {
           [
             "export const supportsWindowsCheckinReceipts = true, supportsMiniMaxStatusCheck = true;",
             "export const supportsWorkBuddySessionRecovery = true;",
+            "export const supportsDesktopCheckinRecovery = true;",
+            "export const supportsTraeDesktopWait = true, supportsTraeDesktopSession = true;",
+            "export function prepareTraeProbe() { return { waitingForTrae: false }; }",
             "export function hasNativeCheckinLogin() {}",
             "export function runRemoteCheckinOnHost(_, payload) {",
+            " if (payload.manualFleet && payload.desktopProbe?.prepared) return [{ providerId: 'desktop-trae-cn',",
+            "   status: 'claimed', dayKey: payload.dayKey, checkedAt: new Date().toISOString() }];",
             " if (payload.manualFleet || payload.scheduledBy || payload.mode !== 'claim') throw Error('wrong mode');",
             " return [{ providerId: payload.accounts.find(a => a.nativeLogin).id, status: 'claimed', dayKey: payload.dayKey,",
             "   checkedAt: new Date().toISOString(), rewardAmount: 400 }];",

@@ -1211,6 +1211,37 @@ test("a headless scheduler acquires its plugin session once before listing conne
   }
 });
 
+test("the scheduler catches up after an interrupted desktop sweep without opening a window", async () => {
+  const home = await makeTempHome();
+  let time = Date.parse("2027-01-02T03:57:00Z");
+  const now = () => new Date(time);
+  const account = makeAccount("desktop-trae-cn", { domesticPreset: "custom-acp" });
+  const mgr = new CheckinManager({
+    paseoHome: () => home,
+    now,
+    listAccounts: async () => makeListed([account]),
+    executeCheckin: async ({ manualFleet, scheduled, dayKey }) => ({
+      providerId: account.id,
+      providerKind: "trae-cn",
+      dayKey,
+      checkedAt: now().toISOString(),
+      dedupKey: "trae-cn:current",
+      status: scheduled && !manualFleet ? "claimed" : "error",
+    }),
+  });
+  try {
+    const first = await mgr.runCheckin(makeFakePaseo(), { force: true });
+    expect(first.results[0]?.status).toBe("error");
+    time += 4 * 60_000;
+    expect(await mgr.runScheduledTick()).toEqual([]);
+    time += 60_000;
+    expect((await mgr.runScheduledTick())[0]?.status).toBe("claimed");
+    expect(await mgr.runScheduledTick()).toEqual([]);
+  } finally {
+    await mgr.dispose();
+  }
+});
+
 test("a scheduled sweep resolves a changed login behind the same desktop provider", async () => {
   const home = await makeTempHome();
   let now = new Date("2026-12-06T03:00:00Z");

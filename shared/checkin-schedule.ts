@@ -106,10 +106,11 @@ export function shouldSkipCheckin(
 }
 
 function skipFailedCheckin(record: AccountCheckinRecord, age: number, scheduled: boolean): boolean {
+  const coolingDown = (minutes: number) => scheduled && age >= 0 && age < minutes * 60_000;
   // The user may have just signed back into the CLI. Re-read the host's
   // login on the next normal tick instead of waiting a full hour.
   if (record.providerKind === "codebuddy" && record.status === "auth_expired") {
-    return scheduled && age >= 0 && age < operations.checkin.confirmationMinutes * 60_000;
+    return coolingDown(operations.checkin.confirmationMinutes);
   }
   // Older versions saved transient TRAE congestion as a device restriction.
   if (
@@ -118,7 +119,16 @@ function skipFailedCheckin(record: AccountCheckinRecord, age: number, scheduled:
   )
     return true;
   if (record.providerKind === "trae-cn" && isTraeBusy(record.message)) {
-    return scheduled && age >= 0 && age < operations.checkin.manualMinutes * 60_000;
+    return coolingDown(operations.checkin.manualMinutes);
+  }
+  // A disconnected desktop can leave a claim unstarted. Let the next regular
+  // poll check the account without launching a window or replaying a lost reply.
+  if (
+    record.providerId === "desktop-trae-cn" &&
+    record.status === "error" &&
+    !record.awaitingConfirmation
+  ) {
+    return coolingDown(operations.checkin.confirmationMinutes);
   }
   return (
     (scheduled || record.status === "no_campaign" || record.status === "unsupported") &&
