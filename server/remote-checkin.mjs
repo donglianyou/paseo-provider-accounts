@@ -987,6 +987,15 @@ async function canUseWorkBuddyWindow(ctx, uid) {
   return workBuddyUid(profile) === uid && profile.account.type === "personal";
 }
 
+const buddyDesktopReasons = {
+  11: "请打开已登录的 WorkBuddy 主窗口，并只保留一个窗口。",
+  12: "请解锁运行 WorkBuddy 的 Windows 桌面。",
+  13: "WorkBuddy 需要 Windows 简体中文文字识别功能。",
+  14: "WorkBuddy 尚未刷新今日领取状态，请打开应用后重试。",
+  15: "未找到 WorkBuddy 的 Buddy 加油站「立即领取」或账号菜单中的签到按钮，请展开侧边栏。",
+  17: "WorkBuddy 窗口或输入状态发生变化，请稍后重试。",
+};
+
 async function requestWorkBuddyCheckin(ctx, uid, refreshOnly) {
   const { workBuddyPanel } = await import("./workbuddy-desktop.mjs");
   const now = ctx.deps?.now?.() ?? new Date();
@@ -1004,10 +1013,12 @@ async function requestWorkBuddyCheckin(ctx, uid, refreshOnly) {
     const { stdout } = await run(
       desktopPowerShell(env),
       ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
-      { windowsHide: true, timeout: 22_000 },
+      { windowsHide: true, timeout: 38_000 },
     );
     const outcome = stdout.trim();
-    return outcome === "refresh" || outcome === "unavailable" ? outcome : "submitted";
+    if (outcome === "10" || outcome === "refresh") return "refresh";
+    if (outcome === "unavailable" || Object.hasOwn(buddyDesktopReasons, outcome)) return outcome;
+    return "submitted";
   } catch {
     // A timeout does not tell us whether the action already ran. Never
     // include PowerShell arguments, file paths or profile fields in errors.
@@ -1040,11 +1051,17 @@ async function recoverWorkBuddyDesktop(ctx, session, failure) {
   const receipt = await confirmWorkBuddyDesktop(ctx, uid, refresh, submitted);
   if (receipt) return receipt;
   if (waiting) return waiting;
+  if (buddyDesktopReasons[outcome]) {
+    return makeRecord(ctx, "codebuddy", "error", {
+      dedupKey: failure.dedupKey,
+      message: buddyDesktopReasons[outcome],
+    });
+  }
   return submitted ? waitingForWorkBuddy(ctx, failure.dedupKey) : failure;
 }
 
 async function confirmWorkBuddyDesktop(ctx, uid, refresh, submitted) {
-  for (let attempt = 0; attempt < (submitted ? 5 : 1); attempt++) {
+  for (let attempt = 0; attempt < (submitted ? 9 : 1); attempt++) {
     if (attempt) await (ctx.deps?.sleep ?? waitForReceipt)(600);
     const current = await workBuddyRefresh(ctx, uid);
     if (current?.today_checked_in) {
@@ -1519,6 +1536,7 @@ async function fetchMiniMaxAccountInfo(ctx, creds, route) {
   const platform = ctx.deps?.platform ?? process.platform;
   const nowFn = () => (ctx.deps?.now ? ctx.deps.now().getTime() : Date.now());
   let realUserId;
+  let profileNames = [];
   try {
     const nowMs = nowFn();
     const infoUrl = buildMiniMaxAgentUrl(creds.region, "/v1/api/user/info", nowMs, platform);
@@ -1540,8 +1558,11 @@ async function fetchMiniMaxAccountInfo(ctx, creds, route) {
     );
     realUserId = asString(userInfo.realUserID) || asString(userInfo.real_user_id);
     if (!realUserId) return {};
+    profileNames = [userInfo.name, userInfo.subUserName].filter(
+      (name) => typeof name === "string" && name.trim().length >= 2,
+    );
     if (reuseDedupRecord(ctx, "minimax", `minimax:${creds.region}:${realUserId}`)) {
-      return { userId: realUserId };
+      return { userId: realUserId, profileNames };
     }
 
     const extraNow = nowFn();
@@ -1562,7 +1583,8 @@ async function fetchMiniMaxAccountInfo(ctx, creds, route) {
       body: {},
       route,
     });
-    if (extraRes.status < 200 || extraRes.status >= 300) return { userId: realUserId };
+    if (extraRes.status < 200 || extraRes.status >= 300)
+      return { userId: realUserId, profileNames };
     const extraBody = asRow(extraRes.body);
     const extraData = asRow(extraBody.data);
     const workspaces = Array.isArray(extraBody.workspaces)
@@ -1571,7 +1593,7 @@ async function fetchMiniMaxAccountInfo(ctx, creds, route) {
         ? extraData.workspaces
         : [];
     const personal = workspaces.map(asRow).find((ws) => Number(ws.workspace_type) === 0);
-    if (!personal) return { userId: realUserId };
+    if (!personal) return { userId: realUserId, profileNames };
     const creditNum = asNumber(
       asRow(personal.op_credit_summary).total_remaining_amount ??
         personal.opcredit_balance ??
@@ -1579,10 +1601,11 @@ async function fetchMiniMaxAccountInfo(ctx, creds, route) {
     );
     return {
       userId: realUserId,
+      profileNames,
       ...(creditNum !== undefined && creditNum >= 0 ? { balance: roundBalance(creditNum, 2) } : {}),
     };
   } catch {
-    return { userId: realUserId };
+    return { userId: realUserId, profileNames };
   }
 }
 
@@ -1706,6 +1729,7 @@ function preserveMiniMaxConfirmation(ctx, record) {
     message: sanitizeMessage([miniMaxClaimMessage, record.message].filter(Boolean).join(" · ")),
     miniMaxRetryAt: prior.miniMaxRetryAt,
     miniMaxManualRetryAt: prior.miniMaxManualRetryAt,
+    miniMaxDesktopPending: prior.miniMaxDesktopPending,
   };
 }
 
@@ -1713,6 +1737,26 @@ export const supportsMiniMaxManualRetry = true;
 export const supportsWindowsCheckinReceipts = true;
 export const supportsMiniMaxStatusCheck = true;
 export const supportsDesktopCheckinRecovery = true;
+export const supportsDailyRewardCards = true;
+
+function previousMiniMaxDeadline(prior) {
+  return prior.miniMaxManualRetryAt ?? prior.miniMaxRetryAt ?? prior.checkedAt;
+}
+
+// v1.9.18 persisted only the diagnostic. A successful API reply with an
+// independently unclaimed day may recover on the real desktop. A lost
+// response or a possible desktop click never qualifies for this extra path.
+function needsMiniMaxDesktop(ctx, key, prior) {
+  if (!prior?.awaitingConfirmation || prior.dayKey !== ctx.dayKey) return false;
+  const message = prior.miniMaxClaimMessage ?? prior.message ?? "";
+  return (
+    (ctx.deps?.platform ?? process.platform) === "win32" &&
+    /^minimax:cn:[0-9]+$/.test(key) &&
+    (prior.miniMaxDesktopPending === true ||
+      (prior.miniMaxRetryAt === null &&
+        message.endsWith("MiniMax claim HTTP 200 · claim_result 1 · Today's status 2")))
+  );
+}
 
 // Also used by the local manager. Only call after identifying today's claimable day.
 export function miniMaxClaimWindow(ctx, key) {
@@ -1733,7 +1777,9 @@ export function miniMaxClaimWindow(ctx, key) {
   const deadline = retryAt ?? prior.miniMaxManualRetryAt;
   if (
     ctx.mode === "inspect" ||
-    (retryAt === null && !ctx.manualClaim) ||
+    (retryAt === null &&
+      !ctx.manualClaim &&
+      !(ctx.scheduled && deadline && needsMiniMaxDesktop(ctx, key, prior))) ||
     (deadline !== undefined && !(now.getTime() >= Date.parse(deadline)))
   ) {
     return {
@@ -1779,16 +1825,19 @@ export async function runMiniMaxSignIn(ctx, dedupKey, accountInfo, signIn, readB
     return record("no_campaign", { message: "No claimable MiniMax check-in campaign today." });
   }
   const { wait, ...retry } = miniMaxClaimWindow(ctx, dedupKey);
-  const awaiting = (message) => ({
+  const desktopOnly = needsMiniMaxDesktop(ctx, dedupKey, prior);
+  const awaiting = (message, desktopPending = false) => ({
     ...record("error", { message }),
     awaitingConfirmation: true,
     ...retry,
+    ...(desktopPending ? { miniMaxDesktopPending: true } : {}),
   });
   if (wait) {
     return awaiting(
       prior.miniMaxClaimMessage ??
         prior.message ??
         "MiniMax still shows today's reward as available (status 2).",
+      desktopOnly,
     );
   }
   if (ctx.mode === "inspect") {
@@ -1803,10 +1852,25 @@ export async function runMiniMaxSignIn(ctx, dedupKey, accountInfo, signIn, readB
     });
   }
 
-  const claim = await submitMiniMaxClaim(signIn, ctx, dedupKey, accountInfo.userId, today.day);
+  const claim = await submitMiniMaxClaim(
+    signIn,
+    ctx,
+    dedupKey,
+    accountInfo,
+    today.day,
+    desktopOnly,
+  );
+  if (claim.desktopUnavailable) {
+    // No click occurred. Preserve the previous deadline so the user can retry
+    // immediately after unlocking the desktop. The scheduler still backs off.
+    return {
+      ...awaiting(claim.message, true),
+      miniMaxManualRetryAt: previousMiniMaxDeadline(prior),
+    };
+  }
   if (claim.error) {
     if (claim.uncertain || (claim.error === "error" && prior?.awaitingConfirmation)) {
-      return awaiting(claim.message);
+      return awaiting(claim.message, claim.desktopPending);
     }
     return record(claim.error, { message: claim.message });
   }
@@ -1837,12 +1901,29 @@ $ErrorActionPreference = 'Stop'
 $panel = {
 $expected = '__HASH__'
 $day = __DAY__
+$points = __POINTS__
+$profileNames = @(__NAMES__)
 $manual = __MANUAL__
 $ErrorActionPreference = 'Stop'
 function Get-CodeWindow {
-  Get-Process 'MiniMax Code' -ErrorAction SilentlyContinue | Where-Object {
-    $_.SessionId -eq $session -and $_.MainWindowHandle -ne 0 -and
-      $_.MainModule.FileVersionInfo.ProductName -eq 'MiniMax Code'
+  # Tray windows have no Process.MainWindowHandle. Enumerate the application's
+  # own top-level Chromium windows and reject multiple signed-in contexts.
+  $apps = @(Get-Process 'MiniMax Code' -ErrorAction SilentlyContinue | Where-Object {
+    $_.SessionId -eq $session -and $_.MainModule.FileVersionInfo.ProductName -eq 'MiniMax Code'
+  })
+  if (!$apps.Count) { return }
+  $handle = [IntPtr]::Zero
+  while ($true) {
+    $handle = [CodeWindow]::NextWindow($handle)
+    if (!$handle.ToInt64()) { break }
+    $owner = 0
+    [void][CodeWindow]::GetWindowThreadProcessId($handle,[ref]$owner)
+    if ($apps.Id -notcontains $owner) { continue }
+    $app = $apps | Where-Object { $_.Id -eq $owner }
+    $view = [Windows.Automation.AutomationElement]::FromHandle($handle)
+    if ($app.MainWindowHandle -eq $handle -or $view.Current.Name -eq 'MiniMax Code') {
+      [PSCustomObject]@{ Process=$app; Handle=$handle }
+    }
   }
 }
 function Start-CodeWindow {
@@ -1860,17 +1941,21 @@ function Start-CodeWindow {
       $sig = Get-AuthenticodeSignature -LiteralPath $exe
       if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName',$false) -ne '上海稀宇科技有限公司') { continue }
       if ((Get-Item -LiteralPath $exe).VersionInfo.ProductName -ne 'MiniMax Code') { continue }
-      Start-Process -FilePath $exe -WindowStyle Hidden
+      Start-Process -FilePath $exe -ArgumentList "--force-renderer-accessibility" -WindowStyle Hidden
       return $true
     }
   }
   return $false
 }
 
-Add-Type -TypeDefinition @'
+Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class CodeWindow {
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h,IntPtr dc,int flags);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,int id,IntPtr w,IntPtr l);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr h,ref System.Drawing.Point p);
   [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref Input data);
   [StructLayout(LayoutKind.Sequential)] public struct Input { public uint size,time; }
   public static uint LastInput() {
@@ -1886,8 +1971,12 @@ public static class CodeWindow {
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr w);
   [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr w,int cmd);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr w,IntPtr after,int x,int y,int cx,int cy,int flags);
-  [DllImport("user32.dll")] static extern IntPtr FindWindowEx(IntPtr p,IntPtr after,string name,string text);
+  [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h,out int id);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p,IntPtr after,string name,string text);
   [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr w,uint id,ref Guid iid,[MarshalAs(UnmanagedType.Interface)]out object result);
+  public static IntPtr NextWindow(IntPtr after) {
+    return FindWindowEx(IntPtr.Zero,after,"Chrome_WidgetWin_1",null);
+  }
   public static void EnableAccessibility(IntPtr w) {
     IntPtr view = FindWindowEx(w,IntPtr.Zero,"Chrome_RenderWidgetHostHWND",null);
     if (view == IntPtr.Zero) return;
@@ -1912,21 +2001,71 @@ if (!$windows.Count) {
   }
 }
 if ($windows.Count -ne 1) { return 11 }
-$proc = $windows[0]
+$proc = $windows[0].Process
 $inputAt = [CodeWindow]::LastInput()
-if (!$manual) {
-  if ((([Environment]::TickCount -band 0xffffffffL)-$inputAt) -lt 30000) { return 12 }
-  $sig = Get-AuthenticodeSignature -LiteralPath $proc.Path
-  if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName',$false) -ne '上海稀宇科技有限公司') { return 12 }
-}
+if (!$manual -and (([Environment]::TickCount -band 0xffffffffL)-$inputAt) -lt 30000) { return 17 }
+$sig = Get-AuthenticodeSignature -LiteralPath $proc.Path
+if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName',$false) -ne '上海稀宇科技有限公司') { return 18 }
 function Test-CodeIdle { return $manual -or [CodeWindow]::LastInput() -eq $inputAt }
-$wnd = $proc.MainWindowHandle
+$wnd = $windows[0].Handle
+$hidden = ![CodeWindow]::IsWindowVisible($wnd)
 $previous = [CodeWindow]::GetWindow($wnd,3)
 $top = [CodeWindow]::GetWindowLong($wnd,-20) -band 8
 $minimized = [CodeWindow]::IsIconic($wnd)
 $scope = [Windows.Automation.TreeScope]::Descendants
 $all = [Windows.Automation.Condition]::TrueCondition
 $invoke = [Windows.Automation.InvokePattern]::Pattern
+# A hidden Electron window can still have a complete but frozen menu tree.
+# Ask Explorer to reopen this app as the user would. Never click a guessed
+# tray coordinate or a generic taskbar button.
+function Open-CodeTray {
+  $root = [Windows.Automation.AutomationElement]::RootElement
+  $bars = @($root.FindAll([Windows.Automation.TreeScope]::Children,$all) | Where-Object {
+    $_.Current.ClassName -eq 'Shell_TrayWnd'
+  })
+  if ($bars.Count -ne 1) { return $false }
+  $explorer = Get-Process -Id $bars[0].Current.ProcessId
+  if ($explorer.ProcessName -ne 'explorer' -or $explorer.SessionId -ne $session) { return $false }
+  $items = $bars[0].FindAll($scope,$all)
+  $matchesIcon = {
+    $_.Current.Name -ceq 'MiniMax Code' -and !$_.Current.IsOffscreen -and
+      $_.Current.ProcessId -eq $explorer.Id -and $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
+      $_.Current.ClassName -notmatch 'TaskListButton'
+  }
+  $icon = @($items | Where-Object $matchesIcon)
+  $expanded = $false
+  try {
+    if (!$icon.Count) {
+      $arrow = @($items | Where-Object {
+        $_.Current.ClassName -eq 'SystemTray.NormalButton' -and
+        $_.Current.Name -match '^(显示隐藏的图标|显示隐藏图标|Show hidden icons)$'
+      })
+      if ($arrow.Count -ne 1 -or [CodeWindow]::LastInput() -ne $inputAt) { return $false }
+      $arrow[0].GetCurrentPattern($invoke).Invoke()
+      $expanded = $true
+      for ($n=0; $n -lt 8; $n++) {
+        Start-Sleep -Milliseconds 150
+        $pop = @($root.FindAll([Windows.Automation.TreeScope]::Children,$all) | Where-Object {
+          $_.Current.ClassName -in 'NotifyIconOverflowWindow','TopLevelWindowForOverflowXamlIsland' -and
+            $_.Current.ProcessId -eq $explorer.Id -and !$_.Current.IsOffscreen
+        })
+        if ($pop.Count -ne 1) { continue }
+        $icon = @($pop[0].FindAll($scope,$all) | Where-Object $matchesIcon)
+        if ($icon.Count) { break }
+      }
+    }
+    if ($icon.Count -ne 1 -or [CodeWindow]::LastInput() -ne $inputAt -or
+        [CodeWindow]::IsWindowVisible($wnd) -or $proc.HasExited) { return $false }
+    $icon[0].GetCurrentPattern($invoke).Invoke()
+    Start-Sleep -Milliseconds 400
+    return $true
+  } finally {
+    if ($expanded -and [CodeWindow]::LastInput() -eq $inputAt -and
+        $pop.Count -eq 1 -and !$pop[0].Current.IsOffscreen) {
+      try { $arrow[0].GetCurrentPattern($invoke).Invoke() } catch {}
+    }
+  }
+}
 function Get-CodeMenu {
   $el.FindAll($scope,$all) | Where-Object { $_.Current.ClassName -match '\bmavis-user-dropdown(\s|$)' -and
     $_.Current.ClassName -notmatch 'ant-slide-\w+-leave|ant-dropdown-hidden' }
@@ -1937,6 +2076,51 @@ function Test-CodeUser($menu) {
   $bytes = [Text.Encoding]::UTF8.GetBytes($uid[0].Current.Name)
   $digest = [Security.Cryptography.SHA256]::Create().ComputeHash($bytes)
   return [Convert]::ToBase64String($digest) -ceq $expected
+}
+# Some Electron builds expose just the outer window until their first
+# interaction. Open only the verified profile chip, never a reward by OCR.
+function Open-CodeProfile {
+  if (!$profileNames.Count -or !(Test-CodeIdle)) { return $false }
+  $beforeInput = [CodeWindow]::LastInput()
+  $box = $el.Current.BoundingRectangle
+  $width = [int]$box.Width
+  $height = [int]$box.Height
+  if ($width -lt 700 -or $height -lt 500 -or $width -gt 6000 -or $height -gt 4096) { return $false }
+  __OCR__
+  if (!$ocr) { return $false }
+  $location = $null
+  for ($pass = 0; $pass -lt 2; $pass++) {
+    $image = [Drawing.Bitmap]::new($width,$height)
+    try {
+      $g = [Drawing.Graphics]::FromImage($image)
+      $dc = $g.GetHdc()
+      try { $ok = [CodeWindow]::PrintWindow($wnd,$dc,2) }
+      finally { $g.ReleaseHdc($dc); $g.Dispose() }
+      if (!$ok) { return $false }
+      $crop = $image.Clone([Drawing.Rectangle]::new(0,$height-130,400,130),$image.PixelFormat)
+      try {
+        $matches = @(Read-WindowLines $crop 2 | Where-Object {
+          $bytes = [Text.Encoding]::UTF8.GetBytes($_.text.ToLowerInvariant())
+          $hash = [Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash($bytes))
+          $_.x -gt 42 -and $_.x -lt 300 -and $_.y -gt 46 -and $_.y -lt 114 -and $profileNames -ccontains $hash
+        })
+      } finally { $crop.Dispose() }
+    } finally { $image.Dispose() }
+    if ($matches.Count -ne 1) { return $false }
+    $next = [Drawing.Point]::new($box.Left+$matches[0].x,$box.Bottom-130+$matches[0].y)
+    if ($location -and $next -ne $location) { return $false }
+    $location = $next
+  }
+  $under = [Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($location.X,$location.Y))
+  if ($under.Current.ProcessId -ne $proc.Id -or $el.Current.BoundingRectangle -ne $box -or
+      ![CodeWindow]::IsWindowVisible($wnd) -or [CodeWindow]::LastInput() -ne $beforeInput -or
+      ![CodeWindow]::ScreenToClient($wnd,[ref]$location)) { return $false }
+  $at = [IntPtr](($location.Y -shl 16) -bor $location.X)
+  foreach ($msg in 512,513,514) {
+    if (![CodeWindow]::PostMessage($wnd,$msg,[IntPtr]([int]($msg -eq 513)),$at)) { return $false }
+    Start-Sleep -Milliseconds 40
+  }
+  return $true
 }
 function Get-CodeCard {
   $card = @($el.FindAll($scope,$all) | Where-Object { $_.Current.ClassName -match '\bsignin-card-container\b' })
@@ -1964,7 +2148,11 @@ function Wait-CodeButton {
         $_.Current.ClassName -match '\bsignin-claim-button\b' -and
         $_.Current.Name -match '^(签到得|check in for)\s*[\d,]+' -and $_.Current.IsEnabled
       })
-      if ($btn.Count -eq 1) { break }
+      if ($btn.Count -eq 1) {
+        $amount = $btn[0].Current.Name -replace '[^0-9]', ''
+        if (!$points -or $amount -eq [string]$points) { break }
+        $btn = @()
+      }
     } catch [Windows.Automation.ElementNotAvailableException] { $btn = @() }
   } while ($timer.ElapsedMilliseconds -lt 8000)
   if ($btn.Count -ne 1) { return 15 }
@@ -1973,33 +2161,74 @@ function Wait-CodeButton {
 $opened = $false
 try {
   if (!(Test-CodeIdle)) { return 12 }
+  if ($hidden) {
+    # ShowWindow alone can leave Electron suspended with a stale accessibility tree.
+    # Wake the existing signed instance via its normal single-instance activation.
+    if ($proc.HasExited) { return 11 }
+    try { $restored = Open-CodeTray } catch { $restored = $false }
+    if (!(Test-CodeIdle)) { return 17 }
+    if (!$restored -and ![CodeWindow]::IsWindowVisible($wnd) -and !$proc.HasExited) {
+      Start-Process -FilePath $proc.Path -WindowStyle Hidden
+    }
+    for ($n=0; $n -lt 25 -and ![CodeWindow]::IsWindowVisible($wnd); $n++) {
+      Start-Sleep -Milliseconds 200
+    }
+    if (![CodeWindow]::IsWindowVisible($wnd) -or $proc.HasExited) { return 11 }
+    Start-Sleep -Milliseconds 400
+  }
   if ($minimized) { [void][CodeWindow]::ShowWindowAsync($wnd,4) }
   [void][CodeWindow]::SetWindowPos($wnd,[IntPtr](-1),0,0,0,0,19)
-  [CodeWindow]::EnableAccessibility($wnd)
-  $el = [Windows.Automation.AutomationElement]::FromHandle($wnd)
-  for ($i=0; $i -lt 15; $i++) {
+  $profile = @()
+  $menu = @()
+  $triedProfile = $false
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  do {
     Start-Sleep -Milliseconds 250
+    if (!(Test-CodeIdle)) { return 17 }
+    [CodeWindow]::EnableAccessibility($wnd)
+    $el = [Windows.Automation.AutomationElement]::FromHandle($wnd)
     $box = $el.Current.BoundingRectangle
-    $profile = @($el.FindAll($scope,$all) | Where-Object {
+    $items = $el.FindAll($scope,$all)
+    $profile = @($items | Where-Object {
       $_.Current.ClassName -match '\bant-dropdown-trigger\b' -and
-      $_.Current.BoundingRectangle.Bottom -gt $box.Bottom-80 -and
-      $_.Current.BoundingRectangle.Left -lt $box.Left+90
+      $_.Current.BoundingRectangle.Bottom -gt $box.Bottom-100 -and
+      $_.Current.BoundingRectangle.Left -lt $box.Left+100 -and
+      !$_.Current.BoundingRectangle.IsEmpty
     })
     if ($profile.Count -eq 1) { break }
-  }
-  if ($profile.Count -ne 1) { return 13 }
+    if (!$triedProfile -and $items.Count -le 16 -and $timer.ElapsedMilliseconds -ge 1250) {
+      $triedProfile = $true
+      try { $opened = Open-CodeProfile } catch { $opened = $false }
+    }
+  } while ($timer.ElapsedMilliseconds -lt 8000)
+  if ($profile.Count -ne 1) { if ($triedProfile) { return 19 }; return 13 }
   $menu = @(Get-CodeMenu)
-  if (!$menu.Count) {
-    if (!(Test-CodeIdle)) { return 12 }
+  # If a previously opened menu is stuck on a hidden popup, re-open the
+  # verified profile once. Never use a screen coordinate for the reward.
+  if ($menu.Count -eq 1 -and !$opened -and (Test-CodeUser $menu[0]) -and
+      !(Get-CodeCard) -and (Test-CodeIdle)) {
+    $profile[0].GetCurrentPattern($invoke).Invoke()
+    for ($i=0; $i -lt 8; $i++) {
+      Start-Sleep -Milliseconds 150
+      $menu = @(Get-CodeMenu)
+      if (!$menu.Count) { break }
+    }
+    Start-Sleep -Milliseconds 250
+  }
+  if (!$menu.Count -and !$opened) {
+    if (!(Test-CodeIdle)) { return 17 }
     $profile[0].GetCurrentPattern($invoke).Invoke()
     $opened = $true
-    for ($i=0; $i -lt 10; $i++) {
-      Start-Sleep -Milliseconds 250
-      $menu = @(Get-CodeMenu)
-      if ($menu.Count -eq 1 -and (Test-CodeUser $menu[0])) { break }
-    }
+  }
+  $motion = 'ant-(slide|zoom)-\S+-(enter|appear)\b'
+  for ($i=0; $i -lt 18; $i++) {
+    Start-Sleep -Milliseconds 250
+    if (!(Test-CodeIdle)) { return 17 }
+    $menu = @(Get-CodeMenu)
+    if ($menu.Count -eq 1 -and $menu[0].Current.ClassName -notmatch $motion -and (Test-CodeUser $menu[0])) { break }
   }
   if ($menu.Count -ne 1) { return 13 }
+  if ($menu[0].Current.ClassName -match $motion) { return 20 }
   if (!(Test-CodeUser $menu[0])) { return 14 }
   # Wait for the menu animation to settle. Never hover a covered window.
   $point = $null
@@ -2023,8 +2252,10 @@ try {
   [Windows.Forms.Cursor]::Position = $point
   $button = Wait-CodeButton
   if ($button -is [int]) { return $button }
-  if (!(Test-CodeUser $menu[0])) { return 14 }
-  if (!(Test-CodeIdle)) { return 12 }
+  $menu = @(Get-CodeMenu)
+  if ($menu.Count -ne 1 -or !(Test-CodeUser $menu[0])) { return 14 }
+  if (!(Test-CodeIdle) -or [Windows.Forms.Cursor]::Position -ne $point) { return 17 }
+  if (!$button.Current.IsEnabled -or $button.Current.ProcessId -ne $proc.Id) { return 15 }
   $button.GetCurrentPattern($invoke).Invoke()
   Start-Sleep -Milliseconds 1500
   return 9
@@ -2035,51 +2266,13 @@ try {
   }
   if (!$top) { [void][CodeWindow]::SetWindowPos($wnd,[IntPtr](-2),0,0,0,0,19) }
   [void][CodeWindow]::SetWindowPos($wnd,$previous,0,0,0,0,19)
-  if ($minimized -and (Test-CodeIdle)) { [void][CodeWindow]::ShowWindowAsync($wnd,7) }
+  if ([CodeWindow]::LastInput() -eq $inputAt) {
+    if ($hidden) { [void][CodeWindow]::ShowWindowAsync($wnd,0) }
+    elseif ($minimized) { [void][CodeWindow]::ShowWindowAsync($wnd,7) }
+  }
 }
 }
-if ([Diagnostics.Process]::GetCurrentProcess().SessionId -gt 0) {
-  & $panel
-  return
-}
-
-# Background Paseo service. Only run in a single existing desktop of this user.
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$desktops = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Where-Object {
-  $_.SessionId -gt 0 -and (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid).Sid -eq $identity.User.Value
-} | Select-Object -ExpandProperty SessionId -Unique)
-if ($desktops.Count -ne 1) { return 12 }
-$service = New-Object -ComObject Schedule.Service
-$service.Connect()
-$folder = $service.GetFolder('\')
-$definition = $service.NewTask(0)
-$definition.Principal.RunLevel = 0
-$definition.Settings.DisallowStartIfOnBatteries = $false
-$definition.Settings.StopIfGoingOnBatteries = $false
-$definition.Settings.ExecutionTimeLimit = 'PT30S'
-$action = $definition.Actions.Create(0)
-$action.Path = Join-Path $PSHOME 'powershell.exe'
-$command = 'try { exit (& {' + $panel.ToString() + '}) } catch { exit 16 }'
-$action.Arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ' +
-  [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-$name = 'Paseo-MiniMax-' + [Guid]::NewGuid().ToString('N')
-try {
-  $task = $folder.RegisterTaskDefinition($name,$definition,2,$identity.Name,$null,3)
-} catch { return 12 }
-try {
-  $instance = $task.RunEx($null,4,[int]$desktops[0],$identity.Name)
-  $timer = [Diagnostics.Stopwatch]::StartNew()
-  do {
-    Start-Sleep -Milliseconds 200
-    $status = $folder.GetTask($name)
-    if ($status.State -notin 2,4 -and $status.LastTaskResult -ne 0x41303) {
-      return $status.LastTaskResult
-    }
-  } while ($timer.ElapsedMilliseconds -lt 23000)
-  return 16
-} finally {
-  $folder.DeleteTask($name,0)
-}
+__SESSION__
 `;
 
 const miniMaxDesktopReasons = {
@@ -2087,12 +2280,15 @@ const miniMaxDesktopReasons = {
   12: "请解锁此 Windows 用户的桌面后重试。",
   13: "请登录 MiniMax Code 桌面版并展开侧边栏。",
   14: "MiniMax Code 桌面账号与当前 CLI 登录不匹配，请核对账号。",
-  15: "MiniMax Code 桌面未显示当天的签到按钮，请检查每日签到面板。",
+  15: "MiniMax Code 未显示与今日奖励匹配的签到按钮，请检查每日签到面板。",
+  17: "Windows 桌面正在使用中，请停止操作鼠标键盘后重试。",
+  18: "未能验证 MiniMax Code 的应用签名，请检查桌面安装。",
+  19: "无法读取 MiniMax Code 的账号菜单，请打开主窗口并展开侧边栏后重试。",
+  20: "MiniMax Code 菜单尚未展开，请从系统托盘打开主窗口后重试。",
 };
 
-function miniMaxDesktopScript(ctx, key, userId, today) {
+function canUseMiniMaxDesktop(ctx, key, userId, day) {
   const deps = ctx.deps;
-  const day = asNumber(today.day_no);
   const prior = ctx.completedByDedupKey?.get(key);
   // Only the existing, rate-limited retry may use a running desktop unattended.
   const retry = ctx.scheduled && prior?.dayKey === ctx.dayKey && prior?.awaitingConfirmation;
@@ -2106,17 +2302,30 @@ function miniMaxDesktopScript(ctx, key, userId, today) {
     day > 7 ||
     (deps?.httpRequest && !deps.desktopExec)
   )
-    return null;
+    return false;
+  return true;
+}
 
+async function miniMaxDesktopScript(ctx, key, { userId, profileNames = [] }, today) {
+  const day = asNumber(today.day_no);
+  if (!canUseMiniMaxDesktop(ctx, key, userId, day)) return null;
+  const { windowsCheckinSession, windowsOcr } = await import("./windows-checkin.mjs");
   const digest = createHash("sha256").update(userId).digest("base64");
+  const names = profileNames.map((name) =>
+    createHash("sha256").update(name.replace(/\s/g, "").toLowerCase()).digest("base64"),
+  );
   return miniMaxPanel
+    .replace("__SESSION__", () => windowsCheckinSession("MiniMax"))
+    .replace("__OCR__", () => windowsOcr)
+    .replace("__NAMES__", () => names.map((name) => "'" + name + "'").join(","))
+    .replace("__POINTS__", String(asNonNegativeInt(today.points) ?? 0))
     .replace("__HASH__", digest)
     .replace("__DAY__", String(day))
     .replace("__MANUAL__", ctx.manualClaim ? "$true" : "$false");
 }
 
-async function tryMiniMaxDesktop(ctx, key, userId, today) {
-  const script = miniMaxDesktopScript(ctx, key, userId, today);
+async function tryMiniMaxDesktop(ctx, key, accountInfo, today) {
+  const script = await miniMaxDesktopScript(ctx, key, accountInfo, today);
   if (!script) return null;
   const deps = ctx.deps;
   const run = deps?.desktopExec ?? execFileAsync;
@@ -2124,7 +2333,7 @@ async function tryMiniMaxDesktop(ctx, key, userId, today) {
     const { stdout } = await run(
       desktopPowerShell(deps?.env ?? process.env),
       ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
-      { windowsHide: true, timeout: 27_000 },
+      { windowsHide: true, timeout: 38_000 },
     );
     const code = Number(stdout.trim());
     if (code === 9) return { submitted: today, message: "MiniMax Code 桌面已提交签到" };
@@ -2138,10 +2347,16 @@ async function tryMiniMaxDesktop(ctx, key, userId, today) {
   return { message: "未能确认 MiniMax Code 桌面操作，请查看每日签到面板" };
 }
 
-async function submitMiniMaxClaim(signIn, ctx, key, userId, today) {
-  const desktop = await tryMiniMaxDesktop(ctx, key, userId, today);
+async function submitMiniMaxClaim(signIn, ctx, key, accountInfo, today, desktopOnly) {
+  const desktop = await tryMiniMaxDesktop(ctx, key, accountInfo, today);
   if (desktop && !desktop.fallback) {
     return verifyMiniMaxClaim(signIn, ctx.deps, today, desktop);
+  }
+  if (desktopOnly) {
+    return {
+      desktopUnavailable: true,
+      message: desktop?.fallback ?? "MiniMax Code 仍可领取，请打开同账号的桌面版后重试。",
+    };
   }
   const claim = await miniMaxRequest(signIn, "claim");
   if (claim.error && !claim.uncertain) return claim;
@@ -2151,6 +2366,11 @@ async function submitMiniMaxClaim(signIn, ctx, key, userId, today) {
   }
   return verifyMiniMaxClaim(signIn, ctx.deps, today, {
     submitted: result === 1 ? claim.data : undefined,
+    allowDesktop:
+      result === 1 &&
+      /^minimax:cn:[0-9]+$/.test(key) &&
+      (ctx.deps?.platform ?? process.platform) === "win32" &&
+      Number.isInteger(asNumber(today.day_no)),
     message: [desktop?.fallback, claim.message].filter(Boolean).join(" · "),
   });
 }
@@ -2170,6 +2390,7 @@ async function verifyMiniMaxClaim(signIn, deps, today, claim) {
   return {
     error: "error",
     uncertain: true,
+    desktopPending: claim.allowDesktop && sameDay && confirmed.status === 2,
     message: claim.message + " · " + (confirmed.message ?? status),
   };
 }
@@ -4247,7 +4468,12 @@ function scheduledTargets(config, state, payload, now) {
   const allowed = (account) =>
     !disabled.includes(account.id) &&
     (!account.nativeLogin || !nativeLoginPaused(account, disabled));
-  if (!inst) return payload.accounts.filter(allowed);
+  // Standalone machines have no plugin settings. An abandoned provider can
+  // still be probed on restart and must never rewrite today's receipt file.
+  if (!inst) {
+    const timezone = payload.timezone || checkinSchedule.timezone;
+    return formatDayKey(now, timezone) === payload.dayKey ? payload.accounts.filter(allowed) : [];
+  }
   const owner = inst.distribution;
   if (owner?.kind !== "replica" || owner.sourceServerId !== payload.scheduledBy) return [];
   const timezone = state.timezone || checkinSchedule.timezone;
@@ -4316,6 +4542,7 @@ function addReceipt(seed, record, mode, scheduledAt) {
         checkedAt: record.checkedAt,
         miniMaxRetryAt: record.miniMaxRetryAt,
         miniMaxManualRetryAt: record.miniMaxManualRetryAt,
+        miniMaxDesktopPending: record.miniMaxDesktopPending,
         message:
           record.status === "error" ? (record.miniMaxClaimMessage ?? record.message) : undefined,
       };
@@ -4365,7 +4592,25 @@ async function writeJsonAtomic(file, records) {
   }
 }
 
+function isExpiredCheckinProbe(payload, deps) {
+  const env = deps?.env ?? process.env;
+  const marker = /^PASEO_CK_B_([a-z0-9]{8})[a-z0-9]{6}:$/.exec(env.PASEO_CK_B ?? "");
+  if (!marker && payload.expiresAt === undefined) return false;
+  // Pre-upgrade commands already stored in config.json have no explicit expiry.
+  const expires =
+    marker && payload.expiresAt === undefined
+      ? Number.parseInt(marker[1], 36) + 15 * 60_000
+      : payload.expiresAt;
+  const now = deps?.now?.() ?? new Date();
+  return (
+    !Number.isFinite(expires) ||
+    now.getTime() >= expires ||
+    (payload.dayKey && payload.dayKey !== formatDayKey(now, payload.timezone))
+  );
+}
+
 export async function runRemoteCheckinOnHost(home, payload, deps) {
+  if (isExpiredCheckinProbe(payload, deps)) return [];
   return withCheckinLock(home, async () => {
     const dir = path.join(home, "plugin-data", "provider-accounts");
     const file = path.join(dir, "checkin-remote.json");
@@ -4373,6 +4618,7 @@ export async function runRemoteCheckinOnHost(home, payload, deps) {
     const stateFile = path.join(dir, "checkin-state.json");
     const state = existsSync(stateFile) ? JSON.parse(await readFile(stateFile, "utf8")) : {};
     const now = deps?.now?.() ?? new Date();
+    if (isExpiredCheckinProbe(payload, deps)) return [];
     const accounts = payload.scheduledBy
       ? scheduledTargets(config, state, payload, now)
       : payload.accounts;

@@ -16,6 +16,7 @@ export const RUNTIME_LAUNCHER_FILES = [
   "installation-paths.mjs",
   "domestic-launcher.mjs",
   "remote-quota-probe.mjs",
+  "windows-checkin.mjs",
   "workbuddy-desktop.mjs",
   "remote-checkin.mjs",
   "reset-cards.mjs",

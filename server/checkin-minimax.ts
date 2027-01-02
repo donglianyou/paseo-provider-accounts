@@ -294,12 +294,13 @@ function miniMaxSignedHeaders(
 async function fetchMiniMaxAccountInfo(
   ctx: CheckinExecutionContext,
   creds: MiniMaxOAuthCredentials,
-): Promise<{ balance?: number; userId?: string }> {
+): Promise<{ balance?: number; userId?: string; profileNames?: string[] }> {
   const httpRequest = resolveHttpRequest(ctx.deps);
   const route = accountHttpRoute(ctx.account);
   const platform = resolvePlatform(ctx.deps);
   const nowMs = resolveNow(ctx.deps).getTime();
   let realUserId: string | undefined;
+  let profileNames: string[] = [];
   try {
     const infoUrl = buildMiniMaxAgentUrl(creds.region, "/v1/api/user/info", nowMs, platform);
     const infoRes = await httpRequest({
@@ -320,8 +321,11 @@ async function fetchMiniMaxAccountInfo(
     );
     realUserId = asString(userInfo.realUserID) || asString(userInfo.real_user_id);
     if (!realUserId) return {};
+    profileNames = [userInfo.name, userInfo.subUserName].filter(
+      (name): name is string => typeof name === "string" && name.trim().length >= 2,
+    );
     if (reuseDedupRecord(ctx, "minimax", `minimax:${creds.region}:${realUserId}`)) {
-      return { userId: realUserId };
+      return { userId: realUserId, profileNames };
     }
 
     const extraNow = resolveNow(ctx.deps).getTime();
@@ -342,7 +346,8 @@ async function fetchMiniMaxAccountInfo(
       body: {},
       route,
     });
-    if (extraRes.status < 200 || extraRes.status >= 300) return { userId: realUserId };
+    if (extraRes.status < 200 || extraRes.status >= 300)
+      return { userId: realUserId, profileNames };
     const extraBody = asRow(extraRes.body);
     const extraData = asRow(extraBody.data);
     const workspaces = Array.isArray(extraBody.workspaces)
@@ -351,7 +356,7 @@ async function fetchMiniMaxAccountInfo(
         ? extraData.workspaces
         : [];
     const personal = workspaces.map(asRow).find((ws) => Number(ws.workspace_type) === 0);
-    if (!personal) return { userId: realUserId };
+    if (!personal) return { userId: realUserId, profileNames };
     const creditNum = asNumber(
       asRow(personal.op_credit_summary).total_remaining_amount ??
         personal.opcredit_balance ??
@@ -359,10 +364,11 @@ async function fetchMiniMaxAccountInfo(
     );
     return {
       userId: realUserId,
+      profileNames,
       ...(creditNum !== undefined && creditNum >= 0 ? { balance: roundBalance(creditNum, 2) } : {}),
     };
   } catch {
-    return { userId: realUserId };
+    return { userId: realUserId, profileNames };
   }
 }
 

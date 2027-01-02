@@ -51,6 +51,7 @@ export interface CheckinDedupSeedEntry {
   miniMaxStatusConfirmed?: boolean;
   miniMaxRetryAt?: string | null;
   miniMaxManualRetryAt?: string;
+  miniMaxDesktopPending?: true;
   checkedAt?: string;
   dayKey: string;
   rewardAmount?: number;
@@ -369,6 +370,7 @@ for (const file of files) {
   // Older Windows runners can miss a loading card or lose a confirmed IDE receipt.
   const oldDesktop = process.platform === 'win32' && !mod.supportsDesktopCheckinRecovery;
   if (receiptAccounts.length && (!mod.supportsWindowsCheckinReceipts ||
+      (process.platform === 'win32' && !mod.supportsDailyRewardCards) ||
       (needsBuddy && !mod.supportsWorkBuddySessionRecovery) ||
       (needsMiniMax && (!mod.supportsMiniMaxStatusCheck || oldDesktop))) &&
       typeof mod.runRemoteCheckinOnHost === 'function') {
@@ -453,6 +455,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const payload = JSON.parse(Buffer.from(process.env.PASEO_CK_DATA, 'base64').toString('utf8'));
 const result = await (async () => {
+if (!Number.isFinite(payload.expiresAt) || Date.now() >= payload.expiresAt) return [];
 ${REMOTE_CHECKIN_TERMINAL_SCRIPT}
 })().catch(() => ({ checkinError: 'Unable to read check-in state on the target host.' }));
 const encoded = Buffer.from(JSON.stringify(result), 'utf8').toString('base64');
@@ -780,6 +783,7 @@ export function miniMaxConfirmation(rec: AccountCheckinRecord) {
     checkedAt: rec.checkedAt,
     miniMaxRetryAt: rec.miniMaxRetryAt,
     miniMaxManualRetryAt: rec.miniMaxManualRetryAt,
+    miniMaxDesktopPending: rec.miniMaxDesktopPending,
     message: rec.status === "error" ? (rec.miniMaxClaimMessage ?? rec.message) : undefined,
   };
 }
@@ -891,7 +895,40 @@ interface RemoteCheckinOptions {
   desktopProbe?: DesktopPreparation;
   desktopRequestId?: string;
   deferRuntime?: boolean;
-  ensureRuntime?: () => Promise<void>;
+  ensureRuntime?: (retryFailed?: boolean) => Promise<void>;
+}
+
+// A disconnected client may leave an enabled probe in the host configuration.
+// Provider refresh runs it again, including after a daemon restart. Only remove
+// our own expired commands. Discovery and replica reads must remain read-only.
+const checkinProbeLifetimeMs = 15 * 60_000;
+
+const checkinProbeSchema = z.object({
+  extends: z.literal("acp"),
+  label: z.literal("Temporary Provider Accounts sync"),
+  command: z.tuple([
+    z.enum(["node", "node.exe"]),
+    z.literal("--input-type=module"),
+    z.literal("-e"),
+    z.string().includes("runRemoteCheckinOnHost").includes("PASEO_CK_DATA"),
+  ]),
+  env: z.object({
+    PASEO_CK_B: z.string().startsWith("PASEO_CK_B_"),
+    PASEO_CK_E: z.string().startsWith(":PASEO_CK_E_"),
+    PASEO_CK_DATA: z.string().min(1),
+  }),
+});
+
+async function removeExpiredCheckinProbes(client: ReturnType<ResolveHost>) {
+  const { config } = await client.config.get();
+  const removeProviders: string[] = [];
+  const cutoff = Date.now() - checkinProbeLifetimeMs;
+  for (const [id, provider] of Object.entries(config.providers ?? {})) {
+    const match = /^paseo-checkin-([a-z0-9]{8})[a-z0-9]{6}$/.exec(id);
+    if (!match || Number.parseInt(match[1]!, 36) >= cutoff) continue;
+    if (checkinProbeSchema.safeParse(provider).success) removeProviders.push(id);
+  }
+  if (removeProviders.length) await client.config.patch({ removeProviders });
 }
 
 export async function runRemoteHostCheckinViaPaseoClient(
@@ -906,14 +943,30 @@ export async function runRemoteHostCheckinViaPaseoClient(
 
   prioritizeManualDesktop(targets, manualDesktopSweep(opts, mode, targets));
   const client = getPaseoClient(opts.serverId);
-  if (targets.length === 1 || opts.replicaOf) return sendCheckinBatch(client, targets, mode, opts);
-  let staged: Promise<void> | undefined;
-  const stage = opts.ensureRuntime;
-  const ensureRuntime = stage ? () => (staged ??= stage()) : undefined;
-  const request = { ...opts, ensureRuntime };
+  if (mode === "claim") await removeExpiredCheckinProbes(client).catch(() => {});
+  const request = { ...opts, ensureRuntime: shareCheckinStage(opts.ensureRuntime) };
+  if (targets.length === 1 || opts.replicaOf)
+    return sendCheckinBatch(client, targets, mode, request);
   return sendCheckinBatch(client, targets, mode, request, () =>
     sendIndividualCheckins(getPaseoClient, targets, mode, request),
   );
+}
+
+// All individual probes share a single transfer and at most one recovery.
+// Retry only when the host confirms it hasn't started the requested accounts.
+function shareCheckinStage(stage?: () => Promise<void>) {
+  if (!stage) return undefined;
+  let staged: Promise<void> | undefined;
+  let recovered: Promise<void> | undefined;
+  return async (retryFailed = false) => {
+    try {
+      await (staged ??= stage());
+    } catch (error) {
+      if (!retryFailed) throw error;
+      await (recovered ??= stage());
+      staged = recovered;
+    }
+  };
 }
 
 // A one-shot provider has a single probe deadline and a limited error frame.
@@ -970,7 +1023,7 @@ async function sendCheckinBatch(
   const manualFleet = manualDesktopSweep(opts, mode, targets);
   const desktopProbe = manualFleet ? opts.desktopProbe : undefined;
   const stage = opts.replicaOf || desktopProbe ? undefined : opts.ensureRuntime;
-  const defaultTimeout = opts.providerId ? 35_000 : Math.min(300_000, 65_000 * targets.length);
+  const defaultTimeout = opts.providerId ? 65_000 : Math.min(300_000, 65_000 * targets.length);
   const payload = {
     ...(manualFleet ? {
       manualFleet: true, desktopProbe, desktopRequestId: opts.desktopRequestId ?? "claim-" + randomNonce(),
@@ -1002,7 +1055,7 @@ async function sendCheckinBatch(
 
 async function runWithCurrentCheckinRuntime(
   invoke: (stageError?: unknown) => Promise<unknown>,
-  stage?: () => Promise<void>,
+  stage?: (retryFailed?: boolean) => Promise<void>,
   deferRuntime?: boolean,
 ) {
   // A staging failure is non-fatal if the installed copy is current.
@@ -1016,8 +1069,9 @@ async function runWithCurrentCheckinRuntime(
   }
   const missing = z.object({ needsRuntime: z.literal(true) });
   let result = await invoke(stageError);
-  if (missing.safeParse(result).success && deferRuntime && stage) {
-    await stage();
+  if (missing.safeParse(result).success && (deferRuntime || stageError !== undefined) && stage) {
+    await stage(true);
+    stageError = undefined;
     result = await invoke();
   }
   if (missing.safeParse(result).success) {
@@ -1056,7 +1110,13 @@ async function sendRemoteCheckin(
         env: {
           PASEO_CK_B: beginMarker,
           PASEO_CK_E: endMarker,
-          PASEO_CK_DATA: utf8ToBase64(JSON.stringify({ ...payload, desktopPhase })),
+          PASEO_CK_DATA: utf8ToBase64(
+            JSON.stringify({
+              ...payload,
+              desktopPhase,
+              expiresAt: Date.now() + checkinProbeLifetimeMs,
+            }),
+          ),
         },
         beginMarker,
         endMarker,

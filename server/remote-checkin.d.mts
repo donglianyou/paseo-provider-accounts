@@ -36,7 +36,7 @@ export function miniMaxProfileAuth(
 export function runMiniMaxSignIn(
   ctx: import("./checkin-utils").CheckinExecutionContext,
   dedupKey: string,
-  accountInfo: { balance?: number; userId?: string },
+  accountInfo: { balance?: number; userId?: string; profileNames?: string[] },
   signIn: (action: "claim" | "status") => Promise<RemoteCheckinHttpResponse>,
   readBalance: () => Promise<number | undefined>,
 ): Promise<AccountCheckinRecord>;
@@ -85,6 +85,7 @@ export function runRemoteCheckin(
     manualFleet?: boolean;
     scheduledBy?: string;
     desktopRequestId?: string;
+    expiresAt?: number;
     timezone?: string;
     hostLabel?: string;
     providerId?: string;
@@ -118,6 +119,7 @@ type DesktopExec = (exe: string, args: string[], opts: {
 
 export const supportsMiniMaxStatusCheck: true;
 export const supportsDesktopCheckinRecovery: true;
+export const supportsDailyRewardCards: true;
 export const supportsTraeColdStart: true;
 export const supportsTraeDesktopSession: true;
 export const supportsTraeDesktopWait: true;

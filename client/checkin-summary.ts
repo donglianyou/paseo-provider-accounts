@@ -97,10 +97,15 @@ export function confirmationNotice(
   t: Translate,
   locale?: string,
 ) {
+  let detail: string | null = null;
+  if (record.providerKind === "minimax") detail = miniMaxRetryDetail(record, t, locale);
+  if (record.providerKind === "codebuddy") detail = record.message ?? null;
   return {
-    label: t("checkin.awaitingConfirmation"),
+    label: t(
+      record.miniMaxDesktopPending ? "checkin.statusPending" : "checkin.awaitingConfirmation",
+    ),
     tone: "warning" as const,
-    detail: record.providerKind === "minimax" ? miniMaxRetryDetail(record, t, locale) : null,
+    detail,
   };
 }
 
@@ -183,6 +188,7 @@ export function withBuddyReceipts(
       record.dayKey !== state.todayKey ||
       !(
         record.status === "auth_expired" ||
+        record.status === "error" ||
         record.status === "pending" ||
         record.awaitingConfirmation
       )

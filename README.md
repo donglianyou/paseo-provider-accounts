@@ -209,27 +209,22 @@ check-in panel to see each detected account and its individual action.
 The plugin reads the login on that PC and saves only the check-in result.
 
 Sign in to MiniMax Code with OAuth. API keys cannot claim rewards.
-On Windows, a manual **Check in all hosts** or **Retry** can use the Chinese
-MiniMax Code desktop app. Keep the desktop unlocked, the sidebar expanded,
-and the app signed in to the same account as the CLI. The plugin can open
-the signed app, briefly bring its window to the front and move the pointer
-over **每日签到**. It checks the account and current day before invoking the
-button. A scheduled check starts with OAuth. If the reward is still available
-after five minutes, the one automatic retry can use the signed MiniMax Code
-app if it is already running on an unlocked Windows desktop that has been
-idle for 30 seconds. It stops interacting if you resume typing or moving the
-mouse. It never starts the app for a scheduled check.
+On Windows, **Check in all hosts** and **Retry** can open the signed MiniMax
+Code CN app. Keep the desktop unlocked and the sidebar expanded. The plugin
+can briefly bring the app to the front and move the pointer over **每日签到**.
+It verifies the desktop account against the CLI login and checks the reward
+day and amount. If Windows only exposes the outer frame, local text recognition
+can locate the signed-in profile. The claim still requires the app's own
+accessible check-in button.
 
-Only a separate status query confirming today's check-in counts as success.
-The first check after upgrading rechecks older MiniMax receipts, including
-those marked successful by 1.4.23. A desktop timeout triggers a status
-check without another submission.
-If confirmation fails, the panel shows the reason and when you can retry.
-After five minutes, a scheduled run can retry once. You can still use **Retry**
-or **Check in all hosts** after that, including for unconfirmed attempts saved
-by 1.4.17. Each retry checks that the reward is still available. Unconfirmed
-submissions are spaced at least five minutes apart. Refreshing the panel
-only checks the status.
+Scheduled checks start with OAuth. If the API reports a successful claim but
+a separate status query still shows the reward available, the plugin waits
+five minutes before trying the desktop. It can restore a running app from
+the system tray on an unlocked desktop after 30 seconds without keyboard or
+mouse input. If the window is unavailable before clicking, a later check
+can try again. A timeout or an unconfirmed click triggers a status check.
+Only an independent confirmation of today's reward counts as success.
+Refreshing the panel never submits a claim.
 
 WorkBuddy and CodeBuddy Code share one daily reward when both use the same
 Tencent account. The check-in panel lists both names on one row.
@@ -238,19 +233,22 @@ A rejected login may still have a future expiry date. The manager checks
 for an updated personal login on that host with the same Tencent user ID.
 An isolated WorkBuddy profile uses its own login files.
 
-On Windows the manager can also confirm a protected login from today's
-WorkBuddy status refresh. Manual and scheduled claims can show the running
-Tencent-signed app and use its Chinese account menu. Keep the same Windows
-desktop unlocked and the sidebar expanded. This requires Simplified Chinese
-OCR. Images are processed locally in memory. No screenshot or credential
-is sent to the management host. Scheduled interaction requires 30 seconds
-without keyboard or mouse input. The manager only counts a matching receipt
-and will only check the result after an uncertain desktop submission.
+On Windows the manager can confirm a protected login from a matching
+WorkBuddy status refresh. It looks for **立即领取** in the **Buddy 加油站**
+card above the profile or the daily action in older account menus. Keep
+the sidebar expanded and install Windows Simplified Chinese OCR. Screenshots
+are processed in memory on that PC. A manual request can start the signed
+app. Scheduled interaction requires a running app, an unlocked desktop and
+30 seconds of inactivity. Only a matching status refresh confirms the reward.
 
-For a locked desktop, a Windows service or an unavailable menu, use
-**/login** in the standalone CodeBuddy CLI with the same personal account.
-Then retry immediately or let the next scheduled check run after five minutes.
-For a copied account you can also sign in again on the source and resend it.
+For a locked desktop or an unavailable menu, sign in to the standalone
+CodeBuddy CLI with **/login** using the same personal account. Then retry or
+let the next scheduled check run. For a copied account you can also sign
+in again at the source and resend it.
+
+Expired temporary check-in providers from interrupted connections are
+removed on the next remote claim. Old scheduled requests cannot replace
+today's receipts on standalone machines.
 
 ## TRAE CN desktop check-in
 

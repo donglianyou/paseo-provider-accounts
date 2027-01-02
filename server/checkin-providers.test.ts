@@ -1815,6 +1815,7 @@ function testMiniMaxPanel(script: string) {
         "$ErrorActionPreference = 'Stop'",
         "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes",
         "$day = 4",
+        "$points = 1000",
         "function Start-Sleep {}",
         "function Test-CodeIdle { $script:idle }",
         "function Get-CodeCard {",
@@ -1823,12 +1824,13 @@ function testMiniMaxPanel(script: string) {
         "  if ($script:already) { return @{ Current = @{ Name = '今日已签到' } } }",
         "  $label = if ($script:reads -eq 2) { '第 3 天，今日可签到' } else { $script:label }",
         "  @{ Current = @{ ClassName = 'signin-day'; Name = $label } }",
-        "  @{ Current = @{ ClassName = 'signin-claim-button'; Name = $script:button;",
+        "  $text = if ($script:reads -eq 4) { '签到得 400' } else { $script:button }",
+        "  @{ Current = @{ ClassName = 'signin-claim-button'; Name = $text;",
         "    ControlType = [Windows.Automation.ControlType]::Button; IsEnabled = $script:reads -ne 3 } }",
         "}",
         wait,
         "$idle = $true",
-        "foreach ($pair in @(@('第 4 天，今日可签到，400 积分','签到得 400'),@('Day 4, available today, 400 Credits','Check in for 400 Credits'))) {",
+        "foreach ($pair in @(@('第 4 天，今日可签到，1,000 积分','签到得 1,000'),@('Day 4, available today, 1000 Credits','Check in for 1000 Credits'))) {",
         "  $label,$button = $pair",
         "  $reads = 0",
         "  (Wait-CodeButton).Current.ClassName",
@@ -1844,9 +1846,9 @@ function testMiniMaxPanel(script: string) {
   );
   expect(output.trim().split(/\r?\n/)).toEqual([
     "signin-claim-button",
-    "4",
+    "5",
     "signin-claim-button",
-    "4",
+    "5",
     "10",
     "12",
   ]);
@@ -1955,6 +1957,11 @@ test.each(["local", "remote"])(
     expect(script).not.toContain(uid);
     expect(script).not.toContain("private-oauth-token");
     expect(script).toContain("$day = 4");
+    expect(script).toContain("$points = 1000");
+    expect(script).toContain("Open-CodeTray");
+    expect(script).toContain("GetWindowThreadProcessId");
+    expect(script).not.toMatch(/__[A-Z_]+__/);
+    expect(script.length).toBeLessThan(30_000);
     expect(script).toContain("$manual = $true");
     if (runner === "local" && process.platform === "win32") testMiniMaxPanel(script);
 
@@ -2002,6 +2009,69 @@ test.each(["local", "remote"])(
     expect(script).toContain("$manual = $false");
     expect((await run("inspect", true, true)).status).toBe("error");
     expect(events).toEqual(["status"]);
+
+    const exhausted: AccountCheckinRecord = {
+      ...prior,
+      miniMaxRetryAt: null,
+      miniMaxManualRetryAt: "2026-12-30T01:05:00.000Z",
+      message:
+        "MiniMax Code 桌面未显示当天的签到按钮。 · MiniMax claim HTTP 200 · claim_result 1 · Today's status 2",
+    };
+    const recover = async (entry: AccountCheckinRecord, mode: "claim" | "inspect" = "claim") => {
+      events.length = 0;
+      attempted = false;
+      if (runner === "local") {
+        return executeAccountCheckin({
+          account,
+          config: {},
+          dayKey,
+          mode,
+          timezone: "Asia/Shanghai",
+          deps,
+          scheduled: true,
+          completedByDedupKey: new Map([[key, entry]]),
+        });
+      }
+      return (
+        await runRemoteCheckin(
+          {
+            accounts: [account],
+            dayKey,
+            mode,
+            scheduledBy: "source",
+            completedByDedupKey: { [key]: entry },
+          },
+          deps,
+        )
+      )[0]!;
+    };
+    expect(await recover(exhausted, "inspect")).toMatchObject({ status: "error" });
+    expect(events).toEqual(["status"]);
+    await recover({ ...exhausted, miniMaxManualRetryAt: "2026-12-30T01:08:00.000Z" });
+    expect(events).toEqual(["status"]);
+    await recover({ ...exhausted, message: "MiniMax claim · No response" });
+    expect(events).toEqual(["status"]);
+    exit = 12;
+    const locked = await recover(exhausted);
+    expect(locked).toMatchObject({ status: "error", miniMaxDesktopPending: true });
+    expect(events).toEqual(["status", "desktop"]);
+    exit = 9;
+    expect(await recover(locked)).toMatchObject({
+      status: "claimed",
+      miniMaxStatusConfirmed: true,
+      verified: true,
+    });
+    expect(events).toEqual(["status", "desktop", "status"]);
+    status = 2;
+    const outstanding = await recover(locked);
+    expect(events).toEqual(["status", "desktop", "status"]);
+    expect(outstanding.miniMaxDesktopPending).toBeUndefined();
+    await recover({ ...outstanding, miniMaxManualRetryAt: exhausted.miniMaxManualRetryAt });
+    expect(events).toEqual(["status"]);
+    exit = 11;
+    const uncredited = await run("claim");
+    expect(uncredited.miniMaxDesktopPending).toBe(true);
+    expect(events).toEqual(["status", "desktop", "post", "status"]);
   },
 );
 
@@ -2157,6 +2227,65 @@ test.each(["local", "remote"])(
     expect(claims).toEqual(["Bearer desktop", "Bearer matching", "Bearer matching", "Bearer own"]);
   },
 );
+
+function testWorkBuddyRewardCard(script: string, home: string) {
+  const start = script.indexOf("function Get-BuddyReward");
+  const end = script.indexOf("function Read-BuddyReward", start);
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+  const selector = script.slice(start, end);
+  expect(selector).not.toContain("PostMessage");
+  const readLog = script
+    .slice(script.indexOf("function Read-CheckinLog"), start)
+    .replaceAll("$HOME", "$testHome")
+    .replaceAll("[DateTime]::UtcNow", "$currentTime");
+  expect(readLog).toContain("Test-CheckinAvailable");
+  expect(readLog).not.toContain("PostMessage");
+  const output = execFileSync(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      [
+        "$ErrorActionPreference='Stop'",
+        selector,
+        readLog,
+        "$testHome=$env:CHECKIN_TEST_HOME",
+        "$day='2027-01-01'",
+        "$currentTime=[DateTimeOffset]::Parse('2027-01-01T06:00:00Z').UtcDateTime",
+        "function Test-ActiveUser { $true }",
+        "if (!(Test-CheckinAvailable) -or $script:credit -ne 100) {throw 'Missed available status'}",
+        "$currentTime=$currentTime.AddMinutes(30)",
+        "if (Test-CheckinAvailable) {throw 'Used an outdated status'}",
+        "$height=1080",
+        "function Line($text,$x,$bottom) { [PSCustomObject]@{text=$text;x=[int]($x*$scale);y=$height-[int]($bottom*$scale)} }",
+        "foreach ($scale in 1,1.25,1.5,2) {",
+        "  $title=Line 'Buddy加油站' 70 145",
+        "  $amount=Line '每日可领100积分，有效期为领取之日' 140 124",
+        "  $button=Line '立即领取' 220 80",
+        "  $card=@($title,$amount,$button)",
+        "  (Get-BuddyReward $card 100).x",
+        "  if (Get-BuddyReward $card 200) {throw 'different amount'}",
+        "  if (Get-BuddyReward @($amount,$button) 100) {throw 'no title'}",
+        "  if (Get-BuddyReward @($title,$button) 100) {throw 'no daily reward'}",
+        "  if (Get-BuddyReward ($card + $button) 100) {throw 'ambiguous'}",
+        "  if (Get-BuddyReward ($card + (Line '已领取' 100 105)) 100) {throw 'already claimed'}",
+        "  if (Get-BuddyReward ($card + (Line '安全验证' 100 105)) 100) {throw 'challenge'}",
+        "  if (Get-BuddyReward @($title,$amount,(Line '立即领取' 600 80)) 100) {throw 'outside card'}",
+        "  if (Get-BuddyReward @($title,$amount,(Line '立即购买' 220 80)) 100) {throw 'purchase'}",
+        "}",
+      ].join("\n"),
+    ],
+    {
+      windowsHide: true,
+      encoding: "utf8",
+      timeout: 8000,
+      env: { ...process.env, CHECKIN_TEST_HOME: home },
+    },
+  );
+  expect(output.trim().split(/\r?\n/)).toEqual(["220", "275", "330", "440"]);
+}
 
 function buddyLogin(uid: string, token: unknown, domain = "www.codebuddy.cn") {
   return {
@@ -2435,6 +2564,13 @@ test.each(["local", "manual", "scheduled"])(
     });
     expect(await run("claim")).toMatchObject({ status: "already_checked_in" });
     expect(desktopExec).toHaveBeenCalledOnce();
+    const script = desktopExec.mock.calls[0]![1].at(-1)!;
+    expect(script).not.toContain("-Tail 350");
+    expect(script).toContain("Paseo-WorkBuddy-");
+    if (runner === "local" && process.platform === "win32") {
+      await writeFile(file, pending + "\n" + "unrelated log line\n".repeat(600));
+      testWorkBuddyRewardCard(script, home);
+    }
     await writeFile(file, pending);
     desktopExec.mockResolvedValueOnce({ stdout: "unavailable" });
     expect(await run("claim")).toMatchObject({ status: "auth_expired" });
@@ -2455,6 +2591,11 @@ test.each(["local", "manual", "scheduled"])(
       awaitingConfirmation: true,
     });
     expect(desktopExec.mock.calls.at(-1)?.[1].at(-1)).toContain("$refreshOnly=$true");
+    desktopExec.mockResolvedValueOnce({ stdout: "15" });
+    const unavailable = await run("claim");
+    expect(unavailable).toMatchObject({ status: "error" });
+    expect(unavailable.message).toContain("Buddy 加油站");
+    expect(unavailable.awaitingConfirmation).toBeUndefined();
     await writeFile(file, confirmed);
     expect(await run("inspect", unknown)).toMatchObject({
       status: "already_checked_in",

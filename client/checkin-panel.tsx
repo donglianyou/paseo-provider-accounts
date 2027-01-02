@@ -394,7 +394,12 @@ function AgentCheckinRow({
       {visual.detail ? (
         <Text
           accessibilityLanguage={locale}
-          numberOfLines={accountRow.providerKind === "minimax" && target ? undefined : 2}
+          numberOfLines={
+            (accountRow.providerKind === "minimax" || accountRow.providerKind === "codebuddy") &&
+            target
+              ? undefined
+              : 2
+          }
           style={[
             panelStyles.agentDetail,
             {

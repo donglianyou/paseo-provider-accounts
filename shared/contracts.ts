@@ -1221,6 +1221,8 @@ export const AccountCheckinRecordSchema = z.object({
   // Null exhausts automatic retries. Older receipts have no separate manual cooldown.
   miniMaxRetryAt: z.string().datetime().nullable().optional(),
   miniMaxManualRetryAt: z.string().datetime().optional(),
+  // The API acknowledged a claim, but an independent query still showed it available.
+  miniMaxDesktopPending: z.literal(true).optional(),
   // Keep the submission diagnostic separate if a later status read also fails.
   miniMaxClaimMessage: z.string().max(200).optional(),
 });

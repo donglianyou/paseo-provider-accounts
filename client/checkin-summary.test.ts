@@ -76,6 +76,7 @@ test("the WorkBuddy card sees a later same-UID receipt without changing login di
   });
   const entries = {
     workbuddy2: copied,
+    desktop: { ...copied, status: "error" as const, message: "WorkBuddy" },
     workbuddy: { ...copied, providerId: "workbuddy", dedupKey: "codebuddy:main" },
     previous: { ...copied, providerId: "previous", dayKey: "2026-12-31" },
   };
@@ -87,10 +88,34 @@ test("the WorkBuddy card sees a later same-UID receipt without changing login di
     rewardAmount: 100,
     sharedWithHostLabel: "Notebook",
   });
+  expect(cards.desktop?.status).toBe("already_checked_in");
   expect(cards.workbuddy).toBe(entries.workbuddy);
   expect(cards.previous).toBe(entries.previous);
   expect(copied.status).toBe("auth_expired");
   expect(withBuddyReceipts(entries, state, "low").workbuddy2?.sharedWithHostLabel).toBeUndefined();
+});
+
+test("an uncredited MiniMax reply is shown as pending, with the actual desktop diagnostic", () => {
+  const record = {
+    providerKind: "minimax" as const,
+    providerId: "minimax-code",
+    dayKey: "2027-01-02",
+    checkedAt: "2027-01-02T03:20:00Z",
+    awaitingConfirmation: true as const,
+    miniMaxDesktopPending: true as const,
+    status: "error" as const,
+    message: "请展开侧边栏。",
+  };
+  const t = vi.fn<Translate>().mockImplementation((key) => key);
+  const notice = checkinNotice(record, t);
+  expect(notice?.label).toBe("checkin.statusPending");
+  expect(notice?.detail).toContain(record.message);
+  const buddy = checkinNotice(
+    { ...record, providerKind: "codebuddy", miniMaxDesktopPending: undefined },
+    t,
+  );
+  expect(buddy?.label).toBe("checkin.awaitingConfirmation");
+  expect(buddy?.detail).toBe(record.message);
 });
 
 describe("buildFleetCheckinOverview", () => {

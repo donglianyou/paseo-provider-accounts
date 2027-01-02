@@ -2589,6 +2589,12 @@ export function AccountsManagerView({
         const failed = uniqueResults.filter(
           (r) => r.status === "error" || r.status === "auth_expired" || r.status === "blocked",
         ).length;
+        const confirmed = new Set(
+          uniqueResults
+            .filter((r) => r.status === "claimed" || r.status === "already_checked_in")
+            .map((r) => r.dedupKey)
+            .filter(Boolean),
+        );
         const issues = fleet.hosts.flatMap((item) =>
           item.status !== "ok"
             ? []
@@ -2599,7 +2605,9 @@ export function AccountsManagerView({
                     ((r.providerId === "desktop-trae-cn" &&
                       r.status !== "claimed" &&
                       r.status !== "already_checked_in") ||
-                      (r.providerKind === "minimax" && r.status === "error")),
+                      ((r.providerKind === "minimax" || r.providerKind === "codebuddy") &&
+                        r.status === "error" &&
+                        !confirmed.has(r.dedupKey))),
                 )
                 .map((r) => item.hostLabel + " · " + r.message),
         );

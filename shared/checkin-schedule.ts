@@ -77,7 +77,7 @@ function skipMiniMaxRetry(record: AccountCheckinRecord, nowMs: number, scheduled
   if (
     record.providerKind !== "minimax" ||
     !record.awaitingConfirmation ||
-    record.miniMaxRetryAt === null
+    (record.miniMaxRetryAt === null && !record.miniMaxDesktopPending)
   )
     return undefined;
   const retryAt = record.miniMaxRetryAt
@@ -109,7 +109,11 @@ function skipFailedCheckin(record: AccountCheckinRecord, age: number, scheduled:
   const coolingDown = (minutes: number) => scheduled && age >= 0 && age < minutes * 60_000;
   // The user may have just signed back into the CLI. Re-read the host's
   // login on the next normal tick instead of waiting a full hour.
-  if (record.providerKind === "codebuddy" && record.status === "auth_expired") {
+  if (
+    record.providerKind === "codebuddy" &&
+    (record.status === "auth_expired" ||
+      (record.status === "error" && record.message?.includes("WorkBuddy")))
+  ) {
     return coolingDown(operations.checkin.confirmationMinutes);
   }
   // Older versions saved transient TRAE congestion as a device restriction.
@@ -150,6 +154,7 @@ function mergeUnconfirmedCheckin(
         awaitingConfirmation: true,
         miniMaxRetryAt: previous.miniMaxRetryAt,
         miniMaxManualRetryAt: previous.miniMaxManualRetryAt,
+        miniMaxDesktopPending: previous.miniMaxDesktopPending,
         miniMaxClaimMessage: previous.miniMaxClaimMessage ?? previous.message,
       };
     }

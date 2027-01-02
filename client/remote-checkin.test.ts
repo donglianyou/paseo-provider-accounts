@@ -55,6 +55,7 @@ import {
   acquireFleetRun,
   buildDedupSeedFromState,
   fleetCheckinHosts,
+  formatLocalDayKey,
   discoverFleetCheckinCatalog,
   mergeHostCheckinRecords,
   runFleetCheckin,
@@ -189,6 +190,144 @@ describe("remote check-in client & standalone runner", () => {
       const dir = tempDirs.pop()!;
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
+  });
+
+  test("a failed runtime transfer can recover in the same click before any account is run", async () => {
+    const stage = vi.fn(async () => {}).mockRejectedValueOnce(new Error("interrupted transfer"));
+    let response: { provider: string; error: string } | undefined;
+    const ran: string[] = [];
+    const dayKey = "2027-01-02";
+    mockClient.config.patch.mockImplementation(async ({ providers }) => {
+      for (const [provider, { env }] of Object.entries<{ env: Record<string, string> }>(
+        providers ?? {},
+      )) {
+        const payload = JSON.parse(Buffer.from(env.PASEO_CK_DATA!, "base64").toString());
+        const id = payload.accounts[0].id;
+        const ready = stage.mock.calls.length > 1;
+        if (ready) ran.push(id);
+        const result = ready
+          ? [
+              {
+                providerId: id,
+                providerKind: "codebuddy",
+                dayKey,
+                checkedAt: new Date().toISOString(),
+                status: "claimed",
+              },
+            ]
+          : { needsRuntime: true };
+        response = {
+          provider,
+          error: env.PASEO_CK_B + utf8ToBase64(JSON.stringify(result)) + env.PASEO_CK_E,
+        };
+      }
+    });
+    mockClient.providers.snapshot.mockImplementation(async () => ({
+      entries: response ? [response] : [],
+    }));
+    const records = await runRemoteHostCheckinViaPaseoClient({
+      serverId: "low",
+      hostLabel: "Low",
+      accounts: ["workbuddy", "workbuddy2"].map((id) => makeAccount({ id })),
+      dayKey,
+      timezone: "Asia/Shanghai",
+      mode: "claim",
+      ensureRuntime: stage,
+    });
+    expect(ran).toEqual(["workbuddy", "workbuddy2"]);
+    expect(records.map((r) => r.status)).toEqual(["claimed", "claimed"]);
+    expect(stage).toHaveBeenCalledTimes(2);
+  });
+
+  test("a replayed scheduled probe cannot replace today's receipts on a standalone host", async () => {
+    const { runRemoteCheckinOnHost } = await import("../server/remote-checkin.mjs");
+    const home = await makeTempDir("replayed-checkin-");
+    const dir = path.join(home, "plugin-data", "provider-accounts");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(home, "config.json"), "{}");
+    const file = path.join(dir, "checkin-remote.json");
+    const saved = JSON.stringify({ workbuddy: { dayKey: "2027-01-02", status: "claimed" } });
+    await writeFile(file, saved);
+    const deps = {
+      now: () => new Date("2027-01-01T16:01:00Z"),
+      env: {},
+      homedir: () => home,
+      httpRequest: vi.fn(),
+    };
+    const payload = {
+      scheduledBy: "source",
+      dayKey: "2027-01-01",
+      timezone: "Asia/Shanghai",
+      mode: "claim" as const,
+      accounts: [{ id: "minimax-code", kind: "domestic-acp", domesticPreset: "minimax-code" }],
+    };
+    expect(await runRemoteCheckinOnHost(home, payload, deps)).toEqual([]);
+    const nonce = (deps.now().getTime() - 20 * 60_000).toString(36) + "testid";
+    const current = { ...payload, scheduledBy: undefined, dayKey: "2027-01-02" };
+    const stale = { ...deps, env: { PASEO_CK_B: "PASEO_CK_B_" + nonce + ":" } };
+    expect(await runRemoteCheckinOnHost(home, current, stale)).toEqual([]);
+    const expired = { ...current, expiresAt: deps.now().getTime() - 1 };
+    expect(await runRemoteCheckinOnHost(home, expired, deps)).toEqual([]);
+    expect(await readFile(file, "utf8")).toBe(saved);
+    expect(deps.httpRequest).not.toHaveBeenCalled();
+  });
+
+  test("a claim cleans up only expired plugin check-in probes and expires its own command", async () => {
+    const old = (Date.now() - 86_400_000).toString(36) + "abcdef";
+    const fresh = Date.now().toString(36) + "abcdef";
+    const helper = {
+      label: "Temporary Provider Accounts sync",
+      extends: "acp",
+      command: [
+        "node.exe",
+        "--input-type=module",
+        "-e",
+        "runRemoteCheckinOnHost(process.env.PASEO_CK_DATA)",
+      ],
+      env: {
+        PASEO_CK_B: "PASEO_CK_B_" + old + ":",
+        PASEO_CK_E: ":PASEO_CK_E_" + old,
+        PASEO_CK_DATA: utf8ToBase64("{}"),
+      },
+    };
+    const expired = "paseo-checkin-" + old;
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        providers: {
+          [expired]: helper,
+          ["paseo-checkin-" + fresh]: helper,
+          [expired.slice(0, -1) + "x"]: { ...helper, command: ["custom"] },
+          [expired.slice(0, -1) + "z"]: { ...helper, label: "Custom" },
+          custom: helper,
+        },
+      },
+    });
+    let response: { provider: string; error: string } | undefined;
+    const removed: string[] = [];
+    let expiresAt = 0;
+    mockClient.config.patch.mockImplementation(async ({ providers, removeProviders }) => {
+      removed.push(...(removeProviders ?? []));
+      for (const [provider, { env }] of Object.entries<{ env: Record<string, string> }>(
+        providers ?? {},
+      )) {
+        const payload = JSON.parse(Buffer.from(env.PASEO_CK_DATA!, "base64").toString());
+        expiresAt = payload.expiresAt;
+        response = { provider, error: env.PASEO_CK_B + utf8ToBase64("[]") + env.PASEO_CK_E };
+      }
+    });
+    mockClient.providers.snapshot.mockImplementation(async () => ({ entries: [response] }));
+    await runRemoteHostCheckinViaPaseoClient({
+      serverId: "high",
+      hostLabel: "High",
+      accounts: [makeAccount({ id: "workbuddy" })],
+      dayKey: "2027-01-02",
+      timezone: "Asia/Shanghai",
+      mode: "claim",
+    });
+    expect(removed[0]).toBe(expired);
+    expect(removed).toHaveLength(2);
+    expect(expiresAt).toBeGreaterThan(Date.now());
+    expect(expiresAt).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
   });
 
   test.each([undefined, "source"])(
@@ -802,12 +941,14 @@ describe("remote check-in client & standalone runner", () => {
         },
       }),
     );
+    // The real child process rejects a probe for a different calendar day.
+    const now = new Date();
     const rec = {
       providerId: "trae-cn",
       providerKind: "trae-cn",
       status: "already_checked_in",
-      dayKey: "2026-12-19",
-      checkedAt: "2026-12-19T03:00:00.000Z",
+      dayKey: formatLocalDayKey(now, "Asia/Shanghai"),
+      checkedAt: now.toISOString(),
       rewardAmount: 50,
     };
     await writeFile(path.join(dir, "checkin-remote.json"), JSON.stringify({ "trae-cn": rec }));
@@ -1489,6 +1630,8 @@ describe("remote check-in client & standalone runner", () => {
   });
 
   test.each([
+    ["cli-minimax-code", "1.9.18"],
+    ["desktop-workbuddy", "1.9.18"],
     ["cli-minimax-code", "1.9.16"],
     ["cli-minimax-code", "1.4.23"],
     ["cli-minimax-code", "1.4.22"],
@@ -1531,8 +1674,11 @@ describe("remote check-in client & standalone runner", () => {
           "export function prepareTraeProbe() { return { waitingForTrae: false }; }",
           version !== "1.4.15" ? "export function hasNativeCheckinLogin() {}" : "",
           version !== "1.4.15" ? "export const supportsMiniMaxManualRetry = true;" : "",
-          version === "1.9.16" ? "export const supportsMiniMaxStatusCheck = true;" : "",
-          ["1.4.23", "1.9.10", "1.9.16"].includes(version)
+          version === "1.9.18" ? "export const supportsWorkBuddySessionRecovery = true;" : "",
+          ["1.9.16", "1.9.18"].includes(version)
+            ? "export const supportsMiniMaxStatusCheck = true;"
+            : "",
+          ["1.4.23", "1.9.10", "1.9.16", "1.9.18"].includes(version)
             ? "export const supportsWindowsCheckinReceipts = true;"
             : "",
           "export function runRemoteCheckinOnHost(_, payload) {",
@@ -1571,7 +1717,7 @@ describe("remote check-in client & standalone runner", () => {
           [
             "export const supportsWindowsCheckinReceipts = true, supportsMiniMaxStatusCheck = true;",
             "export const supportsWorkBuddySessionRecovery = true;",
-            "export const supportsDesktopCheckinRecovery = true;",
+            "export const supportsDesktopCheckinRecovery = true, supportsDailyRewardCards = true;",
             "export const supportsTraeDesktopWait = true, supportsTraeDesktopSession = true;",
             "export function prepareTraeProbe() { return { waitingForTrae: false }; }",
             "export function hasNativeCheckinLogin() {}",
