@@ -67,6 +67,7 @@ async function readUsage({ readTokens, getJson, summarize }, accountId, signal) 
       );
       if (status === 401) return { ...unavailable, authExpired: true };
       if (status === 403) return unavailable;
+      if (status === 429) return { ...unknown, failure: "rateLimited" };
       if (status >= 400 && status < 500 && status !== 408) break;
       if (status < 200 || status >= 300 || !body) continue;
       const result = summarizeUsage(body, summarize);
@@ -104,7 +105,7 @@ export async function readCodexLoginQuota(options) {
     if (known(appResult)) return appResult;
     if (usage.authExpired && !refresh && !controller.signal.aborted) return query(true);
     if (usage.status === "unavailable") return unavailable;
-    return known(usage) ? usage : appResult;
+    return known(usage) || usage.failure ? usage : appResult;
   }
 
   let quota;

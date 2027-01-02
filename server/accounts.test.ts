@@ -720,6 +720,7 @@ describe.each(["local", "remote"])("official Codex account quotas with a %s logi
     });
     expect(result).toEqual({
       status: status === 403 ? "unavailable" : "unknown",
+      ...(status === 429 ? { failure: "rateLimited" } : {}),
       remainingPct: null,
       resetsAt: null,
     });

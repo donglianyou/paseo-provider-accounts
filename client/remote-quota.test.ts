@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -452,5 +453,195 @@ describe("remote account quota lookup across all agents", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+  describe("remote Codex quota recovery", () => {
+  const account = {
+    id: "codex-official",
+    kind: "codex-official",
+    authState: "logged_in",
+    isolatedDir: "~/.codex-official",
+  } as ManagedAccount;
+  const result = {
+    status: "available",
+    remainingPct: 24,
+    resetsAt: null,
+    windows: [{ label: "7d", remainingPct: 24 }],
+  };
+  const read = (ensureRuntime = vi.fn(async () => {})) =>
+    readRemoteAccountQuotaViaPaseoClient({
+      serverId: "selected",
+      pluginHostId: "manager",
+      account,
+      ensureRuntime,
+      readLocalQuota: vi.fn(),
+      readRemoteRelayQuota: vi.fn(),
+    });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockClient.workspaces.list.mockResolvedValue({ entries: [{ id: "wks" }] });
+    mockClient.config.get.mockResolvedValue({
+      config: {
+        providers: {
+          [account.id]: {
+            env: { CODEX_HOME: "/home/user/.codex-official", PRIVATE: "should-stay-on-host" },
+          },
+        },
+      },
+    });
+    let id = "";
+    let frame = "";
+    mockClient.config.patch.mockImplementation(async ({ providers }) => {
+      if (!providers) return;
+      id = Object.keys(providers)[0]!;
+      const env = providers[id].env;
+      frame = env.PASEO_QP_B + utf8ToBase64(JSON.stringify(result)) + env.PASEO_QP_E;
+    });
+    mockClient.providers.snapshot.mockImplementation(async () => ({
+      entries: [{ provider: id, error: frame }],
+    }));
+  });
+
+  test("uses the same host's one-shot probe after a terminal failure and cleans it up", async () => {
+    mockClient.terminals.create.mockRejectedValueOnce(new Error("workspace unavailable"));
+    expect(await read()).toEqual(result);
+    const providers = mockClient.config.patch.mock.calls[0]![0].providers;
+    const id = Object.keys(providers)[0]!;
+    const data = Buffer.from(providers[id].env.PASEO_QP_DATA, "base64").toString();
+    expect(JSON.parse(data).providerId).toBe(account.id);
+    expect(data).not.toContain("should-stay-on-host");
+    expect(mockClient.config.patch).toHaveBeenCalledWith({ removeProviders: [id] });
+  });
+
+  test("can use a previously deployed probe when runtime synchronization fails", async () => {
+    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+    expect(
+      await read(
+        vi.fn(async () => {
+          throw Error("sync failed");
+        }),
+      ),
+    ).toEqual(result);
+  });
+
+  test("skips redundant staging when the selected host has the plugin", async () => {
+    mockClient.config.get.mockResolvedValue({
+      config: { plugins: { "provider-accounts": { path: "/opt/plugin" } } },
+    });
+    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+    const ensure = vi.fn(async () => {});
+    expect(await read(ensure)).toEqual(result);
+    expect(ensure).not.toHaveBeenCalled();
+  });
+
+  test("does not display arbitrary errors from either transport", async () => {
+    mockClient.terminals.create.mockRejectedValueOnce(new Error("private terminal detail"));
+    mockClient.providers.snapshot.mockResolvedValue({ entries: [] });
+    const quota = await read();
+    expect(quota).toMatchObject({ status: "unknown", failure: "execution" });
+    expect(JSON.stringify(quota)).not.toContain("private");
+  });
+
+  test("repairs a missing installed reader once and repeats the same query", async () => {
+    mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+    mockClient.config.get.mockResolvedValue({
+      config: { plugins: { "provider-accounts": { path: "/opt/plugin" } } },
+    });
+    const missing = { status: "unknown", remainingPct: null, resetsAt: null, failure: "runtime" };
+    mockClient.providers.snapshot.mockImplementationOnce(async () => {
+      const providers = mockClient.config.patch.mock.calls[0]![0].providers;
+      const provider = Object.keys(providers)[0]!;
+      const { env } = providers[provider];
+      const error = env.PASEO_QP_B + utf8ToBase64(JSON.stringify(missing)) + env.PASEO_QP_E;
+      return { entries: [{ provider, error }] };
+    });
+    const ensure = vi.fn(async () => {});
+    expect(await read(ensure)).toEqual(result);
+    expect(ensure).toHaveBeenCalledTimes(1);
+    expect(mockClient.providers.snapshot).toHaveBeenCalledTimes(2);
+  });
+
+  test("runs the actual one-shot loader and never substitutes the default Codex login", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "quota-host-"));
+    const runtime = path.join(home, "plugin-data", "provider-accounts", "runtime");
+    try {
+      mockClient.workspaces.list.mockResolvedValue({ entries: [] });
+      await mkdir(runtime, { recursive: true });
+      await writeFile(path.join(runtime, "codex-quota-read.mjs"), "");
+      await writeFile(
+        path.join(runtime, "remote-quota-probe.mjs"),
+        `
+          export function probeAccountQuota(input) {
+            if (input.config.env?.CODEX_HOME !== "/selected") throw Error("wrong login");
+            return ${JSON.stringify(result)};
+          }
+        `,
+      );
+      let entry: { provider: string; error: string };
+      mockClient.config.patch.mockImplementation(async ({ providers }) => {
+        if (!providers) return;
+        const id = Object.keys(providers)[0]!;
+        const { command, env } = providers[id];
+        const child = spawnSync(process.execPath, command.slice(1), {
+          encoding: "utf8",
+          env: { ...process.env, ...env, PASEO_HOME: home },
+        });
+        entry = { provider: id, error: child.stderr };
+      });
+      mockClient.providers.snapshot.mockImplementation(async () => ({ entries: [entry] }));
+      await writeFile(
+        path.join(home, "config.json"),
+        JSON.stringify({
+          agents: {
+            providers: {
+              codex: { env: { CODEX_HOME: "/default" } },
+              [account.id]: { env: {} },
+            },
+          },
+        }),
+      );
+      expect(await read()).toMatchObject({ status: "unknown", failure: "config" });
+      await writeFile(
+        path.join(home, "config.json"),
+        JSON.stringify({
+          agents: {
+            providers: {
+              [account.id]: { env: { CODEX_HOME: "/selected" } },
+            },
+          },
+        }),
+      );
+      expect(await read()).toEqual(result);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("does not probe a second time when Codex rate limits a valid query", async () => {
+    let nonce = "";
+    const limited = {
+      status: "unknown",
+      remainingPct: null,
+      resetsAt: null,
+      failure: "rateLimited",
+    };
+    mockClient.terminals.create.mockResolvedValueOnce({
+      write(chunk: string) {
+        nonce = chunk.match(/const n='([a-z0-9]+)'/i)?.[1] ?? nonce;
+      },
+      capture: async () => ({
+        lines: [
+          `RN_R_${nonce}`,
+          `RN_O_${nonce}`,
+          utf8ToBase64(JSON.stringify(limited)),
+          `RN_OE_${nonce}`,
+        ],
+      }),
+      kill: vi.fn(async () => undefined),
+    });
+    expect(await read()).toEqual(limited);
+    expect(mockClient.config.patch).not.toHaveBeenCalled();
   });
 });

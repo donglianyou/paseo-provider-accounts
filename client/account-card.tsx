@@ -23,6 +23,7 @@ import {
   type LoginMethod,
   type ManagedAccount,
 } from "../shared/contracts";
+import { isHostLivenessTimeout, isTransientHostError } from "../shared/remote-exec";
 import { isEmptyQoderCatalog, quotaRows, safeUsageUrl } from "./quota-display";
 import {
   ActionButton,
@@ -517,19 +518,32 @@ export function AccountCard({
     setCheckingQuota(true);
     try {
       if (openQuotaOnHost) await openQuotaOnHost(account.id);
-      else setQuota(await readQuota({ provider: account.id }));
-    } catch {
+      else {
+        const result = await readQuota({ provider: account.id });
+        if (account.kind === "codex-official" && result.status === "unknown" && !result.failure) {
+          setQuota({ ...result, failure: "codexMissing" });
+        } else {
+          setQuota(result);
+        }
+      }
+    } catch (error) {
       if (openQuotaOnHost) {
         toast.error(t("account.quotaRemoteUnavailable", { host: targetHostLabel }));
       } else {
-        setQuota({ status: "unknown", remainingPct: null, resetsAt: null });
+        const disconnected = isTransientHostError(error) || isHostLivenessTimeout(error);
+        setQuota({
+          status: "unknown",
+          remainingPct: null,
+          resetsAt: null,
+          failure: disconnected ? "connection" : "execution",
+        });
       }
     } finally {
       requestPending.current = false;
       setCheckingQuota(false);
       setQuotaRevision((n) => n + 1);
     }
-  }, [eligible, openQuotaOnHost, account.id, readQuota, toast, t, targetHostLabel]);
+  }, [eligible, openQuotaOnHost, account.id, account.kind, readQuota, toast, t, targetHostLabel]);
 
   useEffect(() => {
     if (!initialQuota) initialRequested.current = false;

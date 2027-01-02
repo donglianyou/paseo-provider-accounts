@@ -20,6 +20,27 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+it("explains a failed quota query without showing an invented balance", () => {
+  for (const failure of [
+    "connection",
+    "config",
+    "runtime",
+    "execution",
+    "response",
+    "codexMissing",
+    "rateLimited",
+  ] as const) {
+    const rows = quotaRows(
+      { status: "unknown", remainingPct: null, resetsAt: null, failure },
+      "en",
+      t,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.text).not.toBe(en.account.quotaUnknown);
+    expect(rows[0]?.percent).toBeUndefined();
+  }
+});
+
 it("preserves currency, zero and fractions below a cent, and keeps credits distinct", () => {
   expect(
     quotaRows(

@@ -870,6 +870,17 @@ export const CodexQuotaSchema = z.object({
 export type CodexQuota = z.infer<typeof CodexQuotaSchema>;
 
 export const AccountQuotaResultSchema = CodexQuotaSchema.extend({
+  failure: z
+    .enum([
+      "connection",
+      "config",
+      "runtime",
+      "execution",
+      "response",
+      "codexMissing",
+      "rateLimited",
+    ])
+    .optional(),
   status: z.enum(["available", "exhausted", "unknown", "unavailable", "unsupported"]),
   creditBalance: z.number().finite().nonnegative().optional(),
   balances: z.array(z.object({

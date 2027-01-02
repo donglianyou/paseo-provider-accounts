@@ -73,10 +73,19 @@ export function quotaRows(
     if (summary !== null && !matching)
       rows.push({ text: remaining(summary), percent: summary, reset: summaryReset });
   } else if (!exhaustedInHeader || quota.status !== "exhausted") {
+    const failures = {
+      connection: "account.quotaConnection",
+      config: "account.quotaConfig",
+      runtime: "account.quotaRuntime",
+      execution: "account.quotaExecution",
+      response: "account.quotaResponse",
+      codexMissing: "account.quotaCodexMissing",
+      rateLimited: "account.quotaRateLimited",
+    } as const;
     const keys = {
       exhausted: "account.quotaExhausted",
       unsupported: "account.quotaUnsupported",
-      unknown: "account.quotaUnknown",
+      unknown: quota.failure ? failures[quota.failure] : "account.quotaUnknown",
       unavailable: "account.quotaUnavailable",
     } as const;
     rows.push({ text: t(keys[quota.status]), danger: quota.status === "exhausted" });

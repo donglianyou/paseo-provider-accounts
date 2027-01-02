@@ -13,6 +13,9 @@ import {
 } from "../shared/contracts";
 import {
   detectRemoteIsWindows,
+  hasEnabledLocalPlugin,
+  isHostLivenessTimeout,
+  isTransientHostError,
   pickRemoteWorkspaceId,
   randomNonce,
   runRemoteNodeJson,
@@ -109,39 +112,57 @@ function isLoopbackProxy(proxyUrl: string | null): boolean {
   }
 }
 
+// Keep the terminal and workspace-less paths on the same account and loader.
+const REMOTE_QUOTA_BODY = `
+const home = (process.env.PASEO_HOME || '').trim() || path.join(os.homedir(), '.paseo');
+let cfg = {};
+try { cfg = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')); } catch {}
+const providers = cfg.agents?.providers || cfg.providers || {};
+const selected = providers[payload.providerId] || payload.config;
+const codex = payload.account.kind === 'codex-official';
+const failed = failure => ({status:'unknown',remainingPct:null,resetsAt:null,failure});
+if (codex && payload.providerId !== 'codex' && !selected?.env?.CODEX_HOME?.trim() && !selected?.env?.PASEO_CODEX_SOURCE_SERVER) return failed('config');
+const inst = cfg.plugins?.['provider-accounts'];
+const installed = cfg.pluginsEnabled !== false && inst?.path && inst.enabled !== false
+  ? path.join(inst.path, 'server') : '';
+const runtime = path.join(home, 'plugin-data', 'provider-accounts', 'runtime');
+const dirs = codex ? [installed, runtime] : [runtime, installed];
+for (const dir of dirs) {
+  if (!dir || (codex && !fs.existsSync(path.join(dir, 'codex-quota-read.mjs')))) continue;
+  const file = path.join(dir, 'remote-quota-probe.mjs');
+  if (!fs.existsSync(file)) continue;
+  const mod = await import(pathToFileURL(file).href).catch(() => null);
+  if (typeof mod?.probeAccountQuota !== 'function') continue;
+  return await mod.probeAccountQuota({
+    providerId: payload.providerId, account: payload.account, config: selected || {}, providers,
+  });
+}
+return failed('runtime');
+`;
+
 const REMOTE_QUOTA_TERMINAL_SCRIPT = `
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { pathToFileURL } = require('url');
-const home = (process.env.PASEO_HOME || '').trim() || path.join(os.homedir(), '.paseo');
-let cfg = {};
-try { cfg = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')); } catch {}
-const inst = cfg.plugins && cfg.plugins['provider-accounts'];
-const pluginProbe = cfg.pluginsEnabled !== false && inst && inst.path && inst.enabled !== false
-  ? path.join(inst.path, 'server', 'remote-quota-probe.mjs')
-  : '';
-const runtimeProbe = path.join(home, 'plugin-data', 'provider-accounts', 'runtime', 'remote-quota-probe.mjs');
-const probeFile = runtimeProbe && fs.existsSync(runtimeProbe)
-  ? runtimeProbe
-  : pluginProbe && fs.existsSync(pluginProbe)
-    ? pluginProbe
-    : '';
-if (!probeFile) {
-  throw new Error('Remote quota probe runtime is missing on the target host.');
-}
-const mod = await import(pathToFileURL(probeFile).href);
-const providers = (cfg.agents && cfg.agents.providers) || cfg.providers || {};
-return await mod.probeAccountQuota({
-  providerId: payload.providerId,
-  account: payload.account,
-  config: providers[payload.providerId] || payload.config || {},
-  providers,
-});
-`;
+${REMOTE_QUOTA_BODY}`;
 
-const REMOTE_QUOTA_ONESHOT_SCRIPT =
-  "import { existsSync, readFileSync } from 'node:fs'; import { homedir } from 'node:os'; import { join } from 'node:path'; import { pathToFileURL } from 'node:url'; const home = (process.env.PASEO_HOME || '').trim() || join(homedir(), '.paseo'); const b = process.env.PASEO_QP_B || ''; const e = process.env.PASEO_QP_E || ''; const payload = JSON.parse(Buffer.from(process.env.PASEO_QP_DATA || '', 'base64').toString('utf8')); let cfg = {}; try { cfg = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8')); } catch {} const inst = cfg.plugins?.['provider-accounts']; const pluginProbe = cfg.pluginsEnabled !== false && inst?.path && inst.enabled !== false ? join(inst.path, 'server', 'remote-quota-probe.mjs') : ''; const runtimeProbe = join(home, 'plugin-data', 'provider-accounts', 'runtime', 'remote-quota-probe.mjs'); const probeFile = existsSync(runtimeProbe) ? runtimeProbe : existsSync(pluginProbe) ? pluginProbe : ''; if (!probeFile) { console.error('Missing remote-quota-probe.mjs'); process.exit(1); } const mod = await import(pathToFileURL(probeFile).href); const providers = cfg.agents?.providers || cfg.providers || {}; const res = await mod.probeAccountQuota({ providerId: payload.providerId, account: payload.account, config: providers[payload.providerId] || payload.config || {}, providers }); console.error(b + Buffer.from(JSON.stringify(res), 'utf8').toString('base64') + e); process.exit(1);";
+const REMOTE_QUOTA_ONESHOT_SCRIPT = `
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const payload = JSON.parse(Buffer.from(process.env.PASEO_QP_DATA, 'base64').toString('utf8'));
+const res = await (async () => { ${REMOTE_QUOTA_BODY} })();
+console.error(process.env.PASEO_QP_B + Buffer.from(JSON.stringify(res)).toString('base64') + process.env.PASEO_QP_E);
+process.exit(1);
+`
+  .replace(/\s+/g, " ")
+  .trim();
+
+type Client = ReturnType<typeof getPaseoClient>;
+type HostConfig = Awaited<ReturnType<Client["config"]["get"]>>["config"];
+const retry = { delaysMs: [350, 1_000], retryLiveness: true };
 
 export async function readRemoteAccountQuotaViaPaseoClient(opts: {
   serverId: string;
@@ -161,7 +182,6 @@ export async function readRemoteAccountQuotaViaPaseoClient(opts: {
 }): Promise<AccountQuotaResult> {
   const { serverId, pluginHostId, account, readLocalQuota, readRemoteRelayQuota, ensureRuntime } =
     opts;
-  const emptyUnknown: AccountQuotaResult = { status: "unknown", remainingPct: null, resetsAt: null };
 
   // 1. If bound to a Codex source hosted on the plugin host itself, query that source directly!
   if (account.codexSource?.serverId === pluginHostId && account.codexSource.providerId) {
@@ -169,7 +189,6 @@ export async function readRemoteAccountQuotaViaPaseoClient(opts: {
   }
 
   // 2. Inspect target host provider config.
-  const retry = { delaysMs: [350, 1_000], retryLiveness: true };
   const { config } = await withFreshPaseoClient(serverId, (client) => client.config.get(), retry);
   const rawProviders = (config.providers ?? {}) as Record<string, Record<string, unknown>>;
   const rawProvider = rawProviders[account.id] as
@@ -227,57 +246,120 @@ export async function readRemoteAccountQuotaViaPaseoClient(opts: {
       proxyUrl,
       proxySource: account.proxySource ?? null,
     },
-    config: rawProvider ?? {},
+    // Codex credentials and environment must stay on the selected host.
+    config: account.kind === "codex-official" ? undefined : (rawProvider ?? {}),
   };
 
-  try {
-    if (ensureRuntime) {
-      await ensureRuntime();
+  return queryOnHost(
+    serverId,
+    config,
+    probePayload,
+    account.kind === "codex-official",
+    ensureRuntime,
+  );
+}
+
+async function queryOnHost(
+  serverId: string,
+  config: HostConfig,
+  probePayload: unknown,
+  codex: boolean,
+  ensureRuntime?: () => Promise<void>,
+): Promise<AccountQuotaResult> {
+  const emptyUnknown: AccountQuotaResult = {
+    status: "unknown",
+    remainingPct: null,
+    resetsAt: null,
+  };
+  const cleanupIds = new Set<string>();
+  const oneShot = async (client: Client) => {
+    const nonce = randomNonce();
+    const beginMarker = `PASEO_QP_B_${nonce}:`;
+    const endMarker = `:PASEO_QP_E_${nonce}`;
+    const isWindows = await detectRemoteIsWindows(client, config);
+    return runRemoteOneShotProviderJson(client, {
+      idPrefix: "paseo-quota-probe",
+      script: REMOTE_QUOTA_ONESHOT_SCRIPT,
+      env: {
+        PASEO_QP_B: beginMarker,
+        PASEO_QP_E: endMarker,
+        PASEO_QP_DATA: utf8ToBase64(JSON.stringify(probePayload)),
+      },
+      beginMarker,
+      endMarker,
+      isWindows,
+      cleanupIds,
+      getClient: () => getPaseoClient(serverId),
+    });
+  };
+  const terminal = (client: Client) =>
+    runRemoteNodeJson(client, {
+      name: "provider-accounts-quota",
+      script: REMOTE_QUOTA_TERMINAL_SCRIPT,
+      payload: probePayload,
+      timeoutMs: 32_000,
+    });
+
+  const run = async (
+    execute: (client: Client) => Promise<unknown>,
+  ): Promise<AccountQuotaResult> => {
+    try {
+      const raw = await withFreshPaseoClient(serverId, execute, retry);
+      const parsed = AccountQuotaResultSchema.safeParse(raw);
+      return parsed.success ? parsed.data : { ...emptyUnknown, failure: "response" };
+    } catch (error) {
+      return {
+        ...emptyUnknown,
+        failure:
+          isTransientHostError(error) || isHostLivenessTimeout(error) ? "connection" : "execution",
+      };
     }
-    const cleanupIds = new Set<string>();
-    const probe = async (probeClient: ReturnType<typeof getPaseoClient>) => {
-      const workspaceId = await pickRemoteWorkspaceId(probeClient);
-      let rawResult: unknown;
-      if (workspaceId && typeof probeClient.terminals?.create === "function") {
-        rawResult = await runRemoteNodeJson<AccountQuotaResult>(probeClient, {
-          name: "provider-accounts-quota",
-          script: REMOTE_QUOTA_TERMINAL_SCRIPT,
-          payload: probePayload,
-          timeoutMs: 32_000,
-        });
-      } else if (
-        typeof probeClient.config?.patch === "function" &&
-        typeof probeClient.providers?.refresh === "function"
-      ) {
-        const nonce = randomNonce();
-        const beginMarker = `PASEO_QP_B_${nonce}:`;
-        const endMarker = `:PASEO_QP_E_${nonce}`;
-        const isWindows = await detectRemoteIsWindows(
-          probeClient,
-          config as Parameters<typeof detectRemoteIsWindows>[1],
-        );
-        rawResult = await runRemoteOneShotProviderJson<AccountQuotaResult>(probeClient, {
-          idPrefix: "paseo-quota-probe",
-          script: REMOTE_QUOTA_ONESHOT_SCRIPT,
-          env: {
-            PASEO_QP_B: beginMarker,
-            PASEO_QP_E: endMarker,
-            PASEO_QP_DATA: utf8ToBase64(JSON.stringify(probePayload)),
-          },
-          beginMarker,
-          endMarker,
-          isWindows,
-          cleanupIds,
-          getClient: () => getPaseoClient(serverId),
-        });
-      } else {
-        return emptyUnknown;
-      }
-      const parsed = AccountQuotaResultSchema.safeParse(rawResult);
-      return parsed.success ? parsed.data : emptyUnknown;
-    };
-    return await withFreshPaseoClient(serverId, probe, retry);
-  } catch {
-    return emptyUnknown;
+  };
+  const installed = codex && hasEnabledLocalPlugin(config);
+  if (!installed && ensureRuntime) {
+    try {
+      await ensureRuntime();
+    } catch {
+      // A sync failure does not invalidate a working copy already on this host.
+      if (!codex) return { ...emptyUnknown, failure: "runtime" };
+    }
   }
+  const { useTerminal, canProbe } = await withFreshPaseoClient(
+    serverId,
+    async (client) => ({
+      useTerminal:
+        typeof client.terminals?.create === "function" && !!(await pickRemoteWorkspaceId(client)),
+      canProbe:
+        typeof client.config?.patch === "function" &&
+        typeof client.providers?.refresh === "function",
+    }),
+    retry,
+  );
+  if (!useTerminal && !canProbe) return { ...emptyUnknown, failure: "execution" };
+
+  const query = async () => {
+    if (!useTerminal) return run(oneShot);
+    const result = await run(terminal);
+    // Only retry a broken transport. A valid provider response (including a
+    // rate limit or unavailable login) must not cause another usage request.
+    if (
+      codex &&
+      canProbe &&
+      result.status === "unknown" &&
+      (result.failure === "response" ||
+        result.failure === "execution" ||
+        result.failure === "connection")
+    ) {
+      return run(oneShot);
+    }
+    return result;
+  };
+  const result = await query();
+  if (!installed || !ensureRuntime || result.failure !== "runtime") return result;
+  try {
+    await ensureRuntime();
+  } catch {
+    return result;
+  }
+  return query();
 }
