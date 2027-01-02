@@ -1,5 +1,4 @@
-import vendorEndpoints from "../shared/vendor-endpoints.json";
-import { readFile } from "node:fs/promises";
+import { readCodexLoginQuota } from "./codex-quota-read.mjs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -199,74 +198,6 @@ export function summarizeCodexQuota(result: unknown): CodexQuota {
   };
 }
 
-async function queryCodexWhamHttp(
-  home: string,
-  route: AccountQuotaRoute,
-): Promise<AccountQuotaResult | null> {
-  try {
-    const raw = JSON.parse(await readFile(path.join(home, "auth.json"), "utf8")) as {
-      tokens?: { access_token?: unknown; account_id?: unknown };
-    };
-    const token = typeof raw.tokens?.access_token === "string" ? raw.tokens.access_token.trim() : "";
-    if (!token) return null;
-    const accountId =
-      typeof raw.tokens?.account_id === "string" ? raw.tokens.account_id.trim() : "";
-    const headers: Record<string, string> = {
-      "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
-      ...(accountId ? { "ChatGPT-Account-Id": accountId } : {}),
-    };
-    const res = await getQuotaJson(
-      vendorEndpoints.openai.wham + "usage",
-      token,
-      route,
-      headers,
-    );
-    if (res.status === 401 || res.status === 403) return unavailable;
-    if (res.status < 200 || res.status >= 300 || !res.body || typeof res.body !== "object") {
-      return null;
-    }
-    const body = res.body as {
-      rate_limit?: {
-        primary_window?: { used_percent?: unknown; reset_at?: unknown; limit_window_seconds?: unknown };
-        secondary_window?: { used_percent?: unknown; reset_at?: unknown; limit_window_seconds?: unknown };
-      };
-      credits?: { has_credits?: unknown; unlimited?: unknown };
-    };
-    const mapWin = (
-      w: { used_percent?: unknown; reset_at?: unknown; limit_window_seconds?: unknown } | undefined,
-    ) => {
-      if (!w || typeof w.used_percent !== "number" || !Number.isFinite(w.used_percent)) return null;
-      const secs =
-        typeof w.limit_window_seconds === "number" && Number.isFinite(w.limit_window_seconds) && w.limit_window_seconds > 0
-          ? w.limit_window_seconds
-          : null;
-      return {
-        usedPercent: w.used_percent,
-        resetsAt: typeof w.reset_at === "number" && Number.isFinite(w.reset_at) ? Math.trunc(w.reset_at) : null,
-        windowDurationMins: secs ? Math.round(secs / 60) : null,
-      };
-    };
-    const primary = mapWin(body.rate_limit?.primary_window);
-    const secondary = mapWin(body.rate_limit?.secondary_window);
-    return summarizeCodexAccountQuota({
-      rateLimits: {
-        limitId: "codex",
-        primary,
-        secondary,
-        credits:
-          body.credits && typeof body.credits === "object"
-            ? {
-                hasCredits: Boolean(body.credits.has_credits),
-                unlimited: Boolean(body.credits.unlimited),
-              }
-            : null,
-      },
-    });
-  } catch {
-    return null;
-  }
-}
-
 const inFlight = new Map<string, Promise<AccountQuotaResult>>();
 
 export async function readCodexAccountQuota(
@@ -294,46 +225,14 @@ export async function readCodexAccountQuota(
     const localCodexHome = !isSourceBound ? launch.env.CODEX_HOME : undefined;
 
     if (localCodexHome) {
-      const tokens = await readCodexAuthTokens(localCodexHome);
-      let appServerResult: AccountQuotaResult;
-      let subResult: Awaited<ReturnType<typeof fetchCodexLiveSubscription>>;
-
-      if (tokens?.accessTokenExpired) {
-        // Refresh the expired OAuth token via codex app-server first so the live
-        // subscription query uses the updated access token from auth.json.
-        appServerResult = await queryAppServer(launch, { refreshToken: true }).catch(
-          () => unknownQuota,
-        );
-        subResult = await fetchCodexLiveSubscription(localCodexHome, route).catch(() => ({
-          subscription: null,
-        }));
-      } else {
-        [appServerResult, subResult] = await Promise.all([
-          queryAppServer(launch, { refreshToken: false }).catch(() => unknownQuota),
-          fetchCodexLiveSubscription(localCodexHome, route).catch(() => ({
-            subscription: null,
-          })),
-        ]);
-        if (subResult.authExpired) {
-          const refreshed = await queryAppServer(launch, { refreshToken: true }).catch(
-            () => unknownQuota,
-          );
-          if (refreshed.status !== "unknown") appServerResult = refreshed;
-          subResult = await fetchCodexLiveSubscription(localCodexHome, route).catch(() => ({
-            subscription: null,
-          }));
-        }
-      }
-
-      if (appServerResult.status === "unknown") {
-        const httpFallback = await queryCodexWhamHttp(localCodexHome, route);
-        if (httpFallback && httpFallback.status !== "unknown") {
-          appServerResult = httpFallback;
-        }
-      }
-
-      const planExpiresAt = subResult.subscription?.planExpiresAt ?? undefined;
-      return planExpiresAt ? { ...appServerResult, planExpiresAt } : appServerResult;
+      return readCodexLoginQuota({
+        readTokens: () => readCodexAuthTokens(localCodexHome),
+        queryCli: (refreshToken, signal) => queryAppServer(launch, { refreshToken, signal }),
+        readPlanExpiry: async () =>
+          (await fetchCodexLiveSubscription(localCodexHome, route)).subscription?.planExpiresAt,
+        getJson: (url, token, headers) => getQuotaJson(url, token, route, headers),
+        summarize: summarizeCodexAccountQuota,
+      });
     }
 
     return queryAppServer(launch, {
@@ -363,7 +262,11 @@ const accountResultSchema = z.object({ account: z.object({ type: z.string() }).n
 
 async function queryAppServer(
   { command, env }: Launch,
-  options: { refreshToken?: boolean; includeSourceSubscription?: boolean } = {},
+  options: {
+    refreshToken?: boolean;
+    includeSourceSubscription?: boolean;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<AccountQuotaResult> {
   const refreshToken = Boolean(options.refreshToken);
   const includeSourceSubscription = Boolean(options.includeSourceSubscription);
@@ -374,6 +277,7 @@ async function queryAppServer(
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   child.stderr.resume();
   const stop = () => lines.close();
+  options.signal?.addEventListener("abort", stop, { once: true });
   const timeout = setTimeout(stop, 18_000);
   let subGraceTimer: ReturnType<typeof setTimeout> | null = null;
   let rateLimitsResult: AccountQuotaResult | null = null;
@@ -448,6 +352,7 @@ async function queryAppServer(
     }
     return unknownQuota;
   } finally {
+    options.signal?.removeEventListener("abort", stop);
     clearTimeout(timeout);
     if (subGraceTimer) clearTimeout(subGraceTimer);
     lines.close();

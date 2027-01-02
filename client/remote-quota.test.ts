@@ -238,6 +238,47 @@ describe("remote account quota lookup across all agents", () => {
     expect(term.kill).toHaveBeenCalledTimes(1);
   });
 
+  test("reconnects to the selected host when the Codex quota terminal drops", async () => {
+    mockClient.workspaces.list.mockResolvedValue({ entries: [{ id: "wks" }] });
+    const result = { status: "available", remainingPct: 73, resetsAt: null };
+    let nonce = "";
+    const terminal = {
+      write(chunk: string) {
+        nonce = chunk.match(/const n='([a-z0-9]+)'/i)?.[1] ?? nonce;
+      },
+      capture: async () => ({
+        lines: [
+          `RN_R_${nonce}`,
+          `RN_O_${nonce}`,
+          utf8ToBase64(JSON.stringify(result)),
+          `RN_OE_${nonce}`,
+        ],
+      }),
+      kill: vi.fn(async () => undefined),
+    };
+    mockClient.terminals.create
+      .mockRejectedValueOnce(new Error("Paseo connection changed"))
+      .mockResolvedValueOnce(terminal);
+    const readLocalQuota = vi.fn();
+    const res = await readRemoteAccountQuotaViaPaseoClient({
+      serverId: "selected",
+      pluginHostId: "manager",
+      account: {
+        id: "codex",
+        kind: "codex-official",
+        isBuiltin: true,
+        authState: "logged_in",
+      } as ManagedAccount,
+      readLocalQuota,
+      readRemoteRelayQuota: vi.fn(),
+    });
+    expect(res).toEqual(result);
+    expect(mockClient.terminals.create).toHaveBeenCalledTimes(2);
+    expect(getPaseoClientMock).toHaveBeenLastCalledWith("selected");
+    expect(readLocalQuota).not.toHaveBeenCalled();
+    expect(mockClient.config.patch).not.toHaveBeenCalled();
+  });
+
   test("routes loopback-proxied remote relays through target host probe instead of plugin host", async () => {
     mockClient.config.get.mockResolvedValue({
       config: {

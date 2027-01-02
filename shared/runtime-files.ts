@@ -15,6 +15,7 @@ export const RUNTIME_LAUNCHER_FILES = [
   "ssh-proxy-launcher.mjs",
   "installation-paths.mjs",
   "domestic-launcher.mjs",
+  "codex-quota-read.mjs",
   "remote-quota-probe.mjs",
   "windows-checkin.mjs",
   "workbuddy-desktop.mjs",

@@ -1,3 +1,4 @@
+import { readCodexLoginQuota } from "./codex-quota-read.mjs";
 import vendorEndpoints, { billingTarget, quotaUnitsPerUsd } from "./runtime-config.generated.mjs";
 import { windowsPaseoBins, windowsPaseoRoots } from "./installation-paths.mjs";
 import { ensureSyncedAntigravityAuth } from "./antigravity-storage.mjs";
@@ -1040,13 +1041,23 @@ function spawnQuotaChild(command, args, opts) {
   return spawn(cmd, args, { ...opts, windowsHide: true, shell });
 }
 
-async function runJsonLineControl(command, env, first, handle, usageUrl, cwd, timeoutMs = 22_000) {
+async function runJsonLineControl(
+  command,
+  env,
+  first,
+  handle,
+  usageUrl,
+  cwd,
+  timeoutMs = 22_000,
+  signal,
+) {
   const child = spawnQuotaChild(command[0], command.slice(1), { cwd, env, stdio: "pipe" });
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   child.stderr?.resume();
   const stop = () => lines.close();
   child.once("error", stop);
   child.stdin?.on("error", stop);
+  signal?.addEventListener("abort", stop, { once: true });
   const timer = setTimeout(stop, timeoutMs);
   const send = (msg) => {
     try {
@@ -1069,6 +1080,7 @@ async function runJsonLineControl(command, env, first, handle, usageUrl, cwd, ti
     }
     return empty("unknown", usageUrl);
   } finally {
+    signal?.removeEventListener("abort", stop);
     clearTimeout(timer);
     lines.close();
     child.stdin?.end();
@@ -1141,11 +1153,11 @@ function summarizeCodexRateLimits(result) {
   return empty("unknown");
 }
 
-async function fetchCodexLivePlanExpiry(codexHome, route) {
+async function readCodexAuthTokens(codexHome) {
   const auth = asRow(await readJsonSafe(path.join(codexHome, "auth.json")));
   const tokens = asRow(auth.tokens);
   const accessToken = typeof tokens.access_token === "string" ? tokens.access_token.trim() : "";
-  if (!accessToken) return { planExpiresAt: undefined, authExpired: false, accessTokenExpired: false };
+  if (!accessToken) return null;
   const accJwt = decodeJwtPayload(accessToken);
   const idJwt = decodeJwtPayload(tokens.id_token);
   const expSec = typeof accJwt?.exp === "number" ? accJwt.exp : null;
@@ -1158,6 +1170,13 @@ async function fetchCodexLivePlanExpiry(codexHome, route) {
     (typeof idJwt?.["https://api.openai.com/auth"]?.chatgpt_account_id === "string" &&
       idJwt["https://api.openai.com/auth"].chatgpt_account_id.trim()) ||
     "";
+  return { accessToken, accountId, accessTokenExpired };
+}
+
+async function fetchCodexLivePlanExpiry(codexHome, route) {
+  const tokens = await readCodexAuthTokens(codexHome);
+  if (!tokens) return undefined;
+  const { accessToken, accountId } = tokens;
   const headers = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
     ...(accountId ? { "ChatGPT-Account-Id": accountId } : {}),
@@ -1168,7 +1187,7 @@ async function fetchCodexLivePlanExpiry(codexHome, route) {
   try {
     const subRes = await getQuotaJson(subUrl, accessToken, route, headers);
     if (subRes.status === 401) {
-      return { planExpiresAt: undefined, authExpired: true, accessTokenExpired };
+      return undefined;
     }
     if (subRes.status >= 200 && subRes.status < 300) {
       const body = asRow(subRes.body);
@@ -1179,7 +1198,7 @@ async function fetchCodexLivePlanExpiry(codexHome, route) {
         parsePlanExpiryDate(ent.cancels_at) ??
         parsePlanExpiryDate(ent.expires_at);
       if (planExpiresAt || body.is_active === false) {
-        return { planExpiresAt, authExpired: false, accessTokenExpired };
+        return planExpiresAt;
       }
     }
   } catch {
@@ -1193,7 +1212,7 @@ async function fetchCodexLivePlanExpiry(codexHome, route) {
       headers,
     );
     if (checkRes.status === 401) {
-      return { planExpiresAt: undefined, authExpired: true, accessTokenExpired };
+      return undefined;
     }
     if (checkRes.status >= 200 && checkRes.status < 300) {
       const accounts = asRow(asRow(checkRes.body).accounts);
@@ -1205,15 +1224,19 @@ async function fetchCodexLivePlanExpiry(codexHome, route) {
         parsePlanExpiryDate(ent.renews_at) ??
         parsePlanExpiryDate(ent.cancels_at) ??
         parsePlanExpiryDate(ent.expires_at);
-      return { planExpiresAt, authExpired: false, accessTokenExpired };
+      return planExpiresAt;
     }
   } catch {
     // Ignore live subscription lookup failures.
   }
-  return { planExpiresAt: undefined, authExpired: false, accessTokenExpired };
+  return undefined;
 }
 
-async function runCodexAppServerProbe(baseCommand, childEnv, { refreshToken = false, includeSourceSubscription = false } = {}) {
+async function runCodexAppServerProbe(
+  baseCommand,
+  childEnv,
+  { refreshToken = false, includeSourceSubscription = false, signal } = {},
+) {
   let rateLimitsResult = null;
   let sourcePlanExpiresAt;
   let sourceSubDone = !includeSourceSubscription;
@@ -1264,6 +1287,7 @@ async function runCodexAppServerProbe(baseCommand, childEnv, { refreshToken = fa
     undefined,
     os.tmpdir(),
     18_000,
+    signal,
   ).catch(() => empty("unknown"));
   if (res.status === "unknown" && rateLimitsResult) {
     return sourcePlanExpiresAt
@@ -1325,58 +1349,14 @@ async function probeCodexOfficial(providerId, account, config, providers, route)
     });
   }
 
-  const preTokens = asRow(auth.tokens);
-  const preAccess = typeof preTokens.access_token === "string" ? preTokens.access_token.trim() : "";
-  const preExp = typeof decodeJwtPayload(preAccess)?.exp === "number" ? decodeJwtPayload(preAccess).exp : null;
-  const preExpired = preExp !== null && Number.isFinite(preExp) && preExp * 1000 <= Date.now() + 30_000;
-
-  let appServerRes;
-  let subInfo;
-  if (preExpired) {
-    appServerRes = await runCodexAppServerProbe(baseCommand, childEnv, { refreshToken: true });
-    subInfo = await fetchCodexLivePlanExpiry(codexHome, route);
-  } else {
-    [appServerRes, subInfo] = await Promise.all([
-      runCodexAppServerProbe(baseCommand, childEnv, { refreshToken: false }),
-      fetchCodexLivePlanExpiry(codexHome, route),
-    ]);
-    if (subInfo.authExpired) {
-      const refreshed = await runCodexAppServerProbe(baseCommand, childEnv, { refreshToken: true });
-      if (refreshed.status !== "unknown") appServerRes = refreshed;
-      subInfo = await fetchCodexLivePlanExpiry(codexHome, route);
-    }
-  }
-
-  if (appServerRes.status === "unknown") {
-    const freshAuth = asRow(await readJsonSafe(path.join(codexHome, "auth.json")));
-    const tokens = asRow(freshAuth.tokens);
-    const accessToken = typeof tokens.access_token === "string" ? tokens.access_token.trim() : "";
-    if (accessToken) {
-      const accountId = typeof tokens.account_id === "string" ? tokens.account_id.trim() : "";
-      try {
-        const res = await getQuotaJson(
-          vendorEndpoints.openai.wham + "usage",
-          accessToken,
-          route,
-          {
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
-            ...(accountId ? { "ChatGPT-Account-Id": accountId } : {}),
-          },
-        );
-        if (res.status === 401 || res.status === 403) appServerRes = empty("unavailable");
-        else if (res.status >= 200 && res.status < 300) {
-          const parsed = parseWhamUsageBody(res.body);
-          if (parsed) appServerRes = parsed;
-        }
-      } catch {
-        // Keep appServerRes.
-      }
-    }
-  }
-
-  return subInfo?.planExpiresAt
-    ? { ...appServerRes, planExpiresAt: subInfo.planExpiresAt }
-    : appServerRes;
+  return readCodexLoginQuota({
+    readTokens: () => readCodexAuthTokens(codexHome),
+    queryCli: (refreshToken, signal) =>
+      runCodexAppServerProbe(baseCommand, childEnv, { refreshToken, signal }),
+    readPlanExpiry: () => fetchCodexLivePlanExpiry(codexHome, route),
+    getJson: (url, token, headers) => getQuotaJson(url, token, route, headers),
+    summarize: summarizeCodexRateLimits,
+  });
 }
 
 function parseClaudeUsageBody(raw) {

@@ -17,6 +17,7 @@ import {
   randomNonce,
   runRemoteNodeJson,
   runRemoteOneShotProviderJson,
+  withFreshPaseoClient,
 } from "./remote-exec";
 import { utf8ToBase64 } from "../shared/encoding";
 
@@ -168,8 +169,8 @@ export async function readRemoteAccountQuotaViaPaseoClient(opts: {
   }
 
   // 2. Inspect target host provider config.
-  const client = getPaseoClient(serverId);
-  const { config } = await client.config.get();
+  const retry = { delaysMs: [350, 1_000], retryLiveness: true };
+  const { config } = await withFreshPaseoClient(serverId, (client) => client.config.get(), retry);
   const rawProviders = (config.providers ?? {}) as Record<string, Record<string, unknown>>;
   const rawProvider = rawProviders[account.id] as
     | { env?: Record<string, unknown>; command?: unknown }
@@ -233,44 +234,49 @@ export async function readRemoteAccountQuotaViaPaseoClient(opts: {
     if (ensureRuntime) {
       await ensureRuntime();
     }
-    const probeClient = getPaseoClient(serverId);
-    const workspaceId = await pickRemoteWorkspaceId(probeClient);
-    let rawResult: unknown;
-    if (workspaceId && typeof probeClient.terminals?.create === "function") {
-      rawResult = await runRemoteNodeJson<AccountQuotaResult>(probeClient, {
-        name: "provider-accounts-quota",
-        script: REMOTE_QUOTA_TERMINAL_SCRIPT,
-        payload: probePayload,
-        timeoutMs: 32_000,
-      });
-    } else if (
-      typeof probeClient.config?.patch === "function" &&
-      typeof probeClient.providers?.refresh === "function"
-    ) {
-      const nonce = randomNonce();
-      const beginMarker = `PASEO_QP_B_${nonce}:`;
-      const endMarker = `:PASEO_QP_E_${nonce}`;
-      const isWindows = await detectRemoteIsWindows(
-        probeClient,
-        config as Parameters<typeof detectRemoteIsWindows>[1],
-      );
-      rawResult = await runRemoteOneShotProviderJson<AccountQuotaResult>(probeClient, {
-        idPrefix: "paseo-quota-probe",
-        script: REMOTE_QUOTA_ONESHOT_SCRIPT,
-        env: {
-          PASEO_QP_B: beginMarker,
-          PASEO_QP_E: endMarker,
-          PASEO_QP_DATA: utf8ToBase64(JSON.stringify(probePayload)),
-        },
-        beginMarker,
-        endMarker,
-        isWindows,
-      });
-    } else {
-      return emptyUnknown;
-    }
-    const parsed = AccountQuotaResultSchema.safeParse(rawResult);
-    return parsed.success ? parsed.data : emptyUnknown;
+    const cleanupIds = new Set<string>();
+    const probe = async (probeClient: ReturnType<typeof getPaseoClient>) => {
+      const workspaceId = await pickRemoteWorkspaceId(probeClient);
+      let rawResult: unknown;
+      if (workspaceId && typeof probeClient.terminals?.create === "function") {
+        rawResult = await runRemoteNodeJson<AccountQuotaResult>(probeClient, {
+          name: "provider-accounts-quota",
+          script: REMOTE_QUOTA_TERMINAL_SCRIPT,
+          payload: probePayload,
+          timeoutMs: 32_000,
+        });
+      } else if (
+        typeof probeClient.config?.patch === "function" &&
+        typeof probeClient.providers?.refresh === "function"
+      ) {
+        const nonce = randomNonce();
+        const beginMarker = `PASEO_QP_B_${nonce}:`;
+        const endMarker = `:PASEO_QP_E_${nonce}`;
+        const isWindows = await detectRemoteIsWindows(
+          probeClient,
+          config as Parameters<typeof detectRemoteIsWindows>[1],
+        );
+        rawResult = await runRemoteOneShotProviderJson<AccountQuotaResult>(probeClient, {
+          idPrefix: "paseo-quota-probe",
+          script: REMOTE_QUOTA_ONESHOT_SCRIPT,
+          env: {
+            PASEO_QP_B: beginMarker,
+            PASEO_QP_E: endMarker,
+            PASEO_QP_DATA: utf8ToBase64(JSON.stringify(probePayload)),
+          },
+          beginMarker,
+          endMarker,
+          isWindows,
+          cleanupIds,
+          getClient: () => getPaseoClient(serverId),
+        });
+      } else {
+        return emptyUnknown;
+      }
+      const parsed = AccountQuotaResultSchema.safeParse(rawResult);
+      return parsed.success ? parsed.data : emptyUnknown;
+    };
+    return await withFreshPaseoClient(serverId, probe, retry);
   } catch {
     return emptyUnknown;
   }

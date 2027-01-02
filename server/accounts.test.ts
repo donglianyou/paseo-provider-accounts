@@ -1,4 +1,10 @@
-import { codexPoolMembers, readCodexQuota, summarizeCodexQuota } from "./codex-quota";
+import { probeAccountQuota } from "./remote-quota-probe.mjs";
+import {
+  codexPoolMembers,
+  readCodexAccountQuota,
+  readCodexQuota,
+  summarizeCodexQuota,
+} from "./codex-quota";
 import {
   fetchCodexLiveSubscription,
   parseCodexAccountsCheckPayload,
@@ -651,6 +657,116 @@ describe("shared helpers", () => {
     ]);
     expect(formatModelsText(models)).toBe("gpt-6-astra | GPT 6 Astra\ngpt-6.1-sol");
   });
+});
+
+describe.each(["local", "remote"])("official Codex account quotas with a %s login", (mode) => {
+  async function probe(script: string, fetchMock: typeof fetch) {
+    const home = await mkdtemp(path.join(os.tmpdir(), "codex-read-"));
+    try {
+      await writeFile(
+        path.join(home, "auth.json"),
+        JSON.stringify({ tokens: { access_token: "test-token", account_id: "team-1" } }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const codex = {
+        command: [process.execPath, "-e", script, "--"],
+        env: { CODEX_HOME: home },
+      };
+      return mode === "local"
+        ? await readCodexAccountQuota("codex", { codex })
+        : await probeAccountQuota({
+            providerId: "codex",
+            account: { kind: "codex-official", authState: "logged_in" },
+            config: codex,
+          });
+    } finally {
+      vi.unstubAllGlobals();
+      await rm(home, { recursive: true, force: true });
+    }
+  }
+
+  const cli = (initial: number | null) => String.raw`
+    let refresh = false;
+    require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+      const {id, method, params} = JSON.parse(line);
+      if (!id) return;
+      if (method === "account/read") refresh = params.refreshToken;
+      const result = id === 1 ? {} : id === 2 ? {account:{type:"chatgpt"}}
+        : {rateLimits:{primary:{usedPercent:refresh ? 100 : ${initial}}}};
+      console.log(JSON.stringify({id, result}));
+    });
+  `;
+
+  test("a subscription 401 cannot replace a successful quota read", async () => {
+    const result = await probe(cli(23), async () => new Response(null, { status: 401 }));
+    expect(result).toMatchObject({ status: "available", remainingPct: 77 });
+  });
+
+  test("refreshes once when usage itself rejects the token", async () => {
+    let attempts = 0;
+    const result = await probe(cli(null), async (url) => {
+      if (String(url).endsWith("/wham/usage")) attempts++;
+      return new Response(null, { status: 401 });
+    });
+    expect(result).toMatchObject({ status: "exhausted", remainingPct: 0 });
+    expect(attempts).toBe(1);
+  });
+
+  test.each([403, 429])("does not repeat a usage %i or invent a balance", async (status) => {
+    let attempts = 0;
+    const result = await probe("process.exit(1)", async (url) => {
+      if (String(url).endsWith("/wham/usage")) attempts++;
+      return new Response(null, { status });
+    });
+    expect(result).toEqual({
+      status: status === 403 ? "unavailable" : "unknown",
+      remainingPct: null,
+      resetsAt: null,
+    });
+    expect(attempts).toBe(1);
+  });
+
+  test("returns quota while optional subscription endpoints are still waiting", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const request = probe(cli(23), async () => pending);
+    try {
+      await expect(request).resolves.toMatchObject({ status: "available", remainingPct: 77 });
+    } finally {
+      finish(Response.json({ is_active: false }));
+    }
+  }, 3500);
+
+  test("recovers from a stalled CLI and transient usage failure in one read", async () => {
+    let calls = 0;
+    const result = await probe("process.stdin.resume()", async (url, options) => {
+      if (!String(url).endsWith("/wham/usage")) {
+        return Response.json({ active_until: "2030-01-01T00:00:00Z" });
+      }
+      const headers = new Headers(options?.headers);
+      if (headers.get("ChatGPT-Account-Id") !== "team-1")
+        return new Response(null, { status: 403 });
+      if (++calls === 1) return new Response(null, { status: 503 });
+      return Response.json({
+        rate_limit: {
+          primary_window: { used_percent: "17", limit_window_seconds: 18000 },
+          secondary_window: { used_percent: 100, limit_window_seconds: 604800 },
+        },
+      });
+    });
+    expect(calls).toBe(2);
+    expect(result).toMatchObject({
+      status: "exhausted",
+      remainingPct: 0,
+      windows: [
+        { label: "5h", remainingPct: 83 },
+        { label: "7d", remainingPct: 0 },
+      ],
+      planExpiresAt: "2030-01-01T00:00:00.000Z",
+    });
+  }, 6000);
 });
 
 describe("official Codex account quotas", () => {
