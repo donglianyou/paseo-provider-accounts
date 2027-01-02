@@ -1034,6 +1034,8 @@
     "statusAuthExpired": "Sesión caducada",
     "statusBlocked": "Bloqueado por verificación",
     "running": "Registro en curso. Consulta los resultados en un momento.",
+    "queued": "En cola. La operación comenzará automáticamente cuando termine la comprobación del equipo actual.",
+    "queueTimeout": "Se agotó el tiempo de espera de la comprobación en segundo plano. La operación no se inició. Vuelve a intentarlo.",
     "awaitingConfirmation": "Solicitud enviada, pendiente de confirmación",
     "busy": "Servicio ocupado",
     "renewCodeBuddy": "Usa /login en la CLI de CodeBuddy de este equipo para iniciar sesión con la misma cuenta personal y vuelve a intentarlo. Si copiaste la cuenta, también puedes volver a iniciar sesión en el equipo de origen y reenviarla.",

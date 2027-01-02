@@ -40,6 +40,7 @@ import {
   pollFleetJobRpc,
   type FleetJobInput,
   beginFleetRunRpc,
+  renewFleetRunRpc,
   endFleetRunRpc,
   getRuntimeBundleRpc,
   importAntigravityAuthRpc,
@@ -145,6 +146,8 @@ import {
 import { readRemoteAccountQuotaViaPaseoClient } from "./remote-quota";
 import {
   type DesktopProgress,
+  type FleetRun,
+  acquireFleetRun,
   buildDedupSeedFromState,
   discoverFleetCheckinCatalog,
   fleetCheckinHosts,
@@ -468,6 +471,18 @@ export function AccountsManagerView({
   const listAccounts = useRpc(listAccountsRpc);
   const beginFleetRun = useRpc(beginFleetRunRpc);
   const endFleetRun = useRpc(endFleetRunRpc);
+  const renewFleetRun = useRpc(renewFleetRunRpc);
+  const startManualRun = useCallback(
+    () =>
+      acquireFleetRun(
+        { begin: beginFleetRun, renew: renewFleetRun, end: endFleetRun },
+        {
+          onWaiting: () => toast.show(t("checkin.queued"), { variant: "info" }),
+          timeoutMessage: t("checkin.queueTimeout"),
+        },
+      ),
+    [beginFleetRun, renewFleetRun, endFleetRun, toast, t],
+  );
   const getCheckinState = useRpc(getCheckinStateRpc);
   const connectedCheckinHosts = useRpc(connectedCheckinHostsRpc);
   const pollFleetJob = useRpc(pollFleetJobRpc);
@@ -2503,10 +2518,10 @@ export function AccountsManagerView({
     async (mode: CheckinMode) => {
       if (mode === "inspect") setInspectingFleetCheckin(true);
       else setRunningFleetCheckin(true);
-      let runId: string | null = null;
+      let run: FleetRun | null = null;
       try {
-        runId = await beginFleetRun({});
-        if (!runId) {
+        run = await startManualRun();
+        if (!run) {
           toast.show(t("checkin.running"), { variant: "info" });
           return;
         }
@@ -2516,7 +2531,7 @@ export function AccountsManagerView({
           const saved = await saveFleetCheckin({ checkedAt: snapshot.checkedAt, hosts: [snapshot] });
           setCheckinState(saved);
         };
-        const fleetRunId = runId;
+        const fleetRunId = run.runId;
         const directory = await refreshConnected();
         if (directory.isError)
           toast.show(t("manager.configUnavailable", { label: host.label }), { variant: "warning" });
@@ -2601,14 +2616,13 @@ export function AccountsManagerView({
       } catch (err) {
         toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
       } finally {
-        if (runId) await endFleetRun({ runId }).catch(() => undefined);
+        await run?.release();
         if (mode === "inspect") setInspectingFleetCheckin(false);
         else setRunningFleetCheckin(false);
       }
     },
     [
-      beginFleetRun,
-      endFleetRun,
+      startManualRun,
       hostEntries,
       host.id,
       host.label,
@@ -2634,10 +2648,10 @@ export function AccountsManagerView({
       if (!target || Object.keys(runningCheckinIds).length > 0) return;
       const key = JSON.stringify([serverId, account.id]);
       setRunningCheckinIds({ [key]: true });
-      let runId: string | null = null;
+      let run: FleetRun | null = null;
       try {
-        runId = await beginFleetRun({});
-        if (!runId) {
+        run = await startManualRun();
+        if (!run) {
           toast.show(t("checkin.running"), { variant: "info" });
           return;
         }
@@ -2655,7 +2669,14 @@ export function AccountsManagerView({
           const timezone = latest.timezone;
           const dayKey = latest.todayKey;
           const remoteResults = target.viaDaemon
-            ? (await runFleetJob({ runId, serverId, mode: "claim", provider: account.id })).results
+            ? (
+                await runFleetJob({
+                  runId: run.runId,
+                  serverId,
+                  mode: "claim",
+                  provider: account.id,
+                })
+              ).results
             : await runRemoteHostCheckinViaPaseoClient({
             serverId,
             hostLabel: target.label,
@@ -2747,7 +2768,7 @@ export function AccountsManagerView({
       } catch (err) {
         toast.error(translateDiagnostic(t, err instanceof Error ? err.message : String(err)));
       } finally {
-        if (runId) await endFleetRun({ runId }).catch(() => undefined);
+        await run?.release();
         setRunningCheckinIds((prev) => {
           const next = { ...prev };
           delete next[key];
@@ -2756,8 +2777,7 @@ export function AccountsManagerView({
       }
     },
     [
-      beginFleetRun,
-      endFleetRun,
+      startManualRun,
       checkinHosts,
       runFleetJob,
       host.id,

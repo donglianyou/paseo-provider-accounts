@@ -12,18 +12,20 @@ import { AccountsScreen, AccountsSettingsScreen } from "./client/manager-screen"
 
 import {
   beginFleetRunRpc,
+  renewFleetRunRpc,
   endFleetRunRpc,
   getRuntimeBundleRpc,
   reserveRemoteCheckinRpc,
   saveFleetCheckinRpc,
 } from "./shared/contracts";
-import { runScheduledRemoteCheckin } from "./client/remote-checkin";
+import { acquireFleetRun, runScheduledRemoteCheckin } from "./client/remote-checkin";
 import { stageRuntimeBundleViaPaseoClient } from "./client/remote-exec";
 
 function AccountsSidebarItem({ currentScreen, host, openScreen }: PluginSidebarItemProps) {
   const { t } = useTranslation(messages);
   const hosts = useHosts();
   const beginFleetRun = useRpc(beginFleetRunRpc);
+  const renewFleetRun = useRpc(renewFleetRunRpc);
   const endFleetRun = useRpc(endFleetRunRpc);
   const reserve = useRpc(reserveRemoteCheckinRpc);
   const save = useRpc(saveFleetCheckinRpc);
@@ -34,13 +36,13 @@ function AccountsSidebarItem({ currentScreen, host, openScreen }: PluginSidebarI
   useEffect(() => {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
-    const sweep = async () => {
+    const sweep = async (runId: string) => {
       let bundle: Awaited<ReturnType<typeof getBundle>> | undefined;
       for (const target of currentHosts.current) {
         if (stopped) return;
         if (target.serverId === host.id || target.status !== "online") continue;
         try {
-          const state = await reserve({ serverId: target.serverId });
+          const state = await reserve({ serverId: target.serverId, runId });
           if (!state || stopped) continue;
           const result = await runScheduledRemoteCheckin(
             target,
@@ -60,11 +62,15 @@ function AccountsSidebarItem({ currentScreen, host, openScreen }: PluginSidebarI
       }
     };
     const tick = async () => {
-      const runId = await beginFleetRun({}).catch(() => null);
+      const run = await acquireFleetRun({
+        begin: beginFleetRun,
+        renew: renewFleetRun,
+        end: endFleetRun,
+      }).catch(() => null);
       try {
-        if (runId && !stopped) await sweep();
+        if (run && !stopped) await sweep(run.runId);
       } finally {
-        if (runId) await endFleetRun({ runId }).catch(() => undefined);
+        await run?.release();
         if (!stopped) timer = setTimeout(tick, 5 * 60 * 1000);
       }
     };
@@ -73,7 +79,7 @@ function AccountsSidebarItem({ currentScreen, host, openScreen }: PluginSidebarI
       stopped = true;
       clearTimeout(timer);
     };
-  }, [host.id, host.label, reserve, save, getBundle, beginFleetRun, endFleetRun]);
+  }, [host.id, host.label, reserve, save, getBundle, beginFleetRun, renewFleetRun, endFleetRun]);
 
   const openAccounts = useCallback(() => {
     openScreen({ screenId: "accounts" });

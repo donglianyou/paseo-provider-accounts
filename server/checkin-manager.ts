@@ -43,6 +43,8 @@ import {
   type CheckinMode,
   type CheckinStateOutput,
   type FleetHostCheckinSnapshot,
+  type FleetRunRequest,
+  type FleetRunReply,
   type FleetJobInput,
   type FleetJobResult,
   type ListAccountsOutput,
@@ -58,6 +60,8 @@ import { accountTimer } from "./operations";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
+const CLIENT_LEASE_MS = 45_000;
+const LEGACY_LEASE_MS = 10 * 60_000;
 const DEFAULT_POLL_INTERVAL_MS = accountTimer("checkinMinutes") * 60_000;
 const DEFAULT_STARTUP_DELAY_MS = accountTimer("startupMs");
 const DEFAULT_STAGGER_MAX_MS = accountTimer("staggerMs");
@@ -337,11 +341,16 @@ export class CheckinManager {
   private readonly activeSweeps = new Map<CheckinMode | "manualFleet", Promise<AccountCheckinRecord[]>>();
   private sweepQueue: Promise<void> = Promise.resolve();
   private deferredTick = false;
+  private waitingClick?: { requestId: string; expiresAt: number };
   private clientRun?: {
     id: string;
+    requestId?: string;
+    background: boolean;
     expiresAt: number;
     jobs: Map<string, Promise<FleetJobResult>>;
   };
+  // An RPC caller may disconnect before the daemon finishes a remote claim.
+  private readonly pendingJobs = new Set<Promise<FleetJobResult>>();
   private remoteSweep?: Promise<void>;
   private readonly remoteReservations = new Map<string, number>();
   private started = false;
@@ -497,26 +506,58 @@ export class CheckinManager {
     return this.buildStateOutput();
   }
 
-  // Multiple app windows can see the same host. Expire reservations if a window disconnects.
-  // The sidebar, a manual click and the daemon all publish to the same
-  // snapshot. A client that disappears must not reserve the fleet forever.
+  private currentRun() {
+    const run = this.clientRun;
+    return run && run.expiresAt > this.now().getTime() ? run : undefined;
+  }
+
+  private waitingRequest() {
+    const click = this.waitingClick;
+    return click && click.expiresAt > this.now().getTime() ? click.requestId : undefined;
+  }
+
   beginFleetRun(): string | null {
+    const result = this.requestFleetRun({});
+    return typeof result === "string" ? result : null;
+  }
+
+  // Keep one place for a manual click. A background sweep finishes the current
+  // host and publishes its receipts before handing the fleet to that click.
+  requestFleetRun({ requestId, background = false }: FleetRunRequest): FleetRunReply {
+    if (this.disposed) return null;
+    const run = this.currentRun();
+    if (requestId && run?.requestId === requestId) return run.id;
+    const waiting = this.waitingRequest();
+    if ((waiting && waiting !== requestId) || (run && !run.background)) return null;
     const now = this.now().getTime();
-    if (
-      this.disposed ||
-      this.remoteSweep ||
-      this.activeSweeps.size ||
-      (this.clientRun && this.clientRun.expiresAt > now)
-    )
-      return null;
-    this.clientRun = { id: randomUUID(), jobs: new Map(), expiresAt: now + 10 * 60_000 };
+    if (run || this.remoteSweep || this.activeSweeps.size || this.pendingJobs.size) {
+      if (background || !requestId) return null;
+      this.waitingClick = { requestId, expiresAt: now + 15_000 };
+      return { waiting: true };
+    }
+    this.waitingClick = undefined;
+    this.clientRun = {
+      id: randomUUID(),
+      requestId,
+      background,
+      jobs: new Map(),
+      // Clients predating heartbeats still need their original timeout.
+      expiresAt: now + (requestId ? CLIENT_LEASE_MS : LEGACY_LEASE_MS),
+    };
     return this.clientRun.id;
+  }
+
+  renewFleetRun(id: string): boolean {
+    const run = this.currentRun();
+    if (!run || run.id !== id || this.disposed) return false;
+    run.expiresAt = this.now().getTime() + (run.requestId ? CLIENT_LEASE_MS : LEGACY_LEASE_MS);
+    return true;
   }
 
   endFleetRun(id: string): void {
     if (this.clientRun?.id !== id) return;
     this.clientRun = undefined;
-    if (this.deferredTick && this.started) {
+    if (this.deferredTick && this.started && !this.waitingRequest()) {
       this.deferredTick = false;
       void this.runScheduledTick().catch(() => undefined);
     }
@@ -537,12 +578,15 @@ export class CheckinManager {
   // Keep the work on the daemon and return the same result to repeat polls.
   async pollFleetJob(paseo: PaseoApi, input: FleetJobInput): Promise<FleetJobResult | null> {
     const run = this.clientRun;
-    if (!run || run.id !== input.runId || this.disposed) throw Error("Check-in run expired.");
-    run.expiresAt = this.now().getTime() + 10 * 60_000;
+    if (!run || !this.renewFleetRun(input.runId)) throw Error("Check-in run expired.");
     const key = JSON.stringify([input.serverId, input.mode, input.provider, input.skipDesktop]);
     let job = run.jobs.get(key);
     if (!job) {
-      job = this.executeFleetJob(paseo, input);
+      const pending = this.executeFleetJob(paseo, input);
+      this.pendingJobs.add(pending);
+      job = pending.finally(() => {
+        this.pendingJobs.delete(pending);
+      });
       run.jobs.set(key, job);
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -616,9 +660,10 @@ export class CheckinManager {
     }
   }
 
-  async reserveRemoteCheckin(serverId: string): Promise<CheckinStateOutput | null> {
+  async reserveRemoteCheckin(serverId: string, runId?: string): Promise<CheckinStateOutput | null> {
     await this.ensureLoaded();
-    if (!this.state.enabled || this.disposed) return null;
+    if (!this.state.enabled || this.disposed || this.waitingRequest()) return null;
+    if (runId && this.currentRun()?.id !== runId) return null;
     const now = this.now();
     const tz = safeTimeZone(this.state.timezone);
     if (getMinutesInTimezone(now, tz) < parseScheduleMinutes(this.state.scheduleTime).total)
@@ -627,6 +672,12 @@ export class CheckinManager {
     this.remoteReservations.set(serverId, now.getTime() + (this.deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS));
     const replicaOf = await readReplicaSource(resolvePaseoHome(this.deps));
     return { ...this.buildStateOutput(), replicaOf };
+  }
+
+  private deferToClient(): boolean {
+    if (!this.currentRun() && !this.waitingRequest() && !this.pendingJobs.size) return false;
+    this.deferredTick = true;
+    return true;
   }
 
   async runScheduledTick(): Promise<AccountCheckinRecord[]> {
@@ -651,22 +702,19 @@ export class CheckinManager {
         return [];
       }
     }
-    if (this.clientRun && this.clientRun.expiresAt > this.now().getTime()) {
-      this.deferredTick = true;
-      return [];
-    }
+    if (this.deferToClient()) return [];
     this.deferredTick = false;
     if (!this.paseo && this.started) {
       // A missing local SDK connection must not block this host's own accounts.
       await (this.deps.requestContext ?? requestCheckinContext)(home).catch(() => undefined);
-      if (this.disposed) return [];
+      if (this.disposed || this.deferToClient()) return [];
     }
     const paseo = this.paseo ?? createDiskFallbackPaseo(home);
     // Prefer local results for deduplication, but a broken local provider list must not block other hosts.
     try {
       return await this.executeSweep(paseo, { force: false, scheduled: true, mode: "claim" });
     } finally {
-      if (this.paseo?.hosts?.list && !this.disposed) {
+      if (this.paseo?.hosts?.list && !this.disposed && !this.deferToClient()) {
         this.remoteSweep ??= this.checkConnectedHosts(this.paseo).finally(() => {
           this.remoteSweep = undefined;
         });
@@ -679,6 +727,7 @@ export class CheckinManager {
     const directory = await paseo.hosts.list().catch(() => null);
     if (!directory) return;
     for (const host of directory.hosts) {
+      if (this.deferToClient()) return;
       const id = host.serverId;
       if (!id || !host.enabled || host.status !== "online" || id === directory.self.serverId)
         continue;
@@ -963,7 +1012,7 @@ export class CheckinManager {
     await Promise.allSettled([
       this.remoteSweep,
       ...this.activeSweeps.values(),
-      ...(this.clientRun?.jobs.values() ?? []),
+      ...this.pendingJobs,
       this.sweepQueue,
       this.saveChain,
     ]);

@@ -1034,6 +1034,8 @@
     "statusAuthExpired": "Session expirée",
     "statusBlocked": "Bloqué par vérification",
     "running": "Pointage en cours. Consultez les résultats dans un instant.",
+    "queued": "En attente. L’opération démarrera automatiquement après la vérification de l’hôte actuel.",
+    "queueTimeout": "Le délai d’attente de la vérification en arrière-plan a expiré. L’opération n’a pas démarré. Réessayez.",
     "awaitingConfirmation": "Demande envoyée, confirmation en attente",
     "busy": "Service saturé",
     "renewCodeBuddy": "Connectez-vous au même compte personnel avec /login dans la CLI CodeBuddy sur cet hôte, puis réessayez. Si le compte a été copié, vous pouvez aussi vous reconnecter sur l’hôte source et le renvoyer.",

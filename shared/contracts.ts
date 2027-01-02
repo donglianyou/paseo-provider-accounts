@@ -1356,10 +1356,26 @@ export const getCheckinStateRpc = defineRpc({
   output: CheckinStateOutputSchema,
 });
 
+const FleetRunRequestSchema = z.object({
+  requestId: z.string().min(1).max(128).optional(),
+  background: z.boolean().optional(),
+});
+const FleetRunReplySchema = z
+  .union([z.string(), z.object({ waiting: z.literal(true) })])
+  .nullable();
+export type FleetRunRequest = z.infer<typeof FleetRunRequestSchema>;
+export type FleetRunReply = z.infer<typeof FleetRunReplySchema>;
+
 export const beginFleetRunRpc = defineRpc({
   name: "accounts.checkin.fleet.begin",
-  input: z.object({}),
-  output: z.string().nullable(),
+  input: FleetRunRequestSchema,
+  output: FleetRunReplySchema,
+});
+
+export const renewFleetRunRpc = defineRpc({
+  name: "accounts.checkin.fleet.renew",
+  input: z.object({ runId: z.string().min(1) }),
+  output: z.boolean(),
 });
 
 export const connectedCheckinHostsRpc = defineRpc({
@@ -1402,7 +1418,7 @@ export const endFleetRunRpc = defineRpc({
 
 export const reserveRemoteCheckinRpc = defineRpc({
   name: "accounts.checkin.remote.reserve",
-  input: z.object({ serverId: z.string().min(1) }),
+  input: z.object({ serverId: z.string().min(1), runId: z.string().min(1).optional() }),
   output: CheckinStateOutputSchema.nullable(),
 });
 

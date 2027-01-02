@@ -1034,6 +1034,8 @@
     "statusAuthExpired": "Sessão expirada",
     "statusBlocked": "Bloqueado por verificação",
     "running": "Check-in em andamento. Consulte os resultados em instantes.",
+    "queued": "Na fila. A ação começará automaticamente após a verificação do host atual.",
+    "queueTimeout": "O tempo de espera pela verificação em segundo plano expirou. A ação não foi iniciada. Tente novamente.",
     "awaitingConfirmation": "Enviado, aguardando confirmação",
     "busy": "Serviço ocupado",
     "renewCodeBuddy": "Use /login na CLI do CodeBuddy neste host para entrar na mesma conta pessoal e tente de novo. Se a conta foi copiada, você também pode entrar novamente no host de origem e reenviá-la.",

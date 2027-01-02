@@ -52,6 +52,7 @@ import {
   stageRuntimeBundleViaPaseoClient,
 } from "./remote-exec";
 import {
+  acquireFleetRun,
   buildDedupSeedFromState,
   fleetCheckinHosts,
   discoverFleetCheckinCatalog,
@@ -61,6 +62,61 @@ import {
   runScheduledRemoteCheckin,
   runRemoteHostCheckinViaPaseoClient,
 } from "./remote-checkin";
+
+test("one click waits for background work and keeps the same lease through slow desktop calls", async () => {
+  vi.useFakeTimers();
+  try {
+    const begin = vi
+      .fn()
+      .mockResolvedValueOnce({ waiting: true })
+      .mockResolvedValueOnce({ waiting: true })
+      .mockResolvedValue("manual");
+    const renew = vi.fn(async () => true);
+    const end = vi.fn(async () => ({}));
+    const onWaiting = vi.fn();
+    const pending = acquireFleetRun(
+      { begin, renew, end },
+      { onWaiting, timeoutMessage: "timeout" },
+    );
+    await vi.advanceTimersByTimeAsync(2000);
+    const run = await pending;
+    expect(run?.runId).toBe("manual");
+    expect(onWaiting).toHaveBeenCalledOnce();
+    expect(begin).toHaveBeenCalledTimes(3);
+    expect(begin.mock.calls[0]![0].background).toBe(false);
+    expect(begin.mock.calls[2]![0]).toEqual(begin.mock.calls[0]![0]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(renew).toHaveBeenCalledTimes(6);
+    await run?.release();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(renew).toHaveBeenCalledTimes(6);
+    expect(end).toHaveBeenCalledExactlyOnceWith({ runId: "manual" });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a stalled background host times out visibly without submitting a check-in", async () => {
+  vi.useFakeTimers();
+  try {
+    const begin = vi.fn(async () => ({ waiting: true as const }));
+    const end = vi.fn();
+    const renew = vi.fn();
+    const onWaiting = vi.fn();
+    const pending = acquireFleetRun(
+      { begin, renew, end },
+      { onWaiting, timeoutMessage: "timeout" },
+    );
+    const result = expect(pending).rejects.toThrow("timeout");
+    await vi.advanceTimersByTimeAsync(300_000);
+    await result;
+    expect(onWaiting).toHaveBeenCalledOnce();
+    expect(end).not.toHaveBeenCalled();
+    expect(renew).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 const tempDirs: string[] = [];
 

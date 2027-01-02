@@ -1147,6 +1147,185 @@ test("manual and automatic runs reuse today's fleet result even after a restart"
   await mgr.dispose();
 });
 
+test("a click during a local startup sweep still runs the manual desktop phase and resumes scheduling", async () => {
+  const home = await makeTempHome();
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const list = vi.fn(async () => ({ self: { serverId: "center" }, hosts: [] }));
+  const paseo = { ...makeFakePaseo(), hosts: { list } } as unknown as PaseoApi;
+  const phases: string[] = [];
+  const manager = new CheckinManager({
+    paseoHome: () => home,
+    now: () => new Date("2027-01-02T04:00:00Z"),
+    listAccounts: async () =>
+      makeListed([makeAccount("desktop-trae-cn", { domesticPreset: "custom-acp" })]),
+    startupDelayMs: 999_999,
+    executeCheckin: async ({ account, dayKey, manualFleet }) => {
+      phases.push(manualFleet ? "desktop" : "scheduled");
+      if (!manualFleet) await hold;
+      return {
+        providerId: account.id,
+        providerKind: "trae-cn",
+        status: manualFleet ? "claimed" : "error",
+        checkedAt: "2027-01-02T04:00:00Z",
+        dayKey,
+        dedupKey: "trae-cn:current",
+      };
+    },
+  });
+  manager.start(paseo);
+  const click = { requestId: "click" };
+  try {
+    const startup = manager.runScheduledTick();
+    await vi.waitFor(() => expect(phases).toEqual(["scheduled"]));
+    expect(manager.requestFleetRun(click)).toEqual({ waiting: true });
+    release();
+    await startup;
+    expect(list).not.toHaveBeenCalled();
+    const runId = manager.requestFleetRun(click);
+    if (typeof runId !== "string") throw Error("Manual run was not granted");
+    const result = await manager.pollFleetJob(paseo, { runId, mode: "claim" });
+    expect(result?.results[0]?.status).toBe("claimed");
+    manager.endFleetRun(runId);
+    await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
+    expect(phases).toEqual(["scheduled", "desktop"]);
+  } finally {
+    release();
+    await manager.dispose();
+  }
+});
+
+test("a manual click gets the next turn after the sidebar finishes its current host", async () => {
+  const home = await makeTempHome();
+  const manager = new CheckinManager({
+    paseoHome: () => home,
+    now: () => new Date("2027-01-02T04:00:00Z"),
+  });
+  const click = { requestId: "click" };
+  const sidebar = { requestId: "sidebar", background: true };
+  try {
+    const auto = manager.requestFleetRun(sidebar);
+    expect(typeof auto).toBe("string");
+    expect(await manager.reserveRemoteCheckin("high", String(auto))).toBeTruthy();
+    expect(manager.requestFleetRun(click)).toEqual({ waiting: true });
+    expect(await manager.reserveRemoteCheckin("low", String(auto))).toBeNull();
+    manager.endFleetRun(String(auto));
+    expect(manager.requestFleetRun(sidebar)).toBeNull();
+    expect(manager.requestFleetRun({ requestId: "second" })).toBeNull();
+    const manual = manager.requestFleetRun(click);
+    expect(typeof manual).toBe("string");
+    expect(manager.requestFleetRun(click)).toBe(manual);
+    expect(manager.requestFleetRun({ requestId: "second" })).toBeNull();
+    expect(await manager.reserveRemoteCheckin("low", String(auto))).toBeNull();
+    manager.endFleetRun(String(manual));
+    expect(await manager.reserveRemoteCheckin("low")).toBeTruthy();
+  } finally {
+    await manager.dispose();
+  }
+});
+
+test("manual check-in waits for a daemon sweep and stops it before the next host", async () => {
+  const home = await makeTempHome();
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const client = vi.fn(async () => {
+    await hold;
+    throw new Error("host disconnected");
+  });
+  const manager = new CheckinManager({
+    paseoHome: () => home,
+    now: () => new Date("2027-01-02T04:00:00Z"),
+    listAccounts: async () => makeListed([]),
+  });
+  manager.attachPaseo({
+    ...makeFakePaseo(),
+    hosts: {
+      client,
+      list: async () => ({
+        self: { serverId: "center" },
+        hosts: ["high", "low"].map((serverId) => ({ serverId, enabled: true, status: "online" })),
+      }),
+    },
+  } as unknown as PaseoApi);
+  const click = { requestId: "click" };
+  try {
+    const tick = manager.runScheduledTick();
+    await vi.waitFor(() => expect(client).toHaveBeenCalledOnce());
+    expect(manager.requestFleetRun(click)).toEqual({ waiting: true });
+    release();
+    await tick;
+    expect(client).toHaveBeenCalledOnce();
+    const run = manager.requestFleetRun(click);
+    expect(typeof run).toBe("string");
+    manager.endFleetRun(String(run));
+    await manager.runScheduledTick();
+    expect(client).toHaveBeenCalledWith("low");
+  } finally {
+    release();
+    await manager.dispose();
+  }
+});
+
+test("a disconnected window cannot release a daemon job that is still saving its result", async () => {
+  const home = await makeTempHome();
+  let time = Date.parse("2027-01-02T04:00:00Z");
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const manager = new CheckinManager({ paseoHome: () => home, now: () => new Date(time) });
+  const paseo = {
+    ...makeFakePaseo(),
+    hosts: {
+      list: async () => {
+        await hold;
+        return { self: { serverId: "center" }, hosts: [] };
+      },
+    },
+  } as unknown as PaseoApi;
+  try {
+    const runId = String(manager.requestFleetRun({ requestId: "window" }));
+    const job = manager.pollFleetJob(paseo, { runId, serverId: "remote", mode: "claim" });
+    time += 60_000;
+    const click = { requestId: "next" };
+    expect(manager.requestFleetRun(click)).toEqual({ waiting: true });
+    release();
+    await expect(job).rejects.toThrow("Connected host unavailable");
+    expect(typeof manager.requestFleetRun(click)).toBe("string");
+  } finally {
+    release();
+    await manager.dispose();
+  }
+});
+
+test("only a live client can renew its reservation and abandoned requests expire", async () => {
+  const home = await makeTempHome();
+  let time = Date.parse("2027-01-02T04:00:00Z");
+  const manager = new CheckinManager({ paseoHome: () => home, now: () => new Date(time) });
+  try {
+    const auto = String(manager.requestFleetRun({ requestId: "sidebar", background: true }));
+    expect(manager.requestFleetRun({ requestId: "closed" })).toEqual({ waiting: true });
+    time += 30_000;
+    expect(manager.renewFleetRun(auto)).toBe(true);
+    time += 20_000;
+    const click = { requestId: "next" };
+    expect(manager.requestFleetRun(click)).toEqual({ waiting: true });
+    time += 30_000;
+    expect(manager.renewFleetRun(auto)).toBe(false);
+    const next = manager.requestFleetRun(click);
+    expect(typeof next).toBe("string");
+    expect(next).not.toBe(auto);
+    manager.endFleetRun(auto);
+    expect(manager.renewFleetRun(String(next))).toBe(true);
+  } finally {
+    await manager.dispose();
+  }
+});
+
 test("only one client sweeps the fleet, and a disconnected client cannot stall the next schedule", async () => {
   const home = await makeTempHome();
   let now = new Date("2026-12-06T03:00:00Z");

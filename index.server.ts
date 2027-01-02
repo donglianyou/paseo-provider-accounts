@@ -19,6 +19,7 @@ import {
   getCheckinStateRpc,
   reserveRemoteCheckinRpc,
   beginFleetRunRpc,
+  renewFleetRunRpc,
   connectedCheckinHostsRpc,
   pollFleetJobRpc,
   endFleetRunRpc,
@@ -307,15 +308,16 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(connectedCheckinHostsRpc, (_, { paseo }) => checkinManager.connectedHosts(paseo));
   server.handle(pollFleetJobRpc, (input, { paseo }) => checkinManager.pollFleetJob(paseo, input));
-  server.handle(beginFleetRunRpc, () => checkinManager.beginFleetRun());
+  server.handle(beginFleetRunRpc, (input) => checkinManager.requestFleetRun(input));
+  server.handle(renewFleetRunRpc, ({ runId }) => checkinManager.renewFleetRun(runId));
   server.handle(endFleetRunRpc, ({ runId }) => {
     checkinManager.endFleetRun(runId);
     return {};
   });
 
-  server.handle(reserveRemoteCheckinRpc, ({ serverId }, { paseo }) => {
+  server.handle(reserveRemoteCheckinRpc, ({ serverId, runId }, { paseo }) => {
     checkinManager.attachPaseo(paseo);
-    return checkinManager.reserveRemoteCheckin(serverId);
+    return checkinManager.reserveRemoteCheckin(serverId, runId);
   });
 
   server.handle(updateCheckinSettingsRpc, async (input, { paseo }) => {
